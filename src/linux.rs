@@ -1,3 +1,5 @@
+pub mod service;
+
 use crate::receipt::{GroupLimit, Memory, Outcome, Reason, Receipt, effective_limits};
 use anyhow::{Context, Result, ensure};
 use cede::{Budget, Decision};
@@ -10,7 +12,7 @@ use std::{
         fs::{DirBuilderExt, MetadataExt},
         process::ExitStatusExt,
     },
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -90,27 +92,35 @@ fn memory() -> Result<Memory> {
 
 const MAX_RECEIPTS: usize = 256;
 
+fn receipt_files(state: &Path) -> Result<Vec<(SystemTime, PathBuf, Uuid)>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(state)? {
+        let entry = entry?;
+        let path = entry.path();
+        if let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".json"))
+            .and_then(|name| Uuid::parse_str(name).ok())
+        {
+            ensure!(
+                entry.file_type()?.is_file(),
+                "Expected a regular receipt file."
+            );
+            entries.push((entry.metadata()?.modified()?, path, id));
+        }
+    }
+    entries.sort_unstable();
+    Ok(entries)
+}
+
 fn save(state: &Path, receipt: &Receipt) -> Result<()> {
     receipt.validate(receipt.id)?;
     let directory = File::open(state)?;
     directory.lock()?;
     let target = state.join(format!("{}.json", receipt.id));
     if !target.try_exists()? {
-        let mut entries = Vec::new();
-        for entry in fs::read_dir(state)? {
-            let entry = entry?;
-            let path = entry.path();
-            if let Some(id) = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".json"))
-                .and_then(|name| Uuid::parse_str(name).ok())
-                && entry.file_type()?.is_file()
-            {
-                entries.push((entry.metadata()?.modified()?, path, id));
-            }
-        }
-        entries.sort_unstable();
+        let entries = receipt_files(state)?;
         let mut remaining = entries.len();
         for (_, path, id) in entries {
             if remaining < MAX_RECEIPTS {
@@ -135,8 +145,7 @@ fn save(state: &Path, receipt: &Receipt) -> Result<()> {
     Ok(())
 }
 
-pub fn run(state: &Path, requested_bytes: NonZeroU64, args: &[OsString]) -> Result<u8> {
-    let (program, args) = args.split_first().context("missing command")?;
+fn prepare(state: &Path) -> Result<()> {
     let uid = getuid().as_raw();
     fs::DirBuilder::new()
         .recursive(true)
@@ -147,6 +156,32 @@ pub fn run(state: &Path, requested_bytes: NonZeroU64, args: &[OsString]) -> Resu
         meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700,
         "The state directory must belong to you and have mode 0700."
     );
+    Ok(())
+}
+
+pub fn run(state: &Path, requested_bytes: NonZeroU64, args: &[OsString]) -> Result<u8> {
+    prepare(state)?;
+    let (program, args) = args.split_first().context("missing command")?;
+    supervise(
+        state,
+        requested_bytes,
+        Command::new(program).args(args),
+        |receipt| {
+            eprintln!("cede: receipt {}", receipt.id);
+            if matches!(receipt.outcome, Outcome::Deferred { .. }) {
+                eprintln!("{receipt}");
+            }
+        },
+    )
+}
+
+fn supervise(
+    state: &Path,
+    requested_bytes: NonZeroU64,
+    command: &mut Command,
+    announce: impl FnOnce(&Receipt),
+) -> Result<u8> {
+    let uid = getuid().as_raw();
     // A single foreground slot serializes cooperating clients, even before a
     // child touches any pages. This is not a machine-wide reservation.
     let slot = File::options()
@@ -183,13 +218,12 @@ pub fn run(state: &Path, requested_bytes: NonZeroU64, args: &[OsString]) -> Resu
         outcome,
     };
     save(state, &receipt).context("Cede could not save the receipt. The command did not start.")?;
-    eprintln!("cede: receipt {}", receipt.id);
+    announce(&receipt);
     if let Outcome::Deferred { .. } = receipt.outcome {
-        eprintln!("{receipt}");
         return Ok(75);
     }
 
-    let mut child = match Command::new(program).args(args).spawn() {
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             receipt.outcome = Outcome::LaunchFailed;

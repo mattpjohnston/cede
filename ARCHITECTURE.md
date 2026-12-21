@@ -12,7 +12,8 @@ so Cede also checks `memory.current` at each limit. Cede uses the smallest
 remaining allowance or the host's available memory after a 15% reserve,
 whichever is lower. The reserve is a starting estimate, not a guarantee.
 
-A file lock lets one foreground caller run per state directory. Competing
+A file lock lets one command run per state directory, whether the caller
+or the service starts it. Competing
 requests return immediately. Separate users, different state directories and
 children that outlive Cede can consume memory outside this check.
 
@@ -44,12 +45,25 @@ all nonnegative byte counts and positive requests. That proof covers the model
 only. It says nothing about the accuracy of a kernel reading or a race between
 processes. Linux tests exercise those boundaries with real commands.
 
-## Before we support reconnect
+## Who collects the exit
 
-A local service must own admission, resource reservations and exit collection
-before we can promise a result after a client disconnects. It must authenticate
-the caller, preserve stricter limits and avoid repeating work on restart.
-A guest VM is not a disposable worker.
+On Linux, `cede serve` holds an exclusive owner lock. A client that selects
+`--service` sends one request over a private Unix socket. Both processes
+check the peer's user ID and cgroup membership. A sibling scope can have a
+different memory budget, so this version refuses it. There is no fallback.
+
+The service accepts up to four connections at once. It receives the working
+directory, arguments and three file descriptors in one packet of at most
+64 KiB. It starts the child and waits for its exit even if the client goes
+away. The receipt remains the record of that attempt. An unfinished receipt
+does not prove the command is still running.
+
+On restart the service checks stored receipts before it accepts requests.
+It refuses to start with an unresolved attempt and never replays a command.
+The lock does not reserve bytes across users. Creating new boundaries,
+verifying live status and cancelling work are separate tasks.
+
+## Other operating systems
 
 Windows Job Objects limit committed memory, which differs from resident memory.
 On macOS, scheduling priority does not guarantee a limit on a whole process

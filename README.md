@@ -9,7 +9,7 @@ before it records the exit, Cede reports the result as unknown.
 A test program can exit 75. Cede can also return 75 without starting the tests.
 The receipt tells you which happened.
 
-This prototype runs one foreground command at a time per state directory.
+This prototype admits one command at a time per state directory.
 It requires a memory limit in the current cgroup v2 hierarchy. It does not
 create limits, reserve memory, queue work or protect other sessions. You can
 read saved receipts on macOS.
@@ -44,6 +44,37 @@ Deferred means **not queued**. The request is an estimate, not a new limit.
 Cede keeps up to 256 receipts in `$XDG_STATE_HOME/cede` or `~/.local/state/cede`.
 It keeps unresolved attempts even when newer receipts arrive.
 See [Security and recovery](SECURITY.md).
+
+## Try the Linux service
+
+By default, the client waits for the command and records its exit. With
+`--service`, a separate process does that work. For this first test, start
+both processes in the same bounded shell. Keep the shell open.
+
+```sh
+systemd-run --user --scope --collect -p MemoryMax=128M -p MemorySwapMax=0 -- bash
+export XDG_STATE_HOME="$(mktemp -d)"
+./target/debug/cede serve &
+owner=$!
+```
+
+Wait for `cede: service ready`. Run a disposable command with file output:
+
+```sh
+./target/debug/cede run --service --need-mib 1 -- sh -c 'sleep 3; echo finished; exit 42' >"$XDG_STATE_HOME/out" &
+client=$!
+```
+
+Copy the receipt ID. While the command runs, `kill "$client"` disconnects
+that client. Run `./target/debug/cede inspect <id>` again after three seconds.
+The service records exit 42 even if the client has gone. Stop the idle
+service with `kill "$owner"` before leaving the shell.
+
+The service uses its own environment and the client's working directory and
+streams. Closing a terminal can still close a pipe or stop the service itself.
+This test does not install a login service or support terminal reattachment.
+A client in another cgroup can read a saved receipt but cannot submit work.
+Use `scripts/check --linux` for a repeatable test without timing the disconnect.
 
 ## Development
 
