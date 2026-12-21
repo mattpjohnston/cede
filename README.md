@@ -98,6 +98,18 @@ This test does not install a login service or support terminal reattachment.
 A client in another cgroup can read a saved receipt but cannot submit work.
 Use `scripts/check --linux` for a repeatable test without timing the disconnect.
 
+## Measure responsiveness
+
+On Linux, `scripts/measure-responsiveness` compares a baseline window against
+one Cede-bounded workload under explicit time, memory and stop-condition limits.
+It records fresh SSH connection latency, desktop compositor delay, timer wakeup
+jitter, kernel pressure stalls and completed work without altering SSH policy
+or virtual machines.
+
+```sh
+scripts/measure-responsiveness --window-sec 15 --need-mib 256 --limit-mib 512 --work-mib 192
+```
+
 ## Development
 
 Install Rust with rustup, Bash, ShellCheck and Z3. The Linux checks also

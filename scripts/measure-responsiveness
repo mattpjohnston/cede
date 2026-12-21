@@ -1,0 +1,778 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Measure fresh SSH connection latency, desktop responsiveness, kernel pressure
+# stalls and completed work during a baseline window and a Cede-bounded window.
+# This script never starts or stops virtual machines and never alters SSH policy.
+
+exec python3 - "$@" <<'PYEOF'
+import argparse
+import glob
+import json
+import math
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Measure baseline and Cede-bounded SSH, desktop and PSI responsiveness "
+            "without altering SSH policy or virtual machines."
+        )
+    )
+    parser.add_argument("--bin", default=None, help="Set the path to the cede binary.")
+    parser.add_argument("--window-sec", type=int, default=15, help="Set the duration of each window in seconds from 5 to 120.")
+    parser.add_argument("--need-mib", type=int, default=256, help="Set the memory request passed to cede run --need-mib.")
+    parser.add_argument("--limit-mib", type=int, default=512, help="Set the memory limit passed to cede run --limit-mib.")
+    parser.add_argument("--work-mib", type=int, default=192, help="Set the working set in MiB that the bounded workload allocates.")
+    parser.add_argument("--slice", default="compute.slice", help="Set the systemd user slice for the bounded run.")
+    parser.add_argument("--min-avail-mib", type=int, default=3072, help="Stop when host MemAvailable drops below this floor in MiB.")
+    parser.add_argument("--max-ssh-ms", type=float, default=5000.0, help="Stop when a fresh SSH probe exceeds this latency in ms.")
+    parser.add_argument(
+        "--max-session-mem-psi-full",
+        type=float,
+        default=20.0,
+        help="Stop when session.slice memory full avg10 pressure exceeds this value, or host pressure if session.slice is absent.",
+    )
+    parser.add_argument(
+        "--ssh-target",
+        default=None,
+        help="Set an authenticated SSH target such as user@localhost. Without it, the script measures the local SSH handshake only.",
+    )
+    parser.add_argument("--out", default=None, help="Write the JSON report to this path.")
+    args = parser.parse_args()
+    if not (5 <= args.window_sec <= 120):
+        parser.error("--window-sec must be between 5 and 120.")
+    if args.need_mib < 1 or args.limit_mib < args.need_mib:
+        parser.error("--limit-mib must be at least --need-mib and both must be positive.")
+    if args.work_mib < 1 or args.work_mib >= args.limit_mib:
+        parser.error("--work-mib must be positive and strictly below --limit-mib.")
+    if args.min_avail_mib < 0:
+        parser.error("--min-avail-mib must be zero or positive.")
+    if not math.isfinite(args.max_ssh_ms) or args.max_ssh_ms <= 0:
+        parser.error("--max-ssh-ms must be a finite positive number.")
+    if not math.isfinite(args.max_session_mem_psi_full) or not (0.0 <= args.max_session_mem_psi_full <= 100.0):
+        parser.error("--max-session-mem-psi-full must be a finite number from 0 to 100.")
+    return args
+
+
+def find_cede_bin(explicit: str | None) -> Path:
+    if explicit:
+        path = Path(explicit).resolve()
+        if not path.is_file():
+            raise SystemExit(f"Cede binary not found at {path}.")
+        return path
+    repo_root = Path.cwd()
+    for candidate in (repo_root / "target/release/cede", repo_root / "target/debug/cede"):
+        if candidate.is_file():
+            return candidate.resolve()
+    which = shutil.which("cede")
+    if which:
+        return Path(which).resolve()
+    raise SystemExit("Build cede first or pass --bin PATH.")
+
+
+def read_meminfo_mib() -> dict[str, float]:
+    values: dict[str, float] = {}
+    with open("/proc/meminfo", encoding="utf-8") as fh:
+        for line in fh:
+            key, rest = line.split(":", 1)
+            parts = rest.strip().split()
+            if parts and parts[0].isdigit():
+                values[key] = int(parts[0]) / 1024.0
+    return {
+        "mem_total_mib": round(values.get("MemTotal", 0.0), 1),
+        "mem_available_mib": round(values.get("MemAvailable", 0.0), 1),
+        "swap_total_mib": round(values.get("SwapTotal", 0.0), 1),
+        "swap_used_mib": round(values.get("SwapTotal", 0.0) - values.get("SwapFree", 0.0), 1),
+    }
+
+
+def read_psi_file(path: Path) -> dict[str, dict[str, float]] | None:
+    if not path.is_file():
+        return None
+    out: dict[str, dict[str, float]] = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.strip().splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        kind = parts[0]
+        fields: dict[str, float] = {}
+        for item in parts[1:]:
+            if "=" in item:
+                k, v = item.split("=", 1)
+                fields[k] = float(v)
+        out[kind] = fields
+    return out
+
+
+def cgroup_user_slice_dir(slice_name: str) -> Path:
+    uid = os.getuid()
+    return Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{slice_name}")
+
+
+def snapshot_psi(target_slice: str) -> dict[str, dict[str, dict[str, float]]]:
+    sources = {
+        "host_cpu": Path("/proc/pressure/cpu"),
+        "host_memory": Path("/proc/pressure/memory"),
+        "host_io": Path("/proc/pressure/io"),
+        "session_memory": cgroup_user_slice_dir("session.slice") / "memory.pressure",
+        "session_cpu": cgroup_user_slice_dir("session.slice") / "cpu.pressure",
+        "session_io": cgroup_user_slice_dir("session.slice") / "io.pressure",
+        "target_slice_memory": cgroup_user_slice_dir(target_slice) / "memory.pressure",
+    }
+    snap: dict[str, dict[str, dict[str, float]]] = {}
+    for name, path in sources.items():
+        parsed = read_psi_file(path)
+        if parsed is not None:
+            snap[name] = parsed
+    return snap
+
+
+def psi_delta(
+    start: dict[str, dict[str, dict[str, float]]],
+    end: dict[str, dict[str, dict[str, float]]],
+) -> dict[str, dict[str, float]]:
+    result: dict[str, dict[str, float]] = {}
+    for name, end_val in end.items():
+        start_val = start.get(name)
+        if not start_val:
+            continue
+        entry: dict[str, float] = {}
+        for kind in ("some", "full"):
+            if kind in start_val and kind in end_val:
+                delta_us = max(0.0, end_val[kind].get("total", 0.0) - start_val[kind].get("total", 0.0))
+                entry[f"{kind}_stall_ms"] = round(delta_us / 1000.0, 3)
+                entry[f"{kind}_end_avg10"] = round(end_val[kind].get("avg10", 0.0), 2)
+        result[name] = entry
+    return result
+
+
+def detect_niri_socket() -> str | None:
+    if os.environ.get("NIRI_SOCKET") and Path(os.environ["NIRI_SOCKET"]).exists():
+        return os.environ["NIRI_SOCKET"]
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    matches = sorted(glob.glob(os.path.join(runtime, "niri.wayland-*.sock")))
+    return matches[0] if matches else None
+
+
+def detect_vms() -> tuple[list[str], bool]:
+    try:
+        proc = subprocess.run(
+            ["pgrep", "-a", "qemu-system"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return [], False
+    if proc.returncode == 1:
+        return [], True
+    if proc.returncode != 0:
+        return [], False
+    vms: list[str] = []
+    for line in proc.stdout.strip().splitlines():
+        tokens = line.split()
+        name = "qemu-system"
+        for idx, tok in enumerate(tokens):
+            if tok == "-name" and idx + 1 < len(tokens):
+                name = tokens[idx + 1]
+                break
+        vms.append(name)
+    return vms, True
+
+
+def probe_ssh(ssh_target: str | None, timeout_s: float) -> tuple[bool, float, str | None]:
+    t0 = time.monotonic()
+    bounded_timeout = max(0.2, timeout_s)
+    if ssh_target:
+        cmd = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ControlPersist=no",
+            "-o",
+            f"ConnectTimeout={max(1, int(math.ceil(bounded_timeout)))}",
+            ssh_target,
+            "true",
+        ]
+    else:
+        cmd = [
+            "ssh-keyscan",
+            "-T",
+            str(max(1, int(math.ceil(bounded_timeout)))),
+            "-t",
+            "ed25519",
+            "localhost",
+        ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=bounded_timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return False, round((time.monotonic() - t0) * 1000.0, 2), "timeout"
+    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    if proc.returncode != 0:
+        return False, elapsed_ms, (proc.stderr.strip() or f"exit {proc.returncode}")
+    if not ssh_target and "ssh-ed25519" not in proc.stdout:
+        return False, elapsed_ms, "missing host key in handshake reply"
+    return True, elapsed_ms, None
+
+
+def probe_niri(niri_socket: str, timeout_s: float) -> tuple[bool, float, str | None]:
+    env = os.environ.copy()
+    env["NIRI_SOCKET"] = niri_socket
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            ["niri", "msg", "version"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=max(0.25, min(2.0, timeout_s)),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, round((time.monotonic() - t0) * 1000.0, 2), "timeout"
+    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    if proc.returncode != 0:
+        return False, elapsed_ms, (proc.stderr.strip() or f"exit {proc.returncode}")
+    return True, elapsed_ms, None
+
+
+def probe_wakeup_jitter_ms(target_sleep_s: float = 0.02) -> float:
+    t0 = time.monotonic()
+    time.sleep(target_sleep_s)
+    overshoot_ms = (time.monotonic() - t0 - target_sleep_s) * 1000.0
+    return round(max(0.0, overshoot_ms), 3)
+
+
+def summarize(samples: list[float]) -> dict[str, float | int | None]:
+    if not samples:
+        return {"count": 0, "min_ms": None, "p50_ms": None, "p95_ms": None, "max_ms": None}
+    ordered = sorted(samples)
+    n = len(ordered)
+    p50 = ordered[int(0.50 * (n - 1))]
+    p95 = ordered[int(0.95 * (n - 1))]
+    return {
+        "count": n,
+        "min_ms": round(ordered[0], 3),
+        "p50_ms": round(p50, 3),
+        "p95_ms": round(p95, 3),
+        "max_ms": round(ordered[-1], 3),
+    }
+
+
+def check_host_stop_conditions(args: argparse.Namespace) -> str | None:
+    mem = read_meminfo_mib()
+    if mem["mem_available_mib"] < args.min_avail_mib:
+        return (
+            f"Host MemAvailable dropped to {mem['mem_available_mib']} MiB, "
+            f"below the {args.min_avail_mib} MiB floor."
+        )
+    session_psi = read_psi_file(cgroup_user_slice_dir("session.slice") / "memory.pressure")
+    if session_psi and "full" in session_psi:
+        val = session_psi["full"].get("avg10", 0.0)
+        if val > args.max_session_mem_psi_full:
+            return (
+                f"session.slice memory full avg10 reached {val}, "
+                f"above the {args.max_session_mem_psi_full} limit."
+            )
+    else:
+        host_psi = read_psi_file(Path("/proc/pressure/memory"))
+        if host_psi and "full" in host_psi:
+            val = host_psi["full"].get("avg10", 0.0)
+            if val > args.max_session_mem_psi_full:
+                return (
+                    f"Host memory full avg10 reached {val}, "
+                    f"above the {args.max_session_mem_psi_full} limit."
+                )
+    return None
+
+
+def check_stop_conditions(
+    args: argparse.Namespace,
+    last_ssh_ok: bool,
+    last_ssh_ms: float,
+) -> str | None:
+    if not last_ssh_ok:
+        return f"A fresh SSH probe failed after {last_ssh_ms} ms."
+    if last_ssh_ms > args.max_ssh_ms:
+        return (
+            f"A fresh SSH probe took {last_ssh_ms} ms, "
+            f"above the {args.max_ssh_ms} ms limit."
+        )
+    return check_host_stop_conditions(args)
+
+
+def stop_unit(unit_name: str) -> None:
+    subprocess.run(
+        ["systemctl", "--user", "stop", f"{unit_name}.scope"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+        check=False,
+    )
+
+
+def measure_window(
+    args: argparse.Namespace,
+    niri_socket: str | None,
+    has_niri_cli: bool,
+    enforce_stop: bool,
+    workload_proc: subprocess.Popen[str] | None = None,
+) -> dict[str, object]:
+    psi_start = snapshot_psi(args.slice)
+    mem_start = read_meminfo_mib()
+    min_avail = mem_start["mem_available_mib"]
+    ssh_ok_samples: list[float] = []
+    ssh_failures: list[str] = []
+    niri_ok_samples: list[float] = []
+    niri_failures: list[str] = []
+    wakeup_samples: list[float] = []
+    stop_reason: str | None = None
+
+    start = time.monotonic()
+    deadline = start + args.window_sec
+    next_ssh = start
+    next_desktop = start
+
+    while True:
+        now = time.monotonic()
+        remaining = deadline - now
+        if remaining <= 0:
+            break
+        if workload_proc is not None and workload_proc.poll() is not None:
+            break
+        if now >= next_desktop:
+            wakeup_samples.append(probe_wakeup_jitter_ms(0.02))
+            rem = deadline - time.monotonic()
+            if niri_socket and has_niri_cli and rem > 0.25:
+                ok, ms, err = probe_niri(niri_socket, rem)
+                if ok:
+                    niri_ok_samples.append(ms)
+                else:
+                    niri_failures.append(err or "failed")
+            mem_now = read_meminfo_mib()
+            min_avail = min(min_avail, mem_now["mem_available_mib"])
+            if enforce_stop:
+                reason = check_host_stop_conditions(args)
+                if reason is not None:
+                    stop_reason = reason
+                    break
+            next_desktop = time.monotonic() + 0.25
+
+        now = time.monotonic()
+        rem = deadline - now
+        if now >= next_ssh and rem > 0.2:
+            ssh_timeout = min(rem, args.max_ssh_ms / 1000.0)
+            ok, ms, err = probe_ssh(args.ssh_target, ssh_timeout)
+            if ok:
+                ssh_ok_samples.append(ms)
+            else:
+                ssh_failures.append(err or "failed")
+            mem_now = read_meminfo_mib()
+            min_avail = min(min_avail, mem_now["mem_available_mib"])
+            if enforce_stop:
+                reason = check_stop_conditions(args, ok, ms)
+                if reason is not None:
+                    stop_reason = reason
+                    break
+            next_ssh = time.monotonic() + 1.0
+
+        sleep_for = min(0.05, max(0.0, deadline - time.monotonic()))
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+
+    elapsed_s = round(time.monotonic() - start, 3)
+    psi_end = snapshot_psi(args.slice)
+    mem_end = read_meminfo_mib()
+    min_avail = min(min_avail, mem_end["mem_available_mib"])
+    return {
+        "duration_sec": elapsed_s,
+        "mem_start_available_mib": mem_start["mem_available_mib"],
+        "mem_min_available_mib": round(min_avail, 1),
+        "mem_end_available_mib": mem_end["mem_available_mib"],
+        "ssh": {
+            "mode": "authenticated" if args.ssh_target else "handshake_only",
+            "failures": len(ssh_failures),
+            "failure_reasons": ssh_failures[:5],
+            "latency": summarize(ssh_ok_samples),
+        },
+        "desktop_niri": {
+            "available": bool(niri_socket and has_niri_cli),
+            "failures": len(niri_failures),
+            "failure_reasons": niri_failures[:5],
+            "latency": summarize(niri_ok_samples),
+        },
+        "wakeup_jitter": summarize(wakeup_samples),
+        "psi": psi_delta(psi_start, psi_end),
+        "stop_triggered": stop_reason,
+    }
+
+
+WORKLOAD_SCRIPT = r"""
+import hashlib, json, os, signal, sys, time
+
+work_mib = int(sys.argv[1])
+duration_sec = float(sys.argv[2])
+ready_path = sys.argv[3]
+result_path = sys.argv[4]
+stop = False
+
+def handle_term(_sig, _frame):
+    global stop
+    stop = True
+
+signal.signal(signal.SIGTERM, handle_term)
+signal.signal(signal.SIGINT, handle_term)
+
+t_alloc = time.monotonic()
+chunk_bytes = 1024 * 1024
+page_pattern = bytes(range(256)) * (chunk_bytes // 256)
+buffers = []
+for i in range(work_mib):
+    if stop:
+        break
+    buf = bytearray(page_pattern)
+    buf[0] = i & 0xFF
+    buffers.append(buf)
+
+with open(ready_path, "w", encoding="utf-8") as fh:
+    fh.write(f"{os.getpid()}\n")
+
+t0 = time.monotonic()
+passes = 0
+mib_hashed = 0
+digest = b""
+while not stop and (time.monotonic() - t0) < duration_sec:
+    h = hashlib.sha256()
+    completed_full_pass = True
+    for buf in buffers:
+        if stop or (time.monotonic() - t0) >= duration_sec:
+            completed_full_pass = False
+            break
+        h.update(buf)
+        mib_hashed += 1
+    if completed_full_pass:
+        digest = h.digest()
+        passes += 1
+
+elapsed = round(time.monotonic() - t0, 3)
+with open(result_path, "w", encoding="utf-8") as fh:
+    json.dump(
+        {
+            "allocated_mib": len(buffers),
+            "alloc_sec": round(t0 - t_alloc, 3),
+            "completed_passes": passes,
+            "mib_hashed": mib_hashed,
+            "elapsed_sec": elapsed,
+            "digest_prefix": digest.hex()[:16],
+        },
+        fh,
+    )
+"""
+
+
+def main() -> int:
+    args = parse_args()
+    cede_bin = find_cede_bin(args.bin)
+    niri_socket = detect_niri_socket()
+    has_niri_cli = shutil.which("niri") is not None
+    vms_before, vm_check_ok_before = detect_vms()
+    host_mem = read_meminfo_mib()
+    pre_psi = snapshot_psi(args.slice)
+    load1, load5, load15 = os.getloadavg()
+
+    missing_evidence: list[str] = []
+    if not args.ssh_target:
+        missing_evidence.append(
+            "This run did not measure authenticated SSH command execution because you did not pass --ssh-target. "
+            "Instead, it measured local SSH TCP and key-exchange handshake latency without altering SSH policy."
+        )
+    if not (niri_socket and has_niri_cli):
+        missing_evidence.append(
+            "This run did not measure Wayland compositor delay because it found no niri socket or CLI."
+        )
+    host_mem_avg10 = pre_psi.get("host_memory", {}).get("full", {}).get("avg10", 0.0)
+    if load1 > 1.5 or host_mem_avg10 > 5.0:
+        missing_evidence.append(
+            f"The host was not idle before measurement. "
+            f"The one-minute load average was {load1:.2f} and host memory full PSI avg10 was {host_mem_avg10:.2f}."
+        )
+
+    pre_stop = check_host_stop_conditions(args)
+    if pre_stop is not None:
+        print(f"Stopped before baseline. {pre_stop}", file=sys.stderr)
+        return 2
+
+    baseline = measure_window(args, niri_socket, has_niri_cli, enforce_stop=True)
+    if baseline["stop_triggered"] is not None:
+        print(f"Stopped during baseline before launching workload. {baseline['stop_triggered']}", file=sys.stderr)
+        return 2
+
+    post_baseline_stop = check_host_stop_conditions(args)
+    if post_baseline_stop is not None:
+        print(f"Stopped before launching workload. {post_baseline_stop}", file=sys.stderr)
+        return 2
+
+    unit = f"cede-measure-{os.getpid()}"
+    with tempfile.TemporaryDirectory(prefix="cede-measure-") as tmp:
+        tmp_path = Path(tmp)
+        state_home = tmp_path / "state"
+        state_home.mkdir(mode=0o700)
+        work_script = tmp_path / "workload.py"
+        ready_file = tmp_path / "work.ready"
+        work_result = tmp_path / "work-result.json"
+        work_script.write_text(WORKLOAD_SCRIPT, encoding="utf-8")
+
+        env = os.environ.copy()
+        env["XDG_STATE_HOME"] = str(state_home)
+        cede_cmd = [
+            "systemd-run",
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            f"--slice={args.slice}",
+            f"--unit={unit}",
+            "-p",
+            f"RuntimeMaxSec={args.window_sec + 30}s",
+            "--",
+            str(cede_bin),
+            "run",
+            "--need-mib",
+            str(args.need_mib),
+            "--limit-mib",
+            str(args.limit_mib),
+            "--",
+            sys.executable,
+            str(work_script),
+            str(args.work_mib),
+            str(args.window_sec),
+            str(ready_file),
+            str(work_result),
+        ]
+        stderr_file = tmp_path / "cede.err"
+        loaded: dict[str, object] | None = None
+        exit_code = -1
+        with open(stderr_file, "w+", encoding="utf-8") as err_fh:
+            proc = subprocess.Popen(
+                cede_cmd,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=err_fh,
+                text=True,
+            )
+            try:
+                ready_deadline = time.monotonic() + 20.0
+                ready_stop: str | None = None
+                while not ready_file.is_file() and proc.poll() is None and time.monotonic() < ready_deadline:
+                    ready_stop = check_host_stop_conditions(args)
+                    if ready_stop is not None:
+                        break
+                    time.sleep(0.05)
+                if not ready_file.is_file() or ready_stop is not None:
+                    stop_unit(unit)
+                    try:
+                        exit_code = proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        exit_code = proc.wait(timeout=5)
+                    err_fh.flush()
+                    err_fh.seek(0)
+                    cede_stderr = err_fh.read().strip()
+                    if ready_stop is not None:
+                        print(f"Stopped before the workload became ready. {ready_stop}", file=sys.stderr)
+                    else:
+                        print(
+                            f"The workload failed to become ready and exited {exit_code}. {cede_stderr}",
+                            file=sys.stderr,
+                        )
+                    return 1
+                loaded = measure_window(
+                    args,
+                    niri_socket,
+                    has_niri_cli,
+                    enforce_stop=True,
+                    workload_proc=proc,
+                )
+                if loaded["stop_triggered"] is not None and proc.poll() is None:
+                    stop_unit(unit)
+                try:
+                    exit_code = proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    stop_unit(unit)
+                    try:
+                        exit_code = proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        exit_code = proc.wait(timeout=5)
+            finally:
+                if proc.poll() is None:
+                    stop_unit(unit)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                err_fh.flush()
+                err_fh.seek(0)
+                cede_stderr = err_fh.read()
+
+        receipt_id = None
+        for line in cede_stderr.splitlines():
+            if line.startswith("cede: receipt "):
+                parts = line.split()
+                if len(parts) >= 3:
+                    receipt_id = parts[2]
+        receipt_json = None
+        if receipt_id:
+            insp = subprocess.run(
+                [str(cede_bin), "inspect", receipt_id, "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if insp.returncode == 0:
+                receipt_json = json.loads(insp.stdout)
+        completed_work = json.loads(work_result.read_text(encoding="utf-8")) if work_result.is_file() else None
+
+    assert loaded is not None
+    vms_after, vm_check_ok_after = detect_vms()
+    vms = sorted(set(vms_before) | set(vms_after))
+    if not (vm_check_ok_before and vm_check_ok_after):
+        missing_evidence.append(
+            "This run could not confirm virtual machine presence because pgrep failed."
+        )
+    elif vms:
+        noun = "an active virtual machine" if len(vms) == 1 else "active virtual machines"
+        missing_evidence.append(
+            f"This sample ran with {noun}: {', '.join(vms)}. "
+            "Collect a separate quiet-machine baseline without guests."
+        )
+    else:
+        missing_evidence.append(
+            "No virtual machine appeared before or after this sample. "
+            "Collect a separate sample when a virtual machine is active."
+        )
+
+    report = {
+        "measured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "host": {
+            "hostname": socket.gethostname(),
+            "kernel": platform.release(),
+            "cpus": os.cpu_count(),
+            "loadavg_start": [round(load1, 2), round(load5, 2), round(load15, 2)],
+            "memory_start": host_mem,
+            "active_vms": vms,
+            "target_slice": args.slice,
+        },
+        "parameters": {
+            "window_sec": args.window_sec,
+            "need_mib": args.need_mib,
+            "limit_mib": args.limit_mib,
+            "work_mib": args.work_mib,
+            "stop_conditions": {
+                "min_avail_mib": args.min_avail_mib,
+                "max_ssh_ms": args.max_ssh_ms,
+                "max_session_mem_psi_full": args.max_session_mem_psi_full,
+            },
+        },
+        "baseline": baseline,
+        "bounded_load": loaded,
+        "workload": {
+            "exit_code": exit_code,
+            "receipt_id": receipt_id,
+            "receipt_outcome": receipt_json.get("outcome") if isinstance(receipt_json, dict) else None,
+            "receipt_boundary": receipt_json.get("boundary") if isinstance(receipt_json, dict) else None,
+            "completed_work": completed_work,
+            "stderr": cede_stderr.strip(),
+        },
+        "missing_evidence": missing_evidence,
+    }
+
+    if args.out:
+        Path(args.out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    b_ssh = baseline["ssh"]["latency"]
+    l_ssh = loaded["ssh"]["latency"]
+    b_niri = baseline["desktop_niri"]["latency"]
+    l_niri = loaded["desktop_niri"]["latency"]
+    b_wake = baseline["wakeup_jitter"]
+    l_wake = loaded["wakeup_jitter"]
+    print(f"Host: {report['host']['hostname']} (kernel {report['host']['kernel']}, {report['host']['cpus']} CPUs)")
+    print(
+        f"Budget: window={args.window_sec}s, --need-mib={args.need_mib}, "
+        f"--limit-mib={args.limit_mib}, work={args.work_mib} MiB, slice={args.slice}"
+    )
+    print(f"Active VMs: {', '.join(vms) if vms else 'none'}")
+    print("")
+    print("Metric | Baseline | Bounded load")
+    print("--- | --- | ---")
+    print(
+        f"SSH {baseline['ssh']['mode']} p50 / p95 / max (ms) | "
+        f"{b_ssh['p50_ms']} / {b_ssh['p95_ms']} / {b_ssh['max_ms']} (failures: {baseline['ssh']['failures']}) | "
+        f"{l_ssh['p50_ms']} / {l_ssh['p95_ms']} / {l_ssh['max_ms']} (failures: {loaded['ssh']['failures']})"
+    )
+    print(
+        f"Desktop niri IPC p50 / p95 / max (ms) | "
+        f"{b_niri['p50_ms']} / {b_niri['p95_ms']} / {b_niri['max_ms']} | "
+        f"{l_niri['p50_ms']} / {l_niri['p95_ms']} / {l_niri['max_ms']}"
+    )
+    print(
+        f"20 ms timer wakeup jitter p50 / p95 / max (ms) | "
+        f"{b_wake['p50_ms']} / {b_wake['p95_ms']} / {b_wake['max_ms']} | "
+        f"{l_wake['p50_ms']} / {l_wake['p95_ms']} / {l_wake['max_ms']}"
+    )
+    for psi_key in ("host_cpu", "host_memory", "host_io", "session_memory", "target_slice_memory"):
+        b_p = baseline["psi"].get(psi_key, {})
+        l_p = loaded["psi"].get(psi_key, {})
+        if b_p or l_p:
+            print(
+                f"PSI {psi_key} some / full stall (ms) | "
+                f"{b_p.get('some_stall_ms', 'n/a')} / {b_p.get('full_stall_ms', 'n/a')} | "
+                f"{l_p.get('some_stall_ms', 'n/a')} / {l_p.get('full_stall_ms', 'n/a')}"
+            )
+    print(
+        f"Min MemAvailable (MiB) | {baseline['mem_min_available_mib']} | {loaded['mem_min_available_mib']}"
+    )
+    print("")
+    print(f"Workload exit: {exit_code}, receipt: {receipt_id}")
+    if completed_work:
+        print(
+            f"Completed work: {completed_work['completed_passes']} passes and "
+            f"{completed_work['mib_hashed']} MiB hashed in {completed_work['elapsed_sec']}s. "
+            f"The workload allocated {completed_work['allocated_mib']} MiB."
+        )
+    if loaded["stop_triggered"]:
+        print(f"A stop condition ended the run. {loaded['stop_triggered']}")
+    if missing_evidence:
+        print("\nMissing evidence:")
+        for item in missing_evidence:
+            print(f"- {item}")
+
+    if exit_code != 0 or loaded["stop_triggered"] is not None or completed_work is None:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PYEOF
