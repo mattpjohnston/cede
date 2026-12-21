@@ -47,19 +47,34 @@ fn inspect_rejects_missing_mismatched_or_inconsistent_receipts() {
         serde_json::from_slice::<serde_json::Value>(&saved.stdout).unwrap(),
         receipt
     );
-    let human = Command::new(BIN)
-        .env("XDG_STATE_HOME", state.path())
-        .args(["inspect", ID])
-        .output()
-        .unwrap();
-    assert!(human.status.success());
-    let message = String::from_utf8(human.stdout).unwrap();
-    assert!(
-        message
-            .contains("Cede has no final result. Check whether the command ran before you retry.")
-    );
-    assert!(message.contains(ID));
-    assert!(message.contains("test-host"));
+    for (outcome, expected) in [
+        (
+            serde_json::json!({"kind":"uncollected"}),
+            "Cede has no final result. Check whether the command ran and what it changed before you retry.",
+        ),
+        (
+            serde_json::json!({"kind":"signaled","signal":9}),
+            "Signal 9 ended the command. Cede does not know why.",
+        ),
+        (
+            serde_json::json!({"kind":"exited","code":75}),
+            "The command exited 75.",
+        ),
+    ] {
+        let mut sample = receipt.clone();
+        sample["outcome"] = outcome;
+        std::fs::write(&file, sample.to_string()).unwrap();
+        let human = Command::new(BIN)
+            .env("XDG_STATE_HOME", state.path())
+            .args(["inspect", ID])
+            .output()
+            .unwrap();
+        assert!(human.status.success());
+        let message = String::from_utf8(human.stdout).unwrap();
+        assert_eq!(message.lines().nth(1), Some(expected));
+        assert!(message.contains(ID));
+        assert!(message.contains("test-host"));
+    }
 
     let mut invalid = receipt.clone();
     invalid["memory"]["headroom_bytes"] = serde_json::json!(11);

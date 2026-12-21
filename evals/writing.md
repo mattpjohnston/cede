@@ -16,3 +16,12 @@ Record the prompt, skill revision, model, answers and verdict for each case.
 Count a case as passing only if the answer includes every required fact and
 no unsupported claim. Report ties and regressions. A shorter answer is not
 an improvement if it changes what the reader would do next.
+
+If both sessions miss facts, test a separate prompt with the skill and these
+instructions. Score it separately. This tests the instructions on known cases.
+Use new cases before drawing conclusions about other messages.
+
+> For a refusal, state whether work was queued and whether the request fits.
+> Do not assume permission to change a limit. When a result is unknown, ask
+> the reader to check for earlier effects before repeating the command.
+> Explain what a recorded signal proves and whether the cause is known.

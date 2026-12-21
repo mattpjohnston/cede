@@ -119,13 +119,13 @@ impl fmt::Display for Receipt {
             )?,
             Outcome::Uncollected => writeln!(
                 f,
-                "Cede has no final result. Check whether the command ran before you retry."
+                "Cede has no final result. Check whether the command ran and what it changed before you retry."
             )?,
             Outcome::LaunchFailed => writeln!(f, "Cede could not start the command.")?,
             Outcome::Exited { code } => writeln!(f, "The command exited {code}.")?,
             Outcome::Signaled { signal } => writeln!(
                 f,
-                "Signal {signal} stopped the command. Cede does not know why."
+                "Signal {signal} ended the command. Cede does not know why."
             )?,
         }
         writeln!(
