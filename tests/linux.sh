@@ -78,6 +78,8 @@ if [[ -n ${CEDE_TEST_SLICE:-} ]]; then
   fi
 fi
 
+"${scope[@]}" --unit="$unit-service" -- bash tests/service.sh "$bin"
+
 # Interrupt only our own foreground supervisor, from its direct child.
 rc=0
 "${scope[@]}" --unit="$unit-crash" -- "$bin" run --need-mib 1 -- \

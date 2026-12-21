@@ -15,5 +15,11 @@ If Cede stops before it collects an exit status, check whether the command is
 still running. If unresolved attempts fill the store, stop new launches.
 Investigate each attempt before moving its receipt out of the state directory.
 
+Use `serve` only with trusted clients in the same account and cgroup.
+The child inherits the service environment, including its search path.
+Do not give the service credentials the command should not have. Close
+the service only after checking for unfinished work. If the service stops
+unexpectedly, check what the command changed before starting another one.
+
 Report sensitive issues privately to the repository owner. Omit tokens,
 command lines and details about other processes.

@@ -17,11 +17,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Own commands for clients in the same bounded Linux cgroup.
+    Serve,
     /// Run a command if it fits in the current Linux memory budget.
     Run {
         /// Estimate how much memory the command needs in MiB. This sets no limit.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         need_mib: u64,
+        /// Let a running Cede service collect the exit even if this client disconnects.
+        #[arg(long)]
+        service: bool,
         #[arg(last = true, required = true, num_args=1..)]
         command: Vec<OsString>,
     },
@@ -55,18 +60,34 @@ fn execute() -> Result<u8> {
             }
             Ok(0)
         }
-        Action::Run { need_mib, command } => {
+        Action::Serve => {
+            #[cfg(target_os = "linux")]
+            {
+                linux::service::serve(&state)
+            }
+            #[cfg(not(target_os = "linux"))]
+            anyhow::bail!("The Cede service requires Linux.")
+        }
+        Action::Run {
+            need_mib,
+            command,
+            service,
+        } => {
             #[cfg(target_os = "linux")]
             {
                 let bytes = need_mib
                     .checked_mul(1024 * 1024)
                     .and_then(std::num::NonZeroU64::new)
                     .context("The memory request exceeds the supported range.")?;
-                linux::run(&state, bytes, &command)
+                if service {
+                    linux::service::submit(&state, bytes, &command)
+                } else {
+                    linux::run(&state, bytes, &command)
+                }
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (need_mib, command);
+                let _ = (need_mib, command, service);
                 anyhow::bail!(
                     "Cede needs Linux and a bounded cgroup v2 to run commands. Nothing started."
                 )
