@@ -74,7 +74,9 @@ fi
 # Interrupt only our own foreground supervisor, from its direct child.
 rc=0
 "${scope[@]}" --unit="$unit-crash" -- "$bin" run --need-mib 1 -- \
-  sh -c 'test "$(readlink "/proc/$PPID/exe")" = "$1" && kill -KILL "$PPID"' sh "$bin" 2>"$state/crash" || rc=$?
+  sh -s -- "$bin" 2>"$state/crash" <<'CHILD' || rc=$?
+test "$(readlink "/proc/$PPID/exe")" = "$1" && kill -KILL "$PPID"
+CHILD
 test "$rc" != 0
 crashed=$(awk '/^cede: receipt / {print $3}' "$state/crash")
 "$bin" inspect "$crashed" --json | jq -e '.outcome.kind == "uncollected"' >/dev/null
