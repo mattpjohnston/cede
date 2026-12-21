@@ -118,16 +118,18 @@ rm "cede/$cancel_id.json" "cede/$(awk '/^cede: receipt / {print $3}' after-cance
 echo 'PASS: signalled workload released its memory reservation'
 
 printf 'input\n' >input
-"$bin" run --service --need-mib 80 -- sh -c '
-  head -n 1
-  printf "child error\n" >&2
-  echo ran >>starts
-  "$1" run --service --need-mib 60 -- \
-    "$1" run --service --need-mib 50 -- echo nested-ok >nested.out 2>nested.err
-  while ! test -f release; do sleep .04; done
-  echo finished
-  exit 42
-' _ "$bin" <input >out 2>err &
+cat >nested-parent.sh <<'SH'
+#!/bin/sh
+head -n 1
+printf 'child error\n' >&2
+echo ran >>starts
+"$1" run --service --need-mib 60 -- \
+  "$1" run --service --need-mib 50 -- echo nested-ok >nested.out 2>nested.err
+while ! test -f release; do sleep .04; done
+echo finished
+exit 42
+SH
+"$bin" run --service --need-mib 80 -- sh nested-parent.sh "$bin" <input >out 2>err &
 client=$!
 wait_for test -s starts
 wait_for grep -q '^cede: receipt ' err

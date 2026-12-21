@@ -173,10 +173,12 @@ test "$rc" = 75
 
 # An active 20 MiB reservation must not reduce a concurrent new scope's
 # private 28 MiB limit when the shared 64 MiB parent slice has room for both.
-"$bin" run --service --need-mib 20 -- sh -c '
-  touch "$1/holder-ready"
-  while ! test -f "$1/holder-release"; do sleep .04; done
-' _ "$svc_state" 2>"$svc_state/holder.err" &
+cat >"$svc_state/holder.sh" <<'SH'
+#!/bin/sh
+touch "$1/holder-ready"
+while ! test -f "$1/holder-release"; do sleep .04; done
+SH
+"$bin" run --service --need-mib 20 -- sh "$svc_state/holder.sh" "$svc_state" 2>"$svc_state/holder.err" &
 holder_pid=$!
 for _ in {1..100}; do test -e "$svc_state/holder-ready" && break; sleep .04; done
 "$bin" run --service --need-mib 20 --limit-mib 28 -- true 2>"$svc_state/private-ok.err"
