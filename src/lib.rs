@@ -85,3 +85,26 @@ pub fn preserves_all_limits(target_cgroup: &str, caller_limits: &[&str]) -> bool
             .iter()
             .all(|limit| is_same_or_descendant(target_cgroup, limit))
 }
+
+#[must_use]
+pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+#[must_use]
+pub fn target_identity_matches(
+    live_pid: u32,
+    live_start_ticks: u64,
+    expected_pid: Option<u32>,
+    expected_start_ticks: Option<u64>,
+) -> bool {
+    expected_pid.is_none_or(|pid| pid == live_pid)
+        && expected_start_ticks.is_none_or(|ticks| ticks == live_start_ticks)
+}

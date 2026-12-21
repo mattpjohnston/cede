@@ -295,3 +295,101 @@ fn inspect_validates_reserved_bytes() {
     std::fs::write(&file, private_ok.to_string()).unwrap();
     assert!(inspect().status.success());
 }
+
+#[test]
+fn explain_marks_offline_uncollected_receipts_stale() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let uncollected = serde_json::json!({
+        "schema": 3, "id": ID, "host": "test-host", "uid": 1000, "sampled_at_unix_ms": 1,
+        "recorded_at_unix_ms": 2, "requested_bytes": 40,
+        "memory": {
+            "available_bytes": 500, "reserve_bytes": 50, "ceiling_bytes": 48,
+            "cgroup_free_bytes": 47, "reserved_bytes": 40, "headroom_bytes": 47,
+            "limits": [
+                {"path": "/pool/job.scope", "max_bytes": 48, "current_bytes": 1},
+                {"path": "/pool", "max_bytes": 100, "current_bytes": 0}
+            ]
+        },
+        "boundary": {
+            "kind": "created_scope",
+            "cgroup": "/pool/job.scope",
+            "requested_limit_bytes": 48,
+            "covers": ["command", "ordinary_children"],
+            "leaves_outside": ["caller_cgroup", "sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "outcome": {"kind": "uncollected"}
+    });
+    std::fs::write(&file, uncollected.to_string()).unwrap();
+    let explain_json = Command::new(BIN)
+        .env("XDG_STATE_HOME", state.path())
+        .args(["explain", ID, "--json"])
+        .output()
+        .unwrap();
+    assert!(explain_json.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&explain_json.stdout).unwrap();
+    assert_eq!(parsed["id"], ID);
+    assert_eq!(parsed["host"], "test-host");
+    assert_eq!(parsed["actor"], 1000);
+    assert_eq!(parsed["stale"], true);
+    assert_eq!(parsed["state"], "unknown");
+    assert_eq!(
+        parsed["permissions"],
+        serde_json::json!(["inspect", "explain"])
+    );
+    let explain_text = Command::new(BIN)
+        .env("XDG_STATE_HOME", state.path())
+        .args(["explain", ID])
+        .output()
+        .unwrap();
+    assert!(explain_text.status.success());
+    let text = String::from_utf8(explain_text.stdout).unwrap();
+    assert!(text.contains(ID));
+    assert!(text.contains("test-host"));
+    assert!(text.contains("stale"));
+    assert!(text.contains("Permitted actions are inspect, explain."));
+
+    // Legacy schema 1 and schema 2 uncollected receipts keep their legacy
+    // inspect JSON shape while explain still reports stale=true and permissions.
+    for schema in [1u8, 2u8] {
+        let mut legacy = serde_json::json!({
+            "schema": schema, "id": ID, "host": "legacy-host", "uid": 1000,
+            "sampled_at_unix_ms": 1, "recorded_at_unix_ms": 2, "requested_bytes": 1,
+            "memory": {
+                "available_bytes": 10, "reserve_bytes": 1, "ceiling_bytes": 4,
+                "cgroup_free_bytes": 3, "headroom_bytes": 3
+            },
+            "outcome": {"kind": "uncollected"}
+        });
+        if schema == 2 {
+            legacy["memory"]["limits"] = serde_json::json!([
+                {"path": "/pool/job.scope", "max_bytes": 4, "current_bytes": 1}
+            ]);
+        }
+        std::fs::write(&file, legacy.to_string()).unwrap();
+        let legacy_inspect = Command::new(BIN)
+            .env("XDG_STATE_HOME", state.path())
+            .args(["inspect", ID, "--json"])
+            .output()
+            .unwrap();
+        assert!(legacy_inspect.status.success());
+        let inspected: serde_json::Value = serde_json::from_slice(&legacy_inspect.stdout).unwrap();
+        assert!(inspected.get("view").is_none());
+
+        let legacy_explain = Command::new(BIN)
+            .env("XDG_STATE_HOME", state.path())
+            .args(["explain", ID, "--json"])
+            .output()
+            .unwrap();
+        assert!(legacy_explain.status.success());
+        let explained: serde_json::Value = serde_json::from_slice(&legacy_explain.stdout).unwrap();
+        assert_eq!(explained["stale"], true);
+        assert_eq!(explained["state"], "unknown");
+        assert_eq!(
+            explained["permissions"],
+            serde_json::json!(["inspect", "explain"])
+        );
+    }
+}

@@ -36,9 +36,20 @@ Copy the ID printed to stderr after `cede: receipt`. In a new terminal on the
 same host with the same state directory:
 
 ```sh
+./target/debug/cede doctor
+./target/debug/cede status
 ./target/debug/cede inspect <id>
-./target/debug/cede inspect <id> --json
+./target/debug/cede explain <id>
+./target/debug/cede cancel <id>
 ```
+
+Add `--json` to any of those commands for machine-readable output. `status`,
+`explain`, `cancel` and `doctor` report the host, actor user ID, observation
+time, staleness flag, enforced limits and permitted actions. `inspect` includes
+the same live metadata under `view` for schema 3 receipts and active workloads,
+while offline schema 1 and 2 receipts keep their legacy JSON format. `status`
+lists active or unresolved workloads under `workloads`. `doctor` reports host
+readiness and unresolved receipt IDs.
 
 Repeat the launch with `--need-mib 129 --limit-mib 128`. The scope cannot
 accommodate the request. Cede returns 75 without starting the command. Compare

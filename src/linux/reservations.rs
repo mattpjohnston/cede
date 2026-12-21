@@ -1,11 +1,18 @@
-//! Atomic in-service memory reservations with arbitrary-depth nested accounting.
-use crate::receipt::{Boundary, Memory};
-use anyhow::{Context, Result};
-use cede::{Decision, competing_reserved_bytes, subtree_reserved_bytes};
+//! Atomic in-service memory reservations with arbitrary-depth nested accounting
+//! and pidfd-backed cancellation.
+use super::read_limits_for_cgroup_path;
+use crate::{
+    receipt::{Boundary, GroupLimit, Memory},
+    view::{ActionPermission, CancelReport, WorkloadState, WorkloadView},
+};
+use anyhow::{Context, Result, ensure};
+use cede::{Decision, competing_reserved_bytes, subtree_reserved_bytes, target_identity_matches};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use std::{
     fs::{self, File},
     io,
     num::NonZeroU64,
+    os::fd::OwnedFd,
     process::{Child, Command},
     sync::Mutex,
 };
@@ -26,10 +33,14 @@ struct ReservationState {
 struct ReservationNode {
     id: Uuid,
     parent_id: Option<Uuid>,
-    bytes: u64,
+    bytes: NonZeroU64,
     // (pid, starttime ticks from /proc/<pid>/stat field 22) prevents PID reuse
-    // from granting an unrelated process credit against an old reservation.
+    // from granting an unrelated process credit or misdirecting cancellation.
     child: Option<(u32, u64)>,
+    pidfd: Option<OwnedFd>,
+    boundary: Option<Boundary>,
+    enforced_limits: Vec<GroupLimit>,
+    cancel_pending: bool,
 }
 
 pub struct ReservationGuard<'a> {
@@ -79,7 +90,7 @@ impl ReservationState {
             let child_eff = self.subtree_bytes(child.id)?;
             children_sum = children_sum.saturating_add(child_eff);
         }
-        Ok(subtree_reserved_bytes(node.bytes, children_sum))
+        Ok(subtree_reserved_bytes(node.bytes.get(), children_sum))
     }
 
     fn total_reserved(&self) -> Result<u128> {
@@ -108,14 +119,27 @@ impl ReservationState {
 
     fn set_pid(&mut self, id: Uuid, pid: u32) {
         let identity = process_identity(pid);
+        let pidfd = i32::try_from(pid)
+            .ok()
+            .and_then(Pid::from_raw)
+            .and_then(|p| pidfd_open(p, PidfdFlags::empty()).ok());
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
             node.child = identity;
+            node.pidfd = pidfd;
+        }
+    }
+
+    fn set_boundary(&mut self, id: Uuid, boundary: Boundary, enforced_limits: Vec<GroupLimit>) {
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+            node.boundary = Some(boundary);
+            node.enforced_limits = enforced_limits;
         }
     }
 
     fn clear_pid(&mut self, id: Uuid) {
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
             node.child = None;
+            node.pidfd = None;
         }
     }
 
@@ -130,6 +154,48 @@ impl ReservationState {
             if node.parent_id == Some(removed.id) {
                 node.parent_id = removed.parent_id;
             }
+        }
+    }
+
+    fn live_limits(node: &ReservationNode) -> (Vec<GroupLimit>, bool) {
+        if let Some(limits) = node
+            .boundary
+            .as_ref()
+            .and_then(|b| read_limits_for_cgroup_path(&b.cgroup).ok())
+        {
+            (limits, true)
+        } else {
+            (node.enforced_limits.clone(), false)
+        }
+    }
+
+    fn node_view(node: &ReservationNode, host: &str, actor: u32, now_ms: u64) -> WorkloadView {
+        let state = if node.cancel_pending {
+            WorkloadState::CancelPending
+        } else if node.child.is_some() {
+            WorkloadState::Running
+        } else {
+            WorkloadState::Starting
+        };
+        let mut permissions = vec![ActionPermission::Inspect, ActionPermission::Explain];
+        if node.child.is_some() && node.pidfd.is_some() {
+            permissions.push(ActionPermission::Cancel);
+        }
+        let (enforced_limits, limits_live) = Self::live_limits(node);
+        WorkloadView {
+            id: node.id,
+            host: host.to_owned(),
+            actor,
+            observed_at_unix_ms: now_ms,
+            stale: !limits_live,
+            state,
+            permissions,
+            requested_bytes: node.bytes,
+            enforced_limits,
+            boundary: node.boundary.clone(),
+            pid: node.child.map(|(p, _)| p),
+            start_time_ticks: node.child.map(|(_, s)| s),
+            outcome: None,
         }
     }
 }
@@ -214,8 +280,12 @@ impl Reservations {
         state.nodes.push(ReservationNode {
             id,
             parent_id,
-            bytes: requested_bytes.get(),
+            bytes: requested_bytes,
             child: None,
+            pidfd: None,
+            boundary: None,
+            enforced_limits: memory.limits.clone(),
+            cancel_pending: false,
         });
         let total_after = match state.total_reserved() {
             Ok(total) => total,
@@ -273,6 +343,20 @@ impl Reservations {
         Ok(())
     }
 
+    pub fn set_boundary(
+        &self,
+        id: Uuid,
+        boundary: Boundary,
+        enforced_limits: Vec<GroupLimit>,
+    ) -> Result<()> {
+        let mut state = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
+        state.set_boundary(id, boundary, enforced_limits);
+        Ok(())
+    }
+
     pub fn spawn_and_register(&self, id: Uuid, mut command: Command) -> Result<io::Result<Child>> {
         let mut state = self
             .inner
@@ -293,6 +377,108 @@ impl Reservations {
             .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
         state.set_pid(id, pid);
         Ok(())
+    }
+
+    pub fn snapshot(
+        &self,
+        host: &str,
+        actor: u32,
+        now_ms: u64,
+    ) -> Result<(u64, Vec<WorkloadView>)> {
+        let state = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
+        let total = u64::try_from(state.total_reserved()?).unwrap_or(u64::MAX);
+        let views = state
+            .nodes
+            .iter()
+            .map(|n| ReservationState::node_view(n, host, actor, now_ms))
+            .collect();
+        Ok((total, views))
+    }
+
+    pub fn find_active(
+        &self,
+        id: Uuid,
+        host: &str,
+        actor: u32,
+        now_ms: u64,
+    ) -> Result<Option<WorkloadView>> {
+        let state = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
+        Ok(state
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| ReservationState::node_view(n, host, actor, now_ms)))
+    }
+
+    pub fn cancel(
+        &self,
+        id: Uuid,
+        expected_pid: Option<u32>,
+        expected_start_ticks: Option<u64>,
+        host: &str,
+        actor: u32,
+        now_ms: u64,
+    ) -> Result<Option<CancelReport>> {
+        let mut state = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
+        let Some(node) = state.nodes.iter_mut().find(|n| n.id == id) else {
+            return Ok(None);
+        };
+        let Some((pid, start_ticks)) = node.child else {
+            anyhow::bail!(
+                "Workload {id} is starting and cannot be cancelled yet. Nothing cancelled."
+            );
+        };
+        let Some(pidfd) = node.pidfd.as_ref() else {
+            anyhow::bail!(
+                "Cede does not hold a live process handle for workload {id}. Nothing cancelled."
+            );
+        };
+        ensure!(
+            target_identity_matches(pid, start_ticks, expected_pid, expected_start_ticks),
+            "The target process identity does not match workload {id}. Nothing cancelled."
+        );
+        // Verify /proc/<pid>/stat starttime still matches before signalling
+        // through pidfd so a stale request can never target a reused PID.
+        ensure!(
+            process_identity(pid) == Some((pid, start_ticks)),
+            "The target process for workload {id} is no longer running. Nothing cancelled."
+        );
+        match pidfd_send_signal(pidfd, Signal::TERM) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::SRCH) => {
+                anyhow::bail!("Workload {id} already exited. Nothing cancelled.");
+            }
+            Err(error) => {
+                return Err(error).context("Cede could not signal the workload.");
+            }
+        }
+        node.cancel_pending = true;
+        let (enforced_limits, limits_live) = ReservationState::live_limits(node);
+        Ok(Some(CancelReport {
+            id,
+            host: host.to_owned(),
+            actor,
+            observed_at_unix_ms: now_ms,
+            stale: !limits_live,
+            state: WorkloadState::CancelPending,
+            permissions: vec![
+                ActionPermission::Inspect,
+                ActionPermission::Explain,
+                ActionPermission::Cancel,
+            ],
+            enforced_limits,
+            pid,
+            start_time_ticks: start_ticks,
+        }))
     }
 
     fn clear_pid(&self, id: Uuid) {

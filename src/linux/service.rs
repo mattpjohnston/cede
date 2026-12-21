@@ -1,11 +1,14 @@
-//! Each local connection carries one request. A packet holds the request and
-//! all three streams together, so a partial request can never start a command.
+//! Each local connection carries one request. A run packet holds the request
+//! and all three streams together, so a partial request can never start a command.
 use super::{
-    LaunchSpec, Outcome, Receipt, ServiceContext, memory, prepare,
+    LaunchSpec, Outcome, Receipt, ServiceContext, hostname, memory, now, prepare,
+    read_cgroup_limits,
     reservations::{Reservations, process_identity_for_raw_pid},
-    supervise,
+    scan_receipts, supervise,
 };
+use crate::view::{ActionPermission, CancelReport, ServiceHealth, StatusReport, WorkloadView};
 use anyhow::{Context, Result, ensure};
+use cede::constant_time_eq;
 use rustix::{
     net::{
         self, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
@@ -15,26 +18,70 @@ use rustix::{
     },
     process::getuid,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{self, IoSlice, IoSliceMut},
+    io::{self, IoSlice, IoSliceMut, Write},
     mem::MaybeUninit,
     num::NonZeroU64,
     os::{
         fd::{AsFd, OwnedFd},
-        unix::{ffi::OsStrExt, fs::FileTypeExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileTypeExt, MetadataExt},
+        },
     },
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::Duration,
 };
+use uuid::Uuid;
 
 const SOCKET: &str = "owner.sock";
+const TOKEN_FILE: &str = "owner.token";
 const MAX_PACKET: usize = 64 * 1024;
 const STREAMS: usize = 3;
-const VERSION: u8 = 2;
+const VERSION_RUN: u8 = 2;
+const VERSION_CONTROL: u8 = 3;
+const MAX_RUNS: usize = 4;
+const MAX_HANDLERS: usize = 8;
+
+#[derive(Serialize, Deserialize)]
+enum ControlRequest {
+    Ping {
+        #[serde(default)]
+        token: Option<String>,
+    },
+    Status {
+        #[serde(default)]
+        token: Option<String>,
+    },
+    Inspect {
+        id: Uuid,
+        #[serde(default)]
+        token: Option<String>,
+    },
+    Cancel {
+        token: String,
+        id: Uuid,
+        expected_pid: Option<u32>,
+        expected_start_ticks: Option<u64>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+enum ControlReply {
+    Pong { cancel_authorized: bool },
+    Status(StatusReport),
+    Inspect(Option<WorkloadView>),
+    Cancel(CancelReport),
+    Error(String),
+}
 
 fn socket() -> Result<OwnedFd> {
     Ok(net::socket_with(
@@ -45,16 +92,18 @@ fn socket() -> Result<OwnedFd> {
     )?)
 }
 
-fn peer(connection: &OwnedFd) -> Result<Option<(u32, u64)>> {
+fn peer_uid(connection: &OwnedFd) -> Result<i32> {
     let credentials = socket_peercred(connection)?;
     ensure!(
         credentials.uid == getuid(),
         "The other endpoint belongs to a different user."
     );
-    // Do not move a request out of any caller boundary, including a sibling
-    // scope with a stricter limit than the service's own scope.
-    let pid = credentials.pid.as_raw_pid();
-    let identity = process_identity_for_raw_pid(pid);
+    Ok(credentials.pid.as_raw_pid())
+}
+
+fn ensure_same_cgroup(pid: i32) -> Result<()> {
+    // Do not move a launch request out of any caller boundary, including a
+    // sibling scope with a stricter limit than the service's own scope.
     let peer_cgroup = fs::read(format!("/proc/{pid}/cgroup"))
         .context("Cannot verify the peer cgroup. Nothing started.")?;
     let self_cgroup = fs::read("/proc/self/cgroup")
@@ -63,7 +112,7 @@ fn peer(connection: &OwnedFd) -> Result<Option<(u32, u64)>> {
         peer_cgroup == self_cgroup,
         "The client and service must share a cgroup. Nothing started."
     );
-    Ok(identity)
+    Ok(())
 }
 
 fn read_replies(client: &OwnedFd, pre_send: bool) -> Result<u8> {
@@ -104,9 +153,10 @@ pub fn submit(
     let client = socket()?;
     net::connect(&client, &SocketAddrUnix::new(state.join(SOCKET))?)
         .context("Cannot reach the Cede service. Nothing started.")?;
-    peer(&client)?;
+    let peer_pid = peer_uid(&client)?;
+    ensure_same_cgroup(peer_pid)?;
     // Unix paths and arguments can contain non-UTF-8 bytes, but never NUL.
-    let mut packet = vec![VERSION];
+    let mut packet = vec![VERSION_RUN];
     packet.extend_from_slice(&bytes.get().to_be_bytes());
     packet.extend_from_slice(&limit_bytes.map_or(0, NonZeroU64::get).to_be_bytes());
     packet.extend_from_slice(std::env::current_dir()?.as_os_str().as_bytes());
@@ -160,31 +210,347 @@ pub fn submit(
     read_replies(&client, false)
 }
 
-struct ServiceState {
-    dir: PathBuf,
-    reservations: Reservations,
+fn connect_control(state: &Path) -> Result<Option<OwnedFd>> {
+    let client = socket()?;
+    set_socket_timeout(&client, Timeout::Recv, Some(Duration::from_secs(5)))?;
+    match net::connect(&client, &SocketAddrUnix::new(state.join(SOCKET))?) {
+        Ok(()) => Ok(Some(client)),
+        Err(rustix::io::Errno::NOENT | rustix::io::Errno::CONNREFUSED) => Ok(None),
+        Err(error) => Err(error).context("Cannot reach the Cede service."),
+    }
 }
 
-fn handle(connection: &OwnedFd, service: &ServiceState) -> Result<u8> {
-    let peer = peer(connection)?;
-    set_socket_timeout(connection, Timeout::Recv, Some(Duration::from_secs(3)))?;
-    let mut packet = vec![0; MAX_PACKET];
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(STREAMS))];
-    let mut control = RecvAncillaryBuffer::new(&mut space);
-    let msg = net::recvmsg(
-        connection,
-        &mut [IoSliceMut::new(&mut packet)],
-        &mut control,
-        RecvFlags::CMSG_CLOEXEC,
-    )?;
-    ensure!(
-        !msg.flags
-            .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC),
-        "The service request was truncated."
-    );
-    let [VERSION, size @ ..] = &packet[..msg.bytes] else {
-        anyhow::bail!("The service request version is unsupported.");
+const MAX_CONTROL_REPLY: usize = 2 * 1024 * 1024;
+
+fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Option<ControlReply>> {
+    let Some(client) = connect_control(state)? else {
+        return Ok(None);
     };
+    let _ = peer_uid(&client)?;
+    let mut packet = vec![VERSION_CONTROL];
+    packet.extend_from_slice(&serde_json::to_vec(request)?);
+    ensure!(
+        packet.len() <= MAX_PACKET,
+        "The control request exceeds 64 KiB."
+    );
+    net::send(&client, &packet, SendFlags::NOSIGNAL)
+        .context("Cannot send the control request to the Cede service.")?;
+    let mut response = Vec::new();
+    let mut chunk = vec![0u8; MAX_PACKET];
+    loop {
+        let count = rustix::io::read(&client, &mut chunk[..])
+            .context("Cede lost contact with the service.")?;
+        if count == 0 {
+            break;
+        }
+        ensure!(
+            response.len().saturating_add(count) <= MAX_CONTROL_REPLY,
+            "The service control reply exceeded 2 MiB."
+        );
+        response.extend_from_slice(&chunk[..count]);
+    }
+    ensure!(
+        !response.is_empty(),
+        "The service disconnected before replying."
+    );
+    Ok(Some(serde_json::from_slice(&response)?))
+}
+
+fn send_control(state: &Path, request: &ControlRequest) -> Result<ControlReply> {
+    send_control_optional(state, request)?.context("Cannot reach the Cede service.")
+}
+
+fn read_owner_token(state: &Path) -> Result<String> {
+    let path = state.join(TOKEN_FILE);
+    let uid = getuid().as_raw();
+    let meta = path
+        .symlink_metadata()
+        .context("Cede cannot read the service authorization token.")?;
+    ensure!(
+        meta.is_file() && meta.uid() == uid && meta.mode() & 0o777 == 0o600,
+        "The service authorization token must belong to you and have mode 0600."
+    );
+    Ok(fs::read_to_string(path)?.trim().to_owned())
+}
+
+pub fn ping_service(state: &Path) -> (ServiceHealth, bool) {
+    let token = read_owner_token(state).ok();
+    match send_control_optional(state, &ControlRequest::Ping { token }) {
+        Ok(Some(ControlReply::Pong { cancel_authorized })) => {
+            (ServiceHealth::Running, cancel_authorized)
+        }
+        Ok(None) => (ServiceHealth::Stopped, false),
+        Ok(Some(_)) | Err(_) => (ServiceHealth::Unreachable, false),
+    }
+}
+
+pub fn query_status(state: &Path) -> Result<Option<StatusReport>> {
+    let token = read_owner_token(state).ok();
+    let Some(reply) = send_control_optional(state, &ControlRequest::Status { token })? else {
+        return Ok(None);
+    };
+    match reply {
+        ControlReply::Status(report) => Ok(Some(report)),
+        ControlReply::Error(message) => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("The service returned an unexpected status reply."),
+    }
+}
+
+pub fn query_inspect(state: &Path, id: Uuid) -> Result<Option<WorkloadView>> {
+    let token = read_owner_token(state).ok();
+    let Some(reply) = send_control_optional(state, &ControlRequest::Inspect { id, token })? else {
+        return Ok(None);
+    };
+    match reply {
+        ControlReply::Inspect(view) => Ok(view),
+        ControlReply::Error(message) => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("The service returned an unexpected inspect reply."),
+    }
+}
+
+pub fn request_cancel(
+    state: &Path,
+    id: Uuid,
+    expected_pid: Option<u32>,
+    expected_start_ticks: Option<u64>,
+) -> Result<CancelReport> {
+    let token = read_owner_token(state)?;
+    let reply = send_control(
+        state,
+        &ControlRequest::Cancel {
+            token,
+            id,
+            expected_pid,
+            expected_start_ticks,
+        },
+    )?;
+    match reply {
+        ControlReply::Cancel(report) => Ok(report),
+        ControlReply::Error(message) => anyhow::bail!("{message}"),
+        _ => anyhow::bail!("The service returned an unexpected cancel reply."),
+    }
+}
+
+struct ServiceState {
+    dir: PathBuf,
+    token: String,
+    reservations: Reservations,
+    active_runs: AtomicUsize,
+}
+
+struct RunSlotGuard<'a>(&'a AtomicUsize);
+
+impl<'a> RunSlotGuard<'a> {
+    fn try_acquire(counter: &'a AtomicUsize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_RUNS {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(next) => current = next,
+            }
+        }
+    }
+}
+
+impl Drop for RunSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn build_live_status(
+    service: &ServiceState,
+    host: String,
+    uid: u32,
+    now_ms: u64,
+    cancel_authorized: bool,
+) -> ControlReply {
+    let (cgroup, limits) = match read_cgroup_limits() {
+        Ok(v) => v,
+        Err(error) => return ControlReply::Error(format!("{error:#}")),
+    };
+    let scan = scan_receipts(&service.dir);
+    let (total_reserved_bytes, mut workloads) =
+        match service.reservations.snapshot(&host, uid, now_ms) {
+            Ok(v) => v,
+            Err(error) => return ControlReply::Error(format!("{error:#}")),
+        };
+    if !cancel_authorized {
+        for w in &mut workloads {
+            w.permissions.retain(|p| *p != ActionPermission::Cancel);
+        }
+    }
+    let mut receipt_scan_ok = scan.ok;
+    let mut receipt_scan_error = scan.error;
+    for saved in scan.unresolved {
+        if workloads.iter().any(|w| w.id == saved.id) {
+            continue;
+        }
+        // Re-read the receipt once so a workload that finished between
+        // scanning receipts and snapshotting reservations is not reported as
+        // unresolved. Treat read or validation failures conservatively.
+        let latest = fs::read(service.dir.join(format!("{}.json", saved.id)))
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| Ok(serde_json::from_slice::<Receipt>(&bytes)?))
+            .and_then(|receipt| {
+                receipt.validate(saved.id)?;
+                Ok(receipt)
+            });
+        let still_unresolved = match latest {
+            Ok(receipt) => matches!(receipt.outcome, Outcome::Uncollected),
+            Err(error) => {
+                receipt_scan_ok = false;
+                if receipt_scan_error.is_none() {
+                    receipt_scan_error = Some(format!(
+                        "Receipt {} could not be validated. {error:#}",
+                        saved.id
+                    ));
+                }
+                true
+            }
+        };
+        if still_unresolved {
+            workloads.push(WorkloadView {
+                id: saved.id,
+                host: saved.host,
+                actor: saved.uid,
+                observed_at_unix_ms: saved.recorded_at_unix_ms,
+                stale: true,
+                state: crate::view::WorkloadState::Unknown,
+                permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
+                requested_bytes: saved.requested_bytes,
+                enforced_limits: saved.memory.limits,
+                boundary: saved.boundary,
+                pid: None,
+                start_time_ticks: None,
+                outcome: Some(saved.outcome),
+            });
+        }
+    }
+    let mut permissions = vec![
+        ActionPermission::Doctor,
+        ActionPermission::Status,
+        ActionPermission::Inspect,
+        ActionPermission::Explain,
+    ];
+    if cancel_authorized {
+        permissions.push(ActionPermission::Cancel);
+    }
+    ControlReply::Status(StatusReport {
+        host,
+        actor: Some(uid),
+        observed_at_unix_ms: now_ms,
+        stale: false,
+        service_state: ServiceHealth::Running,
+        service_cgroup: Some(cgroup),
+        enforced_limits: limits,
+        total_reserved_bytes,
+        receipt_scan_ok,
+        receipt_scan_error,
+        permissions,
+        workloads,
+    })
+}
+
+fn handle_control(payload: &[u8], service: &ServiceState) -> ControlReply {
+    let request: ControlRequest = match serde_json::from_slice(payload) {
+        Ok(req) => req,
+        Err(error) => return ControlReply::Error(format!("Invalid control request. {error}")),
+    };
+    let uid = getuid().as_raw();
+    let host = match hostname() {
+        Ok(host) => host,
+        Err(error) => return ControlReply::Error(format!("Cannot read the host name. {error}")),
+    };
+    let now_ms = match now() {
+        Ok(ms) => ms,
+        Err(error) => return ControlReply::Error(format!("Cannot read the system clock. {error}")),
+    };
+    let token_matches = |candidate: Option<&str>| {
+        candidate.is_some_and(|t| constant_time_eq(t.as_bytes(), service.token.as_bytes()))
+    };
+    match request {
+        ControlRequest::Ping { token } => ControlReply::Pong {
+            cancel_authorized: token_matches(token.as_deref()),
+        },
+        ControlRequest::Status { token } => {
+            build_live_status(service, host, uid, now_ms, token_matches(token.as_deref()))
+        }
+        ControlRequest::Inspect { id, token } => {
+            let cancel_authorized = token_matches(token.as_deref());
+            match service.reservations.find_active(id, &host, uid, now_ms) {
+                Ok(mut view) => {
+                    if let Some(ref mut w) = view
+                        && !cancel_authorized
+                    {
+                        w.permissions.retain(|p| *p != ActionPermission::Cancel);
+                    }
+                    ControlReply::Inspect(view)
+                }
+                Err(error) => ControlReply::Error(format!("{error:#}")),
+            }
+        }
+        ControlRequest::Cancel {
+            token,
+            id,
+            expected_pid,
+            expected_start_ticks,
+        } => {
+            if !constant_time_eq(token.as_bytes(), service.token.as_bytes()) {
+                return ControlReply::Error(
+                    "The cancel request is not authorised. Nothing cancelled.".to_owned(),
+                );
+            }
+            match service.reservations.cancel(
+                id,
+                expected_pid,
+                expected_start_ticks,
+                &host,
+                uid,
+                now_ms,
+            ) {
+                Ok(Some(report)) => ControlReply::Cancel(report),
+                Ok(None) => {
+                    let receipt_path = service.dir.join(format!("{id}.json"));
+                    if let Ok(bytes) = fs::read(receipt_path)
+                        && let Ok(saved) = serde_json::from_slice::<Receipt>(&bytes)
+                        && saved.validate(id).is_ok()
+                        && !matches!(saved.outcome, Outcome::Uncollected)
+                    {
+                        ControlReply::Error(format!(
+                            "Workload {id} already finished. Nothing cancelled."
+                        ))
+                    } else {
+                        ControlReply::Error(format!(
+                            "Workload {id} is not active in this service. Nothing cancelled."
+                        ))
+                    }
+                }
+                Err(error) => ControlReply::Error(format!("{error:#}")),
+            }
+        }
+    }
+}
+
+fn handle_run(
+    connection: &OwnedFd,
+    service: &ServiceState,
+    peer_pid: i32,
+    size: &[u8],
+    control: &mut RecvAncillaryBuffer<'_>,
+) -> Result<u8> {
+    let _run_slot = RunSlotGuard::try_acquire(&service.active_runs)
+        .context("The service cannot accept another run request. Nothing started.")?;
+    let peer = process_identity_for_raw_pid(peer_pid);
+    ensure_same_cgroup(peer_pid)?;
     let (size, rest) = size
         .split_at_checked(8)
         .context("The service request is missing a memory estimate.")?;
@@ -234,6 +600,70 @@ fn handle(connection: &OwnedFd, service: &ServiceState) -> Result<u8> {
     })
 }
 
+fn handle(connection: &OwnedFd, service: &ServiceState) {
+    let peer_pid = match peer_uid(connection) {
+        Ok(pid) => pid,
+        Err(error) => {
+            reject(connection, format!("cede: {error:#}").as_bytes());
+            return;
+        }
+    };
+    if let Err(error) = set_socket_timeout(connection, Timeout::Recv, Some(Duration::from_secs(3)))
+    {
+        reject(connection, format!("cede: {error:#}").as_bytes());
+        return;
+    }
+    let mut packet = vec![0; MAX_PACKET];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(STREAMS))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let msg = match net::recvmsg(
+        connection,
+        &mut [IoSliceMut::new(&mut packet)],
+        &mut control,
+        RecvFlags::CMSG_CLOEXEC,
+    ) {
+        Ok(msg) => msg,
+        Err(error) => {
+            reject(connection, format!("cede: {error:#}").as_bytes());
+            return;
+        }
+    };
+    if msg
+        .flags
+        .intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC)
+    {
+        reject(connection, b"cede: The service request was truncated.");
+        return;
+    }
+    match &packet[..msg.bytes] {
+        [VERSION_RUN, payload @ ..] => {
+            match handle_run(connection, service, peer_pid, payload, &mut control) {
+                Ok(code) => reply(connection, &[code]),
+                Err(error) => reject(connection, format!("cede: {error:#}").as_bytes()),
+            }
+        }
+        [VERSION_CONTROL, payload @ ..] => {
+            let response = if control.drain().next().is_some() {
+                ControlReply::Error("Control requests cannot include file descriptors.".to_owned())
+            } else {
+                handle_control(payload, service)
+            };
+            if let Ok(encoded) = serde_json::to_vec(&response) {
+                let _ = set_socket_timeout(connection, Timeout::Send, Some(Duration::from_secs(5)));
+                for chunk in encoded.chunks(MAX_PACKET) {
+                    if net::send(connection, chunk, SendFlags::NOSIGNAL).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        _ => reject(
+            connection,
+            b"cede: The service request version is unsupported.",
+        ),
+    }
+}
+
 fn reply(connection: &OwnedFd, data: &[u8]) {
     // A disconnected client cannot cancel a command or prevent exit collection.
     let _ = net::send(connection, data, SendFlags::NOSIGNAL | SendFlags::DONTWAIT);
@@ -254,6 +684,15 @@ fn reject(connection: &OwnedFd, message: &[u8]) {
     ) {}
     reply(connection, message);
     reply(connection, &[1]);
+}
+
+fn write_owner_token(state: &Path) -> Result<String> {
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let mut tmp = tempfile::NamedTempFile::new_in(state)?;
+    tmp.write_all(token.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(state.join(TOKEN_FILE))?;
+    Ok(token)
 }
 
 fn check_recovery(state: &Path) -> Result<()> {
@@ -287,6 +726,7 @@ pub fn serve(state: &Path) -> Result<u8> {
         .context("Another Cede command is active in this state directory.")?;
     memory()?;
     check_recovery(state)?;
+    let token = write_owner_token(state)?;
     let path = state.join(SOCKET);
     if let Ok(meta) = path.symlink_metadata() {
         ensure!(
@@ -297,12 +737,14 @@ pub fn serve(state: &Path) -> Result<u8> {
     }
     let listener = socket()?;
     net::bind(&listener, &SocketAddrUnix::new(path)?)?;
-    net::listen(&listener, 4)?;
+    net::listen(&listener, i32::try_from(MAX_HANDLERS)?)?;
     drop(slot);
     eprintln!("cede: service ready");
     let service = Arc::new(ServiceState {
         dir: state.to_owned(),
+        token,
         reservations: Reservations::new(),
+        active_runs: AtomicUsize::new(0),
     });
     loop {
         let connection = match net::accept_with(&listener, SocketFlags::CLOEXEC) {
@@ -315,8 +757,8 @@ pub fn serve(state: &Path) -> Result<u8> {
                 continue;
             }
         };
-        // Bound concurrent active commands and admission checks.
-        if Arc::strong_count(&service) > 4 {
+        // Bound concurrent active commands, control requests and admission checks.
+        if Arc::strong_count(&service) > MAX_HANDLERS {
             reject(
                 &connection,
                 b"cede: The service cannot accept another request. Nothing started.",
@@ -327,12 +769,7 @@ pub fn serve(state: &Path) -> Result<u8> {
         let handler_connection = Arc::clone(&connection);
         let service = Arc::clone(&service);
         if let Err(error) = thread::Builder::new().spawn(move || {
-            match handle(&handler_connection, &service) {
-                Ok(code) => reply(&handler_connection, &[code]),
-                Err(error) => {
-                    reject(&handler_connection, format!("cede: {error:#}").as_bytes());
-                }
-            }
+            handle(&handler_connection, &service);
             drop(service);
             drop(handler_connection);
         }) {

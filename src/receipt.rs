@@ -136,7 +136,7 @@ pub fn effective_limits(limits: &[GroupLimit]) -> Option<(u64, u64)> {
         })
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Outcome {
     Deferred { reason: Reason },
@@ -147,7 +147,7 @@ pub enum Outcome {
     Signaled { signal: i32 },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     Memory,

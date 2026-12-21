@@ -1,6 +1,6 @@
 use cede::{
-    Budget, Decision, competing_reserved_bytes, is_same_or_descendant, is_valid_cgroup_path,
-    preserves_all_limits, subtree_reserved_bytes,
+    Budget, Decision, competing_reserved_bytes, constant_time_eq, is_same_or_descendant,
+    is_valid_cgroup_path, preserves_all_limits, subtree_reserved_bytes, target_identity_matches,
 };
 use std::num::NonZeroU64;
 
@@ -138,4 +138,19 @@ fn boundary_preservation_matches_ancestor_contract() {
         &["/user.slice/compute.slice"],
     ));
     assert!(!preserves_all_limits("/", &[]));
+}
+
+#[test]
+fn authorization_and_target_identity_checks_reject_mismatches() {
+    assert!(constant_time_eq(b"secret-token", b"secret-token"));
+    assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+    assert!(!constant_time_eq(b"secret-token", b"secret"));
+    assert!(!constant_time_eq(b"", b"a"));
+
+    assert!(target_identity_matches(1234, 5678, None, None));
+    assert!(target_identity_matches(1234, 5678, Some(1234), None));
+    assert!(target_identity_matches(1234, 5678, Some(1234), Some(5678)));
+    assert!(!target_identity_matches(1234, 5678, Some(9999), None));
+    // Reused PID with a different start time must be rejected.
+    assert!(!target_identity_matches(1234, 5678, Some(1234), Some(5679)));
 }
