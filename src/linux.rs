@@ -1,0 +1,207 @@
+use crate::receipt::{Memory, Outcome, Reason, Receipt};
+use anyhow::{Context, Result, ensure};
+use rustix::process::getuid;
+use std::{
+    ffi::OsString,
+    fs::{self, File, TryLockError},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt},
+        process::ExitStatusExt,
+    },
+    path::{Component, Path},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+fn now() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?)
+}
+
+fn memory() -> Result<Memory> {
+    let info = fs::read_to_string("/proc/meminfo")?;
+    let bytes = |key: &str| -> Result<u64> {
+        let line = info
+            .lines()
+            .find_map(|s| s.strip_prefix(key))
+            .context("missing memory reading")?;
+        let kib = line
+            .trim()
+            .strip_suffix(" kB")
+            .context("unexpected memory unit")?
+            .parse::<u64>()?;
+        kib.checked_mul(1024).context("memory reading overflow")
+    };
+    let available_bytes = bytes("MemAvailable:")?;
+    let reserve_bytes = bytes("MemTotal:")? / 100 * 15;
+
+    let membership = fs::read_to_string("/proc/self/cgroup")?;
+    let relative = membership
+        .lines()
+        .find_map(|s| s.strip_prefix("0::/"))
+        .context("no unified cgroup v2 membership")?;
+    ensure!(
+        Path::new(relative)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_))),
+        "cgroup outside visible hierarchy"
+    );
+    let root = Path::new("/sys/fs/cgroup");
+    let leaf = root.join(relative);
+    let mut ceiling = None;
+    let mut cgroup_free_bytes = u64::MAX;
+    // A parent may be tighter, or siblings may already be consuming its budget.
+    for dir in leaf.ancestors().take_while(|p| *p != root) {
+        let max = fs::read_to_string(dir.join("memory.max"))
+            .context("cannot verify memory controller")?;
+        if max.trim() == "max" {
+            continue;
+        }
+        let limit = max.trim().parse::<u64>()?;
+        let current = fs::read_to_string(dir.join("memory.current"))?
+            .trim()
+            .parse::<u64>()?;
+        ceiling = Some(limit.min(ceiling.unwrap_or(u64::MAX)));
+        cgroup_free_bytes = cgroup_free_bytes.min(limit.saturating_sub(current));
+    }
+    let ceiling_bytes =
+        ceiling.context("no finite cgroup memory ceiling; run in a bounded scope")?;
+    Ok(Memory {
+        available_bytes,
+        reserve_bytes,
+        ceiling_bytes,
+        cgroup_free_bytes,
+        headroom_bytes: cgroup_free_bytes.min(available_bytes.saturating_sub(reserve_bytes)),
+    })
+}
+
+const MAX_RECEIPTS: usize = 256;
+
+fn save(state: &Path, receipt: &Receipt) -> Result<()> {
+    let directory = File::open(state)?;
+    directory.lock()?;
+    let target = state.join(format!("{}.json", receipt.id));
+    if !target.try_exists()? {
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(state)? {
+            let entry = entry?;
+            let path = entry.path();
+            if let Some(id) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".json"))
+                .and_then(|name| Uuid::parse_str(name).ok())
+                && entry.file_type()?.is_file()
+            {
+                entries.push((entry.metadata()?.modified()?, path, id));
+            }
+        }
+        entries.sort_unstable();
+        let mut remaining = entries.len();
+        for (_, path, id) in entries {
+            if remaining < MAX_RECEIPTS {
+                break;
+            }
+            let old: Receipt = serde_json::from_slice(&fs::read(&path)?)?;
+            if old.schema == 1 && old.id == id && !matches!(old.outcome, Outcome::Uncollected) {
+                fs::remove_file(path)?;
+                remaining -= 1;
+            }
+        }
+        ensure!(
+            remaining < MAX_RECEIPTS,
+            "receipt store full of unresolved attempts; inspect before retrying"
+        );
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(state)?;
+    serde_json::to_writer(&mut tmp, receipt)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target)?;
+    directory.sync_all()?;
+    Ok(())
+}
+
+pub fn run(state: &Path, requested_bytes: u64, args: &[OsString]) -> Result<u8> {
+    let (program, args) = args.split_first().context("missing command")?;
+    let uid = getuid().as_raw();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(state)?;
+    let meta = state.symlink_metadata()?;
+    ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
+        "expected a private state directory owned by this user"
+    );
+    // A single foreground slot serializes cooperating clients, even before a
+    // child touches any pages. This is not a machine-wide reservation.
+    let slot = File::options()
+        .create(true)
+        .append(true)
+        .open(state.join("foreground.lock"))?;
+    let free = match slot.try_lock() {
+        Ok(()) => true,
+        Err(TryLockError::WouldBlock) => false,
+        Err(TryLockError::Error(e)) => return Err(e.into()),
+    };
+    let memory = memory()?;
+    let sampled_at_unix_ms = now()?;
+    let outcome = if !free {
+        Outcome::Deferred {
+            reason: Reason::Busy,
+        }
+    } else if requested_bytes > memory.headroom_bytes {
+        Outcome::Deferred {
+            reason: Reason::Memory,
+        }
+    } else {
+        Outcome::Uncollected
+    };
+    let mut receipt = Receipt {
+        schema: 1,
+        id: Uuid::new_v4(),
+        uid,
+        host: fs::read_to_string("/proc/sys/kernel/hostname")?
+            .trim()
+            .to_owned(),
+        sampled_at_unix_ms,
+        recorded_at_unix_ms: sampled_at_unix_ms,
+        requested_bytes,
+        memory,
+        outcome,
+    };
+    save(state, &receipt).context("could not record admission; nothing started")?;
+    eprintln!("cede: receipt {}", receipt.id);
+    if let Outcome::Deferred { .. } = receipt.outcome {
+        eprintln!("{receipt}");
+        return Ok(75);
+    }
+
+    let mut child = match Command::new(program).args(args).spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            receipt.outcome = Outcome::LaunchFailed;
+            receipt.recorded_at_unix_ms = now()?;
+            save(state, &receipt)?;
+            return Err(error).context("could not launch command");
+        }
+    };
+    let status = child
+        .wait()
+        .context("lost child status; check workload before retrying")?;
+    let (outcome, exit) = if let Some(code) = status.code() {
+        let code = u8::try_from(code)?;
+        (Outcome::Exited { code }, code)
+    } else {
+        let signal = status.signal().context("missing signal")?;
+        (Outcome::Signaled { signal }, u8::try_from(128 + signal)?)
+    };
+    receipt.outcome = outcome;
+    receipt.recorded_at_unix_ms = now()?;
+    save(state, &receipt)
+        .context("command ran but final receipt was not saved; do not retry blindly")?;
+    Ok(exit)
+}
