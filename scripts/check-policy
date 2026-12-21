@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Compile the policy without Cargo dependencies. Never modify the checkout.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+compile() {
+  rustc --edition=2024 --crate-type=lib --crate-name cede "$1" -o "$tmp/libcede.rlib"
+  rustc --edition=2024 --test tests/policy.rs --extern cede="$tmp/libcede.rlib" -o "$tmp/policy"
+}
+compile src/lib.rs
+"$tmp/policy" --quiet
+
+# A test must fail on each deliberate fault. Compile errors do not count.
+mutate() {
+  local original=$1 replacement=$2
+  awk -v before="$original" -v after="$replacement" '
+    { i=index($0, before); if (i) { n++; $0=substr($0,1,i-1) after substr($0,i+length(before)) }; print }
+    END { if (n!=1) exit 1 }' src/lib.rs >"$tmp/changed.rs"
+  compile "$tmp/changed.rs"
+  if "$tmp/policy" >"$tmp/log" 2>&1; then
+    echo "The test missed this change: $replacement" >&2
+    exit 1
+  fi
+  grep -q 'admission_matches_the_capacity_contract .* FAILED' "$tmp/log"
+  printf 'The test caught %s\n' "$replacement"
+}
+mutate 'request.get() >' 'request.get() >='
+mutate 'if !slot_free' 'if slot_free'
+mutate '.min(' '.max('
+result=$(z3 formal/admission.smt2)
+if [[ $result != unsat ]]; then
+  echo 'Z3 did not prove the memory rule. Run z3 formal/admission.smt2.' >&2
+  exit 1
+fi

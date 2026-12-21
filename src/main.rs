@@ -2,7 +2,7 @@
 mod linux;
 mod receipt;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use receipt::Receipt;
 use std::{env, ffi::OsString, path::PathBuf, process::ExitCode};
@@ -17,15 +17,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Run in the current bounded Linux cgroup, or defer without executing.
+    /// Run a command if it fits in the current Linux memory budget.
     Run {
-        /// Estimated memory demand in MiB, not a new kernel limit.
+        /// Estimate how much memory the command needs in MiB. This sets no limit.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         need_mib: u64,
         #[arg(last = true, required = true, num_args=1..)]
         command: Vec<OsString>,
     },
-    /// Read a saved observation, not live process status.
+    /// Read a saved receipt. It does not show live status.
     Inspect {
         id: Uuid,
         #[arg(long)]
@@ -39,18 +39,15 @@ fn execute() -> Result<u8> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| env::home_dir().map(|p| p.join(".local/state")))
-        .context("no state directory; set XDG_STATE_HOME")?
+        .context("Cede cannot find the state directory. Set XDG_STATE_HOME.")?
         .join("cede");
 
     match cli.action {
         Action::Inspect { id, json } => {
             let data = std::fs::read(state.join(format!("{id}.json")))
-                .context("cannot read receipt; check the ID and state directory")?;
+                .context("Cede cannot read this receipt. Check the ID and state directory.")?;
             let receipt: Receipt = serde_json::from_slice(&data)?;
-            ensure!(
-                receipt.id == id && receipt.schema == 1,
-                "unexpected receipt ID or schema"
-            );
+            receipt.validate(id)?;
             if json {
                 println!("{}", serde_json::to_string(&receipt)?);
             } else {
@@ -63,13 +60,16 @@ fn execute() -> Result<u8> {
             {
                 let bytes = need_mib
                     .checked_mul(1024 * 1024)
-                    .context("request too large")?;
+                    .and_then(std::num::NonZeroU64::new)
+                    .context("The memory request exceeds the supported range.")?;
                 linux::run(&state, bytes, &command)
             }
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = (need_mib, command);
-                anyhow::bail!("run requires Linux with a bounded cgroup v2; nothing started")
+                anyhow::bail!(
+                    "Cede needs Linux and a bounded cgroup v2 to run commands. Nothing started."
+                )
             }
         }
     }

@@ -13,12 +13,12 @@ fn invalid_input_is_not_a_resource_decision() {
     ] {
         let output = Command::new(BIN).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
     }
 }
 
 #[test]
-fn a_missing_or_mismatched_receipt_is_never_success() {
+fn inspect_rejects_missing_mismatched_or_inconsistent_receipts() {
     let state = tempdir().unwrap();
     let inspect = || {
         Command::new(BIN)
@@ -29,7 +29,7 @@ fn a_missing_or_mismatched_receipt_is_never_success() {
     };
     let missing = inspect();
     assert!(!missing.status.success());
-    assert!(missing.stdout.is_empty());
+    assert_eq!(missing.stdout, b"");
 
     let dir = state.path().join("cede");
     std::fs::create_dir(&dir).unwrap();
@@ -47,9 +47,41 @@ fn a_missing_or_mismatched_receipt_is_never_success() {
         serde_json::from_slice::<serde_json::Value>(&saved.stdout).unwrap(),
         receipt
     );
+    let human = Command::new(BIN)
+        .env("XDG_STATE_HOME", state.path())
+        .args(["inspect", ID])
+        .output()
+        .unwrap();
+    assert!(human.status.success());
+    let message = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        message
+            .contains("Cede has no final result. Check whether the command ran before you retry.")
+    );
+    assert!(message.contains(ID));
+    assert!(message.contains("test-host"));
+
+    let mut invalid = receipt.clone();
+    invalid["memory"]["headroom_bytes"] = serde_json::json!(11);
+    std::fs::write(&file, invalid.to_string()).unwrap();
+    let impossible = inspect();
+    assert!(
+        !impossible.status.success(),
+        "accepted more headroom than the host or group had"
+    );
+    assert_eq!(impossible.stdout, b"");
+
+    invalid = receipt.clone();
+    invalid["outcome"] = serde_json::json!({"kind":"deferred","reason":"memory"});
+    std::fs::write(&file, invalid.to_string()).unwrap();
+    assert!(
+        !inspect().status.success(),
+        "accepted an inconsistent deferral"
+    );
+
     receipt["id"] = serde_json::json!("d61d5a50-8d15-4f41-8034-22f7a5d86b01");
     std::fs::write(&file, receipt.to_string()).unwrap();
     let mismatch = inspect();
     assert!(!mismatch.status.success());
-    assert!(mismatch.stdout.is_empty());
+    assert_eq!(mismatch.stdout, b"");
 }

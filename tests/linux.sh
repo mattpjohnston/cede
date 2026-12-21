@@ -34,7 +34,7 @@ jq -e '.outcome.kind == "deferred" and .outcome.reason == "memory"
   and .memory.headroom_bytes < .requested_bytes' "$state/refused" >/dev/null
 test "$id" != "$first"
 "$bin" inspect "$first" | grep -F 'exited 75'
-"$bin" inspect "$id" | grep -F 'not started'
+"$bin" inspect "$id" | grep -F 'did not start. The request exceeds the cgroup limit. Cede did not queue it.'
 "$bin" inspect "$first" --json | cmp - "$state/child"
 if grep -Rq 'child ran' "$state/cede"; then exit 1; fi
 for _ in {1..50}; do
@@ -52,6 +52,7 @@ rc=0
 test "$rc" = 75
 nested=$(awk '/^cede: receipt / {id=$3} END {print id}' "$state/nested")
 "$bin" inspect "$nested" --json | jq -e '.outcome.reason == "busy"' >/dev/null
+"$bin" inspect "$nested" | grep -F 'Another request held the slot.'
 echo 'PASS: simultaneous admission refused'
 
 # When a bounded parent is provided, verify that a looser leaf never wins.

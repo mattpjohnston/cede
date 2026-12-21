@@ -1,51 +1,53 @@
-# Architecture decisions
+# How Cede decides whether to run a command
 
-## Foreground first
+## The caller supplies the memory limit
 
-Use one Rust binary. The CLI and receipt schema are independent of the Linux
-adapter. No always-on service or privileged host changes are needed to exercise
-the first contract. The user supplies an existing bounded cgroup v2. Running in
-place avoids moving a nested job into a sibling scope with a weaker limit.
+Cede runs the command in its current Linux cgroup. A new systemd scope can
+sit beside the caller's scope and lose a stricter limit. Cede refuses to
+start if it cannot verify a finite limit in the visible cgroup v2 tree.
 
-Read the visible hierarchy from the leaf up. The tightest numeric memory.max
-is the inherited ceiling. The least remaining space across all finite ancestors
-can be lower still because siblings consume the same capacity. Compare that
-space with host MemAvailable minus a provisional 15% of MemTotal. Take the
-smaller value. Unknown containment fails closed. These are point-in-time
-readings, not a guarantee about future allocations or latency.
+The Linux reader checks each visible ancestor. The smallest finite
+`memory.max` sets the ceiling. A sibling may use part of the parent's budget,
+so Cede also checks `memory.current` at each limit. Cede uses the smallest
+remaining allowance or the host's available memory after a 15% reserve,
+whichever is lower. The reserve is a starting estimate, not a guarantee.
 
-A foreground file lock admits at most one cooperating invocation per state
-directory while its supervisor lives. Defer competitors, even if the holder has
-not touched its pages. No retry loop. Different state roots, separate services,
-detached descendants and other users are outside this coordination boundary.
+A file lock lets one foreground caller run per state directory. Competing
+requests return immediately. Separate users, different state directories and
+children that outlive Cede can consume memory outside this check.
 
-## Evidence before side effects
+## Record the decision before starting the command
 
-Before spawning, persist a private, opaque-ID receipt with an uncollected
-outcome. Use a same-directory temporary file, sync it, atomically rename and
-sync the directory. Serialize updates and prune completed records first. If
-storage is full of uncollected records, refuse the next launch. A refused
-request records its own reason without spawning. After a successful spawn,
-only a wait result can attest to exit or signal; a signal alone cannot diagnose OOM.
-The receipt describes the direct child, not completion of its entire process tree.
+Cede saves a receipt with a random ID. If the request fits, Cede records
+`uncollected` before starting the child. Only a result from the operating
+system can establish a launch failure, an exit or a signal. A signal alone
+does not explain why the child died.
 
-## Decisions for M1
+Cede serialises updates to the receipt directory. It writes a private temporary
+file, syncs it, renames it and syncs the directory. When space runs out, Cede
+removes the oldest completed records first. If every record is unresolved,
+Cede refuses the new launch.
 
-Move ownership of admission, reservations and exit collection into a minimal
-per-user service **before** promising mid-run reconnect. Authenticate the local
-peer, bind each action to a specific workload generation, and preserve application
-streams. Keep the service outside disposable workload limits. Reconcile on
-restart without relaunching on missing evidence.
+When reading or saving a receipt, Cede checks the ID, schema, memory arithmetic
+and outcome. A consistent receipt does not prove who wrote it. Schema 1 records
+a busy slot as a refusal reason, not as an independent observation.
 
-Verify the new OS boundary before allowing a workload to execute. A new scope
-is not necessarily nested under the caller. Check effective ancestry and reject
-unsafe transitions. A runner's permission ceiling can only narrow the grant.
-No machine-wide guarantee until supported entry points and external demand have
-been tested. Do not treat VMs as disposable workers.
+## What the checks establish
 
-## Portability
+The Rust policy has no OS dependencies. The external test compares its decisions
+with an independent sum in wider integers. Z3 checks the arithmetic model for
+all nonnegative byte counts and positive requests. That proof covers the model
+only. It says nothing about the accuracy of a kernel reading or a race between
+processes. Linux tests exercise those boundaries with real commands.
 
-Keep requested policy distinct from observed capability for each resource:
-enforced, managed, advised or unavailable. Investigate Windows Job Objects
-(commit is not resident RAM) and macOS priority and pressure controls separately.
-Never silently downgrade a required hard limit.
+## Before we support reconnect
+
+A local service must own admission, resource reservations and exit collection
+before we can promise a result after a client disconnects. It must authenticate
+the caller, preserve stricter limits and avoid repeating work on restart.
+A guest VM is not a disposable worker.
+
+Windows Job Objects limit committed memory, which differs from resident memory.
+On macOS, scheduling priority does not guarantee a limit on a whole process
+tree. Reject unsupported requirements rather than offering weaker controls
+without the user's consent.

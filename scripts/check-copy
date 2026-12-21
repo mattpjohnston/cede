@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Mechanical checks only. They cannot tell whether an author read unslop.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+test -s .agents/skills/unslop/SKILL.md
+test -s .agents/skills/unslop/LICENSE
+grep -Fq '.agents/skills/unslop/SKILL.md' AGENTS.md
+grep -Fq 'unslop' .github/pull_request_template.md
+pattern='[“”]'"|[‘’]"'|[—–]|I hope this helps|Let me know if'
+if git grep --untracked -Ein "$pattern" -- '*.md' 'src/*.rs' \
+  ':(exclude).agents/**' ':(exclude)brief.md' ':(exclude)progress.md'; then
+  echo 'Review these lines with the unslop skill.' >&2
+  exit 1
+else
+  rc=$?
+  [[ $rc == 1 ]] || exit "$rc"
+fi

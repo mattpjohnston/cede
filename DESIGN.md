@@ -1,20 +1,16 @@
-# The decision is the handoff
+# Did the command run?
 
-The first question is **did my work run?** Lead with the outcome, then show the
-evidence and the next permitted action. A process disappearing is not proof it
-finished. A request refused before launch is not a failed test.
+Answer that question first. A memory refusal means the command never started.
+An exit code means it ran. If Cede lost the result, say what remains unknown.
+Check the workload before you repeat anything that may have changed files.
 
-- Keep application stdout intact. Print the identifier and diagnostics on stderr.
-  A new client reads the same saved observation in text or versioned JSON.
-- Separate everything requested, measured and actually enforced. Show units,
-  host, owner and observation time. Historical readings are not live headroom.
-- If the collector disappears, report the outcome as unknown. Do not suggest
-  blindly repeating work that may have run.
-- A future live view must distinguish waiting, deferred without queuing and
-  stale status. Preserve selection and keyboard focus during refresh. Don't
-  signal a state by colour alone or move a target under the pointer.
-- A receipt conveys evidence, not permission. Recheck identity and permissions
-  at the time of any future action. A pending cancellation is not a result.
+Keep the command's output on stdout. Write Cede's receipt ID and diagnostics
+to stderr. Show the same evidence in text and JSON. Include the host, owner,
+time, request and limit. A saved memory reading cannot tell you what fits now.
 
-The first demonstration is the exit-75 comparison in the README. Future views
-should open that same workload, not a dashboard of unrelated machine readings.
+When we add live views, mark old readings and distinguish queued work from
+requests that need a new attempt. Keep focus and selection steady during
+updates. Name each state in text and support keyboard controls.
+
+A receipt gives evidence, not permission. Check the caller and the live target
+before any future action. Show a cancellation as pending until the host confirms it.

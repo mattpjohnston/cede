@@ -1,9 +1,11 @@
 use crate::receipt::{Memory, Outcome, Reason, Receipt};
 use anyhow::{Context, Result, ensure};
+use cede::{Budget, Decision};
 use rustix::process::getuid;
 use std::{
     ffi::OsString,
     fs::{self, File, TryLockError},
+    num::NonZeroU64,
     os::unix::{
         fs::{DirBuilderExt, MetadataExt},
         process::ExitStatusExt,
@@ -67,20 +69,26 @@ fn memory() -> Result<Memory> {
         ceiling = Some(limit.min(ceiling.unwrap_or(u64::MAX)));
         cgroup_free_bytes = cgroup_free_bytes.min(limit.saturating_sub(current));
     }
-    let ceiling_bytes =
-        ceiling.context("no finite cgroup memory ceiling; run in a bounded scope")?;
+    let ceiling_bytes = ceiling
+        .context("Cede found no memory limit. Run this command in a bounded cgroup v2 scope.")?;
+    let budget = Budget {
+        available_bytes,
+        reserve_bytes,
+        cgroup_free_bytes,
+    };
     Ok(Memory {
         available_bytes,
         reserve_bytes,
-        ceiling_bytes,
+        inherited_limit: ceiling_bytes,
         cgroup_free_bytes,
-        headroom_bytes: cgroup_free_bytes.min(available_bytes.saturating_sub(reserve_bytes)),
+        headroom_bytes: budget.headroom(),
     })
 }
 
 const MAX_RECEIPTS: usize = 256;
 
 fn save(state: &Path, receipt: &Receipt) -> Result<()> {
+    receipt.validate(receipt.id)?;
     let directory = File::open(state)?;
     directory.lock()?;
     let target = state.join(format!("{}.json", receipt.id));
@@ -106,14 +114,14 @@ fn save(state: &Path, receipt: &Receipt) -> Result<()> {
                 break;
             }
             let old: Receipt = serde_json::from_slice(&fs::read(&path)?)?;
-            if old.schema == 1 && old.id == id && !matches!(old.outcome, Outcome::Uncollected) {
+            if old.validate(id).is_ok() && !matches!(old.outcome, Outcome::Uncollected) {
                 fs::remove_file(path)?;
                 remaining -= 1;
             }
         }
         ensure!(
             remaining < MAX_RECEIPTS,
-            "receipt store full of unresolved attempts; inspect before retrying"
+            "Unresolved attempts fill the receipt store. Inspect them before you retry."
         );
     }
     let mut tmp = tempfile::NamedTempFile::new_in(state)?;
@@ -124,7 +132,7 @@ fn save(state: &Path, receipt: &Receipt) -> Result<()> {
     Ok(())
 }
 
-pub fn run(state: &Path, requested_bytes: u64, args: &[OsString]) -> Result<u8> {
+pub fn run(state: &Path, requested_bytes: NonZeroU64, args: &[OsString]) -> Result<u8> {
     let (program, args) = args.split_first().context("missing command")?;
     let uid = getuid().as_raw();
     fs::DirBuilder::new()
@@ -133,8 +141,8 @@ pub fn run(state: &Path, requested_bytes: u64, args: &[OsString]) -> Result<u8> 
         .create(state)?;
     let meta = state.symlink_metadata()?;
     ensure!(
-        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
-        "expected a private state directory owned by this user"
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700,
+        "The state directory must belong to you and have mode 0700."
     );
     // A single foreground slot serializes cooperating clients, even before a
     // child touches any pages. This is not a machine-wide reservation.
@@ -149,16 +157,14 @@ pub fn run(state: &Path, requested_bytes: u64, args: &[OsString]) -> Result<u8> 
     };
     let memory = memory()?;
     let sampled_at_unix_ms = now()?;
-    let outcome = if !free {
-        Outcome::Deferred {
+    let outcome = match memory.budget().decide(requested_bytes, free) {
+        Decision::Busy => Outcome::Deferred {
             reason: Reason::Busy,
-        }
-    } else if requested_bytes > memory.headroom_bytes {
-        Outcome::Deferred {
+        },
+        Decision::InsufficientMemory => Outcome::Deferred {
             reason: Reason::Memory,
-        }
-    } else {
-        Outcome::Uncollected
+        },
+        Decision::Admit => Outcome::Uncollected,
     };
     let mut receipt = Receipt {
         schema: 1,
@@ -173,7 +179,7 @@ pub fn run(state: &Path, requested_bytes: u64, args: &[OsString]) -> Result<u8> 
         memory,
         outcome,
     };
-    save(state, &receipt).context("could not record admission; nothing started")?;
+    save(state, &receipt).context("Cede could not save the receipt. The command did not start.")?;
     eprintln!("cede: receipt {}", receipt.id);
     if let Outcome::Deferred { .. } = receipt.outcome {
         eprintln!("{receipt}");
@@ -191,7 +197,7 @@ pub fn run(state: &Path, requested_bytes: u64, args: &[OsString]) -> Result<u8> 
     };
     let status = child
         .wait()
-        .context("lost child status; check workload before retrying")?;
+        .context("Cede lost the exit status. Check the command before you retry.")?;
     let (outcome, exit) = if let Some(code) = status.code() {
         let code = u8::try_from(code)?;
         (Outcome::Exited { code }, code)
@@ -202,6 +208,6 @@ pub fn run(state: &Path, requested_bytes: u64, args: &[OsString]) -> Result<u8> 
     receipt.outcome = outcome;
     receipt.recorded_at_unix_ms = now()?;
     save(state, &receipt)
-        .context("command ran but final receipt was not saved; do not retry blindly")?;
+        .context("The command ran. Cede could not save the result. Check before you retry.")?;
     Ok(exit)
 }

@@ -2,19 +2,21 @@
 
 Let your agents work without giving up your computer.
 
-Cede is an early Rust prototype for running background work on a personal machine.
-Its first job is to tell you whether a command ran. A test program can exit 75.
-An admission check can also return 75 without starting the tests. A fresh client
-should be able to tell those apart, even after the terminal and systemd scope are gone.
+Cede checks whether a command fits in an existing Linux memory budget.
+It saves a receipt you can read in another terminal. If the launcher stops
+before it records the exit, Cede reports the result as unknown.
 
-**Current scope:** foreground commands on Linux in an **existing**, memory-bounded
-cgroup v2. Cede observes that boundary; it does not create the limit, reserve RAM
-or protect unrelated SSH sessions yet. No daemon, queue, installer or remote control.
-The inspection command reads saved receipts, including on macOS.
+A test program can exit 75. Cede can also return 75 without starting the tests.
+The receipt tells you which happened.
+
+This prototype runs one foreground command at a time per state directory.
+It requires a memory limit in the current cgroup v2 hierarchy. It does not
+create limits, reserve memory, queue work or protect other sessions. You can
+read saved receipts on macOS.
 
 ## Try it
 
-Build with recent stable Rust. The example uses a systemd user session on Linux.
+Build with the Rust version in `rust-toolchain.toml`. The example uses a systemd user session on Linux.
 Use a disposable shell, not a production workload.
 
 ```sh
@@ -32,29 +34,32 @@ same host with the same state directory:
 ```
 
 Repeat the launch with `--need-mib 129`. The scope cannot accommodate the request.
-The command prints no `ran`, exits 75 and leaves a different receipt. Compare
+Cede returns 75 without starting the command. Compare
 `outcome.kind`: `exited` with `code: 75` versus `deferred` with `reason: memory`.
 Deferred means **not queued**. The request is an estimate, not a new limit.
 
-By default the last 256 attempts live in `$XDG_STATE_HOME/cede` or
-`~/.local/state/cede` (unresolved attempts are protected). Keep state on a
-private local filesystem. [Security and recovery](SECURITY.md).
+Cede keeps up to 256 receipts in `$XDG_STATE_HOME/cede` or `~/.local/state/cede`.
+It keeps unresolved attempts even when newer receipts arrive.
+See [Security and recovery](SECURITY.md).
 
 ## Development
 
+Install Rust with rustup, Bash, ShellCheck and Z3. The Linux checks also
+need jq and a systemd user session.
+
 ```sh
-cargo fmt --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked
-cargo build --locked
-shellcheck tests/linux.sh
-bash tests/linux.sh
+scripts/check
+scripts/check --linux
 ```
 
-The last check needs Linux, Bash, jq and a real systemd user manager. It uses
-temporary state and short-lived scopes, including a deliberate interruption of a
-test supervisor. Set `CEDE_TEST_SLICE` to an existing user slice to keep the checks
-inside a managed pool and exercise a finite parent limit.
+The first command checks formatting, Clippy, the locked build, public CLI
+behaviour, copy and the memory policy. It changes three decisions in temporary
+copies and checks that the tests catch each mistake. Z3 checks the arithmetic
+model, not the Rust binary.
+
+Use the second command on Linux. It adds real scopes and interrupts one test
+launcher to check that a missing result stays unknown. Set `CEDE_TEST_SLICE`
+to an existing bounded user slice to test its parent limit.
 
 [Vision](VISION.md) · [Design](DESIGN.md) · [Architecture](ARCHITECTURE.md) ·
 [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Apache-2.0](LICENSE)
