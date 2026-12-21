@@ -314,6 +314,7 @@ export XDG_STATE_HOME=$state
 jq -e --arg id "$trap_id" '
   .stale == false
   and .service_state == "running"
+  and .total_reserved_bytes == 16777216
   and (.workloads | length) == 1
   and .workloads[0].id == $id
   and .workloads[0].state == "running"
@@ -524,7 +525,7 @@ client=
 touch release
 wait_for test -e finished
 "$bin" inspect "$id" --json | jq -e '.outcome.kind == "uncollected" and .view.stale == true and .view.state == "unknown" and (.view.permissions | index("cancel") == null)' >/dev/null
-"$bin" status --json | jq -e --arg id "$id" '.stale == true and .service_state == "unreachable" and any(.workloads[]; .id == $id and .stale == true and .state == "unknown")' >/dev/null
+"$bin" status --json | jq -e --arg id "$id" '.stale == true and .service_state == "unreachable" and has("total_reserved_bytes") and .total_reserved_bytes == null and any(.workloads[]; .id == $id and .stale == true and .state == "unknown")' >/dev/null
 "$bin" explain "$id" --json | jq -e '.stale == true and .state == "unknown" and (.permissions | index("cancel") == null)' >/dev/null
 expect_serve_refused restart
 grep -F "Receipt $id has no final result" restart

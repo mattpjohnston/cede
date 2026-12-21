@@ -316,7 +316,7 @@ pub fn ping_service(state: &Path) -> (ServiceHealth, bool) {
 }
 
 pub enum StatusQuery {
-    Live(StatusReport),
+    Live(Box<StatusReport>),
     Stopped,
     Unreachable,
 }
@@ -324,7 +324,7 @@ pub enum StatusQuery {
 pub fn query_status(state: &Path) -> StatusQuery {
     let token = read_owner_token(state).ok();
     match send_control_optional(state, &ControlRequest::Status { token }) {
-        Ok(Some(ControlReply::Status(report))) => StatusQuery::Live(report),
+        Ok(Some(ControlReply::Status(report))) => StatusQuery::Live(Box::new(report)),
         Ok(None) => StatusQuery::Stopped,
         Ok(Some(_)) | Err(_) => StatusQuery::Unreachable,
     }
@@ -472,7 +472,7 @@ fn build_live_status(
         service_state: ServiceHealth::Running,
         service_cgroup: Some(cgroup),
         enforced_limits: limits,
-        total_reserved_bytes,
+        total_reserved_bytes: Some(total_reserved_bytes),
         receipt_scan_ok,
         receipt_scan_error,
         permissions,

@@ -494,7 +494,7 @@ pub fn status(state: &Path, recent_limit: Option<usize>) -> Result<StatusReport>
             if let Some(limit) = recent_limit {
                 report.attach_recent(scan_receipts(state), limit);
             }
-            return Ok(report);
+            return Ok(*report);
         }
         service::StatusQuery::Stopped => ServiceHealth::Stopped,
         service::StatusQuery::Unreachable => ServiceHealth::Unreachable,

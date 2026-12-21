@@ -610,6 +610,7 @@ fn status_reports_real_timestamp_when_stopped_and_empty() {
     let parsed: serde_json::Value = serde_json::from_slice(&empty_status.stdout).unwrap();
     assert!(parsed["observed_at_unix_ms"].as_u64().unwrap() > 0);
     assert_eq!(parsed["stale"], true);
+    assert_eq!(parsed["total_reserved_bytes"], 0);
     assert_eq!(parsed["receipt_scan_ok"], true);
     assert_eq!(parsed["workloads"], serde_json::json!([]));
     assert!(parsed.get("recent").is_none());
@@ -623,14 +624,23 @@ fn status_reports_real_timestamp_when_stopped_and_empty() {
     let parsed_recent: serde_json::Value = serde_json::from_slice(&empty_recent.stdout).unwrap();
     assert_eq!(parsed_recent["recent"], serde_json::json!([]));
 
-    // Long nonexistent state paths (>107B sun_path limit and near 4096B PATH_MAX)
-    // still report stopped, not unreachable.
-    let long_state = state.path().join("a".repeat(110));
-    let mut near_path_max = String::from("/");
-    for _ in 0..2041 {
-        near_path_max.push_str("a/");
-    }
-    for candidate in [long_state, std::path::PathBuf::from(near_path_max)] {
+    // Long nonexistent state paths (>107B sun_path limit and, on Linux, near 4096B
+    // PATH_MAX) still report stopped/unsupported, not unreachable.
+    #[cfg(target_os = "linux")]
+    let candidates = {
+        let mut near_path_max = String::from("/");
+        for _ in 0..2041 {
+            near_path_max.push_str("a/");
+        }
+        vec![
+            state.path().join("a".repeat(110)),
+            std::path::PathBuf::from(near_path_max),
+        ]
+    };
+    #[cfg(not(target_os = "linux"))]
+    let candidates = vec![state.path().join("a".repeat(110))];
+    for candidate in candidates {
+        assert!(candidate.is_absolute());
         let long_status = run_cede(&candidate, &["status", "--json"]);
         assert!(long_status.status.success());
         let parsed_long: serde_json::Value = serde_json::from_slice(&long_status.stdout).unwrap();
@@ -803,7 +813,17 @@ fn status_recent_text_distinguishes_exit_signal_and_deferral_outcomes() {
     assert!(text.contains("Outcome is exited with status 75."));
     assert!(text.contains("Outcome is signaled with signal 9."));
     assert!(text.contains("Outcome is deferred because of memory."));
-    assert!(text.contains("Outcome is deferred because another direct launch held the slot."));
+    assert!(text.contains("Outcome is deferred because another request held the slot."));
+    assert!(!text.contains("direct launch held the slot"));
+
+    let busy_explain = run_cede(
+        state.path(),
+        &["explain", "40000000-0000-4000-8000-000000000005"],
+    );
+    assert!(busy_explain.status.success());
+    let busy_text = String::from_utf8(busy_explain.stdout).unwrap();
+    assert!(busy_text.contains("Another request held the slot."));
+    assert!(!busy_text.contains("direct launch held the slot"));
 }
 
 #[cfg(target_os = "linux")]
@@ -862,6 +882,10 @@ fn status_degrades_cleanly_when_service_is_unreachable() {
         let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(parsed["service_state"], "unreachable");
         assert_eq!(parsed["stale"], true);
+        assert_eq!(
+            parsed.get("total_reserved_bytes"),
+            Some(&serde_json::Value::Null)
+        );
         assert!(parsed["observed_at_unix_ms"].as_u64().unwrap() > 1_700_000_001_000);
         assert_eq!(parsed["workloads"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["workloads"][0]["id"], uncollected_id);
@@ -967,6 +991,10 @@ fn status_degrades_when_listener_backlog_is_full() {
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["service_state"], "unreachable");
     assert_eq!(parsed["stale"], true);
+    assert_eq!(
+        parsed.get("total_reserved_bytes"),
+        Some(&serde_json::Value::Null)
+    );
     assert!(parsed["observed_at_unix_ms"].as_u64().unwrap() > 1_700_000_001_000);
     assert_eq!(parsed["workloads"][0]["id"], uncollected_id);
 

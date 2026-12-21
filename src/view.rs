@@ -266,7 +266,7 @@ pub struct StatusReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_cgroup: Option<String>,
     pub enforced_limits: Vec<GroupLimit>,
-    pub total_reserved_bytes: u64,
+    pub total_reserved_bytes: Option<u64>,
     pub receipt_scan_ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_scan_error: Option<String>,
@@ -297,6 +297,11 @@ impl StatusReport {
                 .map(WorkloadView::from_receipt)
                 .collect()
         });
+        let total_reserved_bytes = if service_state == ServiceHealth::Unreachable {
+            None
+        } else {
+            Some(0)
+        };
         Self {
             host,
             actor,
@@ -305,7 +310,7 @@ impl StatusReport {
             service_state,
             service_cgroup: None,
             enforced_limits: Vec::new(),
-            total_reserved_bytes: 0,
+            total_reserved_bytes,
             receipt_scan_ok: scan.ok,
             receipt_scan_error: scan.error,
             permissions: vec![
@@ -372,7 +377,7 @@ fn fmt_workload_view(
                 reason: Reason::Busy,
             } => write!(
                 f,
-                "\nOutcome is deferred because another direct launch held the slot. The command did not start."
+                "\nOutcome is deferred because another request held the slot. The command did not start."
             )?,
             Outcome::LaunchFailed => {
                 write!(f, "\nOutcome is launch_failed. The command did not start.")?;
@@ -430,18 +435,18 @@ impl fmt::Display for StatusReport {
                 self.host.escape_default()
             )?;
         }
-        if self.service_state == ServiceHealth::Unreachable {
-            writeln!(
-                f,
-                "Cede observed this status at {}. Reserved memory is unknown while the service is unreachable.",
-                format_timestamp(self.observed_at_unix_ms, now_ms)
-            )?;
-        } else {
+        if let Some(reserved) = self.total_reserved_bytes {
             writeln!(
                 f,
                 "Cede observed this status at {}. Reserved memory is {}.",
                 format_timestamp(self.observed_at_unix_ms, now_ms),
-                format_bytes(self.total_reserved_bytes)
+                format_bytes(reserved)
+            )?;
+        } else {
+            writeln!(
+                f,
+                "Cede observed this status at {}. Reserved memory is unknown while the service is unreachable.",
+                format_timestamp(self.observed_at_unix_ms, now_ms)
             )?;
         }
         if self.stale {
@@ -674,8 +679,8 @@ fn explain_text(
             },
             _,
         ) => (
-            "The command did not start because another direct launch held the slot.".to_owned(),
-            "Wait for the active direct launch to exit, then run the command again. Cede did not queue this request.".to_owned(),
+            "The command did not start. Another request held the slot.".to_owned(),
+            "Wait for the active request to exit, then run the command again. Cede did not queue this request.".to_owned(),
         ),
         (Outcome::LaunchFailed, _) => (
             "Cede admitted the request, but the operating system could not start the command."
