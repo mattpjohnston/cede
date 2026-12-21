@@ -1,8 +1,198 @@
 use anyhow::{Result, ensure};
 use cede::{Budget, Decision, is_same_or_descendant, is_valid_cgroup_path};
 use serde::{Deserialize, Serialize};
-use std::{fmt, num::NonZeroU64};
+use std::{
+    cmp::Reverse,
+    fmt, fs, io,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
 use uuid::Uuid;
+
+#[cfg(target_os = "linux")]
+pub const MAX_RECEIPTS: usize = 256;
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+
+pub fn now_unix_ms() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?)
+}
+
+fn format_scaled_unit(bytes: u64, unit: u64, label: &str) -> String {
+    if bytes.is_multiple_of(unit) {
+        format!("{} {label} ({bytes} bytes)", bytes / unit)
+    } else {
+        let tenths = (u128::from(bytes) * 10 + u128::from(unit) / 2) / u128::from(unit);
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        format!("{whole}.{frac} {label} ({bytes} bytes)")
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= GIB {
+        format_scaled_unit(bytes, GIB, "GiB")
+    } else if bytes >= MIB {
+        format_scaled_unit(bytes, MIB, "MiB")
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+fn format_duration_secs(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    } else if secs < 86_400 {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {mins}m")
+        }
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+pub fn format_timestamp(unix_ms: u64, now_ms: Option<u64>) -> String {
+    let Some(now) = now_ms else {
+        return format!("Unix time {unix_ms} ms");
+    };
+    if now >= unix_ms {
+        let age_secs = (now - unix_ms) / 1_000;
+        format!(
+            "Unix time {unix_ms} ms ({} ago)",
+            format_duration_secs(age_secs)
+        )
+    } else {
+        let ahead_ms = unix_ms - now;
+        if ahead_ms < 1_000 {
+            format!("Unix time {unix_ms} ms (0s ago)")
+        } else {
+            format!(
+                "Unix time {unix_ms} ms (in {})",
+                format_duration_secs(ahead_ms / 1_000)
+            )
+        }
+    }
+}
+
+pub fn receipt_files(state: &Path) -> Result<Vec<(SystemTime, PathBuf, Uuid)>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(state)? {
+        let entry = entry?;
+        let path = entry.path();
+        if let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".json"))
+            .and_then(|name| Uuid::parse_str(name).ok())
+        {
+            ensure!(
+                entry.file_type()?.is_file(),
+                "Expected a regular receipt file."
+            );
+            entries.push((entry.metadata()?.modified()?, path, id));
+        }
+    }
+    entries.sort_unstable();
+    Ok(entries)
+}
+
+pub struct ReceiptScan {
+    pub unresolved: Vec<Receipt>,
+    pub resolved: Vec<Receipt>,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+pub fn scan_receipts(state: &Path) -> ReceiptScan {
+    match state.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return ReceiptScan {
+                unresolved: Vec::new(),
+                resolved: Vec::new(),
+                ok: true,
+                error: None,
+            };
+        }
+        Err(error) => {
+            return ReceiptScan {
+                unresolved: Vec::new(),
+                resolved: Vec::new(),
+                ok: false,
+                error: Some(format!("{error}")),
+            };
+        }
+        Ok(_) => {}
+    }
+    let entries = match receipt_files(state) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return ReceiptScan {
+                unresolved: Vec::new(),
+                resolved: Vec::new(),
+                ok: false,
+                error: Some(format!("{error:#}")),
+            };
+        }
+    };
+    let mut unresolved = Vec::new();
+    let mut resolved = Vec::new();
+    let mut first_error = None;
+    for (_, path, id) in entries {
+        let parsed = fs::read(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| Ok(serde_json::from_slice::<Receipt>(&bytes)?))
+            .and_then(|saved| {
+                saved.validate(id)?;
+                Ok(saved)
+            });
+        match parsed {
+            Ok(saved) => {
+                if matches!(saved.outcome, Outcome::Uncollected) {
+                    unresolved.push(saved);
+                } else {
+                    resolved.push(saved);
+                }
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(format!("Receipt {id} could not be validated. {error:#}"));
+                }
+            }
+        }
+    }
+    let newest_first = |r: &Receipt| {
+        (
+            Reverse(r.recorded_at_unix_ms),
+            Reverse(r.sampled_at_unix_ms),
+            r.id,
+        )
+    };
+    unresolved.sort_by_key(newest_first);
+    resolved.sort_by_key(newest_first);
+    ReceiptScan {
+        unresolved,
+        resolved,
+        ok: first_error.is_none(),
+        error: first_error,
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Receipt {
@@ -74,6 +264,7 @@ const INHERITED_ANCESTOR_COVERS: &[ProcessGroup] = &[
 ];
 const INHERITED_ANCESTOR_OUTSIDE: &[ProcessGroup] = &[ProcessGroup::OtherCgroups];
 
+#[cfg(target_os = "linux")]
 impl Boundary {
     pub fn inherited(cgroup: String, leaf_limited: bool) -> Self {
         let (covers, leaves_outside) = if leaf_limited {
@@ -281,8 +472,9 @@ impl Receipt {
                 let requested = boundary.requested_limit_bytes.map_or(0, NonZeroU64::get);
                 write!(
                     f,
-                    "\nCede created scope {} with a requested limit of {requested} bytes.\nThe scope limit covers the command and its ordinary child processes in this scope.\nThe scope limit leaves outside the caller, sibling scopes, other cgroups and external services.",
-                    boundary.cgroup.escape_default()
+                    "\nCede created scope {} with a requested limit of {}.\nThe scope limit covers the command and its ordinary child processes in this scope.\nThe scope limit leaves outside the caller, sibling scopes, other cgroups and external services.",
+                    boundary.cgroup.escape_default(),
+                    format_bytes(requested)
                 )?;
                 if self.memory.limits.len() > 1 {
                     write!(
@@ -360,30 +552,34 @@ impl fmt::Display for Receipt {
                 "Signal {signal} ended the command. Cede does not know why."
             )?,
         }
+        let now_ms = now_unix_ms().ok();
         writeln!(
             f,
-            "Cede checked memory at Unix time {} ms. You requested {} bytes. The budget had {} bytes available.",
-            self.sampled_at_unix_ms, self.requested_bytes, self.memory.headroom_bytes
+            "Cede checked memory at {}. You requested {}. The budget had {} available.",
+            format_timestamp(self.sampled_at_unix_ms, now_ms),
+            format_bytes(self.requested_bytes.get()),
+            format_bytes(self.memory.headroom_bytes)
         )?;
         write!(
             f,
-            "The cgroup limit was {} bytes. Cede saved this result at Unix time {} ms.",
-            self.memory.inherited_limit, self.recorded_at_unix_ms
+            "The cgroup limit was {}. Cede saved this result at {}.",
+            format_bytes(self.memory.inherited_limit),
+            format_timestamp(self.recorded_at_unix_ms, now_ms)
         )?;
         if self.memory.reserved_bytes > 0 {
             write!(
                 f,
-                "\nCede subtracted {} bytes for competing reservations.",
-                self.memory.reserved_bytes
+                "\nCede subtracted {} for competing reservations.",
+                format_bytes(self.memory.reserved_bytes)
             )?;
         }
         for group in &self.memory.limits {
             write!(
                 f,
-                "\n{}: {} bytes in use at the check, {} bytes allowed.",
+                "\n{}: {} in use at the check, {} allowed.",
                 group.path.escape_default(),
-                group.current_bytes,
-                group.max_bytes
+                format_bytes(group.current_bytes),
+                format_bytes(group.max_bytes)
             )?;
         }
         self.fmt_boundary(f)

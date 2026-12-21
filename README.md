@@ -13,7 +13,9 @@ This prototype admits direct commands one at a time per state directory, or
 reserves memory atomically across concurrent requests through `cede serve`.
 It either checks an existing memory limit in the current cgroup v2 hierarchy or
 creates and verifies a new systemd user scope with `--limit-mib`. It does not
-queue work or protect other sessions. You can read saved receipts on macOS.
+queue work or protect other sessions. Running commands and `cede serve` require
+Linux with cgroup v2. On macOS and Windows, `doctor`, `status`, `inspect`, and
+`explain` read and scan saved receipts offline without starting commands.
 
 ## Try it
 
@@ -32,24 +34,56 @@ systemd-run --user --scope --quiet --collect -p MemoryMax=128M -p MemorySwapMax=
   -- ./target/debug/cede run --need-mib 1 -- sh -c 'echo ran; exit 75'
 ```
 
-Copy the ID printed to stderr after `cede: receipt`. In a new terminal on the
-same host with the same state directory:
+Copy the ID printed to stderr after `cede: receipt`, or discover recent saved
+receipts from a fresh terminal with `cede status --recent`:
 
 ```sh
 ./target/debug/cede doctor
 ./target/debug/cede status
+./target/debug/cede status --recent 5
 ./target/debug/cede inspect <id>
 ./target/debug/cede explain <id>
 ./target/debug/cede cancel <id>
 ```
 
 Add `--json` to any of those commands for machine-readable output. `status`,
-`explain`, `cancel` and `doctor` report the host, actor user ID, observation
-time, staleness flag, enforced limits and permitted actions. `inspect` includes
+`explain`, `cancel`, and `doctor` report the host, actor user ID, observation
+time, staleness flag, enforced limits, and permitted actions. `inspect` includes
 the same live metadata under `view` for schema 3 receipts and active workloads,
-while offline schema 1 and 2 receipts keep their legacy JSON format. `status`
-lists active or unresolved workloads under `workloads`. `doctor` reports host
-readiness and unresolved receipt IDs.
+while offline schema 1 and 2 receipts keep their legacy JSON format. `explain`
+also reports check-time `headroom_bytes`, `reserved_bytes`, and
+`sampled_at_unix_ms`, and labels historical check-time limits separately from
+live enforced limits in text. Non-started workloads report state `deferred` or
+`launch_failed`, never `completed`.
+
+`status` lists active or unresolved workloads under `workloads`. Add
+`--recent [N]` (default `10`) to include up to `N` recent saved deferred,
+failed, or completed receipts under `recent`. When `owner.sock` does not exist
+on Linux, `status` reports `service_state: "stopped"` and `stale: true`. When
+`owner.sock` exists on Linux but refuses connections, times out, or fails to
+answer, `status` degrades to `service_state: "unreachable"`, `stale: true`, a
+fresh observation timestamp, and offline unresolved receipts rather than
+exiting with an error. `doctor` reports host readiness and unresolved receipt
+IDs.
+
+## Exit codes
+
+- `0`: The command succeeded, or `status`, `inspect`, `explain`, `cancel`, or a
+  ready `doctor` check succeeded. `status` and `doctor` still exit `0` when
+  some saved receipts fail validation, reporting `receipt_scan_ok: false` and
+  `receipt_scan_error` (on Linux, `doctor` still exits `1` when the memory
+  controller is not ready).
+- `1`: Cede refused the operation or encountered an error, including a missing
+  cgroup limit or controller, a failed command launch, an unreachable service on
+  `run --service` or `cancel`, a missing or invalid receipt on `inspect` or
+  `explain`, or `doctor` when the Linux memory controller is not ready.
+- `2`: Invalid CLI arguments, such as `--need-mib 0`, `--limit-mib 0`,
+  `--recent 0`, or a malformed receipt ID.
+- `75`: Admission was deferred for `memory` or `busy` with nothing started and
+  nothing queued, or the started command itself exited 75. Check `outcome.kind`
+  in the receipt to tell which happened.
+- Child exit code (`0` to `255`) or `128 + signal`: The command started and
+  finished with that status or signal.
 
 Repeat the launch with `--need-mib 129 --limit-mib 128`. The scope cannot
 accommodate the request. Cede returns 75 without starting the command. Compare
@@ -121,7 +155,7 @@ scripts/check --linux
 ```
 
 The first command checks formatting, Clippy, the locked build, public CLI
-behaviour, copy and the memory policy. It changes three decisions in temporary
+behaviour, copy and the memory policy. It changes 10 decisions in temporary
 copies and checks that the tests catch each mistake. Z3 checks the arithmetic
 model, not the Rust binary.
 

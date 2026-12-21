@@ -1,5 +1,8 @@
 //! Shared CLI and JSON views for doctor, status, inspect, explain and cancel.
-use crate::receipt::{Boundary, GroupLimit, Outcome, Reason, Receipt};
+use crate::receipt::{
+    Boundary, GroupLimit, Outcome, Reason, Receipt, ReceiptScan, format_bytes, format_timestamp,
+    now_unix_ms,
+};
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
 use uuid::Uuid;
@@ -40,16 +43,37 @@ pub enum WorkloadState {
     Starting,
     Running,
     CancelPending,
+    Deferred,
+    LaunchFailed,
     Completed,
     Unknown,
 }
 
 impl WorkloadState {
+    pub fn from_outcome(outcome: &Outcome) -> Self {
+        match outcome {
+            Outcome::Uncollected => Self::Unknown,
+            Outcome::Deferred { .. } => Self::Deferred,
+            Outcome::LaunchFailed => Self::LaunchFailed,
+            Outcome::Exited { .. } | Outcome::Signaled { .. } => Self::Completed,
+        }
+    }
+
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Starting | Self::Running | Self::CancelPending)
+    }
+
+    pub fn is_final(self) -> bool {
+        matches!(self, Self::Deferred | Self::LaunchFailed | Self::Completed)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Starting => "starting",
             Self::Running => "running",
             Self::CancelPending => "cancel_pending",
+            Self::Deferred => "deferred",
+            Self::LaunchFailed => "launch_failed",
             Self::Completed => "completed",
             Self::Unknown => "unknown",
         }
@@ -113,16 +137,13 @@ impl InspectOutput {
                 enforced_limits: active.enforced_limits,
             })
         } else if receipt.schema >= 3 {
-            let uncollected = matches!(receipt.outcome, Outcome::Uncollected);
+            let state = WorkloadState::from_outcome(&receipt.outcome);
+            let is_stale = state == WorkloadState::Unknown;
             Some(LiveInfo {
                 actor: receipt.uid,
                 observed_at_unix_ms: receipt.recorded_at_unix_ms,
-                stale: uncollected,
-                state: if uncollected {
-                    WorkloadState::Unknown
-                } else {
-                    WorkloadState::Completed
-                },
+                stale: is_stale,
+                state,
                 permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
                 pid: None,
                 start_time_ticks: None,
@@ -137,14 +158,15 @@ impl InspectOutput {
 
 impl fmt::Display for InspectOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let now_ms = now_unix_ms().ok();
         write!(f, "{}", self.receipt)?;
         if let Some(view) = &self.view {
             write!(
                 f,
-                "\nThe workload state is {}. The actor user ID is {}. Cede observed this state at Unix time {} ms.",
+                "\nThe workload state is {}. The actor user ID is {}. Cede observed this state at {}.",
                 view.state.label(),
                 view.actor,
-                view.observed_at_unix_ms
+                format_timestamp(view.observed_at_unix_ms, now_ms)
             )?;
             if view.stale {
                 if view.state == WorkloadState::Unknown {
@@ -158,7 +180,7 @@ impl fmt::Display for InspectOutput {
                         "\nThis reading is stale. Cede could not refresh live cgroup limits for this workload."
                     )?;
                 }
-            } else if view.state == WorkloadState::Completed {
+            } else if view.state.is_final() {
                 write!(f, "\nThis saved outcome is final.")?;
             } else {
                 write!(f, "\nThis reading is live.")?;
@@ -169,17 +191,14 @@ impl fmt::Display for InspectOutput {
                     "\nThe live process ID is {pid} with start time {start} ticks."
                 )?;
             }
-            if !view.enforced_limits.is_empty()
-                && !view.stale
-                && view.state != WorkloadState::Completed
-            {
+            if !view.enforced_limits.is_empty() && !view.stale && view.state.is_live() {
                 for group in &view.enforced_limits {
                     write!(
                         f,
-                        "\nLive enforced limit on {} is {} bytes with {} bytes in use.",
+                        "\nLive enforced limit on {} is {} with {} in use.",
                         group.path.escape_default(),
-                        group.max_bytes,
-                        group.current_bytes
+                        format_bytes(group.max_bytes),
+                        format_bytes(group.current_bytes)
                     )?;
                 }
             }
@@ -214,6 +233,28 @@ pub struct WorkloadView {
     pub outcome: Option<Outcome>,
 }
 
+impl WorkloadView {
+    pub fn from_receipt(saved: Receipt) -> Self {
+        let state = WorkloadState::from_outcome(&saved.outcome);
+        let is_stale = state == WorkloadState::Unknown;
+        Self {
+            id: saved.id,
+            host: saved.host,
+            actor: saved.uid,
+            observed_at_unix_ms: saved.recorded_at_unix_ms,
+            stale: is_stale,
+            state,
+            permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
+            requested_bytes: saved.requested_bytes,
+            enforced_limits: saved.memory.limits,
+            boundary: saved.boundary,
+            pid: None,
+            start_time_ticks: None,
+            outcome: Some(saved.outcome),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct StatusReport {
     pub host: String,
@@ -231,10 +272,149 @@ pub struct StatusReport {
     pub receipt_scan_error: Option<String>,
     pub permissions: Vec<ActionPermission>,
     pub workloads: Vec<WorkloadView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent: Option<Vec<WorkloadView>>,
+}
+
+impl StatusReport {
+    pub fn offline(
+        host: String,
+        actor: Option<u32>,
+        observed_at_unix_ms: u64,
+        service_state: ServiceHealth,
+        scan: ReceiptScan,
+        recent_limit: Option<usize>,
+    ) -> Self {
+        let workloads = scan
+            .unresolved
+            .into_iter()
+            .map(WorkloadView::from_receipt)
+            .collect();
+        let recent = recent_limit.map(|limit| {
+            scan.resolved
+                .into_iter()
+                .take(limit)
+                .map(WorkloadView::from_receipt)
+                .collect()
+        });
+        Self {
+            host,
+            actor,
+            observed_at_unix_ms,
+            stale: true,
+            service_state,
+            service_cgroup: None,
+            enforced_limits: Vec::new(),
+            total_reserved_bytes: 0,
+            receipt_scan_ok: scan.ok,
+            receipt_scan_error: scan.error,
+            permissions: vec![
+                ActionPermission::Doctor,
+                ActionPermission::Status,
+                ActionPermission::Inspect,
+                ActionPermission::Explain,
+            ],
+            workloads,
+            recent,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn attach_recent(&mut self, scan: ReceiptScan, limit: usize) {
+        if !scan.ok {
+            self.receipt_scan_ok = false;
+            if self.receipt_scan_error.is_none() {
+                self.receipt_scan_error = scan.error;
+            }
+        }
+        let recent = scan
+            .resolved
+            .into_iter()
+            .filter(|saved| !self.workloads.iter().any(|w| w.id == saved.id))
+            .take(limit)
+            .map(WorkloadView::from_receipt)
+            .collect();
+        self.recent = Some(recent);
+    }
+}
+
+fn fmt_workload_view(
+    f: &mut fmt::Formatter<'_>,
+    w: &WorkloadView,
+    now_ms: Option<u64>,
+) -> fmt::Result {
+    write!(
+        f,
+        "Workload {} is {} for user ID {} on {}. The workload requested {}. Cede observed it at {}. Permitted actions are {}.",
+        w.id,
+        w.state.label(),
+        w.actor,
+        w.host.escape_default(),
+        format_bytes(w.requested_bytes.get()),
+        format_timestamp(w.observed_at_unix_ms, now_ms),
+        format_permissions(&w.permissions)
+    )?;
+    if let (Some(pid), Some(start)) = (w.pid, w.start_time_ticks) {
+        write!(
+            f,
+            "\nThe live process ID is {pid} with start time {start} ticks."
+        )?;
+    }
+    if let Some(outcome) = &w.outcome {
+        match outcome {
+            Outcome::Deferred {
+                reason: Reason::Memory,
+            } => write!(
+                f,
+                "\nOutcome is deferred because of memory. The command did not start."
+            )?,
+            Outcome::Deferred {
+                reason: Reason::Busy,
+            } => write!(
+                f,
+                "\nOutcome is deferred because another direct launch held the slot. The command did not start."
+            )?,
+            Outcome::LaunchFailed => {
+                write!(f, "\nOutcome is launch_failed. The command did not start.")?;
+            }
+            Outcome::Exited { code } => write!(f, "\nOutcome is exited with status {code}.")?,
+            Outcome::Signaled { signal } => {
+                write!(f, "\nOutcome is signaled with signal {signal}.")?;
+            }
+            Outcome::Uncollected => {
+                write!(f, "\nOutcome is uncollected. Cede has no final result.")?;
+            }
+        }
+    }
+    let live_limits = w.state.is_live() && !w.stale;
+    for group in &w.enforced_limits {
+        if live_limits {
+            write!(
+                f,
+                "\nEnforced workload limit on {} is {} with {} in use.",
+                group.path.escape_default(),
+                format_bytes(group.max_bytes),
+                format_bytes(group.current_bytes)
+            )?;
+        } else {
+            write!(
+                f,
+                "\nCheck-time workload limit on {} was {} with {} in use.",
+                group.path.escape_default(),
+                format_bytes(group.max_bytes),
+                format_bytes(group.current_bytes)
+            )?;
+        }
+    }
+    if w.stale {
+        write!(f, "\nThis workload reading is stale.")?;
+    }
+    Ok(())
 }
 
 impl fmt::Display for StatusReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let now_ms = now_unix_ms().ok();
         if let Some(actor) = self.actor {
             writeln!(
                 f,
@@ -250,13 +430,28 @@ impl fmt::Display for StatusReport {
                 self.host.escape_default()
             )?;
         }
-        writeln!(
-            f,
-            "Cede observed this status at Unix time {} ms. Reserved memory is {} bytes.",
-            self.observed_at_unix_ms, self.total_reserved_bytes
-        )?;
+        if self.service_state == ServiceHealth::Unreachable {
+            writeln!(
+                f,
+                "Cede observed this status at {}. Reserved memory is unknown while the service is unreachable.",
+                format_timestamp(self.observed_at_unix_ms, now_ms)
+            )?;
+        } else {
+            writeln!(
+                f,
+                "Cede observed this status at {}. Reserved memory is {}.",
+                format_timestamp(self.observed_at_unix_ms, now_ms),
+                format_bytes(self.total_reserved_bytes)
+            )?;
+        }
         if self.stale {
-            writeln!(f, "This reading is stale. The Cede service did not answer.")?;
+            let reason = match self.service_state {
+                ServiceHealth::Unreachable => "The Cede service is unreachable.",
+                ServiceHealth::Stopped => "The Cede service is not running.",
+                ServiceHealth::Unsupported => "The Cede service is not supported on this platform.",
+                ServiceHealth::Running => "The Cede service did not answer.",
+            };
+            writeln!(f, "This reading is stale. {reason}")?;
         }
         if let Some(cgroup) = &self.service_cgroup {
             writeln!(f, "The service cgroup is {}.", cgroup.escape_default())?;
@@ -269,10 +464,10 @@ impl fmt::Display for StatusReport {
         for group in &self.enforced_limits {
             writeln!(
                 f,
-                "Enforced service limit on {} is {} bytes with {} bytes in use.",
+                "Enforced service limit on {} is {} with {} in use.",
                 group.path.escape_default(),
-                group.max_bytes,
-                group.current_bytes
+                format_bytes(group.max_bytes),
+                format_bytes(group.current_bytes)
             )?;
         }
         if !self.receipt_scan_ok {
@@ -283,44 +478,36 @@ impl fmt::Display for StatusReport {
             writeln!(f, "Cede could not scan all saved receipts. {detail}")?;
         }
         if self.workloads.is_empty() {
-            if self.receipt_scan_ok {
-                write!(f, "There are no active or unresolved workloads.")?;
-            } else {
+            if !self.receipt_scan_ok {
                 write!(f, "Workload list may be incomplete.")?;
+            } else if self.service_state == ServiceHealth::Unreachable {
+                write!(
+                    f,
+                    "There are no unresolved receipts. Active workloads are unknown while the service is unreachable."
+                )?;
+            } else {
+                write!(f, "There are no active or unresolved workloads.")?;
             }
         } else {
             for (idx, w) in self.workloads.iter().enumerate() {
                 if idx > 0 {
                     writeln!(f)?;
                 }
-                write!(
-                    f,
-                    "Workload {} is {} for user ID {} on {}. The workload requested {} bytes. Cede observed it at Unix time {} ms. Permitted actions are {}.",
-                    w.id,
-                    w.state.label(),
-                    w.actor,
-                    w.host.escape_default(),
-                    w.requested_bytes,
-                    w.observed_at_unix_ms,
-                    format_permissions(&w.permissions)
-                )?;
-                if let (Some(pid), Some(start)) = (w.pid, w.start_time_ticks) {
-                    write!(
-                        f,
-                        "\nThe live process ID is {pid} with start time {start} ticks."
-                    )?;
+                fmt_workload_view(f, w, now_ms)?;
+            }
+        }
+        if let Some(recent) = &self.recent {
+            if recent.is_empty() {
+                if self.receipt_scan_ok {
+                    write!(f, "\nThere are no recent saved receipts.")?;
+                } else {
+                    write!(f, "\nRecent saved receipts list may be incomplete.")?;
                 }
-                for group in &w.enforced_limits {
-                    write!(
-                        f,
-                        "\nEnforced workload limit on {} is {} bytes with {} bytes in use.",
-                        group.path.escape_default(),
-                        group.max_bytes,
-                        group.current_bytes
-                    )?;
-                }
-                if w.stale {
-                    write!(f, "\nThis workload reading is stale.")?;
+            } else {
+                write!(f, "\nRecent saved receipts:")?;
+                for w in recent {
+                    writeln!(f)?;
+                    fmt_workload_view(f, w, now_ms)?;
                 }
             }
         }
@@ -333,11 +520,14 @@ pub struct ExplainReport {
     pub id: Uuid,
     pub host: String,
     pub actor: u32,
+    pub sampled_at_unix_ms: u64,
     pub observed_at_unix_ms: u64,
     pub stale: bool,
     pub state: WorkloadState,
     pub permissions: Vec<ActionPermission>,
     pub requested_bytes: NonZeroU64,
+    pub headroom_bytes: u64,
+    pub reserved_bytes: u64,
     pub enforced_limits: Vec<GroupLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary: Option<Boundary>,
@@ -360,16 +550,13 @@ impl ExplainReport {
                     view.enforced_limits.clone(),
                 )
             } else {
-                let uncollected = matches!(receipt.outcome, Outcome::Uncollected);
+                let state = WorkloadState::from_outcome(&receipt.outcome);
+                let is_stale = state == WorkloadState::Unknown;
                 (
                     receipt.uid,
                     receipt.recorded_at_unix_ms,
-                    uncollected,
-                    if uncollected {
-                        WorkloadState::Unknown
-                    } else {
-                        WorkloadState::Completed
-                    },
+                    is_stale,
+                    state,
                     vec![ActionPermission::Inspect, ActionPermission::Explain],
                     receipt.memory.limits.clone(),
                 )
@@ -380,11 +567,14 @@ impl ExplainReport {
             id: receipt.id,
             host: receipt.host.clone(),
             actor,
+            sampled_at_unix_ms: receipt.sampled_at_unix_ms,
             observed_at_unix_ms,
             stale: is_stale,
             state,
             permissions,
             requested_bytes: receipt.requested_bytes,
+            headroom_bytes: receipt.memory.headroom_bytes,
+            reserved_bytes: receipt.memory.reserved_bytes,
             enforced_limits,
             boundary: receipt.boundary.clone(),
             outcome: receipt.outcome.clone(),
@@ -417,8 +607,8 @@ fn explain_text(
     match (&receipt.outcome, state) {
         (Outcome::Uncollected, WorkloadState::Starting) => (
             format!(
-                "The command is starting with {} bytes requested.",
-                receipt.requested_bytes
+                "The command is starting with {} requested.",
+                format_bytes(receipt.requested_bytes.get())
             ),
             format!(
                 "Run cede inspect {} again once the process starts.",
@@ -427,8 +617,8 @@ fn explain_text(
         ),
         (Outcome::Uncollected, WorkloadState::Running) => (
             format!(
-                "The command is running with {} bytes requested.",
-                receipt.requested_bytes
+                "The command is running with {} requested.",
+                format_bytes(receipt.requested_bytes.get())
             ),
             if can_cancel {
                 format!(
@@ -471,8 +661,9 @@ fn explain_text(
             };
             (
                 format!(
-                    "The command did not start. You requested {} bytes when headroom was {} bytes.",
-                    receipt.requested_bytes, receipt.memory.headroom_bytes
+                    "The command did not start. You requested {} when headroom was {}.",
+                    format_bytes(receipt.requested_bytes.get()),
+                    format_bytes(receipt.memory.headroom_bytes)
                 ),
                 next_step,
             )
@@ -509,6 +700,7 @@ fn explain_text(
 
 impl fmt::Display for ExplainReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let now_ms = now_unix_ms().ok();
         writeln!(
             f,
             "Workload {} on {} for user ID {} has state {}.",
@@ -521,9 +713,22 @@ impl fmt::Display for ExplainReport {
         writeln!(f, "{}", self.next_step)?;
         writeln!(
             f,
-            "The workload requested {} bytes. Cede observed this state at Unix time {} ms. Stale is {}. Permitted actions are {}.",
-            self.requested_bytes,
-            self.observed_at_unix_ms,
+            "The workload requested {}. Check-time headroom was {}.",
+            format_bytes(self.requested_bytes.get()),
+            format_bytes(self.headroom_bytes)
+        )?;
+        if self.reserved_bytes > 0 {
+            writeln!(
+                f,
+                "Cede subtracted {} for competing reservations at the check.",
+                format_bytes(self.reserved_bytes)
+            )?;
+        }
+        writeln!(
+            f,
+            "Cede checked memory at {}. Cede observed this state at {}. Stale is {}. Permitted actions are {}.",
+            format_timestamp(self.sampled_at_unix_ms, now_ms),
+            format_timestamp(self.observed_at_unix_ms, now_ms),
             self.stale,
             format_permissions(&self.permissions)
         )?;
@@ -534,19 +739,31 @@ impl fmt::Display for ExplainReport {
                 boundary.cgroup.escape_default()
             )?;
         }
+        let live_limits = self.state.is_live() && !self.stale;
         for group in &self.enforced_limits {
-            writeln!(
-                f,
-                "Enforced limit on {} is {} bytes with {} bytes in use.",
-                group.path.escape_default(),
-                group.max_bytes,
-                group.current_bytes
-            )?;
+            if live_limits {
+                writeln!(
+                    f,
+                    "Live enforced limit on {} is {} with {} in use.",
+                    group.path.escape_default(),
+                    format_bytes(group.max_bytes),
+                    format_bytes(group.current_bytes)
+                )?;
+            } else {
+                writeln!(
+                    f,
+                    "Check-time limit on {} was {} with {} in use.",
+                    group.path.escape_default(),
+                    format_bytes(group.max_bytes),
+                    format_bytes(group.current_bytes)
+                )?;
+            }
         }
         Ok(())
     }
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct CancelReport {
     pub id: Uuid,
@@ -561,8 +778,10 @@ pub struct CancelReport {
     pub start_time_ticks: u64,
 }
 
+#[cfg(target_os = "linux")]
 impl fmt::Display for CancelReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let now_ms = now_unix_ms().ok();
         writeln!(
             f,
             "Cancellation is pending for workload {} on {} for user ID {}.",
@@ -572,8 +791,10 @@ impl fmt::Display for CancelReport {
         )?;
         writeln!(
             f,
-            "Cede signalled process {} with start time {} ticks at Unix time {} ms.",
-            self.pid, self.start_time_ticks, self.observed_at_unix_ms
+            "Cede signalled process {} with start time {} ticks at {}.",
+            self.pid,
+            self.start_time_ticks,
+            format_timestamp(self.observed_at_unix_ms, now_ms)
         )?;
         writeln!(
             f,
@@ -583,13 +804,23 @@ impl fmt::Display for CancelReport {
             format_permissions(&self.permissions)
         )?;
         for group in &self.enforced_limits {
-            writeln!(
-                f,
-                "Enforced limit on {} is {} bytes with {} bytes in use.",
-                group.path.escape_default(),
-                group.max_bytes,
-                group.current_bytes
-            )?;
+            if self.stale {
+                writeln!(
+                    f,
+                    "Check-time limit on {} was {} with {} in use.",
+                    group.path.escape_default(),
+                    format_bytes(group.max_bytes),
+                    format_bytes(group.current_bytes)
+                )?;
+            } else {
+                writeln!(
+                    f,
+                    "Live enforced limit on {} is {} with {} in use.",
+                    group.path.escape_default(),
+                    format_bytes(group.max_bytes),
+                    format_bytes(group.current_bytes)
+                )?;
+            }
         }
         Ok(())
     }
@@ -622,6 +853,7 @@ pub struct DoctorReport {
 
 impl fmt::Display for DoctorReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let now_ms = now_unix_ms().ok();
         if let Some(actor) = self.actor {
             writeln!(
                 f,
@@ -639,8 +871,8 @@ impl fmt::Display for DoctorReport {
         }
         writeln!(
             f,
-            "Observation time is Unix time {} ms. Service state is {}. Stale is {}.",
-            self.observed_at_unix_ms,
+            "Observation time is {}. Service state is {}. Stale is {}.",
+            format_timestamp(self.observed_at_unix_ms, now_ms),
             self.service_state.label(),
             self.stale
         )?;
@@ -675,10 +907,10 @@ impl fmt::Display for DoctorReport {
         for group in &self.enforced_limits {
             writeln!(
                 f,
-                "Enforced limit on {} is {} bytes with {} bytes in use.",
+                "Enforced limit on {} is {} with {} in use.",
                 group.path.escape_default(),
-                group.max_bytes,
-                group.current_bytes
+                format_bytes(group.max_bytes),
+                format_bytes(group.current_bytes)
             )?;
         }
         Ok(())

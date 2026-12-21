@@ -6,11 +6,39 @@ Check the workload before you repeat anything that may have changed files.
 
 Keep the command's output on stdout. Write Cede's receipt ID and diagnostics
 to stderr. Show the same evidence in text and JSON. Include the host, owner,
-time, request and limit. A saved memory reading cannot tell you what fits now.
+time, request, headroom, and limit. Keep non-started workloads distinct as
+`deferred` or `launch_failed`, never `completed`. Separate historical
+check-time limits from live enforced limits in text, because a saved memory
+reading cannot tell you what fits now. Make recent saved receipts discoverable
+from a fresh terminal without copying a UUID from stderr first.
 
-When we add live views, mark old readings and distinguish queued work from
-requests that need a new attempt. Keep focus and selection steady during
-updates. Name each state in text and support keyboard controls.
+## Raw terminal CLI
+
+Respect the user's terminal font and colour scheme. Never rely on colour, ANSI
+art, or column position to convey state or permission. Print explicit units
+with human-readable MiB or GiB values alongside exact byte counts, and print
+relative age alongside exact Unix timestamps. Keep UUIDs, cgroup paths, and
+copyable commands plain without ligatures or decorative punctuation.
+
+## Live views, future GUI, and web pages
+
+When Cede adds a TUI, desktop app, embedded web UI, or product website, mark
+stale readings and distinguish queued work from requests that need a new
+attempt. Keep focus, selection, and keyboard flow steady during updates, and
+respect reduced motion and forced colours.
+
+Use the platform sans font for controls and prose, or Instrument Sans on web
+pages. Bundle and ship self-hosted Paper Mono and any chosen web or app sans
+fonts with their OFL and licence files inside every GUI, desktop app, embedded
+web UI, and website rather than relying on local font installation or external
+CDNs. Set readings in Paper Mono at weight 400 for timestamps and units and
+weight 500 for primary measurements. Right-align numeric columns, reserve width
+for the longest value, keep units attached to their numbers, use unslashed zero
+for measurements, and use slashed zero for mixed identifiers such as UUIDs.
+
+Keep healthy activity neutral and quiet. Reserve amber or coral for exceptions
+such as deferred, stale, unknown, cancel pending, or controller failure, and
+pair every colour cue with a text label or symbol.
 
 A receipt gives evidence, not permission. Check the caller and the live target
-before any future action. Show a cancellation as pending until the host confirms it.
+before any action. Show a cancellation as pending until the host confirms it.

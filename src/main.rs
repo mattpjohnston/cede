@@ -35,6 +35,15 @@ enum Action {
     Status {
         #[arg(long)]
         json: bool,
+        /// Include up to N recent saved receipts, defaulting to 10.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "10",
+            value_name = "N",
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        recent: Option<u64>,
     },
     /// Run a command if it fits in the Linux memory budget.
     Run {
@@ -87,21 +96,24 @@ fn read_validated_receipt(state: &Path, id: Uuid) -> Result<Receipt> {
 }
 
 fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
-    let mut receipt = read_validated_receipt(state, id)?;
     #[cfg(target_os = "linux")]
-    let live = if matches!(receipt.outcome, receipt::Outcome::Uncollected) {
-        let live = linux::service::query_inspect(state, id).ok().flatten();
-        if live.is_none()
-            && let Ok(refreshed) = read_validated_receipt(state, id)
-        {
-            receipt = refreshed;
-        }
-        live
-    } else {
-        None
+    let (receipt, live) = {
+        let mut receipt = read_validated_receipt(state, id)?;
+        let live = if matches!(receipt.outcome, receipt::Outcome::Uncollected) {
+            let live = linux::service::query_inspect(state, id).ok().flatten();
+            if live.is_none()
+                && let Ok(refreshed) = read_validated_receipt(state, id)
+            {
+                receipt = refreshed;
+            }
+            live
+        } else {
+            None
+        };
+        (receipt, live)
     };
     #[cfg(not(target_os = "linux"))]
-    let live = None;
+    let (receipt, live) = (read_validated_receipt(state, id)?, None);
     Ok(InspectOutput::from_receipt(receipt, live))
 }
 
@@ -116,7 +128,10 @@ fn execute() -> Result<u8> {
 
     match cli.action {
         Action::Doctor { json } => execute_doctor(&state, json),
-        Action::Status { json } => execute_status(&state, json),
+        Action::Status { json, recent } => {
+            let recent_limit = recent.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+            execute_status(&state, json, recent_limit)
+        }
         Action::Inspect { id, json } => {
             let output = load_inspect(&state, id)?;
             if json {
@@ -218,6 +233,13 @@ fn execute_run(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn fallback_hostname() -> String {
+    env::var("HOSTNAME")
+        .or_else(|_| env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "unknown".to_owned())
+}
+
 fn execute_doctor(state: &Path, json: bool) -> Result<u8> {
     #[cfg(target_os = "linux")]
     {
@@ -231,10 +253,12 @@ fn execute_doctor(state: &Path, json: bool) -> Result<u8> {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let observed_at_unix_ms = receipt::now_unix_ms()?;
+        let scan = receipt::scan_receipts(state);
         let report = view::DoctorReport {
-            host: env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_owned()),
+            host: fallback_hostname(),
             actor: None,
-            observed_at_unix_ms: 0,
+            observed_at_unix_ms,
             stale: true,
             platform: env::consts::OS.to_owned(),
             state_dir: state.display().to_string(),
@@ -245,11 +269,12 @@ fn execute_doctor(state: &Path, json: bool) -> Result<u8> {
             systemd_user_ok: false,
             service_state: view::ServiceHealth::Unsupported,
             enforced_limits: Vec::new(),
-            receipt_scan_ok: false,
-            receipt_scan_error: Some("Receipt scanning is supported on Linux only.".to_owned()),
-            unresolved_receipts: Vec::new(),
+            receipt_scan_ok: scan.ok,
+            receipt_scan_error: scan.error,
+            unresolved_receipts: scan.unresolved.into_iter().map(|r| r.id).collect(),
             permissions: vec![
                 view::ActionPermission::Doctor,
+                view::ActionPermission::Status,
                 view::ActionPermission::Inspect,
                 view::ActionPermission::Explain,
             ],
@@ -263,10 +288,10 @@ fn execute_doctor(state: &Path, json: bool) -> Result<u8> {
     }
 }
 
-fn execute_status(state: &Path, json: bool) -> Result<u8> {
+fn execute_status(state: &Path, json: bool, recent_limit: Option<usize>) -> Result<u8> {
     #[cfg(target_os = "linux")]
     {
-        let report = linux::status(state)?;
+        let report = linux::status(state, recent_limit)?;
         if json {
             println!("{}", serde_json::to_string(&report)?);
         } else {
@@ -276,24 +301,16 @@ fn execute_status(state: &Path, json: bool) -> Result<u8> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let report = view::StatusReport {
-            host: env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_owned()),
-            actor: None,
-            observed_at_unix_ms: 0,
-            stale: true,
-            service_state: view::ServiceHealth::Unsupported,
-            service_cgroup: None,
-            enforced_limits: Vec::new(),
-            total_reserved_bytes: 0,
-            receipt_scan_ok: false,
-            receipt_scan_error: Some("Receipt scanning is supported on Linux only.".to_owned()),
-            permissions: vec![
-                view::ActionPermission::Doctor,
-                view::ActionPermission::Inspect,
-                view::ActionPermission::Explain,
-            ],
-            workloads: Vec::new(),
-        };
+        let observed_at_unix_ms = receipt::now_unix_ms()?;
+        let scan = receipt::scan_receipts(state);
+        let report = view::StatusReport::offline(
+            fallback_hostname(),
+            None,
+            observed_at_unix_ms,
+            view::ServiceHealth::Unsupported,
+            scan,
+            recent_limit,
+        );
         if json {
             println!("{}", serde_json::to_string(&report)?);
         } else {

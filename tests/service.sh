@@ -61,9 +61,12 @@ expect_serve_refused duplicate
 rc=0
 "$bin" run --service --need-mib 80 -- ./missing-command 2>launch || rc=$?
 test "$rc" = 1
-"$bin" inspect "$(awk '/^cede: receipt / {print $3}' launch)" --json |
-  jq -e '.outcome.kind == "launch_failed"' >/dev/null
-rm "cede/$(awk '/^cede: receipt / {print $3}' launch).json"
+launch_id=$(awk '/^cede: receipt / {print $3}' launch)
+"$bin" inspect "$launch_id" --json |
+  jq -e '.outcome.kind == "launch_failed" and .view.state == "launch_failed"' >/dev/null
+"$bin" explain "$launch_id" --json |
+  jq -e '.state == "launch_failed" and .stale == false and .sampled_at_unix_ms > 0' >/dev/null
+rm "cede/$launch_id.json"
 # Failed launch must release its 80 MiB reservation immediately.
 "$bin" run --service --need-mib 80 -- true 2>after-launch-fail
 rm "cede/$(awk '/^cede: receipt / {print $3}' after-launch-fail).json"
@@ -91,8 +94,12 @@ rc2=0; wait "$r2" || rc2=$?
 test "$((rc1 + rc2))" = 75
 printf 'ran\n' | cmp - race-starts
 if test "$rc1" = 75; then loser_err=race1.err; else loser_err=race2.err; fi
-"$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$loser_err")" --json |
-  jq -e '.outcome == {kind:"deferred", reason:"memory"} and .memory.reserved_bytes == 83886080' >/dev/null
+loser_id=$(awk '/^cede: receipt / {print $3}' "$loser_err")
+"$bin" inspect "$loser_id" --json |
+  jq -e '.outcome == {kind:"deferred", reason:"memory"} and .memory.reserved_bytes == 83886080 and .view.state == "deferred"' >/dev/null
+"$bin" explain "$loser_id" --json |
+  jq -e '.state == "deferred" and .reserved_bytes == 83886080 and .headroom_bytes < .requested_bytes and .sampled_at_unix_ms > 0' >/dev/null
+"$bin" explain "$loser_id" | grep -F 'Check-time limit on ' >/dev/null
 rm "cede/$(awk '/^cede: receipt / {print $3}' race1.err).json"
 rm "cede/$(awk '/^cede: receipt / {print $3}' race2.err).json"
 rm -f race-release race-starts
@@ -331,9 +338,18 @@ jq -e --arg id "$trap_id" --arg host "$live_host" --argjson actor "$live_actor" 
 jq -e --arg id "$trap_id" --arg host "$live_host" --argjson actor "$live_actor" '
   .id == $id and .host == $host and .actor == $actor
   and .stale == false and .state == "running"
+  and .sampled_at_unix_ms > 0 and .headroom_bytes > 0
   and (.permissions | index("cancel") != null)
   and (.enforced_limits | length) >= 1
 ' "$state/explain.json" >/dev/null
+
+"$bin" status --recent 5 --json | jq -e --arg id "$trap_id" '
+  .service_state == "running"
+  and (.workloads | length) == 1
+  and .workloads[0].id == $id
+  and (.recent | length) >= 1
+  and (all(.recent[]; .id != $id))
+' >/dev/null
 
 grep -F "$trap_id" "$state/status.txt" >/dev/null
 grep -F "The live process ID is $live_pid with start time $live_start ticks." "$state/status.txt" >/dev/null
@@ -341,6 +357,7 @@ grep -F "Enforced workload limit on " "$state/status.txt" >/dev/null
 grep -F "$trap_id" "$state/inspect.txt" >/dev/null
 grep -F "$trap_id" "$state/explain.txt" >/dev/null
 grep -F "user ID $live_actor" "$state/explain.txt" >/dev/null
+grep -F "Live enforced limit on " "$state/explain.txt" >/dev/null
 
 # 2. Unauthorised cancel (wrong token, knowing only the receipt ID) is rejected.
 python3 - "$state/cede/owner.sock" "$trap_id" >"$state/unauth.out" <<'PYEOF'
@@ -399,6 +416,7 @@ trap_done() {
   "$bin" inspect "$trap_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .view.state == "completed"' >/dev/null
 }
 wait_for trap_done
+"$bin" explain "$trap_id" | grep -F 'Check-time limit on ' >/dev/null
 # A stale cancel after completion must fail without touching the bystander.
 if "$bin" cancel "$trap_id" 2>stale-cancel.err; then exit 1; fi
 grep -F 'already finished' stale-cancel.err >/dev/null
@@ -506,7 +524,7 @@ client=
 touch release
 wait_for test -e finished
 "$bin" inspect "$id" --json | jq -e '.outcome.kind == "uncollected" and .view.stale == true and .view.state == "unknown" and (.view.permissions | index("cancel") == null)' >/dev/null
-"$bin" status --json | jq -e --arg id "$id" '.stale == true and .service_state == "stopped" and any(.workloads[]; .id == $id and .stale == true and .state == "unknown")' >/dev/null
+"$bin" status --json | jq -e --arg id "$id" '.stale == true and .service_state == "unreachable" and any(.workloads[]; .id == $id and .stale == true and .state == "unknown")' >/dev/null
 "$bin" explain "$id" --json | jq -e '.stale == true and .state == "unknown" and (.permissions | index("cancel") == null)' >/dev/null
 expect_serve_refused restart
 grep -F "Receipt $id has no final result" restart

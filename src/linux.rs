@@ -3,10 +3,11 @@ pub mod scope;
 pub mod service;
 
 use crate::{
-    receipt::{Boundary, GroupLimit, Memory, Outcome, Reason, Receipt, effective_limits},
-    view::{
-        ActionPermission, DoctorReport, ServiceHealth, StatusReport, WorkloadState, WorkloadView,
+    receipt::{
+        Boundary, GroupLimit, MAX_RECEIPTS, Memory, Outcome, Reason, Receipt, effective_limits,
+        now_unix_ms, receipt_files, scan_receipts,
     },
+    view::{ActionPermission, DoctorReport, ServiceHealth, StatusReport},
 };
 use anyhow::{Context, Result, ensure};
 use cede::{Budget, Decision};
@@ -25,7 +26,6 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::{Command, ExitStatus},
-    time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -35,13 +35,6 @@ pub struct LaunchSpec {
     pub args: Vec<OsString>,
     pub stdio: Option<(OwnedFd, OwnedFd, OwnedFd)>,
     pub limit_bytes: Option<NonZeroU64>,
-}
-
-fn now() -> Result<u64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_millis()
-        .try_into()?)
 }
 
 fn hostname() -> Result<String> {
@@ -138,30 +131,6 @@ fn memory_with_cgroup() -> Result<(Memory, String)> {
 
 fn memory() -> Result<Memory> {
     Ok(memory_with_cgroup()?.0)
-}
-
-const MAX_RECEIPTS: usize = 256;
-
-fn receipt_files(state: &Path) -> Result<Vec<(SystemTime, PathBuf, Uuid)>> {
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(state)? {
-        let entry = entry?;
-        let path = entry.path();
-        if let Some(id) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".json"))
-            .and_then(|name| Uuid::parse_str(name).ok())
-        {
-            ensure!(
-                entry.file_type()?.is_file(),
-                "Expected a regular receipt file."
-            );
-            entries.push((entry.metadata()?.modified()?, path, id));
-        }
-    }
-    entries.sort_unstable();
-    Ok(entries)
 }
 
 fn save(state: &Path, receipt: &Receipt) -> Result<()> {
@@ -262,7 +231,7 @@ fn decision_outcome(decision: Decision) -> Outcome {
 fn finish_receipt(state: &Path, receipt: &mut Receipt, status: ExitStatus) -> Result<u8> {
     let (outcome, exit) = outcome_from_status(status)?;
     receipt.outcome = outcome;
-    receipt.recorded_at_unix_ms = now()?;
+    receipt.recorded_at_unix_ms = now_unix_ms()?;
     save(state, receipt)
         .context("The command ran. Cede could not save the result. Check before you retry.")?;
     Ok(exit)
@@ -280,7 +249,7 @@ fn build_receipt(
     boundary: Boundary,
     free: bool,
 ) -> Result<Receipt> {
-    let sampled_at_unix_ms = now()?;
+    let sampled_at_unix_ms = now_unix_ms()?;
     let outcome = decision_outcome(memory.budget(Some(&boundary)).decide(requested_bytes, free));
     Ok(Receipt {
         schema: 3,
@@ -382,7 +351,7 @@ fn supervise_scoped(
                 g.clear_pid();
             }
             receipt.outcome = Outcome::LaunchFailed;
-            receipt.recorded_at_unix_ms = now()?;
+            receipt.recorded_at_unix_ms = now_unix_ms()?;
             save(state, &receipt)?;
             if let Some(g) = guard {
                 g.release();
@@ -491,7 +460,7 @@ fn supervise(
         Ok(child) => child,
         Err(error) => {
             receipt.outcome = Outcome::LaunchFailed;
-            receipt.recorded_at_unix_ms = now()?;
+            receipt.recorded_at_unix_ms = now_unix_ms()?;
             save(state, &receipt)?;
             if let Some(g) = guard {
                 g.release();
@@ -519,109 +488,35 @@ fn supervise(
     exit
 }
 
-pub(super) struct ReceiptScan {
-    pub(super) unresolved: Vec<Receipt>,
-    pub(super) latest_ms: u64,
-    pub(super) ok: bool,
-    pub(super) error: Option<String>,
-}
-
-pub(super) fn scan_receipts(state: &Path) -> ReceiptScan {
-    let entries = match receipt_files(state) {
-        Ok(entries) => entries,
-        Err(error) => {
-            return ReceiptScan {
-                unresolved: Vec::new(),
-                latest_ms: 0,
-                ok: false,
-                error: Some(format!("{error:#}")),
-            };
+pub fn status(state: &Path, recent_limit: Option<usize>) -> Result<StatusReport> {
+    let service_state = match service::query_status(state) {
+        service::StatusQuery::Live(mut report) => {
+            if let Some(limit) = recent_limit {
+                report.attach_recent(scan_receipts(state), limit);
+            }
+            return Ok(report);
         }
+        service::StatusQuery::Stopped => ServiceHealth::Stopped,
+        service::StatusQuery::Unreachable => ServiceHealth::Unreachable,
     };
-    let mut unresolved = Vec::new();
-    let mut latest_ms = 0u64;
-    let mut first_error = None;
-    for (_, path, id) in entries {
-        let parsed = fs::read(&path)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| Ok(serde_json::from_slice::<Receipt>(&bytes)?))
-            .and_then(|saved| {
-                saved.validate(id)?;
-                Ok(saved)
-            });
-        match parsed {
-            Ok(saved) => {
-                latest_ms = latest_ms.max(saved.recorded_at_unix_ms);
-                if matches!(saved.outcome, Outcome::Uncollected) {
-                    unresolved.push(saved);
-                }
-            }
-            Err(error) => {
-                if first_error.is_none() {
-                    first_error = Some(format!("Receipt {id} could not be validated. {error:#}"));
-                }
-            }
-        }
-    }
-    ReceiptScan {
-        unresolved,
-        latest_ms,
-        ok: first_error.is_none(),
-        error: first_error,
-    }
-}
-
-pub fn status(state: &Path) -> Result<StatusReport> {
-    if let Some(report) = service::query_status(state)? {
-        return Ok(report);
-    }
     let uid = getuid().as_raw();
     let host = hostname()?;
+    let observed_at_unix_ms = now_unix_ms()?;
     let scan = scan_receipts(state);
-    let workloads = scan
-        .unresolved
-        .into_iter()
-        .map(|saved| WorkloadView {
-            id: saved.id,
-            host: saved.host,
-            actor: saved.uid,
-            observed_at_unix_ms: saved.recorded_at_unix_ms,
-            stale: true,
-            state: WorkloadState::Unknown,
-            permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
-            requested_bytes: saved.requested_bytes,
-            enforced_limits: saved.memory.limits,
-            boundary: saved.boundary,
-            pid: None,
-            start_time_ticks: None,
-            outcome: Some(saved.outcome),
-        })
-        .collect();
-    Ok(StatusReport {
+    Ok(StatusReport::offline(
         host,
-        actor: Some(uid),
-        observed_at_unix_ms: scan.latest_ms,
-        stale: true,
-        service_state: ServiceHealth::Stopped,
-        service_cgroup: None,
-        enforced_limits: Vec::new(),
-        total_reserved_bytes: 0,
-        receipt_scan_ok: scan.ok,
-        receipt_scan_error: scan.error,
-        permissions: vec![
-            ActionPermission::Doctor,
-            ActionPermission::Status,
-            ActionPermission::Inspect,
-            ActionPermission::Explain,
-        ],
-        workloads,
-    })
+        Some(uid),
+        observed_at_unix_ms,
+        service_state,
+        scan,
+        recent_limit,
+    ))
 }
 
 pub fn doctor(state: &Path) -> Result<DoctorReport> {
     let uid = getuid().as_raw();
     let host = hostname()?;
-    let observed_at_unix_ms = now()?;
+    let observed_at_unix_ms = now_unix_ms()?;
     let state_dir_ok = state
         .symlink_metadata()
         .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700);
