@@ -31,6 +31,10 @@ Cede refuses the new launch.
 When reading or saving a receipt, Cede checks the ID, schema, memory arithmetic
 and outcome. A consistent receipt does not prove who wrote it. Schema 1 records
 a busy slot as a refusal reason, not as an independent observation.
+Schema 2 adds each visible finite limit and its usage, starting with the
+innermost group. The lowest limit and the least free memory can come from
+different groups. Cede checks both against the saved readings. It can still
+read schema 1 without inventing the missing group names.
 
 ## What the checks establish
 

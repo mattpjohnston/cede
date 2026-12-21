@@ -36,6 +36,9 @@ same host with the same state directory:
 Repeat the launch with `--need-mib 129`. The scope cannot accommodate the request.
 Cede returns 75 without starting the command. Compare
 `outcome.kind`: `exited` with `code: 75` versus `deferred` with `reason: memory`.
+The receipt lists the path and usage of each cgroup with a finite limit.
+You can still read these values after systemd removes the scope.
+
 Deferred means **not queued**. The request is an estimate, not a new limit.
 
 Cede keeps up to 256 receipts in `$XDG_STATE_HOME/cede` or `~/.local/state/cede`.

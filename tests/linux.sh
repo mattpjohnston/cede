@@ -23,10 +23,14 @@ run75() {
   "$bin" inspect "$id" --json >"$state/$1"
 }
 
+export CEDE_TEST_PRIVATE=cede-test-private-value
 run75 child 1
 test "$(<"$state/out")" = 'child ran'
-jq -e '.schema == 1 and .outcome.kind == "exited" and .outcome.code == 75
+jq -e '.schema == 2 and .outcome.kind == "exited" and .outcome.code == 75
   and .memory.ceiling_bytes <= 134217728' "$state/child" >/dev/null
+jq -e --arg leaf "/$unit-child.scope" '
+  .memory.limits[0] | (.path | endswith($leaf)) and .max_bytes == 134217728
+  and .current_bytes >= 0' "$state/child" >/dev/null
 first=$id
 run75 refused 129
 test ! -s "$state/out"
@@ -36,7 +40,7 @@ test "$id" != "$first"
 "$bin" inspect "$first" | grep -F 'exited 75'
 "$bin" inspect "$id" | grep -F 'did not start. The request exceeds the cgroup limit. Cede did not queue it.'
 "$bin" inspect "$first" --json | cmp - "$state/child"
-if grep -Rq 'child ran' "$state/cede"; then exit 1; fi
+if grep -RqE 'child ran|cede-test-private-value' "$state/cede"; then exit 1; fi
 for _ in {1..50}; do
   if [[ $(systemctl --user show "$unit-child.scope" -p LoadState --value) == not-found ]]; then break; fi
   sleep .1
@@ -67,6 +71,9 @@ if [[ -n ${CEDE_TEST_SLICE:-} ]]; then
     ancestor=$(awk '/^cede: receipt / {print $3}' "$state/parent")
     "$bin" inspect "$ancestor" --json | jq -e --argjson cap "$parent" \
       '.memory.ceiling_bytes <= $cap and .outcome.reason == "memory"' >/dev/null
+    "$bin" inspect "$ancestor" --json | jq -e --arg slice "/$CEDE_TEST_SLICE" --argjson cap "$parent" \
+      'any(.memory.limits[]; (.path | endswith($slice)) and .max_bytes == $cap)' >/dev/null
+    "$bin" inspect "$ancestor" | grep -F "/$CEDE_TEST_SLICE:"
     echo 'PASS: ancestor ceiling wins over a looser leaf'
   fi
 fi

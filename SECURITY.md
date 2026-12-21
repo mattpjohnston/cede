@@ -5,7 +5,9 @@ code. Keep the state directory on a private local filesystem. Anyone with your
 account can alter receipts or bypass the launcher. A receipt ID grants no access.
 
 Receipts contain the host, numeric user ID, times, memory readings and outcome.
-Cede does not save command arguments, output or environment variables. Shell
+The cgroup paths can reveal account names and systemd unit names. Do not
+put sensitive information in those names. Cede does not copy the command
+arguments, output or environment into the receipt. Shell
 history, process listings and other supervisors may record arguments.
 Keep secrets out of commands. Review receipts before sharing them.
 

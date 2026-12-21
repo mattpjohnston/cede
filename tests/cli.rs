@@ -76,6 +76,26 @@ fn inspect_rejects_missing_mismatched_or_inconsistent_receipts() {
         assert!(message.contains("test-host"));
     }
 
+    let mut evidence = receipt.clone();
+    evidence["schema"] = serde_json::json!(2);
+    std::fs::write(&file, evidence.to_string()).unwrap();
+    assert!(
+        !inspect().status.success(),
+        "accepted missing cgroup evidence"
+    );
+    evidence["memory"]["limits"] = serde_json::json!([
+        {"path":"/pool/job", "max_bytes":4, "current_bytes":0},
+        {"path":"/pool", "max_bytes":10, "current_bytes":7}
+    ]);
+    std::fs::write(&file, evidence.to_string()).unwrap();
+    assert!(inspect().status.success());
+    evidence["memory"]["limits"][1]["current_bytes"] = serde_json::json!(9);
+    std::fs::write(&file, evidence.to_string()).unwrap();
+    assert!(
+        !inspect().status.success(),
+        "accepted stale parent headroom"
+    );
+
     let mut invalid = receipt.clone();
     invalid["memory"]["headroom_bytes"] = serde_json::json!(11);
     std::fs::write(&file, invalid.to_string()).unwrap();

@@ -1,4 +1,4 @@
-use crate::receipt::{Memory, Outcome, Reason, Receipt};
+use crate::receipt::{GroupLimit, Memory, Outcome, Reason, Receipt, effective_limits};
 use anyhow::{Context, Result, ensure};
 use cede::{Budget, Decision};
 use rustix::process::getuid;
@@ -53,8 +53,7 @@ fn memory() -> Result<Memory> {
     );
     let root = Path::new("/sys/fs/cgroup");
     let leaf = root.join(relative);
-    let mut ceiling = None;
-    let mut cgroup_free_bytes = u64::MAX;
+    let mut limits = Vec::new();
     // A parent may be tighter, or siblings may already be consuming its budget.
     for dir in leaf.ancestors().take_while(|p| *p != root) {
         let max = fs::read_to_string(dir.join("memory.max"))
@@ -66,10 +65,13 @@ fn memory() -> Result<Memory> {
         let current = fs::read_to_string(dir.join("memory.current"))?
             .trim()
             .parse::<u64>()?;
-        ceiling = Some(limit.min(ceiling.unwrap_or(u64::MAX)));
-        cgroup_free_bytes = cgroup_free_bytes.min(limit.saturating_sub(current));
+        limits.push(GroupLimit {
+            path: format!("/{}", dir.strip_prefix(root)?.display()),
+            max_bytes: limit,
+            current_bytes: current,
+        });
     }
-    let ceiling_bytes = ceiling
+    let (ceiling_bytes, cgroup_free_bytes) = effective_limits(&limits)
         .context("Cede found no memory limit. Run this command in a bounded cgroup v2 scope.")?;
     let budget = Budget {
         available_bytes,
@@ -80,6 +82,7 @@ fn memory() -> Result<Memory> {
         available_bytes,
         reserve_bytes,
         inherited_limit: ceiling_bytes,
+        limits,
         cgroup_free_bytes,
         headroom_bytes: budget.headroom(),
     })
@@ -167,7 +170,7 @@ pub fn run(state: &Path, requested_bytes: NonZeroU64, args: &[OsString]) -> Resu
         Decision::Admit => Outcome::Uncollected,
     };
     let mut receipt = Receipt {
-        schema: 1,
+        schema: 2,
         id: Uuid::new_v4(),
         uid,
         host: fs::read_to_string("/proc/sys/kernel/hostname")?

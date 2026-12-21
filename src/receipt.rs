@@ -25,6 +25,24 @@ pub struct Memory {
     pub inherited_limit: u64,
     pub cgroup_free_bytes: u64,
     pub headroom_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<GroupLimit>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct GroupLimit {
+    pub path: String,
+    pub max_bytes: u64,
+    pub current_bytes: u64,
+}
+
+pub fn effective_limits(limits: &[GroupLimit]) -> Option<(u64, u64)> {
+    limits
+        .iter()
+        .map(|g| (g.max_bytes, g.max_bytes.saturating_sub(g.current_bytes)))
+        .reduce(|(limit, free), (next_limit, next_free)| {
+            (limit.min(next_limit), free.min(next_free))
+        })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -58,8 +76,31 @@ impl Memory {
 impl Receipt {
     pub fn validate(&self, id: Uuid) -> Result<()> {
         ensure!(
-            self.id == id && self.schema == 1,
+            self.id == id && matches!(self.schema, 1 | 2),
             "Unexpected receipt ID or schema."
+        );
+        let limits = &self.memory.limits;
+        let expected = if self.schema == 1 {
+            None
+        } else {
+            Some((self.memory.inherited_limit, self.memory.cgroup_free_bytes))
+        };
+        ensure!(
+            effective_limits(limits) == expected
+                && limits.iter().all(|g| {
+                    g.path.starts_with('/')
+                        && g.path
+                            .split('/')
+                            .skip(1)
+                            .all(|s| !matches!(s, "" | "." | ".."))
+                })
+                && limits.windows(2).all(|pair| {
+                    pair[0]
+                        .path
+                        .strip_prefix(&pair[1].path)
+                        .is_some_and(|tail| tail.starts_with('/'))
+                }),
+            "The cgroup readings do not match the recorded limits."
         );
         let budget = self.memory.budget();
         ensure!(
@@ -137,6 +178,16 @@ impl fmt::Display for Receipt {
             f,
             "The cgroup limit was {} bytes. Cede saved this result at Unix time {} ms.",
             self.memory.inherited_limit, self.recorded_at_unix_ms
-        )
+        )?;
+        for group in &self.memory.limits {
+            write!(
+                f,
+                "\n{}: {} bytes in use at the check, {} bytes allowed.",
+                group.path.escape_default(),
+                group.current_bytes,
+                group.max_bytes
+            )?;
+        }
+        Ok(())
     }
 }
