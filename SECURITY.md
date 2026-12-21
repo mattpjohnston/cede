@@ -20,6 +20,9 @@ The child inherits the service environment, including its search path.
 Do not give the service credentials the command should not have. Close
 the service only after checking for unfinished work. If the service stops
 unexpectedly, check what the command changed before starting another one.
+`cede serve` writes a mode `0600` authorization token to `owner.token` inside
+the mode `0700` state directory. `cede cancel` requires both a matching peer
+user ID and that token. A receipt ID alone grants no control access.
 
 Report sensitive issues privately to the repository owner. Omit tokens,
 command lines and details about other processes.

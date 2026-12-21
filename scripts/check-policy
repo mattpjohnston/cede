@@ -33,6 +33,8 @@ mutate '                .saturating_sub(self.reserved_bytes)' '                .
 mutate 'u128::from(node_bytes).max(children_sum)' 'u128::from(node_bytes) + children_sum' 'nested_reservation_counts_parent_capacity_once'
 mutate '.all(|limit|' '.any(|limit|' 'boundary_preservation_matches_ancestor_contract'
 mutate "|tail| tail.starts_with('/')" '|_| true' 'boundary_preservation_matches_ancestor_contract'
+mutate 'diff |= a ^ b;' 'diff |= 0;' 'authorization_and_target_identity_checks_reject_mismatches'
+mutate 'ticks == live_start_ticks' 'true' 'authorization_and_target_identity_checks_reject_mismatches'
 result=$(z3 formal/admission.smt2)
 if [[ $result != unsat ]]; then
   echo 'Z3 did not prove the memory rule. Run z3 formal/admission.smt2.' >&2

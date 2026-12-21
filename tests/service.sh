@@ -264,6 +264,186 @@ stream_id=$(awk '/^cede: receipt / {print $3}' stream-err)
 "$bin" inspect "$stream_id" --json | jq -e '.outcome == {kind:"exited", code:7}' >/dev/null
 echo 'PASS: client and service dropped child stream descriptors after handoff'
 
+# Reconnect from a sibling scope: inspect, explain, doctor, status, authorise
+# and cancel a SIGTERM-trapping workload without touching a bystander process.
+rm -f trap-ready trap-caught trap-release trap-ticks
+cat >trapper.sh <<'SH'
+#!/bin/sh
+trap 'touch trap-caught' TERM
+touch trap-ready
+while ! test -f trap-release; do
+  echo tick >>trap-ticks
+  sleep .04
+done
+exit 0
+SH
+"$bin" run --service --need-mib 16 -- sh trapper.sh 2>trap.err &
+client=$!
+wait_for test -e trap-ready
+wait_for grep -q '^cede: receipt ' trap.err
+trap_id=$(awk '/^cede: receipt / {print $3}' trap.err)
+kill -KILL "$client"
+wait "$client" 2>/dev/null || true
+client=
+
+sleep 30 &
+bystander=$!
+
+systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.slice}" \
+  -p MemoryMax=64M -p MemorySwapMax=0 -p RuntimeMaxSec=20s -- \
+  bash -euo pipefail -s -- "$bin" "$state" "$trap_id" "$bystander" <<'RECONNECT'
+bin=$1 state=$2 trap_id=$3 bystander=$4
+export XDG_STATE_HOME=$state
+
+# 1. Doctor, status, inspect and explain from a reconnected sibling scope agree.
+"$bin" doctor --json | jq -e '.service_state == "running" and .memory_controller_ok == true and .state_dir_ok == true' >/dev/null
+"$bin" status --json >"$state/status.json"
+"$bin" status >"$state/status.txt"
+"$bin" inspect "$trap_id" --json >"$state/inspect.json"
+"$bin" inspect "$trap_id" >"$state/inspect.txt"
+"$bin" explain "$trap_id" --json >"$state/explain.json"
+"$bin" explain "$trap_id" >"$state/explain.txt"
+
+jq -e --arg id "$trap_id" '
+  .stale == false
+  and .service_state == "running"
+  and (.workloads | length) == 1
+  and .workloads[0].id == $id
+  and .workloads[0].state == "running"
+  and .workloads[0].stale == false
+  and (.workloads[0].permissions | index("cancel") != null)
+  and (.workloads[0].enforced_limits | length) >= 1
+' "$state/status.json" >/dev/null
+
+live_pid=$(jq -r '.workloads[0].pid' "$state/status.json")
+live_start=$(jq -r '.workloads[0].start_time_ticks' "$state/status.json")
+live_host=$(jq -r '.workloads[0].host' "$state/status.json")
+live_actor=$(jq -r '.workloads[0].actor' "$state/status.json")
+
+jq -e --arg id "$trap_id" --arg host "$live_host" --argjson actor "$live_actor" \
+  --argjson pid "$live_pid" --argjson start "$live_start" '
+  .id == $id and .host == $host and .view.actor == $actor
+  and .view.stale == false and .view.state == "running"
+  and .view.pid == $pid and .view.start_time_ticks == $start
+  and (.view.permissions | index("cancel") != null)
+' "$state/inspect.json" >/dev/null
+
+jq -e --arg id "$trap_id" --arg host "$live_host" --argjson actor "$live_actor" '
+  .id == $id and .host == $host and .actor == $actor
+  and .stale == false and .state == "running"
+  and (.permissions | index("cancel") != null)
+  and (.enforced_limits | length) >= 1
+' "$state/explain.json" >/dev/null
+
+grep -F "$trap_id" "$state/status.txt" >/dev/null
+grep -F "The live process ID is $live_pid with start time $live_start ticks." "$state/status.txt" >/dev/null
+grep -F "Enforced workload limit on " "$state/status.txt" >/dev/null
+grep -F "$trap_id" "$state/inspect.txt" >/dev/null
+grep -F "$trap_id" "$state/explain.txt" >/dev/null
+grep -F "user ID $live_actor" "$state/explain.txt" >/dev/null
+
+# 2. Unauthorised cancel (wrong token, knowing only the receipt ID) is rejected.
+python3 - "$state/cede/owner.sock" "$trap_id" >"$state/unauth.out" <<'PYEOF'
+import json, socket, sys
+sock_path, wid = sys.argv[1], sys.argv[2]
+req = b"\x03" + json.dumps({
+    "Cancel": {
+        "token": "0" * 64,
+        "id": wid,
+        "expected_pid": None,
+        "expected_start_ticks": None,
+    }
+}).encode()
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
+    s.settimeout(5.0)
+    s.connect(sock_path)
+    s.send(req)
+    reply = json.loads(s.recv(65536).decode())
+    assert "Error" in reply and "not authorised" in reply["Error"], reply
+    print(reply["Error"])
+PYEOF
+
+# 3. Stale target identity (wrong PID or reused-PID start_time_ticks) is rejected.
+if "$bin" cancel "$trap_id" --expect-pid "$bystander" 2>"$state/wrong-pid.err"; then exit 1; fi
+grep -F 'does not match' "$state/wrong-pid.err" >/dev/null
+if "$bin" cancel "$trap_id" --expect-pid "$live_pid" --expect-start-ticks "$((live_start + 1))" 2>"$state/reused-pid.err"; then exit 1; fi
+grep -F 'does not match' "$state/reused-pid.err" >/dev/null
+# Wait for trapper.sh to complete two loop iterations after the rejected cancels
+# so any unintended SIGTERM would have fired trap-caught before we proceed.
+ticks_before=$(wc -l <"$state/trap-ticks")
+for _ in {1..100}; do
+  ticks_now=$(wc -l <"$state/trap-ticks")
+  if test "$ticks_now" -ge "$((ticks_before + 2))"; then break; fi
+  sleep .04
+done
+test "$(wc -l <"$state/trap-ticks")" -ge "$((ticks_before + 2))"
+kill -0 "$bystander"
+test ! -e "$state/trap-caught"
+
+# 4. Authorised cancel reports cancel_pending until the host confirms exit.
+"$bin" cancel "$trap_id" --expect-pid "$live_pid" --expect-start-ticks "$live_start" --json >"$state/cancel.json"
+jq -e --arg id "$trap_id" --argjson pid "$live_pid" --argjson start "$live_start" '
+  .id == $id and .stale == false and .state == "cancel_pending"
+  and .pid == $pid and .start_time_ticks == $start
+' "$state/cancel.json" >/dev/null
+for _ in {1..100}; do test -e "$state/trap-caught" && break; sleep .04; done
+test -e "$state/trap-caught"
+"$bin" status --json | jq -e --arg id "$trap_id" '.workloads[0].id == $id and .workloads[0].state == "cancel_pending"' >/dev/null
+"$bin" inspect "$trap_id" --json | jq -e '.view.state == "cancel_pending" and .view.stale == false' >/dev/null
+"$bin" explain "$trap_id" | grep -F 'waiting for the host to confirm exit' >/dev/null
+kill -0 "$bystander"
+RECONNECT
+
+touch trap-release
+trap_done() {
+  "$bin" inspect "$trap_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .view.state == "completed"' >/dev/null
+}
+wait_for trap_done
+# A stale cancel after completion must fail without touching the bystander.
+if "$bin" cancel "$trap_id" 2>stale-cancel.err; then exit 1; fi
+grep -F 'already finished' stale-cancel.err >/dev/null
+kill -0 "$bystander"
+kill "$bystander" 2>/dev/null || true
+wait "$bystander" 2>/dev/null || true
+echo 'PASS: reconnected views matched, unauthorised and stale cancels failed and pending cancel cleared on exit'
+
+# Four active run handlers must still leave control slots open for status and
+# cancel while rejecting a fifth run request.
+rm -f four-release four-ready.*
+four_pids=()
+for i in 1 2 3 4; do
+  "$bin" run --service --need-mib 4 -- sh -c "touch four-ready.$i; while ! test -f four-release; do sleep .04; done" 2>"four.$i.err" &
+  four_pids+=("$!")
+done
+for i in 1 2 3 4; do
+  wait_for test -e "four-ready.$i"
+done
+rc=0
+"$bin" run --service --need-mib 4 -- touch unexpected 2>fifth-run.err || rc=$?
+test "$rc" = 1
+grep -F 'cannot accept another run request' fifth-run.err >/dev/null
+test ! -e unexpected
+"$bin" status --json >four-status.json
+jq -e '.service_state == "running" and (.workloads | length) == 4' four-status.json >/dev/null
+cancel_four_id=$(jq -r '.workloads[0].id' four-status.json)
+"$bin" cancel "$cancel_four_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+touch four-release
+for p in "${four_pids[@]}"; do
+  wait "$p" || true
+done
+"$bin" inspect "$cancel_four_id" --json | jq -e '.outcome.kind == "signaled"' >/dev/null
+echo 'PASS: four active runs rejected a fifth run while keeping status and cancel available'
+
+# A corrupt receipt file must be reported by status and doctor rather than
+# silently ignored.
+corrupt_id='11111111-1111-4111-8111-111111111111'
+printf '{not-json\n' >"cede/$corrupt_id.json"
+"$bin" status --json | jq -e '.receipt_scan_ok == false and (.receipt_scan_error | length) > 0' >/dev/null
+"$bin" status | grep -F 'Cede could not scan all saved receipts.' >/dev/null
+"$bin" doctor --json | jq -e '.receipt_scan_ok == false and (.receipt_scan_error | length) > 0' >/dev/null
+rm "cede/$corrupt_id.json"
+echo 'PASS: corrupt receipt reported in status and doctor'
+
 # Overload rejection must deliver the service refusal instead of Broken pipe.
 python3 - "$state/cede/owner.sock" "$bin" >overload-out <<'PYEOF'
 import select, socket, subprocess, sys, time
@@ -273,7 +453,7 @@ socks = []
 try:
     deadline = time.monotonic() + 5.0
     while True:
-        while len(socks) < 4:
+        while len(socks) < 8:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             s.connect(sock_path)
             socks.append(s)
@@ -283,7 +463,7 @@ try:
         for s in ready:
             socks.remove(s)
             s.close()
-        assert time.monotonic() < deadline, "timed out holding four handler slots"
+        assert time.monotonic() < deadline, "timed out holding eight handler slots"
     proc = subprocess.run(
         [bin_path, "run", "--service", "--need-mib", "1", "--", "touch", "unexpected"],
         capture_output=True,
@@ -325,7 +505,9 @@ if wait "$client"; then exit 1; fi
 client=
 touch release
 wait_for test -e finished
-"$bin" inspect "$id" --json | jq -e '.outcome.kind == "uncollected"' >/dev/null
+"$bin" inspect "$id" --json | jq -e '.outcome.kind == "uncollected" and .view.stale == true and .view.state == "unknown" and (.view.permissions | index("cancel") == null)' >/dev/null
+"$bin" status --json | jq -e --arg id "$id" '.stale == true and .service_state == "stopped" and any(.workloads[]; .id == $id and .stale == true and .state == "unknown")' >/dev/null
+"$bin" explain "$id" --json | jq -e '.stale == true and .state == "unknown" and (.permissions | index("cancel") == null)' >/dev/null
 expect_serve_refused restart
 grep -F "Receipt $id has no final result" restart
 printf 'once\n' | cmp - crash-starts

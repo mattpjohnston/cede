@@ -366,7 +366,7 @@ impl PreparedScope {
     }
 }
 
-fn host_has_swap() -> Result<bool> {
+pub(super) fn host_has_swap() -> Result<bool> {
     let info = fs::read_to_string("/proc/meminfo")?;
     let Some(line) = info.lines().find_map(|s| s.strip_prefix("SwapTotal:")) else {
         return Ok(true);

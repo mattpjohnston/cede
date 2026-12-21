@@ -2,7 +2,12 @@ pub mod reservations;
 pub mod scope;
 pub mod service;
 
-use crate::receipt::{Boundary, GroupLimit, Memory, Outcome, Reason, Receipt, effective_limits};
+use crate::{
+    receipt::{Boundary, GroupLimit, Memory, Outcome, Reason, Receipt, effective_limits},
+    view::{
+        ActionPermission, DoctorReport, ServiceHealth, StatusReport, WorkloadState, WorkloadView,
+    },
+};
 use anyhow::{Context, Result, ensure};
 use cede::{Budget, Decision};
 use reservations::Reservations;
@@ -39,12 +44,16 @@ fn now() -> Result<u64> {
         .try_into()?)
 }
 
-fn read_cgroup_limits() -> Result<(String, Vec<GroupLimit>)> {
-    let membership = fs::read_to_string("/proc/self/cgroup")?;
-    let relative = membership
-        .lines()
-        .find_map(|s| s.strip_prefix("0::/"))
-        .context("no unified cgroup v2 membership")?;
+fn hostname() -> Result<String> {
+    Ok(fs::read_to_string("/proc/sys/kernel/hostname")?
+        .trim()
+        .to_owned())
+}
+
+pub(super) fn read_limits_for_cgroup_path(cgroup_path: &str) -> Result<Vec<GroupLimit>> {
+    let relative = cgroup_path
+        .strip_prefix('/')
+        .context("invalid cgroup path")?;
     ensure!(
         !relative.is_empty()
             && Path::new(relative)
@@ -72,7 +81,18 @@ fn read_cgroup_limits() -> Result<(String, Vec<GroupLimit>)> {
             current_bytes: current,
         });
     }
-    Ok((format!("/{relative}"), limits))
+    Ok(limits)
+}
+
+fn read_cgroup_limits() -> Result<(String, Vec<GroupLimit>)> {
+    let membership = fs::read_to_string("/proc/self/cgroup")?;
+    let relative = membership
+        .lines()
+        .find_map(|s| s.strip_prefix("0::/"))
+        .context("no unified cgroup v2 membership")?;
+    let cgroup_path = format!("/{relative}");
+    let limits = read_limits_for_cgroup_path(&cgroup_path)?;
+    Ok((cgroup_path, limits))
 }
 
 fn memory_with_cgroup() -> Result<(Memory, String)> {
@@ -348,6 +368,11 @@ fn supervise_scoped(
         return Ok(75);
     }
     if let Some(ctx) = service {
+        ctx.reservations.set_boundary(
+            id,
+            prepared.boundary.clone(),
+            prepared.memory.limits.clone(),
+        )?;
         ctx.reservations.register_pid(id, prepared.child_pid())?;
     }
     let status = match prepared.launch_and_wait() {
@@ -432,17 +457,17 @@ fn supervise(
         (memory, cgroup, None)
     };
     let leaf_limited = memory.limits.first().is_some_and(|g| g.path == cgroup);
-    let mut receipt = build_receipt(
-        id,
-        requested_bytes,
-        memory,
-        Boundary::inherited(cgroup, leaf_limited),
-        slot.free,
-    )?;
+    let boundary = Boundary::inherited(cgroup, leaf_limited);
+    let limits_snapshot = memory.limits.clone();
+    let mut receipt = build_receipt(id, requested_bytes, memory, boundary.clone(), slot.free)?;
     save(state, &receipt).context("Cede could not save the receipt. The command did not start.")?;
     announce(&receipt);
     if let Outcome::Deferred { .. } = receipt.outcome {
         return Ok(75);
+    }
+    if let Some(ctx) = service {
+        ctx.reservations
+            .set_boundary(id, boundary, limits_snapshot)?;
     }
 
     let mut command = Command::new(&spec.program);
@@ -492,4 +517,162 @@ fn supervise(
         g.release();
     }
     exit
+}
+
+pub(super) struct ReceiptScan {
+    pub(super) unresolved: Vec<Receipt>,
+    pub(super) latest_ms: u64,
+    pub(super) ok: bool,
+    pub(super) error: Option<String>,
+}
+
+pub(super) fn scan_receipts(state: &Path) -> ReceiptScan {
+    let entries = match receipt_files(state) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return ReceiptScan {
+                unresolved: Vec::new(),
+                latest_ms: 0,
+                ok: false,
+                error: Some(format!("{error:#}")),
+            };
+        }
+    };
+    let mut unresolved = Vec::new();
+    let mut latest_ms = 0u64;
+    let mut first_error = None;
+    for (_, path, id) in entries {
+        let parsed = fs::read(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| Ok(serde_json::from_slice::<Receipt>(&bytes)?))
+            .and_then(|saved| {
+                saved.validate(id)?;
+                Ok(saved)
+            });
+        match parsed {
+            Ok(saved) => {
+                latest_ms = latest_ms.max(saved.recorded_at_unix_ms);
+                if matches!(saved.outcome, Outcome::Uncollected) {
+                    unresolved.push(saved);
+                }
+            }
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(format!("Receipt {id} could not be validated. {error:#}"));
+                }
+            }
+        }
+    }
+    ReceiptScan {
+        unresolved,
+        latest_ms,
+        ok: first_error.is_none(),
+        error: first_error,
+    }
+}
+
+pub fn status(state: &Path) -> Result<StatusReport> {
+    if let Some(report) = service::query_status(state)? {
+        return Ok(report);
+    }
+    let uid = getuid().as_raw();
+    let host = hostname()?;
+    let scan = scan_receipts(state);
+    let workloads = scan
+        .unresolved
+        .into_iter()
+        .map(|saved| WorkloadView {
+            id: saved.id,
+            host: saved.host,
+            actor: saved.uid,
+            observed_at_unix_ms: saved.recorded_at_unix_ms,
+            stale: true,
+            state: WorkloadState::Unknown,
+            permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
+            requested_bytes: saved.requested_bytes,
+            enforced_limits: saved.memory.limits,
+            boundary: saved.boundary,
+            pid: None,
+            start_time_ticks: None,
+            outcome: Some(saved.outcome),
+        })
+        .collect();
+    Ok(StatusReport {
+        host,
+        actor: Some(uid),
+        observed_at_unix_ms: scan.latest_ms,
+        stale: true,
+        service_state: ServiceHealth::Stopped,
+        service_cgroup: None,
+        enforced_limits: Vec::new(),
+        total_reserved_bytes: 0,
+        receipt_scan_ok: scan.ok,
+        receipt_scan_error: scan.error,
+        permissions: vec![
+            ActionPermission::Doctor,
+            ActionPermission::Status,
+            ActionPermission::Inspect,
+            ActionPermission::Explain,
+        ],
+        workloads,
+    })
+}
+
+pub fn doctor(state: &Path) -> Result<DoctorReport> {
+    let uid = getuid().as_raw();
+    let host = hostname()?;
+    let observed_at_unix_ms = now()?;
+    let state_dir_ok = state
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700);
+    let (cgroup, memory_controller_ok, swap_controller_ok, enforced_limits) =
+        match read_cgroup_limits() {
+            Ok((cg, limits)) => {
+                let swap_path = Path::new("/sys/fs/cgroup")
+                    .join(cg.trim_start_matches('/'))
+                    .join("memory.swap.max");
+                let swap_ok = swap_path.try_exists().unwrap_or(false)
+                    || !scope::host_has_swap().unwrap_or(true);
+                (Some(cg), true, swap_ok, limits)
+            }
+            Err(_) => (None, false, false, Vec::new()),
+        };
+    let systemd_user_ok = Command::new("systemd-run")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+        && Command::new("systemctl")
+            .args(["--user", "show", "--property=Version"])
+            .output()
+            .is_ok_and(|out| out.status.success());
+    let (service_state, cancel_authorized) = service::ping_service(state);
+    let scan = scan_receipts(state);
+    let mut permissions = vec![
+        ActionPermission::Doctor,
+        ActionPermission::Status,
+        ActionPermission::Inspect,
+        ActionPermission::Explain,
+    ];
+    if service_state == ServiceHealth::Running && cancel_authorized {
+        permissions.push(ActionPermission::Cancel);
+    }
+    Ok(DoctorReport {
+        host,
+        actor: Some(uid),
+        observed_at_unix_ms,
+        stale: service_state == ServiceHealth::Unreachable,
+        platform: "linux".to_owned(),
+        state_dir: state.display().to_string(),
+        state_dir_ok,
+        cgroup,
+        memory_controller_ok,
+        swap_controller_ok,
+        systemd_user_ok,
+        service_state,
+        enforced_limits,
+        receipt_scan_ok: scan.ok,
+        receipt_scan_error: scan.error,
+        unresolved_receipts: scan.unresolved.into_iter().map(|r| r.id).collect(),
+        permissions,
+    })
 }

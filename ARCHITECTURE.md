@@ -76,17 +76,22 @@ On Linux, `cede serve` holds an exclusive owner lock. A client that selects
 check the peer's user ID and cgroup membership. A sibling scope can have a
 different memory budget, so this version refuses it. There is no fallback.
 
-The service accepts up to four connections at once, shared across active
-workloads, nested requests and admission checks. It receives the working
-directory, arguments and three file descriptors in one packet of at most
-64 KiB. It starts the child and waits for its exit even if the client goes
-away. The receipt remains the record of that attempt. An unfinished receipt
-does not prove the command is still running.
+The service accepts up to eight socket connections at once, with at most four
+active run handlers. When four workloads are active, four connection slots
+remain available for control queries and cancellation. Eight idle connections
+still reach the socket cap. Launch requests require the same user ID and cgroup
+as the service. Each launch request sends the working directory, arguments and
+three file descriptors in one packet of at most 64 KiB. Read-only `status` and
+`inspect` queries require the same user ID so a user can reconnect from another terminal. Cancellation requires the same
+user ID and the service's private `owner.token` verified in constant time.
+The service opens a Linux `pidfd` and records `/proc/<pid>/stat` start time
+when starting each workload so stale cancellation requests cannot signal a
+reused process ID. Cancellation reports `cancel_pending` until the host
+confirms exit.
 
 On restart the service checks stored receipts before it accepts requests.
 It refuses to start with an unresolved attempt and never replays a command.
-The lock does not reserve bytes across users. Creating new boundaries,
-verifying live status and cancelling work are separate tasks.
+The lock does not reserve bytes across users.
 
 ## Other operating systems
 
