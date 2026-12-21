@@ -13,7 +13,7 @@ compile src/lib.rs
 
 # A test must fail on each deliberate fault. Compile errors do not count.
 mutate() {
-  local original=$1 replacement=$2
+  local original=$1 replacement=$2 expected_test=$3
   awk -v before="$original" -v after="$replacement" '
     { i=index($0, before); if (i) { n++; $0=substr($0,1,i-1) after substr($0,i+length(before)) }; print }
     END { if (n!=1) exit 1 }' src/lib.rs >"$tmp/changed.rs"
@@ -22,12 +22,14 @@ mutate() {
     echo "The test missed this change: $replacement" >&2
     exit 1
   fi
-  grep -q 'admission_matches_the_capacity_contract .* FAILED' "$tmp/log"
+  grep -q "$expected_test .* FAILED" "$tmp/log"
   printf 'The test caught %s\n' "$replacement"
 }
-mutate 'request.get() >' 'request.get() >='
-mutate 'if !slot_free' 'if slot_free'
-mutate '.min(' '.max('
+mutate 'request.get() >' 'request.get() >=' 'admission_matches_the_capacity_contract'
+mutate 'if !slot_free' 'if slot_free' 'admission_matches_the_capacity_contract'
+mutate '.min(' '.max(' 'admission_matches_the_capacity_contract'
+mutate '.all(|limit|' '.any(|limit|' 'boundary_preservation_matches_ancestor_contract'
+mutate "|tail| tail.starts_with('/')" '|_| true' 'boundary_preservation_matches_ancestor_contract'
 result=$(z3 formal/admission.smt2)
 if [[ $result != unsat ]]; then
   echo 'Z3 did not prove the memory rule. Run z3 formal/admission.smt2.' >&2

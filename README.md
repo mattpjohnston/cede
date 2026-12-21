@@ -10,9 +10,10 @@ A test program can exit 75. Cede can also return 75 without starting the tests.
 The receipt tells you which happened.
 
 This prototype admits one command at a time per state directory.
-It requires a memory limit in the current cgroup v2 hierarchy. It does not
-create limits, reserve memory, queue work or protect other sessions. You can
-read saved receipts on macOS.
+It either checks an existing memory limit in the current cgroup v2 hierarchy or
+creates and verifies a new systemd user scope with `--limit-mib`. It does not
+reserve memory across competing requests, queue work or protect other sessions.
+You can read saved receipts on macOS.
 
 ## Try it
 
@@ -21,6 +22,12 @@ Use a disposable shell, not a production workload.
 
 ```sh
 cargo build --locked
+./target/debug/cede run --need-mib 1 --limit-mib 128 -- sh -c 'echo ran; exit 75'
+```
+
+You can also run without `--limit-mib` inside an existing bounded scope:
+
+```sh
 systemd-run --user --scope --quiet --collect -p MemoryMax=128M -p MemorySwapMax=0 \
   -- ./target/debug/cede run --need-mib 1 -- sh -c 'echo ran; exit 75'
 ```
@@ -33,13 +40,17 @@ same host with the same state directory:
 ./target/debug/cede inspect <id> --json
 ```
 
-Repeat the launch with `--need-mib 129`. The scope cannot accommodate the request.
-Cede returns 75 without starting the command. Compare
+Repeat the launch with `--need-mib 129 --limit-mib 128`. The scope cannot
+accommodate the request. Cede returns 75 without starting the command. Compare
 `outcome.kind`: `exited` with `code: 75` versus `deferred` with `reason: memory`.
-The receipt lists the path and usage of each cgroup with a finite limit.
-You can still read these values after systemd removes the scope.
+The receipt lists the path and usage of each cgroup with a finite limit, plus
+the processes the boundary covers and leaves outside. You can still read these
+values after systemd removes the scope.
 
-Deferred means **not queued**. The request is an estimate, not a new limit.
+Deferred means **not queued**. `--need-mib` is an estimate. With `--limit-mib`,
+Cede asks systemd to enforce a memory ceiling on a new scope. Cede refuses to
+run if it cannot verify that ceiling or if the new scope would leave a bounded
+caller cgroup behind.
 
 Cede keeps up to 256 receipts in `$XDG_STATE_HOME/cede` or `~/.local/state/cede`.
 It keeps unresolved attempts even when newer receipts arrive.

@@ -1,6 +1,7 @@
+pub mod scope;
 pub mod service;
 
-use crate::receipt::{GroupLimit, Memory, Outcome, Reason, Receipt, effective_limits};
+use crate::receipt::{Boundary, GroupLimit, Memory, Outcome, Reason, Receipt, effective_limits};
 use anyhow::{Context, Result, ensure};
 use cede::{Budget, Decision};
 use rustix::process::getuid;
@@ -8,15 +9,26 @@ use std::{
     ffi::OsString,
     fs::{self, File, TryLockError},
     num::NonZeroU64,
-    os::unix::{
-        fs::{DirBuilderExt, MetadataExt},
-        process::ExitStatusExt,
+    os::{
+        fd::OwnedFd,
+        unix::{
+            fs::{DirBuilderExt, MetadataExt},
+            process::ExitStatusExt,
+        },
     },
     path::{Component, Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus},
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+
+pub struct LaunchSpec {
+    pub dir: Option<PathBuf>,
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    pub stdio: Option<(OwnedFd, OwnedFd, OwnedFd)>,
+    pub limit_bytes: Option<NonZeroU64>,
+}
 
 fn now() -> Result<u64> {
     Ok(SystemTime::now()
@@ -25,32 +37,17 @@ fn now() -> Result<u64> {
         .try_into()?)
 }
 
-fn memory() -> Result<Memory> {
-    let info = fs::read_to_string("/proc/meminfo")?;
-    let bytes = |key: &str| -> Result<u64> {
-        let line = info
-            .lines()
-            .find_map(|s| s.strip_prefix(key))
-            .context("missing memory reading")?;
-        let kib = line
-            .trim()
-            .strip_suffix(" kB")
-            .context("unexpected memory unit")?
-            .parse::<u64>()?;
-        kib.checked_mul(1024).context("memory reading overflow")
-    };
-    let available_bytes = bytes("MemAvailable:")?;
-    let reserve_bytes = bytes("MemTotal:")? / 100 * 15;
-
+fn read_cgroup_limits() -> Result<(String, Vec<GroupLimit>)> {
     let membership = fs::read_to_string("/proc/self/cgroup")?;
     let relative = membership
         .lines()
         .find_map(|s| s.strip_prefix("0::/"))
         .context("no unified cgroup v2 membership")?;
     ensure!(
-        Path::new(relative)
-            .components()
-            .all(|c| matches!(c, Component::Normal(_))),
+        !relative.is_empty()
+            && Path::new(relative)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_))),
         "cgroup outside visible hierarchy"
     );
     let root = Path::new("/sys/fs/cgroup");
@@ -73,21 +70,49 @@ fn memory() -> Result<Memory> {
             current_bytes: current,
         });
     }
-    let (ceiling_bytes, cgroup_free_bytes) = effective_limits(&limits)
-        .context("Cede found no memory limit. Run this command in a bounded cgroup v2 scope.")?;
+    Ok((format!("/{relative}"), limits))
+}
+
+fn memory_with_cgroup() -> Result<(Memory, String)> {
+    let info = fs::read_to_string("/proc/meminfo")?;
+    let bytes = |key: &str| -> Result<u64> {
+        let line = info
+            .lines()
+            .find_map(|s| s.strip_prefix(key))
+            .context("missing memory reading")?;
+        let kib = line
+            .trim()
+            .strip_suffix(" kB")
+            .context("unexpected memory unit")?
+            .parse::<u64>()?;
+        kib.checked_mul(1024).context("memory reading overflow")
+    };
+    let available_bytes = bytes("MemAvailable:")?;
+    let reserve_bytes = bytes("MemTotal:")? / 100 * 15;
+    let (cgroup, limits) = read_cgroup_limits()?;
+    let (ceiling_bytes, cgroup_free_bytes) = effective_limits(&limits).context(
+        "Cede found no memory limit. Pass --limit-mib or run this command in a bounded cgroup v2 scope.",
+    )?;
     let budget = Budget {
         available_bytes,
         reserve_bytes,
         cgroup_free_bytes,
     };
-    Ok(Memory {
-        available_bytes,
-        reserve_bytes,
-        inherited_limit: ceiling_bytes,
-        limits,
-        cgroup_free_bytes,
-        headroom_bytes: budget.headroom(),
-    })
+    Ok((
+        Memory {
+            available_bytes,
+            reserve_bytes,
+            inherited_limit: ceiling_bytes,
+            limits,
+            cgroup_free_bytes,
+            headroom_bytes: budget.headroom(),
+        },
+        cgroup,
+    ))
+}
+
+fn memory() -> Result<Memory> {
+    Ok(memory_with_cgroup()?.0)
 }
 
 const MAX_RECEIPTS: usize = 256;
@@ -159,12 +184,22 @@ fn prepare(state: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn run(state: &Path, requested_bytes: NonZeroU64, args: &[OsString]) -> Result<u8> {
+pub fn run(
+    state: &Path,
+    requested_bytes: NonZeroU64,
+    limit_bytes: Option<NonZeroU64>,
+    args: &[OsString],
+) -> Result<u8> {
     prepare(state)?;
-    let (program, args) = args.split_first().context("missing command")?;
-    let mut command = Command::new(program);
-    command.args(args);
-    supervise(state, requested_bytes, command, |receipt| {
+    let (program, rest) = args.split_first().context("missing command")?;
+    let spec = LaunchSpec {
+        dir: None,
+        program: program.clone(),
+        args: rest.to_vec(),
+        stdio: None,
+        limit_bytes,
+    };
+    supervise(state, requested_bytes, spec, |receipt| {
         eprintln!("cede: receipt {}", receipt.id);
         if matches!(receipt.outcome, Outcome::Deferred { .. }) {
             eprintln!("{receipt}");
@@ -172,10 +207,90 @@ pub fn run(state: &Path, requested_bytes: NonZeroU64, args: &[OsString]) -> Resu
     })
 }
 
+fn outcome_from_status(status: ExitStatus) -> Result<(Outcome, u8)> {
+    if let Some(code) = status.code() {
+        let code = u8::try_from(code)?;
+        Ok((Outcome::Exited { code }, code))
+    } else {
+        let signal = status.signal().context("missing signal")?;
+        Ok((Outcome::Signaled { signal }, u8::try_from(128 + signal)?))
+    }
+}
+
+fn decision_outcome(decision: Decision) -> Outcome {
+    match decision {
+        Decision::Busy => Outcome::Deferred {
+            reason: Reason::Busy,
+        },
+        Decision::InsufficientMemory => Outcome::Deferred {
+            reason: Reason::Memory,
+        },
+        Decision::Admit => Outcome::Uncollected,
+    }
+}
+
+fn finish_receipt(state: &Path, receipt: &mut Receipt, status: ExitStatus) -> Result<u8> {
+    let (outcome, exit) = outcome_from_status(status)?;
+    receipt.outcome = outcome;
+    receipt.recorded_at_unix_ms = now()?;
+    save(state, receipt)
+        .context("The command ran. Cede could not save the result. Check before you retry.")?;
+    Ok(exit)
+}
+
+fn supervise_scoped(
+    state: &Path,
+    requested_bytes: NonZeroU64,
+    limit_bytes: NonZeroU64,
+    free: bool,
+    spec: LaunchSpec,
+    announce: impl FnOnce(&Receipt),
+) -> Result<u8> {
+    let uid = getuid().as_raw();
+    let id = Uuid::new_v4();
+    let host = fs::read_to_string("/proc/sys/kernel/hostname")?
+        .trim()
+        .to_owned();
+    let prepared = scope::prepare(state, id, limit_bytes, spec)?;
+    let sampled_at_unix_ms = now()?;
+    let outcome = decision_outcome(prepared.memory.budget().decide(requested_bytes, free));
+    let mut receipt = Receipt {
+        schema: 3,
+        id,
+        uid,
+        host,
+        sampled_at_unix_ms,
+        recorded_at_unix_ms: sampled_at_unix_ms,
+        requested_bytes,
+        memory: prepared.memory.clone(),
+        boundary: Some(prepared.boundary.clone()),
+        outcome,
+    };
+    if let Err(error) = save(state, &receipt) {
+        prepared.abort();
+        return Err(error).context("Cede could not save the receipt. The command did not start.");
+    }
+    announce(&receipt);
+    if let Outcome::Deferred { .. } = receipt.outcome {
+        prepared.abort();
+        return Ok(75);
+    }
+    let status = match prepared.launch_and_wait()? {
+        scope::ScopeOutcome::Exited(status) => status,
+        scope::ScopeOutcome::LaunchFailed(message) => {
+            receipt.outcome = Outcome::LaunchFailed;
+            receipt.recorded_at_unix_ms = now()?;
+            save(state, &receipt)?;
+            return Err(anyhow::anyhow!(message)).context("Cede could not launch the command.");
+        }
+    };
+    finish_receipt(state, &mut receipt, status)
+}
+
 fn supervise(
     state: &Path,
     requested_bytes: NonZeroU64,
-    mut command: Command,
+    spec: LaunchSpec,
     announce: impl FnOnce(&Receipt),
 ) -> Result<u8> {
     let uid = getuid().as_raw();
@@ -190,19 +305,15 @@ fn supervise(
         Err(TryLockError::WouldBlock) => false,
         Err(TryLockError::Error(e)) => return Err(e.into()),
     };
-    let memory = memory()?;
+    if let Some(limit_bytes) = spec.limit_bytes {
+        return supervise_scoped(state, requested_bytes, limit_bytes, free, spec, announce);
+    }
+
+    let (memory, cgroup) = memory_with_cgroup()?;
+    let leaf_limited = memory.limits.first().is_some_and(|g| g.path == cgroup);
     let sampled_at_unix_ms = now()?;
-    let outcome = match memory.budget().decide(requested_bytes, free) {
-        Decision::Busy => Outcome::Deferred {
-            reason: Reason::Busy,
-        },
-        Decision::InsufficientMemory => Outcome::Deferred {
-            reason: Reason::Memory,
-        },
-        Decision::Admit => Outcome::Uncollected,
-    };
     let mut receipt = Receipt {
-        schema: 2,
+        schema: 3,
         id: Uuid::new_v4(),
         uid,
         host: fs::read_to_string("/proc/sys/kernel/hostname")?
@@ -211,8 +322,9 @@ fn supervise(
         sampled_at_unix_ms,
         recorded_at_unix_ms: sampled_at_unix_ms,
         requested_bytes,
-        memory,
-        outcome,
+        memory: memory.clone(),
+        boundary: Some(Boundary::inherited(cgroup, leaf_limited)),
+        outcome: decision_outcome(memory.budget().decide(requested_bytes, free)),
     };
     save(state, &receipt).context("Cede could not save the receipt. The command did not start.")?;
     announce(&receipt);
@@ -220,6 +332,14 @@ fn supervise(
         return Ok(75);
     }
 
+    let mut command = Command::new(&spec.program);
+    command.args(&spec.args);
+    if let Some(dir) = &spec.dir {
+        command.current_dir(dir);
+    }
+    if let Some((input, output, error)) = spec.stdio {
+        command.stdin(input).stdout(output).stderr(error);
+    }
     // Close any stream descriptors owned by Command right after spawn so the
     // service does not keep child pipes open while waiting for exit.
     let spawned = command.spawn();
@@ -230,22 +350,11 @@ fn supervise(
             receipt.outcome = Outcome::LaunchFailed;
             receipt.recorded_at_unix_ms = now()?;
             save(state, &receipt)?;
-            return Err(error).context("could not launch command");
+            return Err(error).context("Cede could not launch the command.");
         }
     };
     let status = child
         .wait()
         .context("Cede lost the exit status. Check the command before you retry.")?;
-    let (outcome, exit) = if let Some(code) = status.code() {
-        let code = u8::try_from(code)?;
-        (Outcome::Exited { code }, code)
-    } else {
-        let signal = status.signal().context("missing signal")?;
-        (Outcome::Signaled { signal }, u8::try_from(128 + signal)?)
-    };
-    receipt.outcome = outcome;
-    receipt.recorded_at_unix_ms = now()?;
-    save(state, &receipt)
-        .context("The command ran. Cede could not save the result. Check before you retry.")?;
-    Ok(exit)
+    finish_receipt(state, &mut receipt, status)
 }

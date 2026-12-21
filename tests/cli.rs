@@ -9,6 +9,7 @@ fn invalid_input_is_not_a_resource_decision() {
     for args in [
         vec!["inspect", "../outside", "--json"],
         vec!["run", "--need-mib", "0", "--", "true"],
+        vec!["run", "--need-mib", "1", "--limit-mib", "0", "--", "true"],
         vec!["run", "--need-mib", "1"],
     ] {
         let output = Command::new(BIN).args(args).output().unwrap();
@@ -119,4 +120,100 @@ fn inspect_rejects_missing_mismatched_or_inconsistent_receipts() {
     let mismatch = inspect();
     assert!(!mismatch.status.success());
     assert_eq!(mismatch.stdout, b"");
+}
+
+#[test]
+fn inspect_validates_schema_3_boundaries() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let inspect = || {
+        Command::new(BIN)
+            .env("XDG_STATE_HOME", state.path())
+            .args(["inspect", ID, "--json"])
+            .output()
+            .unwrap()
+    };
+
+    let mut scoped = serde_json::json!({
+        "schema": 3, "id": ID, "host": "test-host", "uid": 1000, "sampled_at_unix_ms": 1,
+        "recorded_at_unix_ms": 2, "requested_bytes": 1,
+        "memory": {
+            "available_bytes": 10, "reserve_bytes": 1, "ceiling_bytes": 4,
+            "cgroup_free_bytes": 3, "headroom_bytes": 3,
+            "limits": [
+                {"path": "/pool/job.scope", "max_bytes": 4, "current_bytes": 1},
+                {"path": "/pool", "max_bytes": 10, "current_bytes": 7}
+            ]
+        },
+        "outcome": {"kind": "exited", "code": 0}
+    });
+    std::fs::write(&file, scoped.to_string()).unwrap();
+    assert!(
+        !inspect().status.success(),
+        "accepted schema 3 without boundary details"
+    );
+
+    scoped["boundary"] = serde_json::json!({
+        "kind": "created_scope",
+        "cgroup": "/pool/job.scope",
+        "requested_limit_bytes": 4,
+        "covers": ["command", "ordinary_children"],
+        "leaves_outside": ["caller_cgroup", "sibling_scopes", "other_cgroups", "external_services"]
+    });
+    std::fs::write(&file, scoped.to_string()).unwrap();
+    assert!(inspect().status.success());
+    let human_scoped = Command::new(BIN)
+        .env("XDG_STATE_HOME", state.path())
+        .args(["inspect", ID])
+        .output()
+        .unwrap();
+    assert!(human_scoped.status.success());
+    let human_text = String::from_utf8(human_scoped.stdout).unwrap();
+    assert!(human_text.contains("Cede created scope /pool/job.scope"));
+    assert!(human_text.contains("ordinary child processes"));
+    assert!(human_text.contains("leaves outside the caller, sibling scopes"));
+
+    let mut bad_limit = scoped.clone();
+    bad_limit["boundary"]["requested_limit_bytes"] = serde_json::json!(3);
+    std::fs::write(&file, bad_limit.to_string()).unwrap();
+    assert!(
+        !inspect().status.success(),
+        "accepted created scope with a looser cgroup limit than requested"
+    );
+
+    let mut bad_inherited = scoped.clone();
+    bad_inherited["boundary"] = serde_json::json!({
+        "kind": "inherited_cgroup",
+        "cgroup": "/other/job.scope",
+        "covers": ["command", "ordinary_children", "same_cgroup_processes", "shared_ancestor_cgroups"],
+        "leaves_outside": ["other_cgroups"]
+    });
+    std::fs::write(&file, bad_inherited.to_string()).unwrap();
+    assert!(
+        !inspect().status.success(),
+        "accepted inherited boundary outside recorded cgroup limits"
+    );
+
+    let mut ancestor_only = scoped.clone();
+    ancestor_only["memory"]["limits"] =
+        serde_json::json!([{"path": "/pool", "max_bytes": 4, "current_bytes": 1}]);
+    ancestor_only["boundary"] = serde_json::json!({
+        "kind": "inherited_cgroup",
+        "cgroup": "/pool/job.scope",
+        "covers": ["command", "ordinary_children", "same_cgroup_processes", "shared_ancestor_cgroups"],
+        "leaves_outside": ["other_cgroups"]
+    });
+    std::fs::write(&file, ancestor_only.to_string()).unwrap();
+    assert!(inspect().status.success());
+
+    let mut nul_path = scoped;
+    nul_path["memory"]["limits"][0]["path"] = serde_json::json!("/pool/job\0.scope");
+    nul_path["boundary"]["cgroup"] = serde_json::json!("/pool/job\0.scope");
+    std::fs::write(&file, nul_path.to_string()).unwrap();
+    assert!(
+        !inspect().status.success(),
+        "accepted cgroup path with embedded NUL"
+    );
 }
