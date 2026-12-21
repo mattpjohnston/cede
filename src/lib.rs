@@ -35,3 +35,32 @@ impl Budget {
         }
     }
 }
+
+#[must_use]
+pub fn is_valid_cgroup_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.as_bytes().contains(&0)
+        && rest.split('/').all(|s| !matches!(s, "" | "." | ".."))
+}
+
+#[must_use]
+pub fn is_same_or_descendant(child: &str, ancestor: &str) -> bool {
+    if !is_valid_cgroup_path(child) || !is_valid_cgroup_path(ancestor) {
+        return false;
+    }
+    child == ancestor
+        || child
+            .strip_prefix(ancestor)
+            .is_some_and(|tail| tail.starts_with('/'))
+}
+
+#[must_use]
+pub fn preserves_all_limits(target_cgroup: &str, caller_limits: &[&str]) -> bool {
+    is_valid_cgroup_path(target_cgroup)
+        && caller_limits
+            .iter()
+            .all(|limit| is_same_or_descendant(target_cgroup, limit))
+}

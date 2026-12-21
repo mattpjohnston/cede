@@ -1,6 +1,6 @@
 //! Each local connection carries one request. A packet holds the request and
 //! all three streams together, so a partial request can never start a command.
-use super::{Outcome, Receipt, memory, prepare, supervise};
+use super::{LaunchSpec, Outcome, Receipt, memory, prepare, supervise};
 use anyhow::{Context, Result, ensure};
 use rustix::{
     net::{
@@ -22,7 +22,6 @@ use std::{
         unix::{ffi::OsStrExt, fs::FileTypeExt},
     },
     path::Path,
-    process::Command,
     sync::Arc,
     thread,
     time::Duration,
@@ -31,7 +30,7 @@ use std::{
 const SOCKET: &str = "owner.sock";
 const MAX_PACKET: usize = 64 * 1024;
 const STREAMS: usize = 3;
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 fn socket() -> Result<OwnedFd> {
     Ok(net::socket_with(
@@ -91,7 +90,12 @@ fn read_replies(client: &OwnedFd, pre_send: bool) -> Result<u8> {
     }
 }
 
-pub fn submit(state: &Path, bytes: NonZeroU64, args: &[OsString]) -> Result<u8> {
+pub fn submit(
+    state: &Path,
+    bytes: NonZeroU64,
+    limit_bytes: Option<NonZeroU64>,
+    args: &[OsString],
+) -> Result<u8> {
     let client = socket()?;
     net::connect(&client, &SocketAddrUnix::new(state.join(SOCKET))?)
         .context("Cannot reach the Cede service. Nothing started.")?;
@@ -99,6 +103,7 @@ pub fn submit(state: &Path, bytes: NonZeroU64, args: &[OsString]) -> Result<u8> 
     // Unix paths and arguments can contain non-UTF-8 bytes, but never NUL.
     let mut packet = vec![VERSION];
     packet.extend_from_slice(&bytes.get().to_be_bytes());
+    packet.extend_from_slice(&limit_bytes.map_or(0, NonZeroU64::get).to_be_bytes());
     packet.extend_from_slice(std::env::current_dir()?.as_os_str().as_bytes());
     for arg in args {
         packet.push(0);
@@ -170,11 +175,15 @@ fn handle(connection: &OwnedFd, state: &Path) -> Result<u8> {
     let [VERSION, size @ ..] = &packet[..msg.bytes] else {
         anyhow::bail!("The service request version is unsupported.");
     };
-    let (size, fields) = size
+    let (size, rest) = size
         .split_at_checked(8)
         .context("The service request is missing a memory estimate.")?;
     let bytes = NonZeroU64::new(u64::from_be_bytes(size.try_into()?))
         .context("The service request is missing a memory estimate.")?;
+    let (limit, fields) = rest
+        .split_at_checked(8)
+        .context("The service request is missing a memory limit field.")?;
+    let limit_bytes = NonZeroU64::new(u64::from_be_bytes(limit.try_into()?));
     let mut fields = fields.split(|&b| b == 0).map(OsStr::from_bytes);
     let dir = Path::new(
         fields
@@ -194,14 +203,14 @@ fn handle(connection: &OwnedFd, state: &Path) -> Result<u8> {
     else {
         anyhow::bail!("The service request must include three command streams.");
     };
-    let mut command = Command::new(program);
-    command
-        .args(fields)
-        .current_dir(dir)
-        .stdin(input)
-        .stdout(output)
-        .stderr(error);
-    supervise(state, bytes, command, |receipt| {
+    let spec = LaunchSpec {
+        dir: Some(dir.to_path_buf()),
+        program: program.to_os_string(),
+        args: fields.map(OsStr::to_os_string).collect(),
+        stdio: Some((input, output, error)),
+        limit_bytes,
+    };
+    supervise(state, bytes, spec, |receipt| {
         let mut message = format!("cede: receipt {}", receipt.id);
         if matches!(receipt.outcome, Outcome::Deferred { .. }) {
             use std::fmt::Write;

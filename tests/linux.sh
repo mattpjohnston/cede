@@ -3,10 +3,17 @@
 set -euo pipefail
 bin=$(realpath "${1:-target/debug/cede}")
 state=$(mktemp -d)
-trap 'rm -rf "$state"' EXIT
+base_slice="${CEDE_TEST_SLICE:-app.slice}"
+parent_slice="${base_slice%.slice}-cedetest_$$.slice"
+cleanup() {
+  systemctl --user stop "$parent_slice" 2>/dev/null || true
+  systemctl --user revert "$parent_slice" 2>/dev/null || true
+  rm -rf "$state"
+}
+trap cleanup EXIT
 export XDG_STATE_HOME="$state"
 unit="cede-test-$$"
-scope=(systemd-run --user --scope --quiet --collect --slice="${CEDE_TEST_SLICE:-app.slice}"
+scope=(systemd-run --user --scope --quiet --collect --slice="$base_slice"
        -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=30s)
 
 run75() {
@@ -26,8 +33,11 @@ run75() {
 export CEDE_TEST_PRIVATE=cede-test-private-value
 run75 child 1
 test "$(<"$state/out")" = 'child ran'
-jq -e '.schema == 2 and .outcome.kind == "exited" and .outcome.code == 75
-  and .memory.ceiling_bytes <= 134217728' "$state/child" >/dev/null
+jq -e '.schema == 3 and .outcome.kind == "exited" and .outcome.code == 75
+  and .memory.ceiling_bytes <= 134217728
+  and .boundary.kind == "inherited_cgroup"
+  and (.boundary.covers | index("ordinary_children") != null)
+  and (.boundary.leaves_outside | index("sibling_scopes") != null)' "$state/child" >/dev/null
 jq -e --arg leaf "/$unit-child.scope" '
   .memory.limits[0] | (.path | endswith($leaf)) and .max_bytes == 134217728
   and .current_bytes >= 0' "$state/child" >/dev/null
@@ -59,24 +69,226 @@ nested=$(awk '/^cede: receipt / {id=$3} END {print id}' "$state/nested")
 "$bin" inspect "$nested" | grep -F 'Another request held the slot.'
 echo 'PASS: simultaneous admission refused'
 
-# When a bounded parent is provided, verify that a looser leaf never wins.
-if [[ -n ${CEDE_TEST_SLICE:-} ]]; then
-  parent=$(systemctl --user show "$CEDE_TEST_SLICE" -p MemoryMax --value)
-  if [[ $parent =~ ^[0-9]+$ ]]; then
-    rc=0
-    systemd-run --user --quiet --collect --scope --slice="$CEDE_TEST_SLICE" \
-      -p "MemoryMax=$((parent + 1048576))" -p RuntimeMaxSec=15s -- \
-      "$bin" run --need-mib "$((parent / 1048576 + 1))" -- true 2>"$state/parent" || rc=$?
-    test "$rc" = 75
-    ancestor=$(awk '/^cede: receipt / {print $3}' "$state/parent")
-    "$bin" inspect "$ancestor" --json | jq -e --argjson cap "$parent" \
-      '.memory.ceiling_bytes <= $cap and .outcome.reason == "memory"' >/dev/null
-    "$bin" inspect "$ancestor" --json | jq -e --arg slice "/$CEDE_TEST_SLICE" --argjson cap "$parent" \
-      'any(.memory.limits[]; (.path | endswith($slice)) and .max_bytes == $cap)' >/dev/null
-    "$bin" inspect "$ancestor" | grep -F "/$CEDE_TEST_SLICE:"
-    echo 'PASS: ancestor ceiling wins over a looser leaf'
-  fi
+# Create a temporary bounded parent slice so tighter-parent checks always run.
+systemctl --user set-property --runtime "$parent_slice" MemoryMax=64M MemorySwapMax=0
+
+# Start a command with --limit-mib without asking the caller to create a scope
+# with a memory limit, while staying inside the temporary 64 MiB parent slice.
+systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
+  --unit="$unit-parent-shell" -p RuntimeMaxSec=20s -- \
+  bash -euo pipefail -s -- "$bin" "$state" "$parent_slice" <<'SCRIPT'
+bin=$1 state=$2 parent_slice=$3
+export XDG_STATE_HOME=$state
+
+# A 128 MiB requested limit must still obey the 64 MiB parent slice.
+rc=0
+"$bin" run --need-mib 65 --limit-mib 128 -- touch "$state/unexpected" 2>"$state/tight-refused" || rc=$?
+test "$rc" = 75
+test ! -e "$state/unexpected"
+ref_id=$(awk '/^cede: receipt / {print $3}' "$state/tight-refused")
+"$bin" inspect "$ref_id" --json | jq -e --arg slice "/$parent_slice" '
+  .schema == 3
+  and .outcome == {kind:"deferred", reason:"memory"}
+  and .boundary.kind == "created_scope"
+  and .boundary.requested_limit_bytes == 134217728
+  and .memory.ceiling_bytes <= 67108864
+  and .memory.limits[0].path == .boundary.cgroup
+  and .memory.limits[0].max_bytes == 134217728
+  and any(.memory.limits[]; (.path | endswith($slice)) and .max_bytes == 67108864)
+' >/dev/null
+
+# An admitted command runs in the verified new scope, preserves literal args
+# and keeps ordinary children inside the same scope.
+"$bin" run --need-mib 1 --limit-mib 32 -- \
+  sh -c 'printf "%s|%s\n" "$1" "$2"; sh -c "sed -n s/^0:://p /proc/self/cgroup; echo \$\$" & wait; echo "$$"' _ '$$' '$HOME' \
+  >"$state/scoped.out" 2>"$state/scoped.err"
+scoped_id=$(awk '/^cede: receipt / {print $3}' "$state/scoped.err")
+literal=$(sed -n '1p' "$state/scoped.out")
+child_cg=$(sed -n '2p' "$state/scoped.out")
+child_pid=$(sed -n '3p' "$state/scoped.out")
+parent_pid=$(sed -n '4p' "$state/scoped.out")
+test "$literal" = '$$|$HOME'
+test -n "$child_pid"
+test "$child_pid" != "$parent_pid"
+"$bin" inspect "$scoped_id" --json | jq -e --arg cg "$child_cg" --arg slice "/$parent_slice" '
+  .schema == 3
+  and .outcome == {kind:"exited", code:0}
+  and .boundary.kind == "created_scope"
+  and .boundary.cgroup == $cg
+  and .boundary.requested_limit_bytes == 33554432
+  and .memory.ceiling_bytes <= 33554432
+  and (.boundary.covers | index("command") != null and index("ordinary_children") != null)
+  and (.boundary.leaves_outside | index("caller_cgroup") != null and index("sibling_scopes") != null)
+  and any(.memory.limits[]; (.path | endswith($slice)) and .max_bytes == 67108864)
+' >/dev/null
+"$bin" inspect "$scoped_id" | grep -F 'The scope limit covers the command and its ordinary child processes in this scope.' >/dev/null
+"$bin" inspect "$scoped_id" | grep -F 'The scope limit leaves outside the caller, sibling scopes, other cgroups and external services.' >/dev/null
+"$bin" inspect "$scoped_id" | grep -F 'Shared ancestor limits above this scope also constrain sibling scopes under those ancestors.' >/dev/null
+
+# A sibling scope under the same parent slice sits outside the created scope.
+sibling_cg=$(systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
+  --unit="cede-sibling-$$" -p MemoryMax=16M -p MemorySwapMax=0 -p RuntimeMaxSec=10s -- \
+  sed -n 's/^0:://p' /proc/self/cgroup)
+test "$sibling_cg" != "$child_cg"
+
+# Service mode inside a bounded slice can also create verified child scopes.
+svc_state="$state/svc"
+mkdir -p "$svc_state"
+export XDG_STATE_HOME=$svc_state
+(cd / && exec "$bin" serve) >"$svc_state/owner.log" 2>&1 &
+svc_pid=$!
+cleanup_svc() {
+  kill "$svc_pid" 2>/dev/null || true
+  wait "$svc_pid" 2>/dev/null || true
+}
+trap cleanup_svc EXIT
+for _ in {1..100}; do grep -q ready "$svc_state/owner.log" && break; sleep .04; done
+"$bin" run --service --need-mib 1 --limit-mib 32 -- \
+  sed -n 's/^0:://p' /proc/self/cgroup >"$svc_state/out" 2>"$svc_state/err"
+svc_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/err")
+svc_cg=$(cat "$svc_state/out")
+"$bin" inspect "$svc_id" --json | jq -e --arg cg "$svc_cg" '
+  .schema == 3
+  and .outcome == {kind:"exited", code:0}
+  and .boundary.kind == "created_scope"
+  and .boundary.cgroup == $cg
+  and .memory.ceiling_bytes <= 33554432
+' >/dev/null
+SCRIPT
+echo 'PASS: verified scope obeyed tighter parent slice, covered ordinary children and excluded siblings'
+
+# Creating a new scope from inside a bounded caller scope would make it a
+# sibling and drop the caller limit. Cede must refuse before launching.
+if "${scope[@]}" --unit="$unit-caller-scope" -- \
+    "$bin" run --need-mib 1 --limit-mib 32 -- touch "$state/unexpected" 2>"$state/sibling-escape"; then
+  exit 1
 fi
+grep -F 'without leaving the bounded cgroup' "$state/sibling-escape" >/dev/null
+test ! -e "$state/unexpected"
+echo 'PASS: refused to escape a bounded caller scope into a sibling scope'
+
+# Missing controllers: move into a real cgroup v2 child with no controllers and
+# verify both inherited and --limit-mib launches refuse before running.
+systemd-run --user --quiet --collect --scope --slice="$base_slice" \
+  --unit="$unit-nocontroller" -p Delegate=yes -p RuntimeMaxSec=15s -- \
+  python3 - "$bin" "$state" <<'PYEOF'
+import os, pathlib, subprocess, sys
+
+bin_path, state_dir = sys.argv[1], sys.argv[2]
+cg = pathlib.Path("/sys/fs/cgroup" + pathlib.Path("/proc/self/cgroup").read_text().strip().split("0::", 1)[1])
+sub = cg / "no-controllers"
+sub.mkdir()
+try:
+    (sub / "cgroup.procs").write_text(str(os.getpid()))
+    assert not (sub / "memory.max").exists(), "expected missing memory controller"
+    env = dict(os.environ, XDG_STATE_HOME=state_dir)
+    for args in [
+        [bin_path, "run", "--need-mib", "1", "--", "touch", f"{state_dir}/unexpected"],
+        [bin_path, "run", "--need-mib", "1", "--limit-mib", "32", "--", "touch", f"{state_dir}/unexpected"],
+    ]:
+        proc = subprocess.run(args, env=env, capture_output=True, text=True)
+        assert proc.returncode != 0, f"expected refusal for {args}"
+        assert "cannot verify memory controller" in proc.stderr, proc.stderr
+        assert not os.path.exists(f"{state_dir}/unexpected")
+finally:
+    (cg / "cgroup.procs").write_text(str(os.getpid()))
+    sub.rmdir()
+PYEOF
+echo 'PASS: refused launch when memory controller is missing'
+
+# Broken scope launchers test that Cede rejects a missing scope, a looser
+# MemoryMax than requested and a nonzero MemorySwapMax.
+real_systemd_run=$(command -v systemd-run)
+mkdir -p "$state/fake-noop" "$state/fake-loose" "$state/fake-swap"
+cat >"$state/fake-noop/systemd-run" <<'SH'
+#!/usr/bin/env bash
+while [[ $# -gt 0 ]]; do
+  if [[ $1 == -- ]]; then shift; exec "$@"; fi
+  shift
+done
+exit 1
+SH
+cat >"$state/fake-loose/systemd-run" <<SH
+#!/usr/bin/env bash
+args=()
+for arg in "\$@"; do
+  if [[ \$arg == MemoryMax=* ]]; then args+=(MemoryMax=67108864); else args+=("\$arg"); fi
+done
+exec "$real_systemd_run" "\${args[@]}"
+SH
+cat >"$state/fake-swap/systemd-run" <<SH
+#!/usr/bin/env bash
+args=()
+for arg in "\$@"; do
+  if [[ \$arg == MemorySwapMax=0 ]]; then args+=(MemorySwapMax=4194304); else args+=("\$arg"); fi
+done
+exec "$real_systemd_run" "\${args[@]}"
+SH
+chmod +x "$state/fake-noop/systemd-run" "$state/fake-loose/systemd-run" "$state/fake-swap/systemd-run"
+
+if systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
+    --unit="$unit-fake-noop" -p RuntimeMaxSec=20s -- \
+    env PATH="$state/fake-noop:$PATH" XDG_STATE_HOME="$state" \
+    "$bin" run --need-mib 1 --limit-mib 32 -- touch "$state/unexpected" 2>"$state/fake-noop.err"; then
+  exit 1
+fi
+grep -F 'did not enter the requested scope' "$state/fake-noop.err" >/dev/null
+test ! -e "$state/unexpected"
+
+if systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
+    --unit="$unit-fake-loose" -p RuntimeMaxSec=20s -- \
+    env PATH="$state/fake-loose:$PATH" XDG_STATE_HOME="$state" \
+    "$bin" run --need-mib 1 --limit-mib 32 -- touch "$state/unexpected" 2>"$state/fake-loose.err"; then
+  exit 1
+fi
+grep -F 'could not verify the requested memory limit' "$state/fake-loose.err" >/dev/null
+test ! -e "$state/unexpected"
+echo 'PASS: refused launch when target scope path or memory limit verification failed'
+
+parent_cg=$(systemctl --user show "$parent_slice" -p ControlGroup --value)
+if [[ -n $parent_cg && -e "/sys/fs/cgroup$parent_cg/memory.swap.max" ]]; then
+  if systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
+      --unit="$unit-fake-swap" -p RuntimeMaxSec=20s -- \
+      env PATH="$state/fake-swap:$PATH" XDG_STATE_HOME="$state" \
+      "$bin" run --need-mib 1 --limit-mib 32 -- touch "$state/unexpected" 2>"$state/fake-swap.err"; then
+    exit 1
+  fi
+  grep -F 'could not verify a zero swap limit' "$state/fake-swap.err" >/dev/null
+  test ! -e "$state/unexpected"
+  echo 'PASS: refused launch when swap limit verification failed'
+else
+  echo 'SKIP: swap controller not exposed in target slice'
+fi
+
+# A long XDG_STATE_HOME (>90 bytes) containing a literal $HOME segment must
+# still succeed without sun_path overflow or systemd variable expansion.
+long_state="$state/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/\$HOME/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+mkdir -p "$long_state"
+systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
+  --unit="$unit-long-state" -p RuntimeMaxSec=20s -- \
+  env XDG_STATE_HOME="$long_state" "$bin" run --need-mib 1 --limit-mib 32 -- true 2>"$state/long-state.err"
+long_id=$(awk '/^cede: receipt / {print $3}' "$state/long-state.err")
+XDG_STATE_HOME="$long_state" "$bin" inspect "$long_id" --json | jq -e '.outcome == {kind:"exited", code:0}' >/dev/null
+
+# An immediately failing systemd-run must fail quickly instead of waiting 10s.
+mkdir -p "$state/fake-fail"
+cat >"$state/fake-fail/systemd-run" <<SH
+#!/usr/bin/env bash
+touch "$state/fake-fail-ran"
+exit 1
+SH
+chmod +x "$state/fake-fail/systemd-run"
+rc=0
+timeout 3 systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
+  --unit="$unit-fake-fail" -p RuntimeMaxSec=20s -- \
+  env PATH="$state/fake-fail:$PATH" XDG_STATE_HOME="$state" \
+  "$bin" run --need-mib 1 --limit-mib 32 -- touch "$state/unexpected" 2>"$state/fake-fail.err" || rc=$?
+test "$rc" != 0
+test "$rc" != 124
+test -e "$state/fake-fail-ran"
+grep -F 'could not create a verified Linux memory scope' "$state/fake-fail.err" >/dev/null
+test ! -e "$state/unexpected"
+echo 'PASS: long state paths and fast launcher failures handled cleanly'
 
 "${scope[@]}" --unit="$unit-service" -- bash tests/service.sh "$bin"
 

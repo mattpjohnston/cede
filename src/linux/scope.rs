@@ -1,0 +1,501 @@
+//! Create and verify a transient Linux systemd scope before executing a command.
+use super::{LaunchSpec, memory_with_cgroup, read_cgroup_limits};
+use crate::receipt::{Boundary, Memory};
+use anyhow::{Context, Result, ensure};
+use cede::{is_same_or_descendant, preserves_all_limits};
+use rustix::{
+    net::{
+        self, AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
+        sockopt::{Timeout, set_socket_timeout, socket_peercred},
+    },
+    process::getuid,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    num::NonZeroU64,
+    os::{
+        fd::OwnedFd,
+        unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const MAX_SCOPE_PACKET: usize = 128 * 1024;
+const GO: u8 = 1;
+const ABORT: u8 = 0;
+const SCOPE_SOCK_ENV: &str = "CEDE_SCOPE_SOCK";
+
+#[derive(Serialize, Deserialize)]
+struct ScopeRequest {
+    expected_cgroup: String,
+    limit_bytes: NonZeroU64,
+    caller_limits: Vec<(String, u64)>,
+    dir: Option<Vec<u8>>,
+    program: Vec<u8>,
+    args: Vec<Vec<u8>>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum ScopeReply {
+    Verified { memory: Memory, cgroup: String },
+    Refused(String),
+}
+
+pub struct PreparedScope {
+    // Drop sock before child so a dropped PreparedScope closes the handshake
+    // before ChildGuard reaps the helper process.
+    sock: OwnedFd,
+    child: ChildGuard,
+    pub memory: Memory,
+    pub boundary: Boundary,
+}
+
+pub enum ScopeOutcome {
+    Exited(ExitStatus),
+    LaunchFailed(String),
+}
+
+struct TempSocket(PathBuf);
+
+impl Drop for TempSocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child already taken")
+    }
+
+    fn into_inner(mut self) -> Child {
+        self.0.take().expect("child already taken")
+    }
+
+    fn finish_bounded(mut self, timeout: Duration) {
+        if let Some(mut child) = self.0.take() {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn target_slice_and_expected_cgroup(caller_cgroup: &str, uid: u32, unit: &str) -> (String, String) {
+    let user_service = format!("/user.slice/user-{uid}.slice/user@{uid}.service");
+    if let Some(rest) = caller_cgroup
+        .strip_prefix(&user_service)
+        .and_then(|s| s.strip_prefix('/'))
+    {
+        let segments: Vec<&str> = rest.split('/').collect();
+        if let Some(idx) = segments
+            .iter()
+            .rposition(|seg| seg.strip_suffix(".slice").is_some())
+        {
+            let slice_name = segments[idx].to_owned();
+            let slice_dir = format!("{user_service}/{}", segments[..=idx].join("/"));
+            return (slice_name, format!("{slice_dir}/{unit}"));
+        }
+    }
+    (
+        "app.slice".to_owned(),
+        format!("{user_service}/app.slice/{unit}"),
+    )
+}
+
+fn handshake_socket_path(state: &Path, id: Uuid, uid: u32) -> PathBuf {
+    let short = &id.simple().to_string()[..16];
+    let name = format!("cede-s-{short}.sock");
+    let candidate = state.join(&name);
+    // Linux pathname Unix sockets allow at most 107 non-NUL bytes.
+    if candidate.as_os_str().as_bytes().len() <= 100 {
+        return candidate;
+    }
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        && let Ok(meta) = runtime.symlink_metadata()
+        && meta.is_dir()
+        && meta.uid() == uid
+        && meta.mode() & 0o777 == 0o700
+    {
+        return runtime.join(name);
+    }
+    candidate
+}
+
+fn accept_helper(
+    listener: &OwnedFd,
+    child: &mut Child,
+    encoded_request: &[u8],
+) -> Result<(OwnedFd, ScopeReply)> {
+    set_socket_timeout(listener, Timeout::Recv, Some(Duration::from_millis(100)))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let child_pid = i32::try_from(child.id())?;
+    let owner_uid = getuid();
+    let conn = loop {
+        if child.try_wait()?.is_some() {
+            anyhow::bail!("Cede could not create a verified Linux memory scope. Nothing started.");
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "Cede could not create a verified Linux memory scope in time. Nothing started."
+            );
+        }
+        match net::accept_with(listener, SocketFlags::CLOEXEC) {
+            Ok(fd) => {
+                let cred = socket_peercred(&fd)?;
+                if cred.uid == owner_uid && cred.pid.as_raw_pid() == child_pid {
+                    break fd;
+                }
+            }
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {}
+            Err(error) => {
+                return Err(error).context(
+                    "Cede could not accept the scope verification connection. Nothing started.",
+                );
+            }
+        }
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    set_socket_timeout(
+        &conn,
+        Timeout::Recv,
+        Some(remaining.max(Duration::from_secs(1))),
+    )?;
+    net::send(&conn, encoded_request, SendFlags::NOSIGNAL)
+        .context("Cede could not send the scope check request to the launcher. Nothing started.")?;
+    let mut buf = vec![0u8; MAX_SCOPE_PACKET];
+    let count = rustix::io::read(&conn, &mut buf[..])
+        .context("Cede could not verify the new Linux memory scope in time. Nothing started.")?;
+    ensure!(
+        count > 0,
+        "Cede could not create a verified Linux memory scope. Nothing started."
+    );
+    let reply = serde_json::from_slice(&buf[..count])
+        .context("Cede received an invalid scope verification reply. Nothing started.")?;
+    Ok((conn, reply))
+}
+
+pub fn prepare(
+    state: &Path,
+    id: Uuid,
+    limit_bytes: NonZeroU64,
+    spec: LaunchSpec,
+) -> Result<PreparedScope> {
+    let uid = getuid().as_raw();
+    let (caller_cgroup, caller_limits) = read_cgroup_limits()?;
+    let unit = format!("cede-{id}.scope");
+    let (slice_name, expected_cgroup) =
+        target_slice_and_expected_cgroup(&caller_cgroup, uid, &unit);
+
+    let caller_limit_pairs: Vec<(String, u64)> = caller_limits
+        .into_iter()
+        .map(|g| (g.path, g.max_bytes))
+        .collect();
+    let caller_refs: Vec<&str> = caller_limit_pairs.iter().map(|(p, _)| p.as_str()).collect();
+    if !preserves_all_limits(&expected_cgroup, &caller_refs) {
+        let lost = caller_refs
+            .iter()
+            .find(|limit| !is_same_or_descendant(&expected_cgroup, limit))
+            .copied()
+            .unwrap_or(&caller_cgroup);
+        anyhow::bail!(
+            "Cannot create a new scope without leaving the bounded cgroup {lost}. Nothing started."
+        );
+    }
+
+    let request = ScopeRequest {
+        expected_cgroup,
+        limit_bytes,
+        caller_limits: caller_limit_pairs,
+        dir: spec.dir.as_ref().map(|d| d.as_os_str().as_bytes().to_vec()),
+        program: spec.program.as_bytes().to_vec(),
+        args: spec.args.iter().map(|a| a.as_bytes().to_vec()).collect(),
+    };
+    let encoded = serde_json::to_vec(&request)?;
+    ensure!(
+        encoded.len() <= MAX_SCOPE_PACKET,
+        "The scoped launch request exceeds 128 KiB. Nothing started."
+    );
+
+    let exe =
+        std::env::current_exe().context("Cannot locate the Cede executable. Nothing started.")?;
+    let sock_path = handshake_socket_path(state, id, uid);
+    let listener = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    net::bind(&listener, &SocketAddrUnix::new(&sock_path)?)?;
+    let _sock_guard = TempSocket(sock_path.clone());
+    net::listen(&listener, 1)?;
+
+    let mut launcher = Command::new("systemd-run");
+    launcher
+        .args([
+            "--user",
+            "--quiet",
+            "--collect",
+            "--scope",
+            "--slice",
+            &slice_name,
+            "--unit",
+            &unit,
+            "-p",
+            &format!("MemoryMax={limit_bytes}"),
+            "-p",
+            "MemorySwapMax=0",
+            "--",
+        ])
+        .arg(exe)
+        .arg("__enter-scope")
+        .env(SCOPE_SOCK_ENV, &sock_path);
+    if let Some((input, output, error)) = spec.stdio {
+        launcher.stdin(input).stdout(output).stderr(error);
+    }
+
+    // Drop launcher right after spawn so the parent never holds child stream
+    // descriptors open while waiting for the command.
+    let spawned = launcher.spawn();
+    drop(launcher);
+    let mut child = ChildGuard::new(spawned.context(
+        "Cede could not start systemd-run to create a Linux memory scope. Nothing started.",
+    )?);
+
+    let (conn, reply) = accept_helper(&listener, child.as_mut(), &encoded)?;
+    drop(listener);
+    match reply {
+        ScopeReply::Refused(reason) => {
+            drop(conn);
+            child.finish_bounded(Duration::from_millis(500));
+            anyhow::bail!("{reason}");
+        }
+        ScopeReply::Verified { memory, cgroup } => Ok(PreparedScope {
+            sock: conn,
+            child,
+            memory,
+            boundary: Boundary::created_scope(cgroup, limit_bytes),
+        }),
+    }
+}
+
+impl PreparedScope {
+    pub fn abort(self) {
+        let _ = net::send(
+            &self.sock,
+            &[ABORT],
+            SendFlags::NOSIGNAL | SendFlags::DONTWAIT,
+        );
+        drop(self.sock);
+        self.child.finish_bounded(Duration::from_millis(500));
+    }
+
+    pub fn launch_and_wait(self) -> Result<ScopeOutcome> {
+        let child = self.child;
+        let sock = self.sock;
+        // Clear any handshake timeout before GO so a slow exec cannot release
+        // the admission slot while the command is starting.
+        set_socket_timeout(&sock, Timeout::Recv, None)?;
+        net::send(&sock, &[GO], SendFlags::NOSIGNAL)
+            .context("Cede lost contact with the scope launcher before starting the command.")?;
+        let mut buf = vec![0u8; MAX_SCOPE_PACKET];
+        match rustix::io::read(&sock, &mut buf[..]) {
+            Ok(0) => {
+                // The CLOEXEC socket closed without an error packet: either exec
+                // replaced the helper or an external signal ended it before exec.
+                drop(sock);
+                let status = child
+                    .into_inner()
+                    .wait()
+                    .context("Cede lost the exit status. Check the command before you retry.")?;
+                Ok(ScopeOutcome::Exited(status))
+            }
+            Ok(count) => {
+                let message = String::from_utf8_lossy(&buf[..count]).into_owned();
+                drop(sock);
+                let _ = child.into_inner().wait();
+                Ok(ScopeOutcome::LaunchFailed(message))
+            }
+            Err(error) => {
+                drop(sock);
+                let _ = child.into_inner().wait();
+                Err(error).context(
+                    "Cede lost contact with the scope launcher. Check the command before you retry.",
+                )
+            }
+        }
+    }
+}
+
+fn host_has_swap() -> Result<bool> {
+    let info = fs::read_to_string("/proc/meminfo")?;
+    let Some(line) = info.lines().find_map(|s| s.strip_prefix("SwapTotal:")) else {
+        return Ok(true);
+    };
+    let kib = line
+        .trim()
+        .strip_suffix(" kB")
+        .context("unexpected swap memory unit")?
+        .parse::<u64>()?;
+    Ok(kib > 0)
+}
+
+fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
+    let (memory, leaf) = memory_with_cgroup()?;
+    ensure!(
+        leaf == req.expected_cgroup,
+        "Cede did not enter the requested scope {}. Nothing started.",
+        req.expected_cgroup
+    );
+    let Some(innermost) = memory.limits.first() else {
+        anyhow::bail!("Cede could not verify a memory limit in the new scope. Nothing started.");
+    };
+    ensure!(
+        innermost.path == leaf
+            && innermost.max_bytes > 0
+            && innermost.max_bytes <= req.limit_bytes.get(),
+        "Cede could not verify the requested memory limit on {leaf}. Nothing started."
+    );
+    let swap_max = Path::new("/sys/fs/cgroup")
+        .join(leaf.trim_start_matches('/'))
+        .join("memory.swap.max");
+    if swap_max.try_exists()? {
+        let value = fs::read_to_string(&swap_max)
+            .context("Cede could not verify the swap limit on the new scope. Nothing started.")?;
+        ensure!(
+            value.trim() == "0",
+            "Cede could not verify a zero swap limit on {leaf}. Nothing started."
+        );
+    } else if host_has_swap()? {
+        anyhow::bail!(
+            "Cede could not verify the swap limit on {leaf} while host swap is enabled. Nothing started."
+        );
+    }
+    let caller_refs: Vec<&str> = req.caller_limits.iter().map(|(p, _)| p.as_str()).collect();
+    ensure!(
+        preserves_all_limits(&leaf, &caller_refs),
+        "The new scope {leaf} left a bounded ancestor cgroup. Nothing started."
+    );
+    for (path, caller_max) in &req.caller_limits {
+        let preserved = memory
+            .limits
+            .iter()
+            .any(|g| g.path == *path && g.max_bytes <= *caller_max);
+        ensure!(
+            preserved,
+            "The ancestor limit on {path} loosened before launch. Nothing started."
+        );
+    }
+    Ok((memory, leaf))
+}
+
+pub fn enter_scope() -> Result<u8> {
+    let sock_path = std::env::var_os(SCOPE_SOCK_ENV)
+        .map(PathBuf::from)
+        .context("Cede did not receive the scope handshake socket path.")?;
+    let sock = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    net::connect(&sock, &SocketAddrUnix::new(&sock_path)?)
+        .context("Cannot reach the Cede scope handshake socket.")?;
+    let cred = socket_peercred(&sock)?;
+    ensure!(
+        cred.uid == getuid(),
+        "The scope handshake peer belongs to a different user."
+    );
+    set_socket_timeout(&sock, Timeout::Recv, Some(Duration::from_secs(5)))?;
+
+    let mut buf = vec![0u8; MAX_SCOPE_PACKET];
+    let count = rustix::io::read(&sock, &mut buf[..])
+        .context("Cede did not receive the scope verification request.")?;
+    ensure!(
+        count > 0,
+        "Cede received an empty scope verification request."
+    );
+    let req: ScopeRequest = serde_json::from_slice(&buf[..count])?;
+
+    let reply = match verify_in_scope(&req) {
+        Ok((memory, cgroup)) => ScopeReply::Verified { memory, cgroup },
+        Err(error) => {
+            let msg = serde_json::to_vec(&ScopeReply::Refused(format!("{error:#}")))?;
+            let _ = net::send(&sock, &msg, SendFlags::NOSIGNAL);
+            return Ok(1);
+        }
+    };
+    let encoded = serde_json::to_vec(&reply)?;
+    net::send(&sock, &encoded, SendFlags::NOSIGNAL)?;
+    // Wait without a timeout for GO or ABORT so a slow receipt sync cannot
+    // make the helper exit early after the supervisor writes uncollected.
+    set_socket_timeout(&sock, Timeout::Recv, None)?;
+
+    let mut decision = [0u8; 1];
+    match rustix::io::read(&sock, &mut decision) {
+        Ok(1) if decision[0] == GO => {}
+        _ => return Ok(0),
+    }
+
+    // Reverify the boundary right before exec so a limit loosened while the
+    // receipt was being saved cannot slip past enforcement.
+    if let Err(error) = verify_in_scope(&req) {
+        let _ = net::send(&sock, format!("{error:#}").as_bytes(), SendFlags::NOSIGNAL);
+        return Ok(1);
+    }
+
+    if let Some(dir_bytes) = &req.dir {
+        let dir = PathBuf::from(OsStr::from_bytes(dir_bytes));
+        if let Err(error) = std::env::set_current_dir(&dir) {
+            let _ = net::send(
+                &sock,
+                format!("Cede could not enter the working directory. {error}").as_bytes(),
+                SendFlags::NOSIGNAL,
+            );
+            return Ok(1);
+        }
+    }
+    let program = OsString::from(OsStr::from_bytes(&req.program));
+    let args: Vec<OsString> = req
+        .args
+        .iter()
+        .map(|a| OsString::from(OsStr::from_bytes(a)))
+        .collect();
+    let error = Command::new(program)
+        .env_remove(SCOPE_SOCK_ENV)
+        .args(args)
+        .exec();
+    let _ = net::send(&sock, error.to_string().as_bytes(), SendFlags::NOSIGNAL);
+    Ok(1)
+}

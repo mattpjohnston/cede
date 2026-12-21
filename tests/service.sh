@@ -132,7 +132,12 @@ systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.sli
 import array, socket, struct, sys
 
 sock_path, workdir = sys.argv[1], sys.argv[2]
-packet = b"\x01" + struct.pack(">Q", 1024 * 1024) + workdir.encode() + b"\x00touch\x00unexpected"
+packet = (
+    b"\x02"
+    + struct.pack(">QQ", 1024 * 1024, 0)
+    + workdir.encode()
+    + b"\x00touch\x00unexpected"
+)
 with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
     s.settimeout(5.0)
     s.connect(sock_path)

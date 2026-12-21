@@ -1,4 +1,4 @@
-use cede::{Budget, Decision};
+use cede::{Budget, Decision, is_same_or_descendant, is_valid_cgroup_path, preserves_all_limits};
 use std::num::NonZeroU64;
 
 #[test]
@@ -34,4 +34,42 @@ fn admission_matches_the_capacity_contract() {
             }
         }
     }
+}
+
+#[test]
+fn boundary_preservation_matches_ancestor_contract() {
+    assert!(!is_valid_cgroup_path(""));
+    assert!(!is_valid_cgroup_path("/"));
+    assert!(!is_valid_cgroup_path("relative/path"));
+    assert!(!is_valid_cgroup_path("/a//b"));
+    assert!(!is_valid_cgroup_path("/a/../b"));
+    assert!(!is_valid_cgroup_path("/a/./b"));
+    assert!(!is_valid_cgroup_path("/a/job\0.scope"));
+    assert!(is_valid_cgroup_path("/user.slice/compute.slice/job.scope"));
+
+    assert!(is_same_or_descendant("/pool/job", "/pool"));
+    assert!(is_same_or_descendant("/pool", "/pool"));
+    assert!(!is_same_or_descendant("/pool2/job", "/pool"));
+    assert!(!is_same_or_descendant("/pool", "/pool/job"));
+    assert!(!is_same_or_descendant("/pool/sibling", "/pool/caller"));
+
+    assert!(preserves_all_limits("/pool/job.scope", &[]));
+    assert!(preserves_all_limits(
+        "/user.slice/compute.slice/job.scope",
+        &["/user.slice/compute.slice", "/user.slice"],
+    ));
+    // A sibling scope preserves the parent slice but loses a bounded caller scope.
+    assert!(!preserves_all_limits(
+        "/user.slice/compute.slice/job.scope",
+        &[
+            "/user.slice/compute.slice/caller.scope",
+            "/user.slice/compute.slice",
+        ],
+    ));
+    // Similar path prefixes must not count as an ancestor match.
+    assert!(!preserves_all_limits(
+        "/user.slice/compute.slice-extra/job.scope",
+        &["/user.slice/compute.slice"],
+    ));
+    assert!(!preserves_all_limits("/", &[]));
 }

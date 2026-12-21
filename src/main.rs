@@ -19,11 +19,14 @@ struct Cli {
 enum Action {
     /// Own commands for clients in the same bounded Linux cgroup.
     Serve,
-    /// Run a command if it fits in the current Linux memory budget.
+    /// Run a command if it fits in the Linux memory budget.
     Run {
         /// Estimate how much memory the command needs in MiB. This sets no limit.
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         need_mib: u64,
+        /// Create and verify a Linux systemd memory scope with this limit in MiB.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        limit_mib: Option<u64>,
         /// Let a running Cede service collect the exit even if this client disconnects.
         #[arg(long)]
         service: bool,
@@ -36,6 +39,8 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    #[command(name = "__enter-scope", hide = true)]
+    EnterScope,
 }
 
 fn execute() -> Result<u8> {
@@ -70,6 +75,7 @@ fn execute() -> Result<u8> {
         }
         Action::Run {
             need_mib,
+            limit_mib,
             command,
             service,
         } => {
@@ -79,19 +85,35 @@ fn execute() -> Result<u8> {
                     .checked_mul(1024 * 1024)
                     .and_then(std::num::NonZeroU64::new)
                     .context("The memory request exceeds the supported range.")?;
+                let limit_bytes = match limit_mib {
+                    Some(mib) => Some(
+                        mib.checked_mul(1024 * 1024)
+                            .and_then(std::num::NonZeroU64::new)
+                            .context("The memory limit exceeds the supported range.")?,
+                    ),
+                    None => None,
+                };
                 if service {
-                    linux::service::submit(&state, bytes, &command)
+                    linux::service::submit(&state, bytes, limit_bytes, &command)
                 } else {
-                    linux::run(&state, bytes, &command)
+                    linux::run(&state, bytes, limit_bytes, &command)
                 }
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = (need_mib, command, service);
+                let _ = (need_mib, limit_mib, command, service);
                 anyhow::bail!(
                     "Cede needs Linux and a bounded cgroup v2 to run commands. Nothing started."
                 )
             }
+        }
+        Action::EnterScope => {
+            #[cfg(target_os = "linux")]
+            {
+                linux::scope::enter_scope()
+            }
+            #[cfg(not(target_os = "linux"))]
+            anyhow::bail!("The Linux scope helper requires Linux.")
         }
     }
 }

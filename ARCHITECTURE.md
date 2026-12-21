@@ -1,10 +1,24 @@
 # How Cede decides whether to run a command
 
-## The caller supplies the memory limit
+## Memory limits and scope verification
 
-Cede runs the command in its current Linux cgroup. A new systemd scope can
-sit beside the caller's scope and lose a stricter limit. Cede refuses to
-start if it cannot verify a finite limit in the visible cgroup v2 tree.
+Without `--limit-mib`, Cede runs the command in its current Linux cgroup and
+refuses to start if it cannot verify a finite limit in the visible cgroup v2
+tree.
+
+With `--limit-mib`, Cede asks the systemd user manager for a transient scope
+under the caller's nearest user slice, with `MemoryMax` set to the requested
+limit and `MemorySwapMax=0`. A new systemd scope can sit beside a bounded
+caller scope and drop that caller's limit. Cede checks that every bounded
+ancestor of the caller remains an ancestor of the new scope. Before executing
+the command, an internal helper inside the new scope verifies the cgroup path,
+the `memory` controller, the applied `memory.max` value, and every bounded
+ancestor and its ceiling. When `memory.swap.max` is present, the helper
+requires it to be zero. If `memory.swap.max` is absent while host swap is
+enabled, the helper refuses to launch. Cede passes command arguments over a
+private Unix socket instead of the `systemd-run` command line so systemd does
+not expand variables in them. If any check fails, the helper exits without
+starting the command.
 
 The Linux reader checks each visible ancestor. The smallest finite
 `memory.max` sets the ceiling. A sibling may use part of the parent's budget,
@@ -35,7 +49,10 @@ a busy slot as a refusal reason, not as an independent observation.
 Schema 2 adds each visible finite limit and its usage, starting with the
 innermost group. The lowest limit and the least free memory can come from
 different groups. Cede checks both against the saved readings. It can still
-read schema 1 without inventing the missing group names.
+read schema 1 without inventing the missing group names. Schema 3 adds the
+verified boundary record with the leaf cgroup and whether Cede created or
+inherited it. It also lists which processes the limit covers and which it
+leaves outside. Cede still reads schemas 1 and 2.
 
 ## What the checks establish
 

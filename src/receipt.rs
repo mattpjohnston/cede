@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use cede::{Budget, Decision};
+use cede::{Budget, Decision, is_same_or_descendant, is_valid_cgroup_path};
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
 use uuid::Uuid;
@@ -14,10 +14,94 @@ pub struct Receipt {
     pub recorded_at_unix_ms: u64,
     pub requested_bytes: NonZeroU64,
     pub memory: Memory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<Boundary>,
     pub outcome: Outcome,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Boundary {
+    pub kind: BoundaryKind,
+    pub cgroup: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_limit_bytes: Option<NonZeroU64>,
+    pub covers: Vec<ProcessGroup>,
+    pub leaves_outside: Vec<ProcessGroup>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryKind {
+    InheritedCgroup,
+    CreatedScope,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessGroup {
+    Command,
+    OrdinaryChildren,
+    SameCgroupProcesses,
+    SharedAncestorCgroups,
+    CallerCgroup,
+    SiblingScopes,
+    OtherCgroups,
+    ExternalServices,
+}
+
+const CREATED_COVERS: &[ProcessGroup] = &[ProcessGroup::Command, ProcessGroup::OrdinaryChildren];
+const CREATED_OUTSIDE: &[ProcessGroup] = &[
+    ProcessGroup::CallerCgroup,
+    ProcessGroup::SiblingScopes,
+    ProcessGroup::OtherCgroups,
+    ProcessGroup::ExternalServices,
+];
+const INHERITED_LEAF_COVERS: &[ProcessGroup] = &[
+    ProcessGroup::Command,
+    ProcessGroup::OrdinaryChildren,
+    ProcessGroup::SameCgroupProcesses,
+];
+const INHERITED_LEAF_OUTSIDE: &[ProcessGroup] = &[
+    ProcessGroup::SiblingScopes,
+    ProcessGroup::OtherCgroups,
+    ProcessGroup::ExternalServices,
+];
+const INHERITED_ANCESTOR_COVERS: &[ProcessGroup] = &[
+    ProcessGroup::Command,
+    ProcessGroup::OrdinaryChildren,
+    ProcessGroup::SameCgroupProcesses,
+    ProcessGroup::SharedAncestorCgroups,
+];
+const INHERITED_ANCESTOR_OUTSIDE: &[ProcessGroup] = &[ProcessGroup::OtherCgroups];
+
+impl Boundary {
+    pub fn inherited(cgroup: String, leaf_limited: bool) -> Self {
+        let (covers, leaves_outside) = if leaf_limited {
+            (INHERITED_LEAF_COVERS, INHERITED_LEAF_OUTSIDE)
+        } else {
+            (INHERITED_ANCESTOR_COVERS, INHERITED_ANCESTOR_OUTSIDE)
+        };
+        Self {
+            kind: BoundaryKind::InheritedCgroup,
+            cgroup,
+            requested_limit_bytes: None,
+            covers: covers.to_vec(),
+            leaves_outside: leaves_outside.to_vec(),
+        }
+    }
+
+    pub fn created_scope(cgroup: String, requested_limit_bytes: NonZeroU64) -> Self {
+        Self {
+            kind: BoundaryKind::CreatedScope,
+            cgroup,
+            requested_limit_bytes: Some(requested_limit_bytes),
+            covers: CREATED_COVERS.to_vec(),
+            leaves_outside: CREATED_OUTSIDE.to_vec(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Memory {
     pub available_bytes: u64,
     pub reserve_bytes: u64,
@@ -29,7 +113,7 @@ pub struct Memory {
     pub limits: Vec<GroupLimit>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct GroupLimit {
     pub path: String,
     pub max_bytes: u64,
@@ -76,7 +160,7 @@ impl Memory {
 impl Receipt {
     pub fn validate(&self, id: Uuid) -> Result<()> {
         ensure!(
-            self.id == id && matches!(self.schema, 1 | 2),
+            self.id == id && matches!(self.schema, 1..=3),
             "Unexpected receipt ID or schema."
         );
         let limits = &self.memory.limits;
@@ -87,21 +171,59 @@ impl Receipt {
         };
         ensure!(
             effective_limits(limits) == expected
-                && limits.iter().all(|g| {
-                    g.path.starts_with('/')
-                        && g.path
-                            .split('/')
-                            .skip(1)
-                            .all(|s| !matches!(s, "" | "." | ".."))
-                })
+                && limits.iter().all(|g| is_valid_cgroup_path(&g.path))
                 && limits.windows(2).all(|pair| {
-                    pair[0]
-                        .path
-                        .strip_prefix(&pair[1].path)
-                        .is_some_and(|tail| tail.starts_with('/'))
+                    pair[0].path != pair[1].path
+                        && is_same_or_descendant(&pair[0].path, &pair[1].path)
                 }),
             "The cgroup readings do not match the recorded limits."
         );
+        if self.schema < 3 {
+            ensure!(
+                self.boundary.is_none(),
+                "This receipt schema does not include boundary details."
+            );
+        } else {
+            let Some(boundary) = &self.boundary else {
+                anyhow::bail!("The receipt is missing boundary details.");
+            };
+            ensure!(
+                is_valid_cgroup_path(&boundary.cgroup),
+                "The boundary cgroup path is invalid."
+            );
+            let innermost = limits
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("The receipt is missing cgroup limits."))?;
+            match boundary.kind {
+                BoundaryKind::CreatedScope => {
+                    let Some(requested) = boundary.requested_limit_bytes else {
+                        anyhow::bail!("A created scope receipt must record the requested limit.");
+                    };
+                    ensure!(
+                        innermost.path == boundary.cgroup
+                            && innermost.max_bytes > 0
+                            && innermost.max_bytes <= requested.get()
+                            && boundary.covers == CREATED_COVERS
+                            && boundary.leaves_outside == CREATED_OUTSIDE,
+                        "The created scope boundary disagrees with the recorded cgroup limits."
+                    );
+                }
+                BoundaryKind::InheritedCgroup => {
+                    let (expected_covers, expected_outside) = if innermost.path == boundary.cgroup {
+                        (INHERITED_LEAF_COVERS, INHERITED_LEAF_OUTSIDE)
+                    } else {
+                        (INHERITED_ANCESTOR_COVERS, INHERITED_ANCESTOR_OUTSIDE)
+                    };
+                    ensure!(
+                        boundary.requested_limit_bytes.is_none()
+                            && is_same_or_descendant(&boundary.cgroup, &innermost.path)
+                            && boundary.covers == expected_covers
+                            && boundary.leaves_outside == expected_outside,
+                        "The inherited boundary disagrees with the recorded cgroup limits."
+                    );
+                }
+            }
+        }
         let budget = self.memory.budget();
         ensure!(
             self.memory.cgroup_free_bytes <= self.memory.inherited_limit
@@ -187,6 +309,48 @@ impl fmt::Display for Receipt {
                 group.current_bytes,
                 group.max_bytes
             )?;
+        }
+        if let Some(boundary) = &self.boundary {
+            match boundary.kind {
+                BoundaryKind::CreatedScope => {
+                    let requested = boundary.requested_limit_bytes.map_or(0, NonZeroU64::get);
+                    write!(
+                        f,
+                        "\nCede created scope {} with a requested limit of {requested} bytes.\nThe scope limit covers the command and its ordinary child processes in this scope.\nThe scope limit leaves outside the caller, sibling scopes, other cgroups and external services.",
+                        boundary.cgroup.escape_default()
+                    )?;
+                    if self.memory.limits.len() > 1 {
+                        write!(
+                            f,
+                            "\nShared ancestor limits above this scope also constrain sibling scopes under those ancestors."
+                        )?;
+                    }
+                }
+                BoundaryKind::InheritedCgroup => {
+                    write!(
+                        f,
+                        "\nCede inherited cgroup {}.",
+                        boundary.cgroup.escape_default()
+                    )?;
+                    if self
+                        .memory
+                        .limits
+                        .first()
+                        .is_some_and(|g| g.path == boundary.cgroup)
+                    {
+                        write!(
+                            f,
+                            "\nThe leaf limit covers the command, its ordinary child processes and other processes in this cgroup.\nThe leaf limit leaves outside sibling scopes, other cgroups and external services."
+                        )?;
+                    } else if let Some(ancestor) = self.memory.limits.first() {
+                        write!(
+                            f,
+                            "\nThe ancestor limit covers the command, its ordinary child processes and all other processes under {}.\nIt does not cover processes outside that ancestor.",
+                            ancestor.path.escape_default()
+                        )?;
+                    }
+                }
+            }
         }
         Ok(())
     }
