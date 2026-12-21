@@ -26,10 +26,17 @@ so Cede also checks `memory.current` at each limit. Cede uses the smallest
 remaining allowance or the host's available memory after a 15% reserve,
 whichever is lower. The reserve is a starting estimate, not a guarantee.
 
-A file lock lets one command run per state directory, whether the caller
-or the service starts it. Competing
-requests return immediately. Separate users, different state directories and
-children that outlive Cede can consume memory outside this check.
+A direct `cede run` holds an exclusive file lock on the state directory so one
+direct command runs at a time. When running through `cede serve`, active
+workloads take a shared file lock and reserve requested bytes atomically inside
+the service. The service subtracts competing reservations from headroom so two
+idle requests cannot reserve the same memory. When a client descends from an
+active workload, the service counts the larger of the parent reservation and
+the sum of its child reservations. Any nested demand above the parent
+reservation adds only the excess. Reservations release after a confirmed exit,
+a confirmed signal or a failed launch. Competing requests that do not fit
+return immediately. Separate users, different state directories and children
+that outlive Cede can consume memory outside this check.
 
 ## Record the decision before starting the command
 
@@ -69,7 +76,8 @@ On Linux, `cede serve` holds an exclusive owner lock. A client that selects
 check the peer's user ID and cgroup membership. A sibling scope can have a
 different memory budget, so this version refuses it. There is no fallback.
 
-The service accepts up to four connections at once. It receives the working
+The service accepts up to four connections at once, shared across active
+workloads, nested requests and admission checks. It receives the working
 directory, arguments and three file descriptors in one packet of at most
 64 KiB. It starts the child and waits for its exit even if the client goes
 away. The receipt remains the record of that attempt. An unfinished receipt

@@ -101,6 +101,11 @@ impl Boundary {
     }
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Memory {
     pub available_bytes: u64,
@@ -108,6 +113,8 @@ pub struct Memory {
     #[serde(rename = "ceiling_bytes")]
     pub inherited_limit: u64,
     pub cgroup_free_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reserved_bytes: u64,
     pub headroom_bytes: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limits: Vec<GroupLimit>,
@@ -148,11 +155,24 @@ pub enum Reason {
 }
 
 impl Memory {
-    pub fn budget(&self) -> Budget {
+    pub fn budget(&self, boundary: Option<&Boundary>) -> Budget {
+        let shared_free_bytes = if matches!(
+            boundary,
+            Some(Boundary {
+                kind: BoundaryKind::CreatedScope,
+                ..
+            })
+        ) {
+            Some(effective_limits(&self.limits[1..]).map_or(u64::MAX, |(_, free)| free))
+        } else {
+            None
+        };
         Budget {
             available_bytes: self.available_bytes,
             reserve_bytes: self.reserve_bytes,
             cgroup_free_bytes: self.cgroup_free_bytes,
+            shared_free_bytes,
+            reserved_bytes: self.reserved_bytes,
         }
     }
 }
@@ -224,7 +244,7 @@ impl Receipt {
                 }
             }
         }
-        let budget = self.memory.budget();
+        let budget = self.memory.budget(self.boundary.as_ref());
         ensure!(
             self.memory.cgroup_free_bytes <= self.memory.inherited_limit
                 && self.memory.headroom_bytes == budget.headroom(),
@@ -247,6 +267,55 @@ impl Receipt {
             consistent,
             "The outcome contradicts the recorded memory budget or signal."
         );
+        Ok(())
+    }
+}
+
+impl Receipt {
+    fn fmt_boundary(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(boundary) = &self.boundary else {
+            return Ok(());
+        };
+        match boundary.kind {
+            BoundaryKind::CreatedScope => {
+                let requested = boundary.requested_limit_bytes.map_or(0, NonZeroU64::get);
+                write!(
+                    f,
+                    "\nCede created scope {} with a requested limit of {requested} bytes.\nThe scope limit covers the command and its ordinary child processes in this scope.\nThe scope limit leaves outside the caller, sibling scopes, other cgroups and external services.",
+                    boundary.cgroup.escape_default()
+                )?;
+                if self.memory.limits.len() > 1 {
+                    write!(
+                        f,
+                        "\nShared ancestor limits above this scope also constrain sibling scopes under those ancestors."
+                    )?;
+                }
+            }
+            BoundaryKind::InheritedCgroup => {
+                write!(
+                    f,
+                    "\nCede inherited cgroup {}.",
+                    boundary.cgroup.escape_default()
+                )?;
+                if self
+                    .memory
+                    .limits
+                    .first()
+                    .is_some_and(|g| g.path == boundary.cgroup)
+                {
+                    write!(
+                        f,
+                        "\nThe leaf limit covers the command, its ordinary child processes and other processes in this cgroup.\nThe leaf limit leaves outside sibling scopes, other cgroups and external services."
+                    )?;
+                } else if let Some(ancestor) = self.memory.limits.first() {
+                    write!(
+                        f,
+                        "\nThe ancestor limit covers the command, its ordinary child processes and all other processes under {}.\nIt does not cover processes outside that ancestor.",
+                        ancestor.path.escape_default()
+                    )?;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -301,6 +370,13 @@ impl fmt::Display for Receipt {
             "The cgroup limit was {} bytes. Cede saved this result at Unix time {} ms.",
             self.memory.inherited_limit, self.recorded_at_unix_ms
         )?;
+        if self.memory.reserved_bytes > 0 {
+            write!(
+                f,
+                "\nCede subtracted {} bytes for competing reservations.",
+                self.memory.reserved_bytes
+            )?;
+        }
         for group in &self.memory.limits {
             write!(
                 f,
@@ -310,48 +386,6 @@ impl fmt::Display for Receipt {
                 group.max_bytes
             )?;
         }
-        if let Some(boundary) = &self.boundary {
-            match boundary.kind {
-                BoundaryKind::CreatedScope => {
-                    let requested = boundary.requested_limit_bytes.map_or(0, NonZeroU64::get);
-                    write!(
-                        f,
-                        "\nCede created scope {} with a requested limit of {requested} bytes.\nThe scope limit covers the command and its ordinary child processes in this scope.\nThe scope limit leaves outside the caller, sibling scopes, other cgroups and external services.",
-                        boundary.cgroup.escape_default()
-                    )?;
-                    if self.memory.limits.len() > 1 {
-                        write!(
-                            f,
-                            "\nShared ancestor limits above this scope also constrain sibling scopes under those ancestors."
-                        )?;
-                    }
-                }
-                BoundaryKind::InheritedCgroup => {
-                    write!(
-                        f,
-                        "\nCede inherited cgroup {}.",
-                        boundary.cgroup.escape_default()
-                    )?;
-                    if self
-                        .memory
-                        .limits
-                        .first()
-                        .is_some_and(|g| g.path == boundary.cgroup)
-                    {
-                        write!(
-                            f,
-                            "\nThe leaf limit covers the command, its ordinary child processes and other processes in this cgroup.\nThe leaf limit leaves outside sibling scopes, other cgroups and external services."
-                        )?;
-                    } else if let Some(ancestor) = self.memory.limits.first() {
-                        write!(
-                            f,
-                            "\nThe ancestor limit covers the command, its ordinary child processes and all other processes under {}.\nIt does not cover processes outside that ancestor.",
-                            ancestor.path.escape_default()
-                        )?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.fmt_boundary(f)
     }
 }

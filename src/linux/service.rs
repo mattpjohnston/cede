@@ -1,6 +1,10 @@
 //! Each local connection carries one request. A packet holds the request and
 //! all three streams together, so a partial request can never start a command.
-use super::{LaunchSpec, Outcome, Receipt, memory, prepare, supervise};
+use super::{
+    LaunchSpec, Outcome, Receipt, ServiceContext, memory, prepare,
+    reservations::{Reservations, process_identity_for_raw_pid},
+    supervise,
+};
 use anyhow::{Context, Result, ensure};
 use rustix::{
     net::{
@@ -21,7 +25,7 @@ use std::{
         fd::{AsFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::FileTypeExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     thread,
     time::Duration,
@@ -41,7 +45,7 @@ fn socket() -> Result<OwnedFd> {
     )?)
 }
 
-fn peer(connection: &OwnedFd) -> Result<()> {
+fn peer(connection: &OwnedFd) -> Result<Option<(u32, u64)>> {
     let credentials = socket_peercred(connection)?;
     ensure!(
         credentials.uid == getuid(),
@@ -50,6 +54,7 @@ fn peer(connection: &OwnedFd) -> Result<()> {
     // Do not move a request out of any caller boundary, including a sibling
     // scope with a stricter limit than the service's own scope.
     let pid = credentials.pid.as_raw_pid();
+    let identity = process_identity_for_raw_pid(pid);
     let peer_cgroup = fs::read(format!("/proc/{pid}/cgroup"))
         .context("Cannot verify the peer cgroup. Nothing started.")?;
     let self_cgroup = fs::read("/proc/self/cgroup")
@@ -58,7 +63,7 @@ fn peer(connection: &OwnedFd) -> Result<()> {
         peer_cgroup == self_cgroup,
         "The client and service must share a cgroup. Nothing started."
     );
-    Ok(())
+    Ok(identity)
 }
 
 fn read_replies(client: &OwnedFd, pre_send: bool) -> Result<u8> {
@@ -155,8 +160,13 @@ pub fn submit(
     read_replies(&client, false)
 }
 
-fn handle(connection: &OwnedFd, state: &Path) -> Result<u8> {
-    peer(connection)?;
+struct ServiceState {
+    dir: PathBuf,
+    reservations: Reservations,
+}
+
+fn handle(connection: &OwnedFd, service: &ServiceState) -> Result<u8> {
+    let peer = peer(connection)?;
     set_socket_timeout(connection, Timeout::Recv, Some(Duration::from_secs(3)))?;
     let mut packet = vec![0; MAX_PACKET];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(STREAMS))];
@@ -210,7 +220,11 @@ fn handle(connection: &OwnedFd, state: &Path) -> Result<u8> {
         stdio: Some((input, output, error)),
         limit_bytes,
     };
-    supervise(state, bytes, spec, |receipt| {
+    let ctx = ServiceContext {
+        reservations: &service.reservations,
+        peer,
+    };
+    supervise(&service.dir, bytes, spec, Some(&ctx), |receipt| {
         let mut message = format!("cede: receipt {}", receipt.id);
         if matches!(receipt.outcome, Outcome::Deferred { .. }) {
             use std::fmt::Write;
@@ -286,7 +300,10 @@ pub fn serve(state: &Path) -> Result<u8> {
     net::listen(&listener, 4)?;
     drop(slot);
     eprintln!("cede: service ready");
-    let state = Arc::new(state.to_owned());
+    let service = Arc::new(ServiceState {
+        dir: state.to_owned(),
+        reservations: Reservations::new(),
+    });
     loop {
         let connection = match net::accept_with(&listener, SocketFlags::CLOEXEC) {
             Ok(fd) => fd,
@@ -298,8 +315,8 @@ pub fn serve(state: &Path) -> Result<u8> {
                 continue;
             }
         };
-        // One active command plus a bounded number of short admission checks.
-        if Arc::strong_count(&state) > 4 {
+        // Bound concurrent active commands and admission checks.
+        if Arc::strong_count(&service) > 4 {
             reject(
                 &connection,
                 b"cede: The service cannot accept another request. Nothing started.",
@@ -308,15 +325,15 @@ pub fn serve(state: &Path) -> Result<u8> {
         }
         let connection = Arc::new(connection);
         let handler_connection = Arc::clone(&connection);
-        let state = Arc::clone(&state);
+        let service = Arc::clone(&service);
         if let Err(error) = thread::Builder::new().spawn(move || {
-            match handle(&handler_connection, &state) {
+            match handle(&handler_connection, &service) {
                 Ok(code) => reply(&handler_connection, &[code]),
                 Err(error) => {
                     reject(&handler_connection, format!("cede: {error:#}").as_bytes());
                 }
             }
-            drop(state);
+            drop(service);
             drop(handler_connection);
         }) {
             eprintln!("cede: Cannot start a request handler: {error}");
