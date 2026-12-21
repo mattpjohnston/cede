@@ -11,6 +11,7 @@ fn invalid_input_is_not_a_resource_decision() {
         vec!["run", "--need-mib", "0", "--", "true"],
         vec!["run", "--need-mib", "1", "--limit-mib", "0", "--", "true"],
         vec!["run", "--need-mib", "1"],
+        vec!["status", "--recent", "0"],
     ] {
         let output = Command::new(BIN).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2));
@@ -392,4 +393,638 @@ fn explain_marks_offline_uncollected_receipts_stale() {
             serde_json::json!(["inspect", "explain"])
         );
     }
+}
+
+fn run_cede(state: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(BIN)
+        .env("XDG_STATE_HOME", state)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn inspect_and_explain_distinguish_deferred_and_launch_failed_states() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+
+    let mib = 1024u64 * 1024;
+    let gib = 1024u64 * mib;
+    let cases = [
+        (
+            serde_json::json!({"kind": "deferred", "reason": "memory"}),
+            256 * mib,
+            "deferred",
+        ),
+        (
+            serde_json::json!({"kind": "deferred", "reason": "busy"}),
+            64 * mib,
+            "deferred",
+        ),
+        (
+            serde_json::json!({"kind": "launch_failed"}),
+            64 * mib,
+            "launch_failed",
+        ),
+        (
+            serde_json::json!({"kind": "exited", "code": 0}),
+            64 * mib,
+            "completed",
+        ),
+    ];
+
+    for (outcome, requested_bytes, expected_state) in cases {
+        let receipt = serde_json::json!({
+            "schema": 3, "id": ID, "host": "test-host", "uid": 1000,
+            "sampled_at_unix_ms": 1_700_000_000_000u64,
+            "recorded_at_unix_ms": 1_700_000_005_000u64,
+            "requested_bytes": requested_bytes,
+            "memory": {
+                "available_bytes": 4 * gib, "reserve_bytes": 512 * mib,
+                "ceiling_bytes": 2 * gib, "cgroup_free_bytes": 192 * mib,
+                "reserved_bytes": 64 * mib, "headroom_bytes": 128 * mib,
+                "limits": [
+                    {"path": "/pool/job.scope", "max_bytes": 2 * gib, "current_bytes": 64 * mib},
+                    {"path": "/pool", "max_bytes": 4 * gib, "current_bytes": 4 * gib - 192 * mib}
+                ]
+            },
+            "boundary": {
+                "kind": "created_scope",
+                "cgroup": "/pool/job.scope",
+                "requested_limit_bytes": 2 * gib,
+                "covers": ["command", "ordinary_children"],
+                "leaves_outside": ["caller_cgroup", "sibling_scopes", "other_cgroups", "external_services"]
+            },
+            "outcome": outcome
+        });
+        std::fs::write(&file, receipt.to_string()).unwrap();
+
+        let inspect_json = run_cede(state.path(), &["inspect", ID, "--json"]);
+        assert!(inspect_json.status.success());
+        let inspected: serde_json::Value = serde_json::from_slice(&inspect_json.stdout).unwrap();
+        assert_eq!(inspected["view"]["state"], expected_state);
+        assert_eq!(inspected["view"]["stale"], false);
+
+        let inspect_text = run_cede(state.path(), &["inspect", ID]);
+        assert!(inspect_text.status.success());
+        let inspect_str = String::from_utf8(inspect_text.stdout).unwrap();
+        assert!(inspect_str.contains(&format!("The workload state is {expected_state}.")));
+        assert!(inspect_str.contains("This saved outcome is final."));
+        assert!(!inspect_str.contains("Live enforced limit on "));
+        assert!(inspect_str.contains("2 GiB (2147483648 bytes)"));
+        assert!(inspect_str.contains("128 MiB (134217728 bytes)"));
+        assert!(inspect_str.contains("ago)"));
+
+        let explain_json = run_cede(state.path(), &["explain", ID, "--json"]);
+        assert!(explain_json.status.success());
+        let explained: serde_json::Value = serde_json::from_slice(&explain_json.stdout).unwrap();
+        assert_eq!(explained["state"], expected_state);
+        assert_eq!(explained["stale"], false);
+        assert_eq!(explained["sampled_at_unix_ms"], 1_700_000_000_000u64);
+        assert_eq!(explained["headroom_bytes"], 128 * mib);
+        assert_eq!(explained["reserved_bytes"], 64 * mib);
+
+        let explain_text = run_cede(state.path(), &["explain", ID]);
+        assert!(explain_text.status.success());
+        let explain_str = String::from_utf8(explain_text.stdout).unwrap();
+        assert!(explain_str.contains(&format!("has state {expected_state}.")));
+        assert!(explain_str.contains(
+            "Check-time limit on /pool/job.scope was 2 GiB (2147483648 bytes) with 64 MiB (67108864 bytes) in use."
+        ));
+        assert!(!explain_str.contains("Live enforced limit on "));
+        assert!(explain_str.contains("Check-time headroom was 128 MiB (134217728 bytes)."));
+        assert!(explain_str.contains("Unix time 1700000000000 ms ("));
+        assert!(explain_str.contains("ago)"));
+    }
+}
+
+#[test]
+fn legacy_deferred_and_launch_failed_preserve_inspect_and_report_explain_state() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+
+    for schema in [1u8, 2u8] {
+        for (outcome, requested_bytes, expected_state) in [
+            (
+                serde_json::json!({"kind": "deferred", "reason": "memory"}),
+                5u64,
+                "deferred",
+            ),
+            (
+                serde_json::json!({"kind": "launch_failed"}),
+                1u64,
+                "launch_failed",
+            ),
+        ] {
+            let mut legacy = serde_json::json!({
+                "schema": schema, "id": ID, "host": "legacy-host", "uid": 1000,
+                "sampled_at_unix_ms": 100, "recorded_at_unix_ms": 200,
+                "requested_bytes": requested_bytes,
+                "memory": {
+                    "available_bytes": 10, "reserve_bytes": 1, "ceiling_bytes": 4,
+                    "cgroup_free_bytes": 3, "headroom_bytes": 3
+                },
+                "outcome": outcome
+            });
+            if schema == 2 {
+                legacy["memory"]["limits"] = serde_json::json!([
+                    {"path": "/pool/job.scope", "max_bytes": 4, "current_bytes": 1}
+                ]);
+            }
+            std::fs::write(&file, legacy.to_string()).unwrap();
+
+            let legacy_inspect = Command::new(BIN)
+                .env("XDG_STATE_HOME", state.path())
+                .args(["inspect", ID, "--json"])
+                .output()
+                .unwrap();
+            assert!(legacy_inspect.status.success());
+            let inspected: serde_json::Value =
+                serde_json::from_slice(&legacy_inspect.stdout).unwrap();
+            assert_eq!(inspected, legacy);
+
+            let legacy_explain = Command::new(BIN)
+                .env("XDG_STATE_HOME", state.path())
+                .args(["explain", ID, "--json"])
+                .output()
+                .unwrap();
+            assert!(legacy_explain.status.success());
+            let explained: serde_json::Value =
+                serde_json::from_slice(&legacy_explain.stdout).unwrap();
+            assert_eq!(explained["state"], expected_state);
+            assert_eq!(explained["stale"], false);
+            assert_eq!(explained["sampled_at_unix_ms"], 100);
+            assert_eq!(explained["headroom_bytes"], 3);
+            assert_eq!(explained["reserved_bytes"], 0);
+        }
+    }
+}
+
+fn write_offline_receipt(
+    dir: &std::path::Path,
+    id: &str,
+    recorded_ms: u64,
+    requested: u64,
+    outcome: &serde_json::Value,
+) {
+    let mib = 1024u64 * 1024;
+    let r = serde_json::json!({
+        "schema": 3, "id": id, "host": "test-host", "uid": 1000,
+        "sampled_at_unix_ms": recorded_ms - 10,
+        "recorded_at_unix_ms": recorded_ms,
+        "requested_bytes": requested,
+        "memory": {
+            "available_bytes": 512 * mib, "reserve_bytes": 64 * mib,
+            "ceiling_bytes": 128 * mib, "cgroup_free_bytes": 100 * mib,
+            "headroom_bytes": 100 * mib,
+            "limits": [
+                {"path": "/pool/job.scope", "max_bytes": 128 * mib, "current_bytes": 28 * mib}
+            ]
+        },
+        "boundary": {
+            "kind": "created_scope",
+            "cgroup": "/pool/job.scope",
+            "requested_limit_bytes": 128 * mib,
+            "covers": ["command", "ordinary_children"],
+            "leaves_outside": ["caller_cgroup", "sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "outcome": outcome
+    });
+    std::fs::write(dir.join(format!("{id}.json")), r.to_string()).unwrap();
+}
+
+#[test]
+fn status_reports_real_timestamp_when_stopped_and_empty() {
+    let state = tempdir().unwrap();
+
+    let empty_status = Command::new(BIN)
+        .env("XDG_STATE_HOME", state.path())
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(empty_status.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&empty_status.stdout).unwrap();
+    assert!(parsed["observed_at_unix_ms"].as_u64().unwrap() > 0);
+    assert_eq!(parsed["stale"], true);
+    assert_eq!(parsed["total_reserved_bytes"], 0);
+    assert_eq!(parsed["receipt_scan_ok"], true);
+    assert_eq!(parsed["workloads"], serde_json::json!([]));
+    assert!(parsed.get("recent").is_none());
+
+    let empty_recent = Command::new(BIN)
+        .env("XDG_STATE_HOME", state.path())
+        .args(["status", "--recent", "--json"])
+        .output()
+        .unwrap();
+    assert!(empty_recent.status.success());
+    let parsed_recent: serde_json::Value = serde_json::from_slice(&empty_recent.stdout).unwrap();
+    assert_eq!(parsed_recent["recent"], serde_json::json!([]));
+
+    // Long nonexistent state paths (>107B sun_path limit and, on Linux, near 4096B
+    // PATH_MAX) still report stopped/unsupported, not unreachable.
+    #[cfg(target_os = "linux")]
+    let candidates = {
+        let mut near_path_max = String::from("/");
+        for _ in 0..2041 {
+            near_path_max.push_str("a/");
+        }
+        vec![
+            state.path().join("a".repeat(110)),
+            std::path::PathBuf::from(near_path_max),
+        ]
+    };
+    #[cfg(not(target_os = "linux"))]
+    let candidates = vec![state.path().join("a".repeat(110))];
+    for candidate in candidates {
+        assert!(candidate.is_absolute());
+        let long_status = run_cede(&candidate, &["status", "--json"]);
+        assert!(long_status.status.success());
+        let parsed_long: serde_json::Value = serde_json::from_slice(&long_status.stdout).unwrap();
+        assert!(parsed_long["observed_at_unix_ms"].as_u64().unwrap() > 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(parsed_long["service_state"], "stopped");
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(parsed_long["service_state"], "unsupported");
+    }
+}
+
+#[test]
+fn status_and_doctor_scan_offline_receipts_and_discover_recent() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let mib = 1024u64 * 1024;
+
+    let id_uncollected = "10000000-0000-4000-8000-000000000001";
+    let id_exited = "10000000-0000-4000-8000-000000000002";
+    let id_deferred = "10000000-0000-4000-8000-000000000003";
+    let id_failed = "10000000-0000-4000-8000-000000000004";
+
+    write_offline_receipt(
+        &dir,
+        id_uncollected,
+        1_700_000_001_000,
+        16 * mib,
+        &serde_json::json!({"kind": "uncollected"}),
+    );
+    write_offline_receipt(
+        &dir,
+        id_exited,
+        1_700_000_002_000,
+        16 * mib,
+        &serde_json::json!({"kind": "exited", "code": 0}),
+    );
+    write_offline_receipt(
+        &dir,
+        id_deferred,
+        1_700_000_003_000,
+        129 * mib,
+        &serde_json::json!({"kind": "deferred", "reason": "memory"}),
+    );
+    write_offline_receipt(
+        &dir,
+        id_failed,
+        1_700_000_004_000,
+        16 * mib,
+        &serde_json::json!({"kind": "launch_failed"}),
+    );
+
+    let status_plain = Command::new(BIN)
+        .env("XDG_STATE_HOME", state.path())
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status_plain.status.success());
+    let plain: serde_json::Value = serde_json::from_slice(&status_plain.stdout).unwrap();
+    assert!(plain["observed_at_unix_ms"].as_u64().unwrap() > 1_700_000_004_000);
+    assert_eq!(plain["workloads"].as_array().unwrap().len(), 1);
+    assert_eq!(plain["workloads"][0]["id"], id_uncollected);
+    assert!(plain.get("recent").is_none());
+
+    let status_recent_2 = Command::new(BIN)
+        .env("XDG_STATE_HOME", state.path())
+        .args(["status", "--recent", "2", "--json"])
+        .output()
+        .unwrap();
+    assert!(status_recent_2.status.success());
+    let recent_2: serde_json::Value = serde_json::from_slice(&status_recent_2.stdout).unwrap();
+    let recent_arr = recent_2["recent"].as_array().unwrap();
+    assert_eq!(recent_arr.len(), 2);
+    assert_eq!(recent_arr[0]["id"], id_failed);
+    assert_eq!(recent_arr[0]["state"], "launch_failed");
+    assert_eq!(recent_arr[0]["stale"], false);
+    assert_eq!(recent_arr[1]["id"], id_deferred);
+    assert_eq!(recent_arr[1]["state"], "deferred");
+    assert_eq!(recent_arr[1]["stale"], false);
+
+    let status_recent_all = Command::new(BIN)
+        .env("XDG_STATE_HOME", state.path())
+        .args(["status", "--recent", "--json"])
+        .output()
+        .unwrap();
+    assert!(status_recent_all.status.success());
+    let recent_all: serde_json::Value = serde_json::from_slice(&status_recent_all.stdout).unwrap();
+    let all_arr = recent_all["recent"].as_array().unwrap();
+    assert_eq!(all_arr.len(), 3);
+    assert_eq!(all_arr[0]["id"], id_failed);
+    assert_eq!(all_arr[1]["id"], id_deferred);
+    assert_eq!(all_arr[2]["id"], id_exited);
+    assert_eq!(all_arr[2]["state"], "completed");
+
+    let status_text = Command::new(BIN)
+        .env("XDG_STATE_HOME", state.path())
+        .args(["status", "--recent", "2"])
+        .output()
+        .unwrap();
+    assert!(status_text.status.success());
+    let text = String::from_utf8(status_text.stdout).unwrap();
+    assert!(text.contains(id_uncollected));
+    assert!(text.contains(id_failed));
+    assert!(text.contains(id_deferred));
+    assert!(!text.contains(id_exited));
+    assert!(text.contains("129 MiB (135266304 bytes)"));
+    assert!(text.contains("ago)"));
+
+    let doctor_json = Command::new(BIN)
+        .env("XDG_STATE_HOME", state.path())
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&doctor_json.stdout).unwrap();
+    assert!(doc["observed_at_unix_ms"].as_u64().unwrap() > 1_700_000_004_000);
+    assert_eq!(doc["receipt_scan_ok"], true);
+    assert_eq!(
+        doc["unresolved_receipts"],
+        serde_json::json!([id_uncollected])
+    );
+}
+
+#[test]
+fn status_recent_text_distinguishes_exit_signal_and_deferral_outcomes() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let mib = 1024u64 * 1024;
+
+    write_offline_receipt(
+        &dir,
+        "40000000-0000-4000-8000-000000000001",
+        1_700_000_001_000,
+        16 * mib,
+        &serde_json::json!({"kind": "exited", "code": 0}),
+    );
+    write_offline_receipt(
+        &dir,
+        "40000000-0000-4000-8000-000000000002",
+        1_700_000_002_000,
+        16 * mib,
+        &serde_json::json!({"kind": "exited", "code": 75}),
+    );
+    write_offline_receipt(
+        &dir,
+        "40000000-0000-4000-8000-000000000003",
+        1_700_000_003_000,
+        16 * mib,
+        &serde_json::json!({"kind": "signaled", "signal": 9}),
+    );
+    write_offline_receipt(
+        &dir,
+        "40000000-0000-4000-8000-000000000004",
+        1_700_000_004_000,
+        129 * mib,
+        &serde_json::json!({"kind": "deferred", "reason": "memory"}),
+    );
+    write_offline_receipt(
+        &dir,
+        "40000000-0000-4000-8000-000000000005",
+        1_700_000_005_000,
+        16 * mib,
+        &serde_json::json!({"kind": "deferred", "reason": "busy"}),
+    );
+
+    let out = run_cede(state.path(), &["status", "--recent", "10"]);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("Outcome is exited with status 0."));
+    assert!(text.contains("Outcome is exited with status 75."));
+    assert!(text.contains("Outcome is signaled with signal 9."));
+    assert!(text.contains("Outcome is deferred because of memory."));
+    assert!(text.contains("Outcome is deferred because another request held the slot."));
+    assert!(!text.contains("direct launch held the slot"));
+
+    let busy_explain = run_cede(
+        state.path(),
+        &["explain", "40000000-0000-4000-8000-000000000005"],
+    );
+    assert!(busy_explain.status.success());
+    let busy_text = String::from_utf8(busy_explain.stdout).unwrap();
+    assert!(busy_text.contains("Another request held the slot."));
+    assert!(!busy_text.contains("direct launch held the slot"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn status_degrades_cleanly_when_service_is_unreachable() {
+    use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    use std::thread;
+
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let mib = 1024u64 * 1024;
+    let uncollected_id = "20000000-0000-4000-8000-000000000001";
+    let deferred_id = "20000000-0000-4000-8000-000000000002";
+    write_offline_receipt(
+        &dir,
+        uncollected_id,
+        1_700_000_001_000,
+        16 * mib,
+        &serde_json::json!({"kind": "uncollected"}),
+    );
+    write_offline_receipt(
+        &dir,
+        deferred_id,
+        1_700_000_001_000,
+        129 * mib,
+        &serde_json::json!({"kind": "deferred", "reason": "memory"}),
+    );
+
+    // Case 1: owner.sock is listening but accepts and drops without replying.
+    let sock_path = dir.join("owner.sock");
+    let listener = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    net::bind(&listener, &SocketAddrUnix::new(&sock_path).unwrap()).unwrap();
+    net::listen(&listener, 2).unwrap();
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok(conn) = net::accept_with(&listener, SocketFlags::CLOEXEC) {
+                drop(conn);
+            }
+        }
+    });
+
+    let assert_unreachable = || {
+        let out = run_cede(state.path(), &["status", "--json"]);
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["service_state"], "unreachable");
+        assert_eq!(parsed["stale"], true);
+        assert_eq!(
+            parsed.get("total_reserved_bytes"),
+            Some(&serde_json::Value::Null)
+        );
+        assert!(parsed["observed_at_unix_ms"].as_u64().unwrap() > 1_700_000_001_000);
+        assert_eq!(parsed["workloads"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["workloads"][0]["id"], uncollected_id);
+        assert_eq!(parsed["workloads"][0]["state"], "unknown");
+        assert_eq!(parsed["workloads"][0]["stale"], true);
+    };
+
+    assert_unreachable();
+
+    let out_recent = run_cede(state.path(), &["status", "--recent", "5", "--json"]);
+    assert!(out_recent.status.success());
+    let parsed_recent: serde_json::Value = serde_json::from_slice(&out_recent.stdout).unwrap();
+    assert_eq!(parsed_recent["service_state"], "unreachable");
+    assert_eq!(parsed_recent["recent"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed_recent["recent"][0]["id"], deferred_id);
+    assert_eq!(parsed_recent["recent"][0]["state"], "deferred");
+    server.join().unwrap();
+
+    // Case 2: owner.sock exists as a stale socket refusing connections (ECONNREFUSED).
+    assert_unreachable();
+    let text_unreachable = run_cede(state.path(), &["status"]);
+    assert!(text_unreachable.status.success());
+    let text = String::from_utf8(text_unreachable.stdout).unwrap();
+    assert!(text.contains("Reserved memory is unknown while the service is unreachable."));
+    assert!(!text.contains("Reserved memory is 0 bytes."));
+
+    // Case 3: owner.sock exists as a non-socket regular file.
+    std::fs::remove_file(&sock_path).unwrap();
+    std::fs::write(&sock_path, b"not a socket").unwrap();
+    assert_unreachable();
+
+    // Case 4: unreachable service with no unresolved receipts does not claim
+    // there are no active workloads.
+    std::fs::remove_file(dir.join(format!("{uncollected_id}.json"))).unwrap();
+    let empty_unreachable = run_cede(state.path(), &["status"]);
+    assert!(empty_unreachable.status.success());
+    let empty_text = String::from_utf8(empty_unreachable.stdout).unwrap();
+    assert!(empty_text.contains(
+        "There are no unresolved receipts. Active workloads are unknown while the service is unreachable."
+    ));
+    assert!(!empty_text.contains("There are no active or unresolved workloads."));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn status_degrades_when_listener_backlog_is_full() {
+    use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    use std::time::{Duration, Instant};
+
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let uncollected_id = "20000000-0000-4000-8000-000000000009";
+    write_offline_receipt(
+        &dir,
+        uncollected_id,
+        1_700_000_001_000,
+        16 * 1024 * 1024,
+        &serde_json::json!({"kind": "uncollected"}),
+    );
+
+    let sock_path = dir.join("owner.sock");
+    let listener = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    net::bind(&listener, &SocketAddrUnix::new(&sock_path).unwrap()).unwrap();
+    net::listen(&listener, 1).unwrap();
+
+    // Fill the accept backlog completely so a blocking connect would stall without a timeout.
+    let mut fillers = Vec::new();
+    for _ in 0..64 {
+        let client = net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        match net::connect(&client, &SocketAddrUnix::new(&sock_path).unwrap()) {
+            Ok(()) => fillers.push(client),
+            Err(rustix::io::Errno::AGAIN) => break,
+            Err(error) => panic!("unexpected connect error while filling backlog: {error}"),
+        }
+    }
+    assert!(!fillers.is_empty());
+
+    let started = Instant::now();
+    let out = run_cede(state.path(), &["status", "--json"]);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "status took too long on full backlog: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["service_state"], "unreachable");
+    assert_eq!(parsed["stale"], true);
+    assert_eq!(
+        parsed.get("total_reserved_bytes"),
+        Some(&serde_json::Value::Null)
+    );
+    assert!(parsed["observed_at_unix_ms"].as_u64().unwrap() > 1_700_000_001_000);
+    assert_eq!(parsed["workloads"][0]["id"], uncollected_id);
+
+    drop(fillers);
+    drop(listener);
+}
+
+#[test]
+fn status_recent_does_not_claim_empty_when_receipt_scan_fails() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let corrupt_id = "30000000-0000-4000-8000-000000000001";
+    std::fs::write(dir.join(format!("{corrupt_id}.json")), "{not-json\n").unwrap();
+
+    let json_out = run_cede(state.path(), &["status", "--recent", "--json"]);
+    assert!(json_out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["receipt_scan_ok"], false);
+    assert!(
+        parsed["receipt_scan_error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains(corrupt_id))
+    );
+    assert_eq!(parsed["recent"], serde_json::json!([]));
+
+    let text_out = run_cede(state.path(), &["status", "--recent"]);
+    assert!(text_out.status.success());
+    let text = String::from_utf8(text_out.stdout).unwrap();
+    assert!(text.contains("Cede could not scan all saved receipts."));
+    assert!(text.contains("Recent saved receipts list may be incomplete."));
+    assert!(!text.contains("There are no recent saved receipts."));
 }

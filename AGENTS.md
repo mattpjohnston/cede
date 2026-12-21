@@ -26,3 +26,13 @@ ignored brief.md and progress.md, out of commits.
   show which incorrect decision the tests catch.
 - No privileged setup, global policy change, real stress load or VM lifecycle changes
   in tests. New backends must prove enforcement independently.
+- Keep portable receipt reading and scanning independent of Linux so offline
+  `doctor`, `status`, `inspect`, and `explain` work on macOS and Windows. Preserve
+  the exit-code contract, offline schema 1 and 2 `inspect --json` compatibility,
+  and the separation between live enforced limits and historical check-time limits.
+- Respect the user's terminal font and colour scheme in the raw CLI, and never
+  rely on colour alone to convey state or permission. For any future GUI, desktop
+  app, embedded web UI, or website, bundle and ship self-hosted Paper Mono and any
+  chosen web or app sans fonts with their licence files rather than relying on
+  local font installation or external CDNs. Never name external visual
+  inspirations in Cede docs or copy.

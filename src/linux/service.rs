@@ -1,12 +1,14 @@
 //! Each local connection carries one request. A run packet holds the request
 //! and all three streams together, so a partial request can never start a command.
 use super::{
-    LaunchSpec, Outcome, Receipt, ServiceContext, hostname, memory, now, prepare,
-    read_cgroup_limits,
+    LaunchSpec, Outcome, Receipt, ServiceContext, hostname, memory, prepare, read_cgroup_limits,
     reservations::{Reservations, process_identity_for_raw_pid},
-    scan_receipts, supervise,
+    supervise,
 };
-use crate::view::{ActionPermission, CancelReport, ServiceHealth, StatusReport, WorkloadView};
+use crate::{
+    receipt::{now_unix_ms, receipt_files, scan_receipts},
+    view::{ActionPermission, CancelReport, ServiceHealth, StatusReport, WorkloadView},
+};
 use anyhow::{Context, Result, ensure};
 use cede::constant_time_eq;
 use rustix::{
@@ -38,7 +40,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -210,12 +212,34 @@ pub fn submit(
     read_replies(&client, false)
 }
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn connect_control(state: &Path) -> Result<Option<OwnedFd>> {
+    let sock_path = state.join(SOCKET);
+    let addr = match SocketAddrUnix::new(&sock_path) {
+        Ok(addr) => addr,
+        Err(error) => {
+            let missing = |path: &Path| {
+                matches!(
+                    path.symlink_metadata(),
+                    Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound
+                )
+            };
+            if missing(state) || missing(&sock_path) {
+                return Ok(None);
+            }
+            return Err(error).context("Cannot reach the Cede service.");
+        }
+    };
     let client = socket()?;
-    set_socket_timeout(&client, Timeout::Recv, Some(Duration::from_secs(5)))?;
-    match net::connect(&client, &SocketAddrUnix::new(state.join(SOCKET))?) {
+    // Bound both connect() on a full listener backlog (SO_SNDTIMEO) and
+    // subsequent send/recv calls so an unresponsive service cannot hang status.
+    set_socket_timeout(&client, Timeout::Send, Some(CONNECT_TIMEOUT))?;
+    set_socket_timeout(&client, Timeout::Recv, Some(CONTROL_TIMEOUT))?;
+    match net::connect(&client, &addr) {
         Ok(()) => Ok(Some(client)),
-        Err(rustix::io::Errno::NOENT | rustix::io::Errno::CONNREFUSED) => Ok(None),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
         Err(error) => Err(error).context("Cannot reach the Cede service."),
     }
 }
@@ -226,6 +250,7 @@ fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Optio
     let Some(client) = connect_control(state)? else {
         return Ok(None);
     };
+    let deadline = Instant::now() + CONTROL_TIMEOUT;
     let _ = peer_uid(&client)?;
     let mut packet = vec![VERSION_CONTROL];
     packet.extend_from_slice(&serde_json::to_vec(request)?);
@@ -238,6 +263,12 @@ fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Optio
     let mut response = Vec::new();
     let mut chunk = vec![0u8; MAX_PACKET];
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "Cede timed out waiting for the service."
+        );
+        set_socket_timeout(&client, Timeout::Recv, Some(remaining))?;
         let count = rustix::io::read(&client, &mut chunk[..])
             .context("Cede lost contact with the service.")?;
         if count == 0 {
@@ -284,15 +315,18 @@ pub fn ping_service(state: &Path) -> (ServiceHealth, bool) {
     }
 }
 
-pub fn query_status(state: &Path) -> Result<Option<StatusReport>> {
+pub enum StatusQuery {
+    Live(Box<StatusReport>),
+    Stopped,
+    Unreachable,
+}
+
+pub fn query_status(state: &Path) -> StatusQuery {
     let token = read_owner_token(state).ok();
-    let Some(reply) = send_control_optional(state, &ControlRequest::Status { token })? else {
-        return Ok(None);
-    };
-    match reply {
-        ControlReply::Status(report) => Ok(Some(report)),
-        ControlReply::Error(message) => anyhow::bail!("{message}"),
-        _ => anyhow::bail!("The service returned an unexpected status reply."),
+    match send_control_optional(state, &ControlRequest::Status { token }) {
+        Ok(Some(ControlReply::Status(report))) => StatusQuery::Live(Box::new(report)),
+        Ok(None) => StatusQuery::Stopped,
+        Ok(Some(_)) | Err(_) => StatusQuery::Unreachable,
     }
 }
 
@@ -418,21 +452,7 @@ fn build_live_status(
             }
         };
         if still_unresolved {
-            workloads.push(WorkloadView {
-                id: saved.id,
-                host: saved.host,
-                actor: saved.uid,
-                observed_at_unix_ms: saved.recorded_at_unix_ms,
-                stale: true,
-                state: crate::view::WorkloadState::Unknown,
-                permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
-                requested_bytes: saved.requested_bytes,
-                enforced_limits: saved.memory.limits,
-                boundary: saved.boundary,
-                pid: None,
-                start_time_ticks: None,
-                outcome: Some(saved.outcome),
-            });
+            workloads.push(WorkloadView::from_receipt(saved));
         }
     }
     let mut permissions = vec![
@@ -452,11 +472,12 @@ fn build_live_status(
         service_state: ServiceHealth::Running,
         service_cgroup: Some(cgroup),
         enforced_limits: limits,
-        total_reserved_bytes,
+        total_reserved_bytes: Some(total_reserved_bytes),
         receipt_scan_ok,
         receipt_scan_error,
         permissions,
         workloads,
+        recent: None,
     })
 }
 
@@ -470,7 +491,7 @@ fn handle_control(payload: &[u8], service: &ServiceState) -> ControlReply {
         Ok(host) => host,
         Err(error) => return ControlReply::Error(format!("Cannot read the host name. {error}")),
     };
-    let now_ms = match now() {
+    let now_ms = match now_unix_ms() {
         Ok(ms) => ms,
         Err(error) => return ControlReply::Error(format!("Cannot read the system clock. {error}")),
     };
@@ -698,7 +719,7 @@ fn write_owner_token(state: &Path) -> Result<String> {
 fn check_recovery(state: &Path) -> Result<()> {
     let directory = File::open(state)?;
     directory.lock()?;
-    for (_, path, id) in super::receipt_files(state)? {
+    for (_, path, id) in receipt_files(state)? {
         let saved: Receipt = serde_json::from_slice(&fs::read(path)?)?;
         saved.validate(id)?;
         ensure!(
