@@ -162,23 +162,20 @@ fn prepare(state: &Path) -> Result<()> {
 pub fn run(state: &Path, requested_bytes: NonZeroU64, args: &[OsString]) -> Result<u8> {
     prepare(state)?;
     let (program, args) = args.split_first().context("missing command")?;
-    supervise(
-        state,
-        requested_bytes,
-        Command::new(program).args(args),
-        |receipt| {
-            eprintln!("cede: receipt {}", receipt.id);
-            if matches!(receipt.outcome, Outcome::Deferred { .. }) {
-                eprintln!("{receipt}");
-            }
-        },
-    )
+    let mut command = Command::new(program);
+    command.args(args);
+    supervise(state, requested_bytes, command, |receipt| {
+        eprintln!("cede: receipt {}", receipt.id);
+        if matches!(receipt.outcome, Outcome::Deferred { .. }) {
+            eprintln!("{receipt}");
+        }
+    })
 }
 
 fn supervise(
     state: &Path,
     requested_bytes: NonZeroU64,
-    command: &mut Command,
+    mut command: Command,
     announce: impl FnOnce(&Receipt),
 ) -> Result<u8> {
     let uid = getuid().as_raw();
@@ -223,7 +220,11 @@ fn supervise(
         return Ok(75);
     }
 
-    let mut child = match command.spawn() {
+    // Close any stream descriptors owned by Command right after spawn so the
+    // service does not keep child pipes open while waiting for exit.
+    let spawned = command.spawn();
+    drop(command);
+    let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
             receipt.outcome = Outcome::LaunchFailed;
