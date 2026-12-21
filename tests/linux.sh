@@ -75,7 +75,7 @@ systemctl --user set-property --runtime "$parent_slice" MemoryMax=64M MemorySwap
 # Start a command with --limit-mib without asking the caller to create a scope
 # with a memory limit, while staying inside the temporary 64 MiB parent slice.
 systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
-  --unit="$unit-parent-shell" -p RuntimeMaxSec=20s -- \
+  --unit="$unit-parent-shell" -p RuntimeMaxSec=30s -- \
   bash -euo pipefail -s -- "$bin" "$state" "$parent_slice" <<'SCRIPT'
 bin=$1 state=$2 parent_slice=$3
 export XDG_STATE_HOME=$state
@@ -154,6 +154,38 @@ svc_cg=$(cat "$svc_state/out")
   and .boundary.cgroup == $cg
   and .memory.ceiling_bytes <= 33554432
 ' >/dev/null
+
+# Partial scoped launch failures must release their reservations so a later
+# 40 MiB request out of the 64 MiB parent slice succeeds.
+rc=0
+"$bin" run --service --need-mib 40 --limit-mib 48 -- ./missing-command 2>"$svc_state/partial1.err" || rc=$?
+test "$rc" = 1
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$svc_state/partial1.err")" --json |
+  jq -e '.outcome.kind == "launch_failed" and .boundary.kind == "created_scope"' >/dev/null
+rc=0
+"$bin" run --service --need-mib 40 --limit-mib 32 -- true 2>"$svc_state/partial2.err" || rc=$?
+test "$rc" = 75
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$svc_state/partial2.err")" --json |
+  jq -e '.outcome == {kind:"deferred", reason:"memory"} and .boundary.kind == "created_scope"' >/dev/null
+"$bin" run --service --need-mib 40 --limit-mib 48 -- true 2>"$svc_state/after-partial.err"
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$svc_state/after-partial.err")" --json |
+  jq -e '.outcome == {kind:"exited", code:0}' >/dev/null
+
+# An active 20 MiB reservation must not reduce a concurrent new scope's
+# private 28 MiB limit when the shared 64 MiB parent slice has room for both.
+cat >"$svc_state/holder.sh" <<'SH'
+#!/bin/sh
+touch "$1/holder-ready"
+while ! test -f "$1/holder-release"; do sleep .04; done
+SH
+"$bin" run --service --need-mib 20 -- sh "$svc_state/holder.sh" "$svc_state" 2>"$svc_state/holder.err" &
+holder_pid=$!
+for _ in {1..100}; do test -e "$svc_state/holder-ready" && break; sleep .04; done
+"$bin" run --service --need-mib 20 --limit-mib 28 -- true 2>"$svc_state/private-ok.err"
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$svc_state/private-ok.err")" --json |
+  jq -e '.outcome == {kind:"exited", code:0} and .memory.reserved_bytes == 20971520' >/dev/null
+touch "$svc_state/holder-release"
+wait "$holder_pid"
 SCRIPT
 echo 'PASS: verified scope obeyed tighter parent slice, covered ordinary children and excluded siblings'
 

@@ -9,11 +9,11 @@ before it records the exit, Cede reports the result as unknown.
 A test program can exit 75. Cede can also return 75 without starting the tests.
 The receipt tells you which happened.
 
-This prototype admits one command at a time per state directory.
+This prototype admits direct commands one at a time per state directory, or
+reserves memory atomically across concurrent requests through `cede serve`.
 It either checks an existing memory limit in the current cgroup v2 hierarchy or
 creates and verifies a new systemd user scope with `--limit-mib`. It does not
-reserve memory across competing requests, queue work or protect other sessions.
-You can read saved receipts on macOS.
+queue work or protect other sessions. You can read saved receipts on macOS.
 
 ## Try it
 

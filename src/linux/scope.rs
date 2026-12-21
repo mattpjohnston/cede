@@ -75,6 +75,10 @@ impl ChildGuard {
         Self(Some(child))
     }
 
+    fn id(&self) -> u32 {
+        self.0.as_ref().expect("child already taken").id()
+    }
+
     fn as_mut(&mut self) -> &mut Child {
         self.0.as_mut().expect("child already taken")
     }
@@ -311,6 +315,10 @@ pub fn prepare(
 }
 
 impl PreparedScope {
+    pub fn child_pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn abort(self) {
         let _ = net::send(
             &self.sock,

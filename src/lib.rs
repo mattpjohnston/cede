@@ -15,13 +15,22 @@ pub struct Budget {
     pub available_bytes: u64,
     pub reserve_bytes: u64,
     pub cgroup_free_bytes: u64,
+    pub shared_free_bytes: Option<u64>,
+    pub reserved_bytes: u64,
 }
 
 impl Budget {
     #[must_use]
     pub fn headroom(self) -> u64 {
-        self.cgroup_free_bytes
-            .min(self.available_bytes.saturating_sub(self.reserve_bytes))
+        let spare = self.available_bytes.saturating_sub(self.reserve_bytes);
+        if let Some(shared_free) = self.shared_free_bytes {
+            let shared_headroom = shared_free.min(spare).saturating_sub(self.reserved_bytes);
+            self.cgroup_free_bytes.min(shared_headroom)
+        } else {
+            self.cgroup_free_bytes
+                .min(spare)
+                .saturating_sub(self.reserved_bytes)
+        }
     }
 
     #[must_use]
@@ -34,6 +43,18 @@ impl Budget {
             Decision::Admit
         }
     }
+}
+
+#[must_use]
+pub fn subtree_reserved_bytes(node_bytes: u64, children_sum: u128) -> u128 {
+    u128::from(node_bytes).max(children_sum)
+}
+
+#[must_use]
+pub fn competing_reserved_bytes(total_before: u128, request_bytes: u64, delta_bytes: u128) -> u64 {
+    let covered = u128::from(request_bytes).saturating_sub(delta_bytes);
+    let competing = total_before.saturating_sub(covered);
+    u64::try_from(competing).unwrap_or(u64::MAX)
 }
 
 #[must_use]

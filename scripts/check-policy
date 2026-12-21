@@ -27,7 +27,10 @@ mutate() {
 }
 mutate 'request.get() >' 'request.get() >=' 'admission_matches_the_capacity_contract'
 mutate 'if !slot_free' 'if slot_free' 'admission_matches_the_capacity_contract'
-mutate '.min(' '.max(' 'admission_matches_the_capacity_contract'
+mutate '                .min(spare)' '                .max(spare)' 'admission_matches_the_capacity_contract'
+mutate 'let shared_headroom = shared_free.min(spare).saturating_sub(self.reserved_bytes);' 'let shared_headroom = self.cgroup_free_bytes.min(spare).saturating_sub(self.reserved_bytes);' 'admission_matches_the_capacity_contract'
+mutate '                .saturating_sub(self.reserved_bytes)' '                .saturating_add(0)' 'admission_matches_the_capacity_contract'
+mutate 'u128::from(node_bytes).max(children_sum)' 'u128::from(node_bytes) + children_sum' 'nested_reservation_counts_parent_capacity_once'
 mutate '.all(|limit|' '.any(|limit|' 'boundary_preservation_matches_ancestor_contract'
 mutate "|tail| tail.starts_with('/')" '|_| true' 'boundary_preservation_matches_ancestor_contract'
 result=$(z3 formal/admission.smt2)

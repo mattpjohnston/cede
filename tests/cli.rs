@@ -217,3 +217,81 @@ fn inspect_validates_schema_3_boundaries() {
         "accepted cgroup path with embedded NUL"
     );
 }
+
+#[test]
+fn inspect_validates_reserved_bytes() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let inspect = || {
+        Command::new(BIN)
+            .env("XDG_STATE_HOME", state.path())
+            .args(["inspect", ID, "--json"])
+            .output()
+            .unwrap()
+    };
+
+    let mut reserved = serde_json::json!({
+        "schema": 3, "id": ID, "host": "test-host", "uid": 1000, "sampled_at_unix_ms": 1,
+        "recorded_at_unix_ms": 2, "requested_bytes": 1,
+        "memory": {
+            "available_bytes": 10, "reserve_bytes": 1, "ceiling_bytes": 4,
+            "cgroup_free_bytes": 3, "reserved_bytes": 2, "headroom_bytes": 1,
+            "limits": [
+                {"path": "/pool/job.scope", "max_bytes": 4, "current_bytes": 1},
+                {"path": "/pool", "max_bytes": 10, "current_bytes": 7}
+            ]
+        },
+        "boundary": {
+            "kind": "created_scope",
+            "cgroup": "/pool/job.scope",
+            "requested_limit_bytes": 4,
+            "covers": ["command", "ordinary_children"],
+            "leaves_outside": ["caller_cgroup", "sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "outcome": {"kind": "exited", "code": 0}
+    });
+    std::fs::write(&file, reserved.to_string()).unwrap();
+    assert!(inspect().status.success());
+    let human_reserved = Command::new(BIN)
+        .env("XDG_STATE_HOME", state.path())
+        .args(["inspect", ID])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(human_reserved.stdout)
+            .unwrap()
+            .contains("Cede subtracted 2 bytes for competing reservations.")
+    );
+    reserved["memory"]["headroom_bytes"] = serde_json::json!(3);
+    std::fs::write(&file, reserved.to_string()).unwrap();
+    assert!(
+        !inspect().status.success(),
+        "accepted headroom ignoring reserved_bytes"
+    );
+
+    // Created scope keeps its private free budget when shared ancestor has room.
+    let private_ok = serde_json::json!({
+        "schema": 3, "id": ID, "host": "test-host", "uid": 1000, "sampled_at_unix_ms": 1,
+        "recorded_at_unix_ms": 2, "requested_bytes": 40,
+        "memory": {
+            "available_bytes": 500, "reserve_bytes": 50, "ceiling_bytes": 48,
+            "cgroup_free_bytes": 47, "reserved_bytes": 40, "headroom_bytes": 47,
+            "limits": [
+                {"path": "/pool/job.scope", "max_bytes": 48, "current_bytes": 1},
+                {"path": "/pool", "max_bytes": 100, "current_bytes": 0}
+            ]
+        },
+        "boundary": {
+            "kind": "created_scope",
+            "cgroup": "/pool/job.scope",
+            "requested_limit_bytes": 48,
+            "covers": ["command", "ordinary_children"],
+            "leaves_outside": ["caller_cgroup", "sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "outcome": {"kind": "exited", "code": 0}
+    });
+    std::fs::write(&file, private_ok.to_string()).unwrap();
+    assert!(inspect().status.success());
+}

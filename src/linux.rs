@@ -1,9 +1,11 @@
+pub mod reservations;
 pub mod scope;
 pub mod service;
 
 use crate::receipt::{Boundary, GroupLimit, Memory, Outcome, Reason, Receipt, effective_limits};
 use anyhow::{Context, Result, ensure};
 use cede::{Budget, Decision};
+use reservations::Reservations;
 use rustix::process::getuid;
 use std::{
     ffi::OsString,
@@ -97,6 +99,8 @@ fn memory_with_cgroup() -> Result<(Memory, String)> {
         available_bytes,
         reserve_bytes,
         cgroup_free_bytes,
+        shared_free_bytes: None,
+        reserved_bytes: 0,
     };
     Ok((
         Memory {
@@ -105,6 +109,7 @@ fn memory_with_cgroup() -> Result<(Memory, String)> {
             inherited_limit: ceiling_bytes,
             limits,
             cgroup_free_bytes,
+            reserved_bytes: 0,
             headroom_bytes: budget.headroom(),
         },
         cgroup,
@@ -199,12 +204,17 @@ pub fn run(
         stdio: None,
         limit_bytes,
     };
-    supervise(state, requested_bytes, spec, |receipt| {
+    supervise(state, requested_bytes, spec, None, |receipt| {
         eprintln!("cede: receipt {}", receipt.id);
         if matches!(receipt.outcome, Outcome::Deferred { .. }) {
             eprintln!("{receipt}");
         }
     })
+}
+
+pub struct ServiceContext<'a> {
+    pub reservations: &'a Reservations,
+    pub peer: Option<(u32, u64)>,
 }
 
 fn outcome_from_status(status: ExitStatus) -> Result<(Outcome, u8)> {
@@ -238,34 +248,93 @@ fn finish_receipt(state: &Path, receipt: &mut Receipt, status: ExitStatus) -> Re
     Ok(exit)
 }
 
+struct SlotLock {
+    file: File,
+    free: bool,
+}
+
+fn build_receipt(
+    id: Uuid,
+    requested_bytes: NonZeroU64,
+    memory: Memory,
+    boundary: Boundary,
+    free: bool,
+) -> Result<Receipt> {
+    let sampled_at_unix_ms = now()?;
+    let outcome = decision_outcome(memory.budget(Some(&boundary)).decide(requested_bytes, free));
+    Ok(Receipt {
+        schema: 3,
+        id,
+        uid: getuid().as_raw(),
+        host: fs::read_to_string("/proc/sys/kernel/hostname")?
+            .trim()
+            .to_owned(),
+        sampled_at_unix_ms,
+        recorded_at_unix_ms: sampled_at_unix_ms,
+        requested_bytes,
+        memory,
+        boundary: Some(boundary),
+        outcome,
+    })
+}
+
 fn supervise_scoped(
     state: &Path,
     requested_bytes: NonZeroU64,
     limit_bytes: NonZeroU64,
-    free: bool,
+    slot: SlotLock,
     spec: LaunchSpec,
+    service: Option<&ServiceContext<'_>>,
     announce: impl FnOnce(&Receipt),
 ) -> Result<u8> {
-    let uid = getuid().as_raw();
     let id = Uuid::new_v4();
-    let host = fs::read_to_string("/proc/sys/kernel/hostname")?
-        .trim()
-        .to_owned();
-    let prepared = scope::prepare(state, id, limit_bytes, spec)?;
-    let sampled_at_unix_ms = now()?;
-    let outcome = decision_outcome(prepared.memory.budget().decide(requested_bytes, free));
-    let mut receipt = Receipt {
-        schema: 3,
-        id,
-        uid,
-        host,
-        sampled_at_unix_ms,
-        recorded_at_unix_ms: sampled_at_unix_ms,
-        requested_bytes,
-        memory: prepared.memory.clone(),
-        boundary: Some(prepared.boundary.clone()),
-        outcome,
+    let guard = if let Some(ctx) = service {
+        let (pre_memory, caller_cgroup, guard) = ctx.reservations.try_admit(
+            id,
+            ctx.peer,
+            requested_bytes,
+            slot.free,
+            memory_with_cgroup,
+            None,
+        )?;
+        if guard.is_none() {
+            let leaf_limited = pre_memory
+                .limits
+                .first()
+                .is_some_and(|g| g.path == caller_cgroup);
+            let receipt = build_receipt(
+                id,
+                requested_bytes,
+                pre_memory,
+                Boundary::inherited(caller_cgroup, leaf_limited),
+                slot.free,
+            )?;
+            save(state, &receipt)
+                .context("Cede could not save the receipt. The command did not start.")?;
+            announce(&receipt);
+            return Ok(75);
+        }
+        guard
+    } else {
+        None
     };
+
+    let mut prepared = scope::prepare(state, id, limit_bytes, spec)?;
+    if let Some(ctx) = service {
+        ctx.reservations.refresh_scoped(
+            id,
+            requested_bytes,
+            &mut prepared.memory,
+            &prepared.boundary,
+        )?;
+    }
+    let mut receipt = build_receipt(
+        id,
+        requested_bytes,
+        prepared.memory.clone(),
+        prepared.boundary.clone(),
+        slot.free,
+    )?;
     if let Err(error) = save(state, &receipt) {
         prepared.abort();
         return Err(error).context("Cede could not save the receipt. The command did not start.");
@@ -273,59 +342,103 @@ fn supervise_scoped(
     announce(&receipt);
     if let Outcome::Deferred { .. } = receipt.outcome {
         prepared.abort();
+        if let Some(g) = guard {
+            g.release();
+        }
         return Ok(75);
     }
-    let status = match prepared.launch_and_wait()? {
-        scope::ScopeOutcome::Exited(status) => status,
-        scope::ScopeOutcome::LaunchFailed(message) => {
+    if let Some(ctx) = service {
+        ctx.reservations.register_pid(id, prepared.child_pid())?;
+    }
+    let status = match prepared.launch_and_wait() {
+        Ok(scope::ScopeOutcome::Exited(status)) => status,
+        Ok(scope::ScopeOutcome::LaunchFailed(message)) => {
+            if let Some(ref g) = guard {
+                g.clear_pid();
+            }
             receipt.outcome = Outcome::LaunchFailed;
             receipt.recorded_at_unix_ms = now()?;
             save(state, &receipt)?;
+            if let Some(g) = guard {
+                g.release();
+            }
             return Err(anyhow::anyhow!(message)).context("Cede could not launch the command.");
         }
+        Err(error) => {
+            if let Some(g) = guard {
+                g.keep_reserved(slot.file);
+            }
+            return Err(error);
+        }
     };
-    finish_receipt(state, &mut receipt, status)
+    if let Some(ref g) = guard {
+        g.clear_pid();
+    }
+    let exit = finish_receipt(state, &mut receipt, status);
+    if let Some(g) = guard {
+        g.release();
+    }
+    exit
 }
 
 fn supervise(
     state: &Path,
     requested_bytes: NonZeroU64,
     spec: LaunchSpec,
+    service: Option<&ServiceContext<'_>>,
     announce: impl FnOnce(&Receipt),
 ) -> Result<u8> {
-    let uid = getuid().as_raw();
-    // A single foreground slot serializes cooperating clients, even before a
-    // child touches any pages. This is not a machine-wide reservation.
-    let slot = File::options()
+    // Direct launches take an exclusive lock on foreground.lock. Service
+    // launches take a shared lock and serialize capacity through Reservations.
+    let file = File::options()
         .create(true)
         .append(true)
         .open(state.join("foreground.lock"))?;
-    let free = match slot.try_lock() {
+    let lock_result = if service.is_some() {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    };
+    let free = match lock_result {
         Ok(()) => true,
         Err(TryLockError::WouldBlock) => false,
         Err(TryLockError::Error(e)) => return Err(e.into()),
     };
+    let slot = SlotLock { file, free };
     if let Some(limit_bytes) = spec.limit_bytes {
-        return supervise_scoped(state, requested_bytes, limit_bytes, free, spec, announce);
+        return supervise_scoped(
+            state,
+            requested_bytes,
+            limit_bytes,
+            slot,
+            spec,
+            service,
+            announce,
+        );
     }
 
-    let (memory, cgroup) = memory_with_cgroup()?;
-    let leaf_limited = memory.limits.first().is_some_and(|g| g.path == cgroup);
-    let sampled_at_unix_ms = now()?;
-    let mut receipt = Receipt {
-        schema: 3,
-        id: Uuid::new_v4(),
-        uid,
-        host: fs::read_to_string("/proc/sys/kernel/hostname")?
-            .trim()
-            .to_owned(),
-        sampled_at_unix_ms,
-        recorded_at_unix_ms: sampled_at_unix_ms,
-        requested_bytes,
-        memory: memory.clone(),
-        boundary: Some(Boundary::inherited(cgroup, leaf_limited)),
-        outcome: decision_outcome(memory.budget().decide(requested_bytes, free)),
+    let id = Uuid::new_v4();
+    let (memory, cgroup, guard) = if let Some(ctx) = service {
+        ctx.reservations.try_admit(
+            id,
+            ctx.peer,
+            requested_bytes,
+            slot.free,
+            memory_with_cgroup,
+            None,
+        )?
+    } else {
+        let (memory, cgroup) = memory_with_cgroup()?;
+        (memory, cgroup, None)
     };
+    let leaf_limited = memory.limits.first().is_some_and(|g| g.path == cgroup);
+    let mut receipt = build_receipt(
+        id,
+        requested_bytes,
+        memory,
+        Boundary::inherited(cgroup, leaf_limited),
+        slot.free,
+    )?;
     save(state, &receipt).context("Cede could not save the receipt. The command did not start.")?;
     announce(&receipt);
     if let Outcome::Deferred { .. } = receipt.outcome {
@@ -342,19 +455,41 @@ fn supervise(
     }
     // Close any stream descriptors owned by Command right after spawn so the
     // service does not keep child pipes open while waiting for exit.
-    let spawned = command.spawn();
-    drop(command);
+    let spawned = if let Some(ctx) = service {
+        ctx.reservations.spawn_and_register(id, command)?
+    } else {
+        let res = command.spawn();
+        drop(command);
+        res
+    };
     let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
             receipt.outcome = Outcome::LaunchFailed;
             receipt.recorded_at_unix_ms = now()?;
             save(state, &receipt)?;
+            if let Some(g) = guard {
+                g.release();
+            }
             return Err(error).context("Cede could not launch the command.");
         }
     };
-    let status = child
-        .wait()
-        .context("Cede lost the exit status. Check the command before you retry.")?;
-    finish_receipt(state, &mut receipt, status)
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => {
+            if let Some(g) = guard {
+                g.keep_reserved(slot.file);
+            }
+            return Err(error)
+                .context("Cede lost the exit status. Check the command before you retry.");
+        }
+    };
+    if let Some(ref g) = guard {
+        g.clear_pid();
+    }
+    let exit = finish_receipt(state, &mut receipt, status);
+    if let Some(g) = guard {
+        g.release();
+    }
+    exit
 }

@@ -59,31 +59,103 @@ echo 'PASS: service startup refused an active direct launch'
 start
 expect_serve_refused duplicate
 rc=0
-"${run[@]}" ./missing-command 2>launch || rc=$?
+"$bin" run --service --need-mib 80 -- ./missing-command 2>launch || rc=$?
 test "$rc" = 1
 "$bin" inspect "$(awk '/^cede: receipt / {print $3}' launch)" --json |
   jq -e '.outcome.kind == "launch_failed"' >/dev/null
 rm "cede/$(awk '/^cede: receipt / {print $3}' launch).json"
-printf 'input\n' >input
-"${run[@]}" sh -c '
-  head -n 1
-  printf "child error\n" >&2
-  echo ran >>starts
+# Failed launch must release its 80 MiB reservation immediately.
+"$bin" run --service --need-mib 80 -- true 2>after-launch-fail
+rm "cede/$(awk '/^cede: receipt / {print $3}' after-launch-fail).json"
+echo 'PASS: failed launch released its memory reservation'
+
+# Two simultaneous requests each needing >50% of the 128 MiB scope: only one may start.
+rm -f race-starts
+"$bin" run --service --need-mib 80 -- sh -c '
+  echo ran >>race-starts
+  while ! test -f race-release; do sleep .04; done
+' 2>race1.err &
+r1=$!
+"$bin" run --service --need-mib 80 -- sh -c '
+  echo ran >>race-starts
+  while ! test -f race-release; do sleep .04; done
+' 2>race2.err &
+r2=$!
+wait_for test -s race-starts
+# Wait briefly for the loser to exit 75 before releasing the winner.
+loser_done() { ! kill -0 "$r1" 2>/dev/null || ! kill -0 "$r2" 2>/dev/null; }
+wait_for loser_done
+touch race-release
+rc1=0; wait "$r1" || rc1=$?
+rc2=0; wait "$r2" || rc2=$?
+test "$((rc1 + rc2))" = 75
+printf 'ran\n' | cmp - race-starts
+if test "$rc1" = 75; then loser_err=race1.err; else loser_err=race2.err; fi
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$loser_err")" --json |
+  jq -e '.outcome == {kind:"deferred", reason:"memory"} and .memory.reserved_bytes == 83886080' >/dev/null
+rm "cede/$(awk '/^cede: receipt / {print $3}' race1.err).json"
+rm "cede/$(awk '/^cede: receipt / {print $3}' race2.err).json"
+rm -f race-release race-starts
+echo 'PASS: atomic reservation admitted only one of two competing >50% requests'
+
+# Signal/cancellation must release the reservation so the next >50% request runs.
+rm -f cancel-pid
+"$bin" run --service --need-mib 80 -- sh -c '
+  echo "$$" >cancel-pid
   while ! test -f release; do sleep .04; done
-  echo finished
-  exit 42
-' <input >out 2>err &
+' 2>cancel.err &
+client=$!
+wait_for test -s cancel-pid
+wait_for grep -q '^cede: receipt ' cancel.err
+cancel_id=$(awk '/^cede: receipt / {print $3}' cancel.err)
+kill -TERM "$(cat cancel-pid)"
+rc=0; wait "$client" || rc=$?
+client=
+test "$rc" = 143
+"$bin" inspect "$cancel_id" --json | jq -e '.outcome == {kind:"signaled", signal:15}' >/dev/null
+"$bin" run --service --need-mib 80 -- true 2>after-cancel.err
+rm "cede/$cancel_id.json" "cede/$(awk '/^cede: receipt / {print $3}' after-cancel.err).json"
+echo 'PASS: signalled workload released its memory reservation'
+
+printf 'input\n' >input
+cat >nested-parent.sh <<'SH'
+#!/bin/sh
+head -n 1
+printf 'child error\n' >&2
+echo ran >>starts
+"$1" run --service --need-mib 60 -- \
+  "$1" run --service --need-mib 50 -- echo nested-ok >nested.out 2>nested.err
+while ! test -f release; do sleep .04; done
+echo finished
+exit 42
+SH
+"$bin" run --service --need-mib 80 -- sh nested-parent.sh "$bin" <input >out 2>err &
 client=$!
 wait_for test -s starts
 wait_for grep -q '^cede: receipt ' err
+wait_for test -s nested.out
+printf 'nested-ok\n' | cmp - nested.out
+nested_ids() {
+  local count=0 nid
+  while read -r nid; do
+    "$bin" inspect "$nid" --json | jq -e '.outcome == {kind:"exited", code:0}' >/dev/null || return 1
+    count=$((count + 1))
+  done < <(awk '/^cede: receipt / {print $3}' nested.err)
+  test "$count" = 2
+}
+wait_for nested_ids
+while read -r nid; do
+  rm "cede/$nid.json"
+done < <(awk '/^cede: receipt / {print $3}' nested.err)
+echo 'PASS: multi-level nested work counted ancestor reservations once'
 id=$(awk '/^cede: receipt / {print $3}' err)
 test -n "$id"
 kill -KILL "$client"
 wait "$client" 2>/dev/null || true
 client=
 "$bin" inspect "$id" --json | jq -e '.outcome.kind == "uncollected"' >/dev/null
-# Make the active record the oldest of 256. A new refusal must evict a
-# completed record instead. Use public JSON, not 255 additional launches.
+# Make the active record the oldest of 256. While the idle child holds an
+# 80 MiB reservation, a second 80 MiB refusal must evict a completed record.
 "$bin" inspect "$id" --json | jq -rc '
   range(1;256) as $i |
   .id = ("00000000-0000-4000-8000-" + ("000000000000" + ($i|tostring))[-12:]) |
@@ -92,13 +164,13 @@ while read -r key record; do
   printf '%s\n' "$record" >"cede/$key.json"
 done
 rc=0
-"${run[@]}" touch unexpected 2>busy || rc=$?
+"$bin" run --service --need-mib 80 -- touch unexpected 2>busy || rc=$?
 test "$rc" = 75
 test ! -e unexpected
 receipts=(cede/*.json)
 test "${#receipts[@]}" = 256
 "$bin" inspect "$id" --json | jq -e '.outcome.kind == "uncollected"' >/dev/null
-echo 'PASS: pruning preserved the active receipt'
+echo 'PASS: pruning preserved the active receipt and refused >50% while idle'
 touch release
 collected() {
   "$bin" inspect "$id" --json | jq -e '.outcome == {kind:"exited", code:42}' >/dev/null
