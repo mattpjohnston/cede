@@ -25,7 +25,9 @@ cleanup() {
   fi
   local p
   for p in "$locker" "$bystander" "$client" "$owner" "$r1" "$r2" "$reader"; do
-    [[ -n $p ]] && kill "$p" 2>/dev/null || true
+    if [[ -n $p ]]; then
+      kill "$p" 2>/dev/null || true
+    fi
   done
   if ((${#four_pids[@]} > 0)); then
     for p in "${four_pids[@]}"; do
@@ -33,7 +35,9 @@ cleanup() {
     done
   fi
   for p in "$locker" "$bystander" "$client" "$owner" "$r1" "$r2" "$reader"; do
-    [[ -n $p ]] && wait "$p" 2>/dev/null || true
+    if [[ -n $p ]]; then
+      wait "$p" 2>/dev/null || true
+    fi
   done
   if ((${#four_pids[@]} > 0)); then
     for p in "${four_pids[@]}"; do
