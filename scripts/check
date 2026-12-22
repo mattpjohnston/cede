@@ -8,11 +8,96 @@ esac
 
 cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -W clippy::pedantic -D warnings
-cargo test --locked
+cargo test --locked --no-run
 cargo build --locked
-shellcheck scripts/check scripts/check-copy scripts/check-policy scripts/measure-responsiveness tests/linux.sh tests/service.sh
-scripts/check-copy
-scripts/check-policy
+
+tmp=$(mktemp -d)
+test_pid=''
+static_pid=''
+linux_pid=''
+cleaning=0
+cleaned=0
+pgrps=()
+p=''
+ps_out=''
+ps_alive=''
+trap '
+  if [[ $cleaned == 0 ]]; then
+    cleaned=1
+    cleaning=1
+    set +e
+    pgrps=()
+    [[ -n $test_pid ]] && pgrps+=("$test_pid")
+    [[ -n $static_pid ]] && pgrps+=("$static_pid")
+    [[ -n $linux_pid ]] && pgrps+=("$linux_pid")
+    if ((${#pgrps[@]} > 0)); then
+      for p in "${pgrps[@]}"; do
+        kill -- -"$p" 2>/dev/null || true
+      done
+      for _ in {1..100}; do
+        if ps_out=$(ps -eo pgid=,stat= 2>/dev/null) \
+          && ps_alive=$(awk -v gs=" ${pgrps[*]} " "index(gs, \" \" \$1 \" \") && index(\$2, \"Z\") != 1 { f=1 } END { print (f ? 1 : 0) }" <<<"$ps_out") \
+          && [[ $ps_alive == 0 ]]; then
+          break
+        fi
+        sleep .01
+      done
+      for p in "${pgrps[@]}"; do
+        kill -KILL -- -"$p" 2>/dev/null || true
+      done
+      for p in "${pgrps[@]}"; do
+        wait "$p" 2>/dev/null || true
+      done
+      for _ in {1..30}; do
+        if ps_out=$(ps -eo pgid=,stat= 2>/dev/null) \
+          && ps_alive=$(awk -v gs=" ${pgrps[*]} " "index(gs, \" \" \$1 \" \") && index(\$2, \"Z\") != 1 { f=1 } END { print (f ? 1 : 0) }" <<<"$ps_out") \
+          && [[ $ps_alive == 0 ]]; then
+          break
+        fi
+        sleep .01
+      done
+      if ps_out=$(ps -eo pgid=,stat= 2>/dev/null) \
+        && ps_alive=$(awk -v gs=" ${pgrps[*]} " "index(gs, \" \" \$1 \" \") && index(\$2, \"Z\") != 1 { f=1 } END { print (f ? 1 : 0) }" <<<"$ps_out") \
+        && [[ $ps_alive == 0 ]]; then
+        rm -rf "$tmp"
+      else
+        echo "Cleanup could not confirm all processes exited; keeping $tmp" >&2
+      fi
+    else
+      rm -rf "$tmp"
+    fi
+  fi
+' EXIT
+trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 143; fi' TERM
+trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 130; fi' INT
+
+set -m
+cargo test --locked </dev/null >"$tmp/test.log" 2>&1 &
+test_pid=$!
+
+(
+  shellcheck scripts/check scripts/check-copy scripts/check-policy scripts/measure-responsiveness tests/linux.sh tests/service.sh
+  scripts/check-copy
+  scripts/check-policy
+) </dev/null >"$tmp/static.log" 2>&1 &
+static_pid=$!
+
 if [[ ${1:-} == --linux ]]; then
-  bash tests/linux.sh
+  bash tests/linux.sh </dev/null >"$tmp/linux.log" 2>&1 &
+  linux_pid=$!
 fi
+set +m
+
+failed=0
+if ! wait "$test_pid"; then failed=1; fi
+test_pid=''
+cat "$tmp/test.log"
+if ! wait "$static_pid"; then failed=1; fi
+static_pid=''
+cat "$tmp/static.log"
+if [[ -n $linux_pid ]]; then
+  if ! wait "$linux_pid"; then failed=1; fi
+  linux_pid=''
+  cat "$tmp/linux.log"
+fi
+exit "$failed"

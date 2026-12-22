@@ -3,27 +3,144 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-compile() {
-  rustc --edition=2024 --crate-type=lib --crate-name cede "$1" -o "$tmp/libcede.rlib"
-  rustc --edition=2024 --test tests/policy.rs --extern cede="$tmp/libcede.rlib" -o "$tmp/policy"
-}
-compile src/lib.rs
+z3_pid=''
+active_pids=()
+cleaning=0
+cleaned=0
+pgrps=()
+p=''
+ps_out=''
+ps_alive=''
+trap '
+  if [[ $cleaned == 0 ]]; then
+    cleaned=1
+    cleaning=1
+    set +e
+    pgrps=()
+    [[ -n $z3_pid ]] && pgrps+=("$z3_pid")
+    if ((${#active_pids[@]} > 0)); then
+      pgrps+=("${active_pids[@]}")
+    fi
+    if ((${#pgrps[@]} > 0)); then
+      for p in "${pgrps[@]}"; do
+        kill -- -"$p" 2>/dev/null || true
+      done
+      for _ in {1..20}; do
+        if ps_out=$(ps -eo pgid=,stat= 2>/dev/null) \
+          && ps_alive=$(awk -v gs=" ${pgrps[*]} " "index(gs, \" \" \$1 \" \") && index(\$2, \"Z\") != 1 { f=1 } END { print (f ? 1 : 0) }" <<<"$ps_out") \
+          && [[ $ps_alive == 0 ]]; then
+          break
+        fi
+        sleep .01
+      done
+      for p in "${pgrps[@]}"; do
+        kill -KILL -- -"$p" 2>/dev/null || true
+      done
+      for p in "${pgrps[@]}"; do
+        wait "$p" 2>/dev/null || true
+      done
+      for _ in {1..30}; do
+        if ps_out=$(ps -eo pgid=,stat= 2>/dev/null) \
+          && ps_alive=$(awk -v gs=" ${pgrps[*]} " "index(gs, \" \" \$1 \" \") && index(\$2, \"Z\") != 1 { f=1 } END { print (f ? 1 : 0) }" <<<"$ps_out") \
+          && [[ $ps_alive == 0 ]]; then
+          break
+        fi
+        sleep .01
+      done
+      if ps_out=$(ps -eo pgid=,stat= 2>/dev/null) \
+        && ps_alive=$(awk -v gs=" ${pgrps[*]} " "index(gs, \" \" \$1 \" \") && index(\$2, \"Z\") != 1 { f=1 } END { print (f ? 1 : 0) }" <<<"$ps_out") \
+        && [[ $ps_alive == 0 ]]; then
+        rm -rf "$tmp"
+      else
+        echo "Cleanup could not confirm all processes exited; keeping $tmp" >&2
+      fi
+    else
+      rm -rf "$tmp"
+    fi
+  fi
+' EXIT
+trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 143; fi' TERM
+trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 130; fi' INT
+
+rustc --edition=2024 --crate-type=lib --crate-name cede src/lib.rs -o "$tmp/libcede.rlib"
+rustc --edition=2024 --test tests/policy.rs --extern cede="$tmp/libcede.rlib" -o "$tmp/policy"
 "$tmp/policy" --quiet
+
+# Bound parallel rustc jobs to respect host limits and stay Bash 3.2 portable.
+if [[ -n ${CARGO_BUILD_JOBS:-} && ${CARGO_BUILD_JOBS} =~ ^[1-9][0-9]*$ ]]; then
+  jobs=$CARGO_BUILD_JOBS
+else
+  cpus=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+  jobs=$((cpus < 4 ? cpus : 4))
+fi
+
+set -m
+z3 formal/admission.smt2 </dev/null >"$tmp/z3.out" 2>"$tmp/z3.err" &
+z3_pid=$!
+set +m
+
+names=()
+dirs=()
+next_id=0
+
+run_mutation() {
+  local dir=$1 original=$2 replacement=$3 expected_test=$4
+  mkdir -p "$dir" || return 1
+  if ! awk -v before="$original" -v after="$replacement" '
+    {
+      line = $0
+      out = ""
+      while ((i = index(line, before)) > 0) {
+        n++
+        out = out substr(line, 1, i - 1) after
+        line = substr(line, i + length(before))
+      }
+      print out line
+    }
+    END { if (n != 1) exit 1 }' src/lib.rs >"$dir/changed.rs"; then
+    echo "Expected exactly one match for mutation target: $original" >&2
+    return 1
+  fi
+  if ! rustc --edition=2024 --crate-type=lib --crate-name cede "$dir/changed.rs" -o "$dir/libcede.rlib" >"$dir/compile.log" 2>&1; then
+    cat "$dir/compile.log" >&2
+    return 1
+  fi
+  if ! rustc --edition=2024 --test tests/policy.rs --extern cede="$dir/libcede.rlib" -o "$dir/policy" >>"$dir/compile.log" 2>&1; then
+    cat "$dir/compile.log" >&2
+    return 1
+  fi
+  if "$dir/policy" >"$dir/log" 2>&1; then
+    echo "The test missed this change: $replacement" >&2
+    return 1
+  fi
+  if ! grep -q "$expected_test .* FAILED" "$dir/log"; then
+    cat "$dir/log" >&2
+    echo "Expected $expected_test to fail for: $replacement" >&2
+    return 1
+  fi
+}
 
 # A test must fail on each deliberate fault. Compile errors do not count.
 mutate() {
   local original=$1 replacement=$2 expected_test=$3
-  awk -v before="$original" -v after="$replacement" '
-    { i=index($0, before); if (i) { n++; $0=substr($0,1,i-1) after substr($0,i+length(before)) }; print }
-    END { if (n!=1) exit 1 }' src/lib.rs >"$tmp/changed.rs"
-  compile "$tmp/changed.rs"
-  if "$tmp/policy" >"$tmp/log" 2>&1; then
-    echo "The test missed this change: $replacement" >&2
-    exit 1
-  fi
-  grep -q "$expected_test .* FAILED" "$tmp/log"
-  printf 'The test caught %s\n' "$replacement"
+  local dir="$tmp/m-$next_id"
+  next_id=$((next_id + 1))
+  while ((${#active_pids[@]} >= jobs)); do
+    wait "${active_pids[0]}" || true
+    active_pids=("${active_pids[@]:1}")
+  done
+  set -m
+  (
+    rc=0
+    run_mutation "$dir" "$original" "$replacement" "$expected_test" >"$dir.err" 2>&1 || rc=$?
+    printf '%s\n' "$rc" >"$dir.rc"
+    exit "$rc"
+  ) </dev/null &
+  local pid=$!
+  set +m
+  active_pids+=("$pid")
+  names+=("$replacement")
+  dirs+=("$dir")
 }
 mutate 'request.get() >' 'request.get() >=' 'admission_matches_the_capacity_contract'
 mutate 'if !slot_free' 'if slot_free' 'admission_matches_the_capacity_contract'
@@ -35,8 +152,36 @@ mutate '.all(|limit|' '.any(|limit|' 'boundary_preservation_matches_ancestor_con
 mutate "|tail| tail.starts_with('/')" '|_| true' 'boundary_preservation_matches_ancestor_contract'
 mutate 'diff |= a ^ b;' 'diff |= 0;' 'authorization_and_target_identity_checks_reject_mismatches'
 mutate 'ticks == live_start_ticks' 'true' 'authorization_and_target_identity_checks_reject_mismatches'
-result=$(z3 formal/admission.smt2)
-if [[ $result != unsat ]]; then
+
+while ((${#active_pids[@]} > 0)); do
+  wait "${active_pids[0]}" || true
+  active_pids=("${active_pids[@]:1}")
+done
+z3_rc=0
+wait "$z3_pid" || z3_rc=$?
+z3_pid=''
+
+failed=0
+for i in "${!dirs[@]}"; do
+  dir=${dirs[$i]}
+  rc=1
+  if [[ -r "$dir.rc" ]]; then
+    rc=$(<"$dir.rc")
+  fi
+  if [[ $rc != 0 ]]; then
+    if [[ -r "$dir.err" ]]; then
+      cat "$dir.err" >&2
+    fi
+    failed=1
+  else
+    printf 'The test caught %s\n' "${names[$i]}"
+  fi
+done
+if [[ $z3_rc != 0 ]]; then
+  cat "$tmp/z3.err" >&2
+  failed=1
+elif [[ $(<"$tmp/z3.out") != unsat ]]; then
   echo 'Z3 did not prove the memory rule. Run z3 formal/admission.smt2.' >&2
-  exit 1
+  failed=1
 fi
+exit "$failed"

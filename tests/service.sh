@@ -6,19 +6,54 @@ state=$(mktemp -d)
 export XDG_STATE_HOME=$state
 owner=''
 client=''
+bystander=''
+locker=''
+r1=''
+r2=''
+reader=''
+four_pids=()
+cleaning=0
+cleaned=0
 cleanup() {
-  touch "$state/release"
-  if [[ -n $client ]]; then kill "$client" 2>/dev/null || true; fi
-  if [[ -n $owner ]]; then kill "$owner" 2>/dev/null || true; fi
-  wait || true
+  if [[ $cleaned != 0 ]]; then return 0; fi
+  cleaned=1
+  cleaning=1
+  set +e
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/fin-release" "$state/fin-lock-release" 2>/dev/null || true
+  if [[ -s "$state/trap-pid" ]]; then
+    kill -KILL "$(<"$state/trap-pid")" 2>/dev/null || true
+  fi
+  local p
+  for p in "$locker" "$bystander" "$client" "$owner" "$r1" "$r2" "$reader"; do
+    if [[ -n $p ]]; then
+      kill "$p" 2>/dev/null || true
+    fi
+  done
+  if ((${#four_pids[@]} > 0)); then
+    for p in "${four_pids[@]}"; do
+      kill "$p" 2>/dev/null || true
+    done
+  fi
+  for p in "$locker" "$bystander" "$client" "$owner" "$r1" "$r2" "$reader"; do
+    if [[ -n $p ]]; then
+      wait "$p" 2>/dev/null || true
+    fi
+  done
+  if ((${#four_pids[@]} > 0)); then
+    for p in "${four_pids[@]}"; do
+      wait "$p" 2>/dev/null || true
+    done
+  fi
   rm -rf "$state"
 }
 trap cleanup EXIT
+trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 143; fi' TERM
+trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 130; fi' INT
 cd "$state"
 wait_for() {
-  for _ in {1..100}; do
+  for _ in {1..400}; do
     if "$@"; then return; fi
-    sleep .04
+    sleep .01
   done
   printf 'Timed out waiting for %s\n' "$*" >&2
   head -10 owner.log err >&2
@@ -43,7 +78,7 @@ test ! -e unexpected
 # Refuse to start the service while a direct launch holds the slot.
 "$bin" run --need-mib 1 -- sh -c '
   touch direct-started
-  while ! test -f release; do sleep .04; done
+  while ! test -f release; do sleep .01; done
 ' 2>direct-err &
 client=$!
 wait_for test -e direct-started
@@ -76,12 +111,12 @@ echo 'PASS: failed launch released its memory reservation'
 rm -f race-starts
 "$bin" run --service --need-mib 80 -- sh -c '
   echo ran >>race-starts
-  while ! test -f race-release; do sleep .04; done
+  while ! test -f race-release; do sleep .01; done
 ' 2>race1.err &
 r1=$!
 "$bin" run --service --need-mib 80 -- sh -c '
   echo ran >>race-starts
-  while ! test -f race-release; do sleep .04; done
+  while ! test -f race-release; do sleep .01; done
 ' 2>race2.err &
 r2=$!
 wait_for test -s race-starts
@@ -91,6 +126,7 @@ wait_for loser_done
 touch race-release
 rc1=0; wait "$r1" || rc1=$?
 rc2=0; wait "$r2" || rc2=$?
+r1=''; r2=''
 test "$((rc1 + rc2))" = 75
 printf 'ran\n' | cmp - race-starts
 if test "$rc1" = 75; then loser_err=race1.err; else loser_err=race2.err; fi
@@ -109,7 +145,7 @@ echo 'PASS: atomic reservation admitted only one of two competing >50% requests'
 rm -f cancel-pid
 "$bin" run --service --need-mib 80 -- sh -c '
   echo "$$" >cancel-pid
-  while ! test -f release; do sleep .04; done
+  while ! test -f release; do sleep .01; done
 ' 2>cancel.err &
 client=$!
 wait_for test -s cancel-pid
@@ -132,7 +168,7 @@ printf 'child error\n' >&2
 echo ran >>starts
 "$1" run --service --need-mib 60 -- \
   "$1" run --service --need-mib 50 -- echo nested-ok >nested.out 2>nested.err
-while ! test -f release; do sleep .04; done
+while ! test -f release; do sleep .01; done
 echo finished
 exit 42
 SH
@@ -161,15 +197,24 @@ kill -KILL "$client"
 wait "$client" 2>/dev/null || true
 client=
 "$bin" inspect "$id" --json | jq -e '.outcome.kind == "uncollected"' >/dev/null
-# Make the active record the oldest of 256. While the idle child holds an
-# 80 MiB reservation, a second 80 MiB refusal must evict a completed record.
-"$bin" inspect "$id" --json | jq -rc '
-  range(1;256) as $i |
-  .id = ("00000000-0000-4000-8000-" + ("000000000000" + ($i|tostring))[-12:]) |
-  .outcome = {kind:"exited",code:0} | .id + " " + tojson' |
-while read -r key record; do
-  printf '%s\n' "$record" >"cede/$key.json"
-done
+# Make the active record strictly the oldest of 256. While the idle child holds
+# an 80 MiB reservation, a second 80 MiB refusal must evict a completed record.
+python3 - "cede/$id.json" cede <<'PYEOF'
+import json, os, pathlib, sys
+
+active_path = pathlib.Path(sys.argv[1])
+out_dir = pathlib.Path(sys.argv[2])
+active_mtime = active_path.stat().st_mtime
+record = json.loads(active_path.read_text(encoding="utf-8"))
+record["outcome"] = {"kind": "exited", "code": 0}
+newer_mtime = active_mtime + 1.0
+for i in range(1, 256):
+    key = f"00000000-0000-4000-8000-{i:012d}"
+    record["id"] = key
+    target = out_dir / f"{key}.json"
+    target.write_text(json.dumps(record, separators=(",", ":")) + "\n", encoding="utf-8")
+    os.utime(target, (newer_mtime, newer_mtime))
+PYEOF
 rc=0
 "$bin" run --service --need-mib 80 -- touch unexpected 2>busy || rc=$?
 test "$rc" = 75
@@ -253,7 +298,7 @@ reader=$!
   echo early
   exec >/dev/null
   touch stream-closed
-  while ! test -f release; do sleep .04; done
+  while ! test -f release; do sleep .01; done
   exit 7
 ' >stream-pipe 2>stream-err &
 client=$!
@@ -261,6 +306,7 @@ wait_for test -e stream-closed
 reader_done() { ! kill -0 "$reader" 2>/dev/null; }
 wait_for reader_done
 wait "$reader"
+reader=''
 printf 'early\n' | cmp - stream-out
 touch release
 rc=0
@@ -273,18 +319,19 @@ echo 'PASS: client and service dropped child stream descriptors after handoff'
 
 # Reconnect from a sibling scope: inspect, explain, doctor, status, authorise
 # and cancel a SIGTERM-trapping workload without touching a bystander process.
-rm -f trap-ready trap-caught trap-release trap-ticks
+rm -f trap-ready trap-caught trap-release trap-ticks trap-pid
 cat >trapper.sh <<'SH'
 #!/bin/sh
 trap 'touch trap-caught' TERM
+echo "$$" >trap-pid
 touch trap-ready
-while ! test -f trap-release; do
+while test -d "$1" && ! test -f trap-release; do
   echo tick >>trap-ticks
-  sleep .04
+  sleep .01
 done
 exit 0
 SH
-"$bin" run --service --need-mib 16 -- sh trapper.sh 2>trap.err &
+"$bin" run --service --need-mib 16 -- sh trapper.sh "$state" 2>trap.err &
 client=$!
 wait_for test -e trap-ready
 wait_for grep -q '^cede: receipt ' trap.err
@@ -389,10 +436,10 @@ grep -F 'does not match' "$state/reused-pid.err" >/dev/null
 # Wait for trapper.sh to complete two loop iterations after the rejected cancels
 # so any unintended SIGTERM would have fired trap-caught before we proceed.
 ticks_before=$(wc -l <"$state/trap-ticks")
-for _ in {1..100}; do
+for _ in {1..400}; do
   ticks_now=$(wc -l <"$state/trap-ticks")
   if test "$ticks_now" -ge "$((ticks_before + 2))"; then break; fi
-  sleep .04
+  sleep .01
 done
 test "$(wc -l <"$state/trap-ticks")" -ge "$((ticks_before + 2))"
 kill -0 "$bystander"
@@ -404,7 +451,7 @@ jq -e --arg id "$trap_id" --argjson pid "$live_pid" --argjson start "$live_start
   .id == $id and .stale == false and .state == "cancel_pending"
   and .pid == $pid and .start_time_ticks == $start
 ' "$state/cancel.json" >/dev/null
-for _ in {1..100}; do test -e "$state/trap-caught" && break; sleep .04; done
+for _ in {1..400}; do test -e "$state/trap-caught" && break; sleep .01; done
 test -e "$state/trap-caught"
 "$bin" status --json | jq -e --arg id "$trap_id" '.workloads[0].id == $id and .workloads[0].state == "cancel_pending"' >/dev/null
 "$bin" inspect "$trap_id" --json | jq -e '.view.state == "cancel_pending" and .view.stale == false' >/dev/null
@@ -417,6 +464,7 @@ trap_done() {
   "$bin" inspect "$trap_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .view.state == "completed"' >/dev/null
 }
 wait_for trap_done
+rm -f trap-pid
 "$bin" explain "$trap_id" | grep -F 'Check-time limit on ' >/dev/null
 # A stale cancel after completion must fail without touching the bystander.
 if "$bin" cancel "$trap_id" 2>stale-cancel.err; then exit 1; fi
@@ -424,14 +472,74 @@ grep -F 'already finished' stale-cancel.err >/dev/null
 kill -0 "$bystander"
 kill "$bystander" 2>/dev/null || true
 wait "$bystander" 2>/dev/null || true
+bystander=''
+# Confirm the disconnected handler finished releasing its reservation and slot
+# before testing the four-active-run limit.
+service_idle() {
+  "$bin" status --json | jq -e '.workloads == [] and .total_reserved_bytes == 0' >/dev/null
+}
+wait_for service_idle
 echo 'PASS: reconnected views matched, unauthorised and stale cancels failed and pending cancel cleared on exit'
+
+# Hold the receipt directory lock across child exit so the handler pauses while
+# finalising. Views must stay conservative and cancel must report finished.
+rm -f fin-started fin-release fin-lock-held fin-lock-release
+"$bin" run --service --need-mib 8 -- sh -c '
+  touch fin-started
+  while ! test -f fin-release; do sleep .01; done
+' 2>fin.err &
+client=$!
+wait_for test -e fin-started
+wait_for grep -q '^cede: receipt ' fin.err
+fin_id=$(awk '/^cede: receipt / {print $3}' fin.err)
+python3 - "$state/cede" "$state/fin-lock-held" "$state/fin-lock-release" <<'PYEOF' &
+import fcntl, os, pathlib, sys, time
+
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    pathlib.Path(sys.argv[2]).write_text("locked\n", encoding="utf-8")
+    deadline = time.monotonic() + 10.0
+    while not os.path.exists(sys.argv[3]) and time.monotonic() < deadline:
+        time.sleep(0.01)
+finally:
+    os.close(fd)
+PYEOF
+locker=$!
+wait_for test -e fin-lock-held
+touch fin-release
+fin_finalising() {
+  "$bin" status --json | jq -e --arg id "$fin_id" '
+    any(.workloads[]; .id == $id and .state == "unknown" and .stale == true and (.permissions | index("cancel") == null))
+    and .total_reserved_bytes == 8388608
+  ' >/dev/null
+}
+wait_for fin_finalising
+"$bin" inspect "$fin_id" --json | jq -e '
+  .outcome.kind == "uncollected" and .view.state == "unknown" and .view.stale == true
+  and (.view.permissions | index("cancel") == null)
+' >/dev/null
+"$bin" explain "$fin_id" --json | jq -e '
+  .state == "unknown" and .stale == true and (.permissions | index("cancel") == null)
+' >/dev/null
+if "$bin" explain "$fin_id" | grep -F 'The command is running'; then exit 1; fi
+if "$bin" cancel "$fin_id" 2>fin-cancel.err; then exit 1; fi
+grep -F 'already finished' fin-cancel.err >/dev/null
+touch fin-lock-release
+wait "$locker"
+locker=''
+wait "$client"
+client=
+"$bin" inspect "$fin_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .view.state == "completed" and .view.stale == false' >/dev/null
+wait_for service_idle
+echo 'PASS: finalising workload stays conservative until receipt save completes'
 
 # Four active run handlers must still leave control slots open for status and
 # cancel while rejecting a fifth run request.
 rm -f four-release four-ready.*
 four_pids=()
 for i in 1 2 3 4; do
-  "$bin" run --service --need-mib 4 -- sh -c "touch four-ready.$i; while ! test -f four-release; do sleep .04; done" 2>"four.$i.err" &
+  "$bin" run --service --need-mib 4 -- sh -c "touch four-ready.$i; while ! test -f four-release; do sleep .01; done" 2>"four.$i.err" &
   four_pids+=("$!")
 done
 for i in 1 2 3 4; do
@@ -450,6 +558,7 @@ touch four-release
 for p in "${four_pids[@]}"; do
   wait "$p" || true
 done
+four_pids=()
 "$bin" inspect "$cancel_four_id" --json | jq -e '.outcome.kind == "signaled"' >/dev/null
 echo 'PASS: four active runs rejected a fifth run while keeping status and cancel available'
 
@@ -464,24 +573,30 @@ rm "cede/$corrupt_id.json"
 echo 'PASS: corrupt receipt reported in status and doctor'
 
 # Overload rejection must deliver the service refusal instead of Broken pipe.
-python3 - "$state/cede/owner.sock" "$bin" >overload-out <<'PYEOF'
-import select, socket, subprocess, sys, time
+python3 - "$state/cede/owner.sock" "$bin" "$owner" >overload-out <<'PYEOF'
+import os, select, socket, subprocess, sys, time
 
-sock_path, bin_path = sys.argv[1], sys.argv[2]
+sock_path, bin_path, owner_pid = sys.argv[1], sys.argv[2], sys.argv[3]
+task_dir = f"/proc/{owner_pid}/task"
 socks = []
 try:
     deadline = time.monotonic() + 5.0
+    # Wait for prior control handlers to exit so thread count reflects only our sockets.
+    while len(os.listdir(task_dir)) != 1:
+        assert time.monotonic() < deadline, "timed out waiting for idle service threads"
+        time.sleep(0.005)
     while True:
         while len(socks) < 8:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             s.connect(sock_path)
             socks.append(s)
-        ready, _, _ = select.select(socks, [], [], 0.15)
-        if not ready:
+        ready, _, _ = select.select(socks, [], [], 0.005)
+        if ready:
+            for s in ready:
+                socks.remove(s)
+                s.close()
+        elif len(os.listdir(task_dir)) >= 9:
             break
-        for s in ready:
-            socks.remove(s)
-            s.close()
         assert time.monotonic() < deadline, "timed out holding eight handler slots"
     proc = subprocess.run(
         [bin_path, "run", "--service", "--need-mib", "1", "--", "touch", "unexpected"],
@@ -510,7 +625,7 @@ echo 'PASS: overload rejection preserved the service refusal message'
 rm release
 "${run[@]}" sh -c '
   echo once >>crash-starts
-  while ! test -f release; do sleep .04; done
+  while ! test -f release; do sleep .01; done
   touch finished
 ' 2>pending &
 client=$!
