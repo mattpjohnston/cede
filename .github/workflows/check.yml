@@ -7,6 +7,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_TERM_COLOR: always
+
 jobs:
   check:
     runs-on: ubuntu-24.04
@@ -15,11 +20,58 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Cache z3 Debian package
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/cede-ci/debs
+          key: cede-z3-${{ runner.os }}-ubuntu-24.04-v1
       - name: Install the verification tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y z3 shellcheck jq
-          rustup component add clippy rustfmt
+          set -euo pipefail
+          deb_dir="$HOME/.cache/cede-ci/debs"
+          mkdir -p "$deb_dir"
+          missing=()
+          if ! command -v z3 >/dev/null 2>&1; then
+            shopt -s nullglob
+            cached=("$deb_dir"/z3_*.deb)
+            shopt -u nullglob
+            if ((${#cached[@]} == 1)); then
+              if ! sudo dpkg -i "${cached[0]}"; then
+                sudo dpkg --purge z3 >/dev/null 2>&1 || true
+                rm -f "$deb_dir"/z3_*.deb
+                missing+=(z3)
+              fi
+            else
+              missing+=(z3)
+            fi
+          fi
+          for tool in shellcheck jq; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              missing+=("$tool")
+            fi
+          done
+          if ((${#missing[@]} > 0)); then
+            sudo apt-get update -qq -o Acquire::Languages=none
+            if ! command -v z3 >/dev/null 2>&1; then
+              rm -f "$deb_dir"/z3_*.deb
+              (cd "$deb_dir" && apt-get download z3)
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$deb_dir"/z3_*.deb
+            fi
+            other=()
+            for tool in "${missing[@]}"; do
+              if [[ $tool != z3 ]]; then
+                other+=("$tool")
+              fi
+            done
+            if ((${#other[@]} > 0)); then
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${other[@]}"
+            fi
+          fi
+          rustup install --no-self-update
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          env-vars: CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG
       - name: Check the command and Linux memory limits
         run: |
           XDG_RUNTIME_DIR="/run/user/$(id -u)"

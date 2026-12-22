@@ -30,6 +30,14 @@ struct ReservationState {
     kept_locks: Vec<File>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeLifecycle {
+    Starting,
+    Running,
+    Finalizing,
+    Uncollected,
+}
+
 struct ReservationNode {
     id: Uuid,
     parent_id: Option<Uuid>,
@@ -40,6 +48,7 @@ struct ReservationNode {
     pidfd: Option<OwnedFd>,
     boundary: Option<Boundary>,
     enforced_limits: Vec<GroupLimit>,
+    lifecycle: NodeLifecycle,
     cancel_pending: bool,
 }
 
@@ -50,8 +59,8 @@ pub struct ReservationGuard<'a> {
 }
 
 impl ReservationGuard<'_> {
-    pub fn clear_pid(&self) {
-        self.table.clear_pid(self.id);
+    pub fn mark_exited(&self) {
+        self.table.mark_exited(self.id);
     }
 
     pub fn release(mut self) {
@@ -124,6 +133,7 @@ impl ReservationState {
             .and_then(Pid::from_raw)
             .and_then(|p| pidfd_open(p, PidfdFlags::empty()).ok());
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+            node.lifecycle = NodeLifecycle::Running;
             node.child = identity;
             node.pidfd = pidfd;
         }
@@ -136,10 +146,21 @@ impl ReservationState {
         }
     }
 
-    fn clear_pid(&mut self, id: Uuid) {
+    fn mark_uncollected(&mut self, id: Uuid) {
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
             node.child = None;
             node.pidfd = None;
+            node.cancel_pending = false;
+            node.lifecycle = NodeLifecycle::Uncollected;
+        }
+    }
+
+    fn mark_exited(&mut self, id: Uuid) {
+        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+            node.child = None;
+            node.pidfd = None;
+            node.cancel_pending = false;
+            node.lifecycle = NodeLifecycle::Finalizing;
         }
     }
 
@@ -170,9 +191,29 @@ impl ReservationState {
     }
 
     fn node_view(node: &ReservationNode, host: &str, actor: u32, now_ms: u64) -> WorkloadView {
+        if matches!(
+            node.lifecycle,
+            NodeLifecycle::Finalizing | NodeLifecycle::Uncollected
+        ) {
+            return WorkloadView {
+                id: node.id,
+                host: host.to_owned(),
+                actor,
+                observed_at_unix_ms: now_ms,
+                stale: true,
+                state: WorkloadState::Unknown,
+                permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
+                requested_bytes: node.bytes,
+                enforced_limits: node.enforced_limits.clone(),
+                boundary: node.boundary.clone(),
+                pid: None,
+                start_time_ticks: None,
+                outcome: None,
+            };
+        }
         let state = if node.cancel_pending {
             WorkloadState::CancelPending
-        } else if node.child.is_some() {
+        } else if node.lifecycle == NodeLifecycle::Running {
             WorkloadState::Running
         } else {
             WorkloadState::Starting
@@ -285,6 +326,7 @@ impl Reservations {
             pidfd: None,
             boundary: None,
             enforced_limits: memory.limits.clone(),
+            lifecycle: NodeLifecycle::Starting,
             cancel_pending: false,
         });
         let total_after = match state.total_reserved() {
@@ -432,9 +474,25 @@ impl Reservations {
         let Some(node) = state.nodes.iter_mut().find(|n| n.id == id) else {
             return Ok(None);
         };
+        match node.lifecycle {
+            NodeLifecycle::Finalizing => {
+                anyhow::bail!("Workload {id} already finished. Nothing cancelled.");
+            }
+            NodeLifecycle::Starting => {
+                anyhow::bail!(
+                    "Workload {id} is starting and cannot be cancelled yet. Nothing cancelled."
+                );
+            }
+            NodeLifecycle::Uncollected => {
+                anyhow::bail!(
+                    "Cede does not hold a live process handle for workload {id}. Nothing cancelled."
+                );
+            }
+            NodeLifecycle::Running => {}
+        }
         let Some((pid, start_ticks)) = node.child else {
             anyhow::bail!(
-                "Workload {id} is starting and cannot be cancelled yet. Nothing cancelled."
+                "Cede does not hold a live process handle for workload {id}. Nothing cancelled."
             );
         };
         let Some(pidfd) = node.pidfd.as_ref() else {
@@ -481,15 +539,15 @@ impl Reservations {
         }))
     }
 
-    fn clear_pid(&self, id: Uuid) {
+    fn mark_exited(&self, id: Uuid) {
         if let Ok(mut state) = self.inner.lock() {
-            state.clear_pid(id);
+            state.mark_exited(id);
         }
     }
 
     fn keep_reserved(&self, id: Uuid, slot: File) {
         if let Ok(mut state) = self.inner.lock() {
-            state.clear_pid(id);
+            state.mark_uncollected(id);
             state.kept_locks.push(slot);
         }
     }

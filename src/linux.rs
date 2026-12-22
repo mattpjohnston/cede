@@ -237,6 +237,23 @@ fn finish_receipt(state: &Path, receipt: &mut Receipt, status: ExitStatus) -> Re
     Ok(exit)
 }
 
+fn finish_launch_failed(
+    state: &Path,
+    receipt: &mut Receipt,
+    guard: Option<reservations::ReservationGuard<'_>>,
+) -> Result<()> {
+    if let Some(ref g) = guard {
+        g.mark_exited();
+    }
+    receipt.outcome = Outcome::LaunchFailed;
+    receipt.recorded_at_unix_ms = now_unix_ms()?;
+    save(state, receipt)?;
+    if let Some(g) = guard {
+        g.release();
+    }
+    Ok(())
+}
+
 struct SlotLock {
     file: File,
     free: bool,
@@ -347,15 +364,7 @@ fn supervise_scoped(
     let status = match prepared.launch_and_wait() {
         Ok(scope::ScopeOutcome::Exited(status)) => status,
         Ok(scope::ScopeOutcome::LaunchFailed(message)) => {
-            if let Some(ref g) = guard {
-                g.clear_pid();
-            }
-            receipt.outcome = Outcome::LaunchFailed;
-            receipt.recorded_at_unix_ms = now_unix_ms()?;
-            save(state, &receipt)?;
-            if let Some(g) = guard {
-                g.release();
-            }
+            finish_launch_failed(state, &mut receipt, guard)?;
             return Err(anyhow::anyhow!(message)).context("Cede could not launch the command.");
         }
         Err(error) => {
@@ -366,7 +375,7 @@ fn supervise_scoped(
         }
     };
     if let Some(ref g) = guard {
-        g.clear_pid();
+        g.mark_exited();
     }
     let exit = finish_receipt(state, &mut receipt, status);
     if let Some(g) = guard {
@@ -459,12 +468,7 @@ fn supervise(
     let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
-            receipt.outcome = Outcome::LaunchFailed;
-            receipt.recorded_at_unix_ms = now_unix_ms()?;
-            save(state, &receipt)?;
-            if let Some(g) = guard {
-                g.release();
-            }
+            finish_launch_failed(state, &mut receipt, guard)?;
             return Err(error).context("Cede could not launch the command.");
         }
     };
@@ -479,7 +483,7 @@ fn supervise(
         }
     };
     if let Some(ref g) = guard {
-        g.clear_pid();
+        g.mark_exited();
     }
     let exit = finish_receipt(state, &mut receipt, status);
     if let Some(g) = guard {

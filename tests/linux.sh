@@ -5,16 +5,38 @@ bin=$(realpath "${1:-target/debug/cede}")
 state=$(mktemp -d)
 base_slice="${CEDE_TEST_SLICE:-app.slice}"
 parent_slice="${base_slice%.slice}-cedetest_$$.slice"
+unit="cede-test-$$"
+service_pid=''
+cleaning=0
+cleaned=0
 cleanup() {
+  if [[ $cleaned != 0 ]]; then return 0; fi
+  cleaned=1
+  cleaning=1
+  set +e
+  if [[ -n $service_pid ]]; then
+    kill "$service_pid" 2>/dev/null || true
+    wait "$service_pid" 2>/dev/null || true
+  fi
+  systemctl --user kill --signal=SIGKILL "$unit-service.scope" 2>/dev/null || true
+  systemctl --user stop "$unit-service.scope" 2>/dev/null || true
   systemctl --user stop "$parent_slice" 2>/dev/null || true
   systemctl --user revert "$parent_slice" 2>/dev/null || true
   rm -rf "$state"
 }
 trap cleanup EXIT
+trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 143; fi' TERM
+trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 130; fi' INT
 export XDG_STATE_HOME="$state"
-unit="cede-test-$$"
 scope=(systemd-run --user --scope --quiet --collect --slice="$base_slice"
        -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=30s)
+
+# Run the isolated service suite alongside direct/scope checks when using the
+# default slice; stay sequential under a caller-supplied tight CEDE_TEST_SLICE.
+if [[ -z ${CEDE_TEST_SLICE:-} ]]; then
+  "${scope[@]}" --unit="$unit-service" -- bash tests/service.sh "$bin" >"$state/service.log" 2>&1 &
+  service_pid=$!
+fi
 
 run75() {
   local rc=0
@@ -51,9 +73,9 @@ test "$id" != "$first"
 "$bin" inspect "$id" | grep -F 'did not start. The request exceeds the cgroup limit. Cede did not queue it.'
 "$bin" inspect "$first" --json | cmp - "$state/child"
 if grep -RqE 'child ran|cede-test-private-value' "$state/cede"; then exit 1; fi
-for _ in {1..50}; do
+for _ in {1..500}; do
   if [[ $(systemctl --user show "$unit-child.scope" -p LoadState --value) == not-found ]]; then break; fi
-  sleep .1
+  sleep .01
 done
 test "$(systemctl --user show "$unit-child.scope" -p LoadState --value)" = not-found
 "$bin" inspect "$first" --json | cmp - "$state/child"
@@ -142,7 +164,7 @@ cleanup_svc() {
   wait "$svc_pid" 2>/dev/null || true
 }
 trap cleanup_svc EXIT
-for _ in {1..100}; do grep -q ready "$svc_state/owner.log" && break; sleep .04; done
+for _ in {1..400}; do grep -q ready "$svc_state/owner.log" && break; sleep .01; done
 "$bin" run --service --need-mib 1 --limit-mib 32 -- \
   sed -n 's/^0:://p' /proc/self/cgroup >"$svc_state/out" 2>"$svc_state/err"
 svc_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/err")
@@ -176,11 +198,11 @@ test "$rc" = 75
 cat >"$svc_state/holder.sh" <<'SH'
 #!/bin/sh
 touch "$1/holder-ready"
-while ! test -f "$1/holder-release"; do sleep .04; done
+while ! test -f "$1/holder-release"; do sleep .01; done
 SH
 "$bin" run --service --need-mib 20 -- sh "$svc_state/holder.sh" "$svc_state" 2>"$svc_state/holder.err" &
 holder_pid=$!
-for _ in {1..100}; do test -e "$svc_state/holder-ready" && break; sleep .04; done
+for _ in {1..400}; do test -e "$svc_state/holder-ready" && break; sleep .01; done
 "$bin" run --service --need-mib 20 --limit-mib 28 -- true 2>"$svc_state/private-ok.err"
 "$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$svc_state/private-ok.err")" --json |
   jq -e '.outcome == {kind:"exited", code:0} and .memory.reserved_bytes == 20971520' >/dev/null
@@ -322,7 +344,17 @@ grep -F 'could not create a verified Linux memory scope' "$state/fake-fail.err" 
 test ! -e "$state/unexpected"
 echo 'PASS: long state paths and fast launcher failures handled cleanly'
 
-"${scope[@]}" --unit="$unit-service" -- bash tests/service.sh "$bin"
+if [[ -n $service_pid ]]; then
+  svc_rc=0
+  wait "$service_pid" || svc_rc=$?
+  service_pid=''
+  cat "$state/service.log"
+  if [[ $svc_rc != 0 ]]; then
+    exit "$svc_rc"
+  fi
+else
+  "${scope[@]}" --unit="$unit-service" -- bash tests/service.sh "$bin"
+fi
 
 # Interrupt only our own foreground supervisor, from its direct child.
 rc=0
