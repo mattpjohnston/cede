@@ -4,6 +4,11 @@ You leave two agents running on your desktop. One starts a build. The other
 starts a browser test. When you connect by SSH, the machine barely responds.
 Neither agent knew what the other was about to do.
 
+Cede is the scheduler agents use to run work safely on a computer someone is
+using. Many agents can ask at once. Cede decides what can start and what must wait,
+and checks the limits each workload runs under. It works the same way whichever agent or model
+is asking.
+
 Cede should let background work use idle capacity while you can still type,
 open a terminal, and use the desktop. When Cede defers a command, it should
 show who requested it, what the machine could spare, and what you can do next.
@@ -18,8 +23,25 @@ Today Cede enforces Linux cgroup v2 memory limits and verified systemd user
 scopes, supervises workloads across client disconnects with atomic in-service
 reservations, authorises live cancellation, scans saved receipts offline on
 Linux, macOS, and Windows, and provides a Linux script to measure
-responsiveness under bounded loads. Policy tuning for desktop protection comes
-next, after comparing measured interactive delay against a fixed policy. Test
-each operating system before promising enforcement there. Cede runs on its own
-without Baro or OAP, and keeps agent scheduling and provider credentials
-outside Cede.
+responsiveness under bounded loads. It queues bounded waits, with up to four
+requests running or waiting at once. Its service accepts launches only from its
+own cgroup.
+
+Next, let any terminal or job use one queue. Replace `bg-compute` and the
+separate capacity checks in the website test runner and review scripts. Then
+compare measured interactive delay against a fixed policy before tuning desktop
+protection. Test each operating
+system before promising enforcement there.
+
+## What belongs elsewhere
+
+Cede runs on its own. The connections to other tools are planned, not built.
+Each tool keeps one job:
+
+- OAP will choose the agent, model and subscription for a task.
+- Pace reports how much of each allowance remains and how old the reading is.
+- Cede decides when the work can run on this computer and enforces its limits.
+- Baro helps a person investigate why the computer slowed down.
+- `rex-agents` opens and resumes interactive agent sessions.
+
+Keep model choice, provider credentials and agent instructions outside Cede.

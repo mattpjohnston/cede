@@ -127,6 +127,15 @@ On restart the service checks stored receipts before it accepts requests.
 It refuses to start with an unresolved attempt and never replays a command.
 The lock does not reserve bytes across users.
 
+## What Cede does not decide
+
+Cede schedules work on one host. It does not choose a model, provider or
+subscription, and it does not read their credentials or allowances. A caller
+such as OAP can make that choice before it asks Cede to run the work. Callers can
+request different limits. Each launch must keep every visible ancestor with a
+finite `memory.max` or `memory.high`, with limits at least as strict. Otherwise
+Cede refuses it.
+
 ## Other operating systems
 
 Windows Job Objects limit committed memory, which differs from resident memory.
