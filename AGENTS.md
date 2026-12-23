@@ -16,7 +16,8 @@ Read README.md and the decision records in ARCHITECTURE.md before changing behav
 Use GitHub issues for scope and ROADMAP.md for milestone outcomes. Keep handoffs in
 ignored brief.md and progress.md, out of commits.
 
-- Cede owns host admission and enforcement, not agent orchestration. Never fall back
+- Cede owns host admission and enforcement, not agent orchestration or the choice of
+  model, provider or subscription. See "What belongs elsewhere" in VISION.md. Never fall back
   to an unrestricted launch. Keep observed facts separate from inferred outcomes.
 - Keep command output intact. Never put raw arguments, environment, or captured output
   in receipts. Test JSON via the public executable with private, temporary state.

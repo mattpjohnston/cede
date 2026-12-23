@@ -13,7 +13,8 @@ This prototype admits direct commands one at a time per state directory, or
 reserves memory atomically across concurrent requests through `cede serve`.
 It either checks an existing memory limit in the current cgroup v2 hierarchy or
 creates and verifies a new systemd user scope with `--limit-mib`. It does not
-queue work or protect other sessions. Running commands and `cede serve` require
+queue work or protect other sessions. It checks hard memory limits but does not
+yet account for a cgroup's `memory.high` throttle. Running commands and `cede serve` require
 Linux with cgroup v2. On macOS and Windows, `doctor`, `status`, `inspect`, and
 `explain` read and scan saved receipts offline without starting commands.
 

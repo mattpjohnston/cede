@@ -26,6 +26,11 @@ so Cede also checks `memory.current` at each limit. Cede uses the smallest
 remaining allowance or the host's available memory after a 15% reserve,
 whichever is lower. The reserve is a starting estimate, not a guarantee.
 
+Cede does not read `memory.high` yet. Linux throttles a cgroup above that value,
+even when `memory.max` leaves room. Cede can therefore admit work that causes
+throttling. The resulting memory pressure may lead `systemd-oomd` to kill a
+workload in the group. The roadmap puts this fix first in M2.
+
 A direct `cede run` holds an exclusive file lock on the state directory so one
 direct command runs at a time. When running through `cede serve`, active
 workloads take a shared file lock and reserve requested bytes atomically inside
@@ -92,6 +97,14 @@ confirms exit.
 On restart the service checks stored receipts before it accepts requests.
 It refuses to start with an unresolved attempt and never replays a command.
 The lock does not reserve bytes across users.
+
+## What Cede does not decide
+
+Cede schedules work on one host. It does not choose a model, provider or
+subscription, and it does not read their credentials or allowances. A caller
+such as OAP can make that choice before it asks Cede to run the work. Callers can
+request different limits. Each launch must keep every visible ancestor that has a
+finite `memory.max`, or Cede refuses it.
 
 ## Other operating systems
 
