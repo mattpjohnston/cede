@@ -166,6 +166,11 @@ mutate '.all(|&bypasses| bypasses < max_bypasses)' '.any(|&bypasses| bypasses < 
 mutate 'if total_ms > MAX_WAIT_MS {' 'if total_ms >= MAX_WAIT_MS {' 'wait_duration_parser_checks_units_and_bounds'
 mutate 'now_boottime_ns >= deadline_boottime_ns' 'now_boottime_ns > deadline_boottime_ns' 'wait_expiry_uses_boottime_deadline'
 mutate 'AdmissionAction::Defer(WaitBlockReason::Queue)' 'AdmissionAction::Defer(WaitBlockReason::Busy)' 'wait_policy_refuses_impossible_requests_and_matches_immediate'
+mutate 'if let Some(high) = group.high_bytes {' 'if let Some(high) = Option::<u64>::None {' 'cgroup_limits_count_memory_high_throttle_and_ancestors'
+mutate 'let free = limit.saturating_sub(group.current_bytes);' 'let free = limit;' 'cgroup_limits_count_memory_high_throttle_and_ancestors'
+mutate 'consider(MemoryLimitKind::MemoryHigh, high);' 'consider(MemoryLimitKind::MemoryMax, high);' 'cgroup_limits_count_memory_high_throttle_and_ancestors'
+mutate 'Self::MemoryHigh => 1,' 'Self::MemoryHigh => 0,' 'cgroup_limits_count_memory_high_throttle_and_ancestors'
+mutate 'if self.cgroup_free_bytes <= shared_budget {' 'if true {' 'cgroup_limits_count_memory_high_throttle_and_ancestors'
 
 while ((${#active_pids[@]} > 0)); do
   wait "${active_pids[0]}" || true

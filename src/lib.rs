@@ -10,6 +10,120 @@ pub enum Decision {
     InsufficientMemory,
 }
 
+/// Which limit constrained a memory ceiling or headroom calculation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryLimitKind {
+    MemoryMax,
+    MemoryHigh,
+    HostMemory,
+}
+
+impl MemoryLimitKind {
+    const fn tie_rank(self) -> u8 {
+        match self {
+            Self::MemoryMax => 0,
+            Self::MemoryHigh => 1,
+            Self::HostMemory => 2,
+        }
+    }
+}
+
+/// Numeric memory limits and current usage for one visible cgroup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupMemory {
+    pub max_bytes: Option<u64>,
+    pub high_bytes: Option<u64>,
+    pub current_bytes: u64,
+}
+
+/// Tightest ceiling and remaining allowance across visible cgroups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectiveLimits {
+    pub ceiling_bytes: u64,
+    pub ceiling_kind: MemoryLimitKind,
+    pub ceiling_index: usize,
+    pub free_bytes: u64,
+    pub free_kind: MemoryLimitKind,
+    pub free_index: usize,
+    pub free_limit_bytes: u64,
+}
+
+/// Which source constrained `Budget::headroom()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadroomBound {
+    Cgroup,
+    SharedCgroup,
+    HostMemory,
+}
+
+fn is_tighter_limit(
+    cand_bytes: u64,
+    cand_kind: MemoryLimitKind,
+    cand_index: usize,
+    best_bytes: u64,
+    best_kind: MemoryLimitKind,
+    best_index: usize,
+) -> bool {
+    (cand_bytes, cand_kind.tie_rank(), cand_index) < (best_bytes, best_kind.tie_rank(), best_index)
+}
+
+#[must_use]
+pub fn effective_cgroup_limits(groups: &[GroupMemory]) -> Option<EffectiveLimits> {
+    let mut best: Option<EffectiveLimits> = None;
+    for (idx, group) in groups.iter().enumerate() {
+        let mut consider = |kind: MemoryLimitKind, limit: u64| {
+            let free = limit.saturating_sub(group.current_bytes);
+            match &mut best {
+                None => {
+                    best = Some(EffectiveLimits {
+                        ceiling_bytes: limit,
+                        ceiling_kind: kind,
+                        ceiling_index: idx,
+                        free_bytes: free,
+                        free_kind: kind,
+                        free_index: idx,
+                        free_limit_bytes: limit,
+                    });
+                }
+                Some(current) => {
+                    if is_tighter_limit(
+                        limit,
+                        kind,
+                        idx,
+                        current.ceiling_bytes,
+                        current.ceiling_kind,
+                        current.ceiling_index,
+                    ) {
+                        current.ceiling_bytes = limit;
+                        current.ceiling_kind = kind;
+                        current.ceiling_index = idx;
+                    }
+                    if is_tighter_limit(
+                        free,
+                        kind,
+                        idx,
+                        current.free_bytes,
+                        current.free_kind,
+                        current.free_index,
+                    ) {
+                        current.free_bytes = free;
+                        current.free_kind = kind;
+                        current.free_index = idx;
+                        current.free_limit_bytes = limit;
+                    }
+                }
+            }
+        };
+        if let Some(max) = group.max_bytes {
+            consider(MemoryLimitKind::MemoryMax, max);
+        }
+        if let Some(high) = group.high_bytes {
+            consider(MemoryLimitKind::MemoryHigh, high);
+        }
+    }
+    best
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
     pub available_bytes: u64,
@@ -30,6 +144,25 @@ impl Budget {
             self.cgroup_free_bytes
                 .min(spare)
                 .saturating_sub(self.reserved_bytes)
+        }
+    }
+
+    #[must_use]
+    pub fn headroom_bound(self) -> HeadroomBound {
+        let spare = self.available_bytes.saturating_sub(self.reserve_bytes);
+        if let Some(shared_free) = self.shared_free_bytes {
+            let shared_budget = shared_free.min(spare).saturating_sub(self.reserved_bytes);
+            if self.cgroup_free_bytes <= shared_budget {
+                HeadroomBound::Cgroup
+            } else if shared_free <= spare {
+                HeadroomBound::SharedCgroup
+            } else {
+                HeadroomBound::HostMemory
+            }
+        } else if self.cgroup_free_bytes <= spare {
+            HeadroomBound::Cgroup
+        } else {
+            HeadroomBound::HostMemory
         }
     }
 
@@ -68,6 +201,11 @@ pub fn is_valid_cgroup_path(path: &str) -> bool {
 }
 
 #[must_use]
+pub fn is_valid_limit_path(path: &str) -> bool {
+    path == "/" || is_valid_cgroup_path(path)
+}
+
+#[must_use]
 pub fn is_same_or_descendant(child: &str, ancestor: &str) -> bool {
     if !is_valid_cgroup_path(child) || !is_valid_cgroup_path(ancestor) {
         return false;
@@ -79,11 +217,19 @@ pub fn is_same_or_descendant(child: &str, ancestor: &str) -> bool {
 }
 
 #[must_use]
+pub fn is_same_or_descendant_limit(child: &str, ancestor: &str) -> bool {
+    if !is_valid_cgroup_path(child) {
+        return false;
+    }
+    ancestor == "/" || is_same_or_descendant(child, ancestor)
+}
+
+#[must_use]
 pub fn preserves_all_limits(target_cgroup: &str, caller_limits: &[&str]) -> bool {
     is_valid_cgroup_path(target_cgroup)
         && caller_limits
             .iter()
-            .all(|limit| is_same_or_descendant(target_cgroup, limit))
+            .all(|limit| is_same_or_descendant_limit(target_cgroup, limit))
 }
 
 #[must_use]
@@ -116,6 +262,13 @@ pub const MAX_WAIT_MS: u64 = 24 * 60 * 60 * 1_000;
 /// request before a fairness barrier stops further bypassing.
 pub const MAX_QUEUE_BYPASSES: u32 = 1;
 
+/// Which source constrained `StaticLimits::max_admissible_bytes()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticBound {
+    Cgroup,
+    HostMemory,
+}
+
 /// Static idle capacity limits that cannot grow by waiting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StaticLimits {
@@ -130,6 +283,16 @@ impl StaticLimits {
         self.total_memory_bytes
             .saturating_sub(self.reserve_bytes)
             .min(self.ceiling_bytes)
+    }
+
+    #[must_use]
+    pub fn bound(self) -> StaticBound {
+        let usable = self.total_memory_bytes.saturating_sub(self.reserve_bytes);
+        if self.ceiling_bytes <= usable {
+            StaticBound::Cgroup
+        } else {
+            StaticBound::HostMemory
+        }
     }
 
     #[must_use]

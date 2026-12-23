@@ -1,8 +1,10 @@
 //! Create and verify a transient Linux systemd scope before executing a command.
-use super::{LaunchSpec, PinnedDir, memory_with_cgroup, read_cgroup_limits};
+use super::{
+    LaunchSpec, PinnedDir, format_recheck_refusal, memory_with_cgroup, read_cgroup_limits,
+};
 use crate::receipt::{Boundary, Memory};
 use anyhow::{Context, Result, ensure};
-use cede::{Decision, is_same_or_descendant, preserves_all_limits};
+use cede::{Decision, is_same_or_descendant_limit, preserves_all_limits};
 use rustix::{
     fs::{Mode, OFlags, fstat, open},
     net::{
@@ -32,12 +34,21 @@ const ABORT: u8 = 0;
 const SCOPE_SOCK_ENV: &str = "CEDE_SCOPE_SOCK";
 
 #[derive(Serialize, Deserialize)]
+struct CallerLimit {
+    path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    high_bytes: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
 struct ScopeRequest {
     expected_cgroup: String,
     limit_bytes: NonZeroU64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requested_bytes: Option<NonZeroU64>,
-    caller_limits: Vec<(String, u64)>,
+    caller_limits: Vec<CallerLimit>,
     dir: Option<Vec<u8>>,
     dir_identity: Option<(u64, u64)>,
     program: Vec<u8>,
@@ -60,9 +71,21 @@ pub struct PreparedScope {
     pub boundary: Boundary,
 }
 
+#[derive(Serialize, Deserialize)]
+enum ScopeLaunchError {
+    MemoryRecheck {
+        message: String,
+        memory: Box<Memory>,
+    },
+    Other(String),
+}
+
 pub enum ScopeOutcome {
     Exited(ExitStatus),
-    LaunchFailed(String),
+    LaunchFailed {
+        message: String,
+        recheck_memory: Option<Box<Memory>>,
+    },
 }
 
 struct TempSocket(PathBuf);
@@ -215,6 +238,44 @@ fn accept_helper(
     Ok((conn, reply))
 }
 
+fn verify_caller_limits(
+    caller_cgroup: &str,
+    expected_cgroup: &str,
+    caller_limits: Vec<crate::receipt::GroupLimit>,
+) -> Result<Vec<CallerLimit>> {
+    let entries: Vec<CallerLimit> = caller_limits
+        .into_iter()
+        .map(|g| CallerLimit {
+            path: g.path,
+            max_bytes: g.max_bytes,
+            high_bytes: g.high_bytes,
+        })
+        .collect();
+    let caller_refs: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+    if !preserves_all_limits(expected_cgroup, &caller_refs) {
+        let lost = caller_refs
+            .iter()
+            .find(|limit| !is_same_or_descendant_limit(expected_cgroup, limit))
+            .copied()
+            .unwrap_or(caller_cgroup);
+        anyhow::bail!(
+            "Cannot create a new scope without leaving the bounded cgroup {lost}. Nothing started."
+        );
+    }
+    Ok(entries)
+}
+
+pub fn can_preserve_limits_for_new_scope(
+    caller_cgroup: &str,
+    caller_limits: &[crate::receipt::GroupLimit],
+) -> bool {
+    let uid = getuid().as_raw();
+    let unit = format!("cede-{}.scope", Uuid::nil());
+    let (_, expected_cgroup) = target_slice_and_expected_cgroup(caller_cgroup, uid, &unit);
+    let limit_paths: Vec<&str> = caller_limits.iter().map(|g| g.path.as_str()).collect();
+    preserves_all_limits(&expected_cgroup, &limit_paths)
+}
+
 pub fn check_can_create_scope(
     requested_bytes: NonZeroU64,
     limit_bytes: NonZeroU64,
@@ -224,21 +285,8 @@ pub fn check_can_create_scope(
     let (caller_cgroup, caller_limits) = read_cgroup_limits()?;
     let unit = format!("cede-{}.scope", Uuid::nil());
     let (_, expected_cgroup) = target_slice_and_expected_cgroup(&caller_cgroup, uid, &unit);
-    let caller_limit_pairs: Vec<(String, u64)> = caller_limits
-        .into_iter()
-        .map(|g| (g.path, g.max_bytes))
-        .collect();
-    let caller_refs: Vec<&str> = caller_limit_pairs.iter().map(|(p, _)| p.as_str()).collect();
-    if !preserves_all_limits(&expected_cgroup, &caller_refs) {
-        let lost = caller_refs
-            .iter()
-            .find(|limit| !is_same_or_descendant(&expected_cgroup, limit))
-            .copied()
-            .unwrap_or(&caller_cgroup);
-        anyhow::bail!(
-            "Cannot create a new scope without leaving the bounded cgroup {lost}. Nothing started."
-        );
-    }
+    let caller_limit_entries =
+        verify_caller_limits(&caller_cgroup, &expected_cgroup, caller_limits)?;
     // Reject feasible scoped requests whose encoded handshake exceeds 128 KiB
     // upfront before queueing, while letting impossible requests (> limit_bytes)
     // proceed to verify_refused_scope without encoding user command arguments.
@@ -247,7 +295,7 @@ pub fn check_can_create_scope(
             expected_cgroup,
             limit_bytes,
             requested_bytes: Some(requested_bytes),
-            caller_limits: caller_limit_pairs,
+            caller_limits: caller_limit_entries,
             dir: spec.dir.as_ref().map(|d| d.as_os_str().as_bytes().to_vec()),
             dir_identity: spec.dir_pin.as_ref().map(|p| (p.dev, p.ino)),
             program: spec.program.as_bytes().to_vec(),
@@ -308,21 +356,8 @@ fn prepare_with_request(
     let (slice_name, expected_cgroup) =
         target_slice_and_expected_cgroup(&caller_cgroup, uid, &unit);
 
-    let caller_limit_pairs: Vec<(String, u64)> = caller_limits
-        .into_iter()
-        .map(|g| (g.path, g.max_bytes))
-        .collect();
-    let caller_refs: Vec<&str> = caller_limit_pairs.iter().map(|(p, _)| p.as_str()).collect();
-    if !preserves_all_limits(&expected_cgroup, &caller_refs) {
-        let lost = caller_refs
-            .iter()
-            .find(|limit| !is_same_or_descendant(&expected_cgroup, limit))
-            .copied()
-            .unwrap_or(&caller_cgroup);
-        anyhow::bail!(
-            "Cannot create a new scope without leaving the bounded cgroup {lost}. Nothing started."
-        );
-    }
+    let caller_limit_entries =
+        verify_caller_limits(&caller_cgroup, &expected_cgroup, caller_limits)?;
 
     if let (Some(dir), Some(pin)) = (&spec.dir, &spec.dir_pin) {
         pin.verify_path(dir)?;
@@ -332,7 +367,7 @@ fn prepare_with_request(
         expected_cgroup,
         limit_bytes,
         requested_bytes,
-        caller_limits: caller_limit_pairs,
+        caller_limits: caller_limit_entries,
         dir: spec.dir.as_ref().map(|d| d.as_os_str().as_bytes().to_vec()),
         dir_identity: spec.dir_pin.as_ref().map(|p| (p.dev, p.ino)),
         program: spec.program.as_bytes().to_vec(),
@@ -449,11 +484,21 @@ impl PreparedScope {
                 Ok(ScopeOutcome::Exited(status))
             }
             Ok(count) => {
-                let message = String::from_utf8_lossy(&buf[..count]).into_owned();
+                let (message, recheck_memory) =
+                    match serde_json::from_slice::<ScopeLaunchError>(&buf[..count]) {
+                        Ok(ScopeLaunchError::MemoryRecheck { message, memory }) => {
+                            (message, Some(memory))
+                        }
+                        Ok(ScopeLaunchError::Other(message)) => (message, None),
+                        Err(_) => (String::from_utf8_lossy(&buf[..count]).into_owned(), None),
+                    };
                 drop(sock);
                 drop(dir_pin);
                 let _ = child.into_inner().wait();
-                Ok(ScopeOutcome::LaunchFailed(message))
+                Ok(ScopeOutcome::LaunchFailed {
+                    message,
+                    recheck_memory,
+                })
             }
             Err(error) => {
                 drop(sock);
@@ -493,8 +538,9 @@ fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
     };
     ensure!(
         innermost.path == leaf
-            && innermost.max_bytes > 0
-            && innermost.max_bytes <= req.limit_bytes.get(),
+            && innermost
+                .max_bytes
+                .is_some_and(|m| m > 0 && m <= req.limit_bytes.get()),
         "Cede could not verify the requested memory limit on {leaf}. Nothing started."
     );
     let swap_max = Path::new("/sys/fs/cgroup")
@@ -512,19 +558,29 @@ fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
             "Cede could not verify the swap limit on {leaf} while host swap is enabled. Nothing started."
         );
     }
-    let caller_refs: Vec<&str> = req.caller_limits.iter().map(|(p, _)| p.as_str()).collect();
+    let caller_refs: Vec<&str> = req
+        .caller_limits
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
     ensure!(
         preserves_all_limits(&leaf, &caller_refs),
         "The new scope {leaf} left a bounded ancestor cgroup. Nothing started."
     );
-    for (path, caller_max) in &req.caller_limits {
-        let preserved = memory
-            .limits
-            .iter()
-            .any(|g| g.path == *path && g.max_bytes <= *caller_max);
+    for caller in &req.caller_limits {
+        let preserved = memory.limits.iter().any(|g| {
+            g.path == caller.path
+                && caller
+                    .max_bytes
+                    .is_none_or(|m| g.max_bytes.is_some_and(|cur| cur <= m))
+                && caller
+                    .high_bytes
+                    .is_none_or(|h| g.high_bytes.is_some_and(|cur| cur <= h))
+        });
         ensure!(
             preserved,
-            "The ancestor limit on {path} loosened before launch. Nothing started."
+            "The ancestor limit on {} loosened before launch. Nothing started.",
+            caller.path
         );
     }
     Ok((memory, leaf))
@@ -604,17 +660,19 @@ pub fn enter_scope() -> Result<u8> {
         Ok((mut verified_memory, leaf)) => {
             if let Some(requested) = req.requested_bytes {
                 let boundary = Boundary::created_scope(leaf, req.limit_bytes);
-                verified_memory.reserved_bytes = competing_reserved;
+                verified_memory.apply_reservation(competing_reserved, Some(&boundary));
                 if verified_memory
                     .budget(Some(&boundary))
                     .decide(requested, true)
                     != Decision::Admit
                 {
-                    let _ = net::send(
-                        &sock,
-                        b"The memory budget could no longer fit the request before launch. Nothing started.",
-                        SendFlags::NOSIGNAL,
-                    );
+                    let message = format_recheck_refusal(&verified_memory);
+                    let payload = serde_json::to_vec(&ScopeLaunchError::MemoryRecheck {
+                        message: message.clone(),
+                        memory: Box::new(verified_memory),
+                    })
+                    .unwrap_or_else(|_| message.into_bytes());
+                    let _ = net::send(&sock, &payload, SendFlags::NOSIGNAL);
                     return Ok(1);
                 }
             }
@@ -648,4 +706,39 @@ pub fn enter_scope() -> Result<u8> {
         .exec();
     let _ = net::send(&sock, error.to_string().as_bytes(), SendFlags::NOSIGNAL);
     Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::receipt::GroupLimit;
+
+    #[test]
+    fn can_preserve_limits_detects_throttled_delegated_scope_ancestor() {
+        let uid = getuid().as_raw();
+        let slice_prefix = format!("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice");
+        let delegated_scope = format!("{slice_prefix}/foo.scope");
+        let child_cgroup = format!("{delegated_scope}/child");
+        let scope_limit = vec![GroupLimit {
+            path: delegated_scope,
+            max_bytes: None,
+            high_bytes: Some(64 * 1024 * 1024),
+            current_bytes: 0,
+        }];
+        assert!(
+            !can_preserve_limits_for_new_scope(&child_cgroup, &scope_limit),
+            "a new sibling scope under app.slice would leave foo.scope behind"
+        );
+
+        let slice_limit = vec![GroupLimit {
+            path: slice_prefix,
+            max_bytes: None,
+            high_bytes: Some(64 * 1024 * 1024),
+            current_bytes: 0,
+        }];
+        assert!(
+            can_preserve_limits_for_new_scope(&child_cgroup, &slice_limit),
+            "a new scope under app.slice preserves the slice throttle"
+        );
+    }
 }

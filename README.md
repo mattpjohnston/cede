@@ -83,28 +83,35 @@ IDs.
 - `2`: Invalid CLI arguments, such as `--need-mib 0`, `--limit-mib 0`,
   `--wait` with a nonzero duration without `--service`, `--recent 0`, or a
   malformed receipt ID.
-- `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout`
-  (either immediately or when a `--wait` deadline expired) with nothing started,
-  or the started command itself exited 75. Check `outcome.kind` in the receipt
-  to tell which happened.
+- `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout` with
+  nothing started, or the started command itself exited 75. This happens
+  immediately, when a `--wait` deadline expires, or when a tightened limit
+  makes a queued request unable to fit even when idle. Check `outcome.kind` in
+  the receipt to tell which happened.
 - Child exit code (`0` to `255`) or `128 + signal`: The command started and
   finished with that status or signal.
 
 Repeat the launch with `--need-mib 129 --limit-mib 128`. The scope cannot
 accommodate the request. Cede returns 75 without starting the command. Compare
 `outcome.kind`: `exited` with `code: 75` versus `deferred` with `reason: memory`.
-The receipt lists the path and usage of each cgroup with a finite limit, plus
-the processes the boundary covers and leaves outside. You can still read these
-values after systemd removes the scope.
+The receipt lists each bounded cgroup, its memory usage, and its finite limits.
+It records which limit determined headroom and which limit determines idle
+feasibility. It also lists the processes the boundary covers and those it
+leaves outside. You can still read these values after systemd removes the
+scope.
 
 Without `--wait` (or with `--wait 0`), deferred means **not queued**. With
 `--service --wait <duration>` (for example `500ms`, `5s`, or `2m`), Cede queues
-a feasible request until capacity returns, its deadline expires, or an
-authorised `cede cancel <id>` removes it. Cede refuses requests upfront when
-they exceed the cgroup limit or host usable memory even when idle. `--need-mib`
-is an estimate. With `--limit-mib`, Cede asks systemd to enforce a memory
-ceiling on a new scope. Cede refuses to run if it cannot verify that ceiling or
-if the new scope would leave a bounded caller cgroup behind.
+a feasible request until capacity returns, its deadline expires, a tightened
+limit makes it unable to fit when idle, or an authorised `cede cancel <id>`
+removes it. Early deferral from a tightened limit or post-wait scope check
+records `wait.resolution: "deferred"` instead of `"expired"`. Cede refuses
+requests upfront when they exceed the tightest `memory.high` throttle,
+`memory.max` hard limit, or host usable memory even when idle. `--need-mib` is
+an estimate. With
+`--limit-mib`, Cede asks systemd to enforce a memory ceiling on a new scope.
+Cede refuses to run if it cannot verify that ceiling or if the new scope would
+leave a bounded caller cgroup behind.
 
 Cede keeps up to 256 receipts in `$XDG_STATE_HOME/cede` or `~/.local/state/cede`.
 It keeps unresolved attempts even when newer receipts arrive.
@@ -164,7 +171,7 @@ scripts/check --linux
 ```
 
 The first command checks formatting, Clippy, the locked build, public CLI
-behaviour, copy and the memory and queue policy. It changes 21 decisions in
+behaviour, copy and the memory and queue policy. It changes 26 decisions in
 temporary copies and checks that the tests catch each mistake. Z3 checks the
 arithmetic and queue fairness models, not the Rust binary.
 

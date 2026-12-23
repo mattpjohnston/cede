@@ -5,6 +5,8 @@ bin=$(realpath "${1:-target/debug/cede}")
 state=$(mktemp -d)
 base_slice="${CEDE_TEST_SLICE:-app.slice}"
 parent_slice="${base_slice%.slice}-cedetest_$$.slice"
+high_slice="${base_slice%.slice}-cedehigh_$$.slice"
+high_only_slice="${base_slice%.slice}-cedehighonly_$$.slice"
 unit="cede-test-$$"
 service_pid=''
 cleaning=0
@@ -22,6 +24,10 @@ cleanup() {
   systemctl --user stop "$unit-service.scope" 2>/dev/null || true
   systemctl --user stop "$parent_slice" 2>/dev/null || true
   systemctl --user revert "$parent_slice" 2>/dev/null || true
+  systemctl --user stop "$high_slice" 2>/dev/null || true
+  systemctl --user revert "$high_slice" 2>/dev/null || true
+  systemctl --user stop "$high_only_slice" 2>/dev/null || true
+  systemctl --user revert "$high_only_slice" 2>/dev/null || true
   rm -rf "$state"
 }
 trap cleanup EXIT
@@ -70,7 +76,11 @@ jq -e '.outcome.kind == "deferred" and .outcome.reason == "memory"
   and .memory.headroom_bytes < .requested_bytes' "$state/refused" >/dev/null
 test "$id" != "$first"
 "$bin" inspect "$first" | grep -F 'exited 75'
-"$bin" inspect "$id" | grep -F 'did not start. The request exceeds the cgroup limit. Cede did not queue it.'
+if jq -e '.memory.static_limit.kind == "memory_high"' "$state/refused" >/dev/null; then
+  "$bin" inspect "$id" | grep -F 'did not start. The request exceeds the cgroup memory.high throttle. Cede did not queue it.'
+else
+  "$bin" inspect "$id" | grep -F 'did not start. The request exceeds the cgroup memory.max limit. Cede did not queue it.'
+fi
 "$bin" inspect "$first" --json | cmp - "$state/child"
 if grep -RqE 'child ran|cede-test-private-value' "$state/cede"; then exit 1; fi
 for _ in {1..500}; do
@@ -90,6 +100,437 @@ nested=$(awk '/^cede: receipt / {id=$3} END {print id}' "$state/nested")
 "$bin" inspect "$nested" --json | jq -e '.outcome.reason == "busy"' >/dev/null
 "$bin" inspect "$nested" | grep -F 'Another request held the slot.'
 echo 'PASS: simultaneous admission refused'
+
+# Issue #23: Count memory.high (the memory throttle) alongside memory.max
+# across the leaf cgroup and every visible ancestor.
+rc=0
+systemd-run --user --scope --quiet --collect --slice="$base_slice" \
+  --unit="$unit-high-refuse" -p MemoryHigh=64M -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=20s -- \
+  "$bin" run --need-mib 80 -- touch "$state/unexpected" 2>"$state/high-refuse.err" || rc=$?
+test "$rc" = 75
+test ! -e "$state/unexpected"
+high_ref_id=$(awk '/^cede: receipt / {print $3}' "$state/high-refuse.err")
+"$bin" inspect "$high_ref_id" --json | jq -e '
+  .schema == 3
+  and .outcome == {kind:"deferred", reason:"memory"}
+  and .memory.ceiling_bytes <= 67108864
+  and .memory.binding_limit.kind == "memory_high"
+  and .memory.binding_limit.limit_bytes == 67108864
+  and .memory.limits[0].max_bytes == 134217728
+  and .memory.limits[0].high_bytes == 67108864
+' >/dev/null
+"$bin" inspect "$high_ref_id" | grep -F 'The request exceeds the cgroup memory.high throttle.' >/dev/null
+"$bin" inspect "$high_ref_id" | grep -F 'The binding limit was memory.high on ' >/dev/null
+"$bin" explain "$high_ref_id" --json | jq -e '
+  .binding_limit.kind == "memory_high"
+  and .static_limit.kind == "memory_high"
+  and (.next_step | contains("raise memory.high"))
+' >/dev/null
+"$bin" explain "$high_ref_id" | grep -F 'The check-time binding limit was memory.high on ' >/dev/null
+
+# A request that fits below memory.high is admitted and records memory_high as binding.
+systemd-run --user --scope --quiet --collect --slice="$base_slice" \
+  --unit="$unit-high-admit" -p MemoryHigh=64M -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=20s -- \
+  "$bin" run --need-mib 1 -- true 2>"$state/high-admit.err"
+high_admit_id=$(awk '/^cede: receipt / {print $3}' "$state/high-admit.err")
+"$bin" inspect "$high_admit_id" --json | jq -e '
+  .outcome == {kind:"exited", code:0}
+  and .memory.binding_limit.kind == "memory_high"
+  and .memory.limits[0].high_bytes == 67108864
+' >/dev/null
+
+# A scope with only memory.high and no memory.max refuses --limit-mib sibling
+# escape, refuses inherited launch when no ancestor has memory.max, or retains
+# the finite ancestor memory.max alongside the leaf throttle when one exists.
+if systemd-run --user --scope --quiet --collect --slice="$base_slice" \
+    --unit="$unit-high-escape" -p MemoryHigh=64M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- \
+    "$bin" run --need-mib 1 --limit-mib 128 -- touch "$state/unexpected" 2>"$state/high-escape.err"; then
+  exit 1
+fi
+grep -F 'without leaving the bounded cgroup' "$state/high-escape.err" >/dev/null
+test ! -e "$state/unexpected"
+base_has_hard_limit=0
+base_cg=$(systemctl --user show "$base_slice" -p ControlGroup --value)
+if [[ -n $base_cg ]]; then
+  walk_dir="/sys/fs/cgroup$base_cg"
+  while [[ $walk_dir != /sys/fs/cgroup && $walk_dir != / ]]; do
+    if [[ -r "$walk_dir/memory.max" && $(<"$walk_dir/memory.max") != max ]]; then
+      base_has_hard_limit=1
+      break
+    fi
+    walk_dir=$(dirname "$walk_dir")
+  done
+  if [[ $base_has_hard_limit == 0 && -r /sys/fs/cgroup/memory.max && $(</sys/fs/cgroup/memory.max) != max ]]; then
+    base_has_hard_limit=1
+  fi
+fi
+if [[ $base_has_hard_limit == 0 ]]; then
+  if systemd-run --user --scope --quiet --collect --slice="$base_slice" \
+      --unit="$unit-high-only" -p MemoryHigh=64M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- \
+      "$bin" run --need-mib 1 -- touch "$state/unexpected" 2>"$state/high-only.err"; then
+    exit 1
+  fi
+  grep -F 'memory.high without a finite memory.max hard limit' "$state/high-only.err" >/dev/null
+  if grep -F -- '--limit-mib' "$state/high-only.err"; then exit 1; fi
+  test ! -e "$state/unexpected"
+  if systemd-run --user --scope --quiet --collect --slice="$base_slice" \
+      --unit="$unit-high-only-serve" -p MemoryHigh=64M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- \
+      "$bin" serve 2>"$state/high-only-serve.err"; then
+    exit 1
+  fi
+  grep -F 'memory.high without a finite memory.max hard limit' "$state/high-only-serve.err" >/dev/null
+  if grep -F -- '--limit-mib' "$state/high-only-serve.err"; then exit 1; fi
+else
+  systemd-run --user --scope --quiet --collect --slice="$base_slice" \
+    --unit="$unit-high-only" -p MemoryHigh=64M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- \
+    "$bin" run --need-mib 1 -- true 2>"$state/high-only.err"
+  ho_leaf_id=$(awk '/^cede: receipt / {print $3}' "$state/high-only.err")
+  "$bin" inspect "$ho_leaf_id" --json | jq -e '
+    .outcome == {kind:"exited", code:0}
+    and .memory.limits[0].high_bytes == 67108864
+    and .memory.limits[0].max_bytes == null
+    and any(.memory.limits[1:][]; .max_bytes != null)
+  ' >/dev/null
+fi
+
+# Ancestor slice with MemoryHigh tighter than both ancestor MemoryMax and child --limit-mib.
+systemctl --user set-property --runtime "$high_slice" MemoryHigh=48M MemoryMax=128M MemorySwapMax=0
+systemd-run --user --quiet --collect --scope --slice="$high_slice" \
+  --unit="$unit-high-parent" -p RuntimeMaxSec=25s -- \
+  bash -euo pipefail -s -- "$bin" "$state" "$high_slice" <<'HIGHSCRIPT'
+bin=$1 state=$2 high_slice=$3
+export XDG_STATE_HOME=$state
+
+rc=0
+"$bin" run --need-mib 60 --limit-mib 96 -- touch "$state/unexpected" 2>"$state/high-anc-ref.err" || rc=$?
+test "$rc" = 75
+test ! -e "$state/unexpected"
+anc_ref_id=$(awk '/^cede: receipt / {print $3}' "$state/high-anc-ref.err")
+"$bin" inspect "$anc_ref_id" --json | jq -e --arg slice "/$high_slice" '
+  .schema == 3
+  and .outcome == {kind:"deferred", reason:"memory"}
+  and .boundary.kind == "created_scope"
+  and .memory.ceiling_bytes <= 50331648
+  and .memory.binding_limit.kind == "memory_high"
+  and (.memory.binding_limit.path | endswith($slice))
+  and .memory.binding_limit.limit_bytes == 50331648
+  and any(.memory.limits[]; (.path | endswith($slice)) and .max_bytes == 134217728 and .high_bytes == 50331648)
+' >/dev/null
+
+"$bin" run --need-mib 1 --limit-mib 96 -- true 2>"$state/high-anc-ok.err"
+anc_ok_id=$(awk '/^cede: receipt / {print $3}' "$state/high-anc-ok.err")
+"$bin" inspect "$anc_ok_id" --json | jq -e --arg slice "/$high_slice" '
+  .outcome == {kind:"exited", code:0}
+  and .memory.binding_limit.kind == "memory_high"
+  and (.memory.binding_limit.path | endswith($slice))
+' >/dev/null
+
+# Queued and expired scoped request (--need-mib 28 --limit-mib 32) under the
+# 48 MiB parent memory.high reports static_limit 32 MiB (the requested scope
+# ceiling) separately from binding_limit 48 MiB (the parent throttle) both
+# while queued and after expiry.
+qsvc="$state/high-qscope-svc"
+mkdir -p "$qsvc"
+qhold_pid=''
+qwait_pid=''
+(cd / && XDG_STATE_HOME="$qsvc" exec "$bin" serve) >"$qsvc/owner.log" 2>&1 &
+qsvc_pid=$!
+cleanup_qsvc() {
+  touch "$qsvc/hold-release" 2>/dev/null || true
+  if [[ -n $qwait_pid ]]; then kill "$qwait_pid" 2>/dev/null || true; wait "$qwait_pid" 2>/dev/null || true; fi
+  if [[ -n $qhold_pid ]]; then kill "$qhold_pid" 2>/dev/null || true; wait "$qhold_pid" 2>/dev/null || true; fi
+  kill "$qsvc_pid" 2>/dev/null || true
+  wait "$qsvc_pid" 2>/dev/null || true
+}
+trap cleanup_qsvc EXIT
+for _ in {1..400}; do grep -q ready "$qsvc/owner.log" && break; sleep .01; done
+XDG_STATE_HOME="$qsvc" "$bin" run --service --need-mib 28 -- sh -c "touch '$qsvc/hold-ready'; while ! test -f '$qsvc/hold-release'; do sleep .01; done" 2>"$qsvc/hold.err" &
+qhold_pid=$!
+for _ in {1..400}; do test -e "$qsvc/hold-ready" && break; sleep .01; done
+XDG_STATE_HOME="$qsvc" "$bin" run --service --need-mib 28 --limit-mib 32 --wait 1500ms -- touch "$state/unexpected" 2>"$qsvc/wait.err" &
+qwait_pid=$!
+for _ in {1..400}; do grep -q '^cede: queued ' "$qsvc/wait.err" && break; sleep .01; done
+qw_id=$(awk '/^cede: receipt / {print $3}' "$qsvc/wait.err")
+XDG_STATE_HOME="$qsvc" "$bin" inspect "$qw_id" --json | jq -e --arg slice "/$high_slice" '
+  .outcome == {kind:"queued", reason:"memory"}
+  and .boundary.requested_limit_bytes == 33554432
+  and .memory.binding_limit.kind == "memory_high"
+  and (.memory.binding_limit.path | endswith($slice))
+  and .memory.static_limit.kind == "memory_max"
+  and .memory.static_limit.limit_bytes == 33554432
+' >/dev/null
+rc=0; wait "$qwait_pid" || rc=$?; qwait_pid=''
+test "$rc" = 75
+test ! -e "$state/unexpected"
+XDG_STATE_HOME="$qsvc" "$bin" inspect "$qw_id" --json | jq -e --arg slice "/$high_slice" '
+  .outcome == {kind:"deferred", reason:"memory"}
+  and .wait.resolution == "expired"
+  and .boundary.requested_limit_bytes == 33554432
+  and .memory.binding_limit.kind == "memory_high"
+  and (.memory.binding_limit.path | endswith($slice))
+  and .memory.static_limit.kind == "memory_max"
+  and .memory.static_limit.limit_bytes == 33554432
+' >/dev/null
+XDG_STATE_HOME="$qsvc" "$bin" explain "$qw_id" --json | jq -e '
+  .binding_limit.kind == "memory_high"
+  and .static_limit.kind == "memory_max"
+  and .static_limit.limit_bytes == 33554432
+' >/dev/null
+touch "$qsvc/hold-release"
+wait "$qhold_pid"; qhold_pid=''
+HIGHSCRIPT
+
+# Ancestor slice with ONLY MemoryHigh=48M (no MemoryMax on the slice) still
+# constrains a child scope created with --limit-mib 96, and a service inside a
+# MemoryMax=128M scope under that slice keeps v5 control replies compatible
+# with pre-throttle clients while v6 clients see the high-only ancestor too.
+systemctl --user set-property --runtime "$high_only_slice" MemoryHigh=48M MemorySwapMax=0
+systemd-run --user --quiet --collect --scope --slice="$high_only_slice" \
+  --unit="$unit-high-only-parent" -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=20s -- \
+  bash -euo pipefail -s -- "$bin" "$state" "$high_only_slice" "$unit-high-only-parent.scope" "$base_has_hard_limit" <<'HIGHONLY'
+bin=$1 state=$2 high_only_slice=$3 scope_unit=$4 base_has_hard_limit=$5
+export XDG_STATE_HOME=$state
+
+# Start a service in the MemoryMax=128M scope under the MemoryHigh=48M-only slice.
+hosvc="$state/ho-svc"
+mkdir -p "$hosvc"
+(cd / && XDG_STATE_HOME="$hosvc" exec "$bin" serve) >"$hosvc/owner.log" 2>&1 &
+hopid=$!
+cleanup_hosvc() {
+  kill "$hopid" 2>/dev/null || true
+  wait "$hopid" 2>/dev/null || true
+}
+trap cleanup_hosvc EXIT
+for _ in {1..400}; do grep -q ready "$hosvc/owner.log" && break; sleep .01; done
+
+# v6 client sees both the leaf MemoryMax and the high-only ancestor slice.
+XDG_STATE_HOME="$hosvc" "$bin" status --json | jq -e --arg slice "/$high_only_slice" '
+  .service_state == "running"
+  and .binding_limit.kind == "memory_high"
+  and (.binding_limit.path | endswith($slice))
+  and any(.enforced_limits[]; (.path | endswith($slice)) and .high_bytes == 50331648 and .max_bytes == null)
+' >/dev/null
+
+# Pre-throttle v5 client (expecting integer max_bytes on every GroupLimit) only
+# receives entries that have max_bytes set, so it deserialises cleanly.
+python3 - "$hosvc/cede/owner.sock" "$hosvc/cede/owner.token" <<'PYEOF'
+import json, pathlib, socket, sys
+
+sock_path, token_path = sys.argv[1], sys.argv[2]
+token = pathlib.Path(token_path).read_text(encoding="utf-8").strip()
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
+    s.settimeout(5.0)
+    s.connect(sock_path)
+    s.send(b"\x05" + json.dumps({"Status": {"token": token}}).encode())
+    reply = json.loads(s.recv(65536).decode())
+limits = reply["Status"]["enforced_limits"]
+assert len(limits) >= 1, reply
+assert all(isinstance(g.get("max_bytes"), int) for g in limits), limits
+PYEOF
+
+# Removing the scope's last finite memory.max while retaining only the parent
+# slice throttle keeps status reachable and refuses both inherited and scoped
+# service runs without recommending --limit-mib.
+if [[ $base_has_hard_limit == 0 ]]; then
+  systemctl --user set-property --runtime "$scope_unit" MemoryMax=infinity
+  XDG_STATE_HOME="$hosvc" "$bin" status --json | jq -e '
+    .service_state == "running" and .binding_limit.kind == "memory_high"
+  ' >/dev/null
+  rc=0
+  XDG_STATE_HOME="$hosvc" "$bin" run --service --need-mib 1 -- touch "$state/unexpected" 2>"$hosvc/lost-max-inh.err" || rc=$?
+  test "$rc" = 1
+  grep -F 'memory.high without a finite memory.max hard limit' "$hosvc/lost-max-inh.err" >/dev/null
+  if grep -F -- '--limit-mib' "$hosvc/lost-max-inh.err"; then exit 1; fi
+  rc=0
+  XDG_STATE_HOME="$hosvc" "$bin" run --service --need-mib 1 --limit-mib 16 -- touch "$state/unexpected" 2>"$hosvc/lost-max-scoped.err" || rc=$?
+  test "$rc" = 1
+  grep -F 'memory.high without a finite memory.max hard limit' "$hosvc/lost-max-scoped.err" >/dev/null
+  if grep -F -- '--limit-mib' "$hosvc/lost-max-scoped.err"; then exit 1; fi
+  test ! -e "$state/unexpected"
+fi
+HIGHONLY
+
+systemd-run --user --quiet --collect --scope --slice="$high_only_slice" \
+  --unit="$unit-high-only-scope" -p RuntimeMaxSec=20s -- \
+  bash -euo pipefail -s -- "$bin" "$state" "$high_only_slice" <<'HIGHONLY_SCOPE'
+bin=$1 state=$2 high_only_slice=$3
+export XDG_STATE_HOME=$state
+
+rc=0
+"$bin" run --need-mib 60 --limit-mib 96 -- touch "$state/unexpected" 2>"$state/high-only-anc.err" || rc=$?
+test "$rc" = 75
+test ! -e "$state/unexpected"
+ho_id=$(awk '/^cede: receipt / {print $3}' "$state/high-only-anc.err")
+"$bin" inspect "$ho_id" --json | jq -e --arg slice "/$high_only_slice" '
+  .outcome == {kind:"deferred", reason:"memory"}
+  and .boundary.kind == "created_scope"
+  and .memory.binding_limit.kind == "memory_high"
+  and (.memory.binding_limit.path | endswith($slice))
+  and any(.memory.limits[]; (.path | endswith($slice)) and .high_bytes == 50331648 and (.max_bytes == null))
+' >/dev/null
+HIGHONLY_SCOPE
+
+# Service mode with MemoryHigh=64M and MemoryMax=128M: verify status, doctor,
+# upfront refusal above memory.high, immediate refusal when usage crosses the
+# remaining memory.high budget while memory.max has room, and --wait queueing
+# until external memory drops below memory.high.
+systemd-run --user --quiet --collect --scope --slice="$base_slice" \
+  --unit="$unit-high-svc" -p MemoryHigh=64M -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=40s -- \
+  bash -euo pipefail -s -- "$bin" "$state" "$unit-high-svc.scope" <<'HIGHSVC'
+bin=$1 state=$2 scope_unit=$3
+hsvc="$state/high-svc"
+mkdir -p "$hsvc"
+export XDG_STATE_HOME=$hsvc
+ext_pid=''
+q_pid=''
+t_r1=''
+t_l1=''
+t_s2=''
+(cd / && exec "$bin" serve) >"$hsvc/owner.log" 2>&1 &
+hpid=$!
+cleanup_hsvc() {
+  touch "$hsvc/ext-release" "$hsvc/tight-r1-release" 2>/dev/null || true
+  for p in "$t_s2" "$t_l1" "$t_r1" "$q_pid" "$ext_pid"; do
+    if [[ -n $p ]]; then kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi
+  done
+  kill "$hpid" 2>/dev/null || true
+  wait "$hpid" 2>/dev/null || true
+}
+trap cleanup_hsvc EXIT
+for _ in {1..400}; do grep -q ready "$hsvc/owner.log" && break; sleep .01; done
+
+"$bin" status --json | jq -e '
+  .service_state == "running"
+  and .binding_limit.kind == "memory_high"
+  and .enforced_limits[0].max_bytes == 134217728
+  and .enforced_limits[0].high_bytes == 67108864
+' >/dev/null
+"$bin" status | grep -F 'The binding service limit is memory.high on ' >/dev/null
+"$bin" doctor --json | jq -e '.enforced_limits[0].high_bytes == 67108864' >/dev/null
+
+# Exceeding memory.high (80 MiB > 64 MiB) refuses upfront even with --wait.
+rc=0
+timeout 2 "$bin" run --service --need-mib 80 --wait 10s -- touch "$state/unexpected" 2>"$hsvc/imp.err" || rc=$?
+test "$rc" = 75
+test ! -e "$state/unexpected"
+imp_id=$(awk '/^cede: receipt / {print $3}' "$hsvc/imp.err")
+"$bin" inspect "$imp_id" --json | jq -e '
+  .outcome == {kind:"deferred", reason:"memory"}
+  and .wait == null
+  and .memory.binding_limit.kind == "memory_high"
+' >/dev/null
+
+# Touch 36 MiB in the same scope: ~92 MiB remains below memory.max (128 MiB),
+# but only ~28 MiB remains below memory.high (64 MiB). A 40 MiB request must
+# refuse immediately without --wait, and queue then run once with --wait.
+python3 - "$hsvc/ext-ready" "$hsvc/ext-release" <<'PYEOF' &
+import os, pathlib, sys, time
+
+ready_path, release_path = sys.argv[1], sys.argv[2]
+buf = bytearray(36 * 1024 * 1024)
+for off in range(0, len(buf), 4096):
+    buf[off] = 1
+pathlib.Path(ready_path).write_text("ready\n", encoding="utf-8")
+deadline = time.monotonic() + 20.0
+while not os.path.exists(release_path) and time.monotonic() < deadline:
+    time.sleep(0.01)
+PYEOF
+ext_pid=$!
+for _ in {1..400}; do test -e "$hsvc/ext-ready" && break; sleep .01; done
+
+rc=0
+"$bin" run --service --need-mib 40 --wait 0 -- touch "$state/unexpected" 2>"$hsvc/nowait.err" || rc=$?
+test "$rc" = 75
+test ! -e "$state/unexpected"
+nw_id=$(awk '/^cede: receipt / {print $3}' "$hsvc/nowait.err")
+"$bin" inspect "$nw_id" --json | jq -e '
+  .outcome == {kind:"deferred", reason:"memory"}
+  and .memory.binding_limit.kind == "memory_high"
+  and .memory.headroom_bytes < 41943040
+' >/dev/null
+"$bin" inspect "$nw_id" | grep -F 'The memory.high throttle on ' >/dev/null
+"$bin" explain "$nw_id" --json | jq -e '
+  .binding_limit.kind == "memory_high"
+  and (.summary | contains("below the memory.high throttle"))
+' >/dev/null
+
+"$bin" run --service --need-mib 40 --wait 10s -- sh -c "echo high-ran >>'$hsvc/starts'" 2>"$hsvc/wait.err" &
+q_pid=$!
+for _ in {1..400}; do grep -q '^cede: queued ' "$hsvc/wait.err" && break; sleep .01; done
+grep -F 'The binding limit is memory.high on ' "$hsvc/wait.err" >/dev/null
+q_id=$(awk '/^cede: receipt / {print $3}' "$hsvc/wait.err")
+test ! -e "$hsvc/starts"
+"$bin" status --json | jq -e --arg id "$q_id" '
+  any(.workloads[]; .id == $id and .state == "queued" and .queue.binding_limit.kind == "memory_high")
+' >/dev/null
+"$bin" inspect "$q_id" --json | jq -e '
+  .outcome == {kind:"queued", reason:"memory"}
+  and .memory.binding_limit.kind == "memory_high"
+  and .view.queue.binding_limit.kind == "memory_high"
+' >/dev/null
+"$bin" explain "$q_id" --json | jq -e '
+  .state == "queued" and .binding_limit.kind == "memory_high"
+  and (.summary | contains("below the memory.high throttle"))
+' >/dev/null
+
+touch "$hsvc/ext-release"
+wait "$ext_pid"; ext_pid=''
+wait "$q_pid"; q_pid=''
+printf 'high-ran\n' | cmp - "$hsvc/starts"
+"$bin" inspect "$q_id" --json | jq -e '
+  .outcome == {kind:"exited", code:0}
+  and .wait.resolution == "admitted"
+  and .memory.binding_limit.kind == "memory_high"
+' >/dev/null
+
+# Lowering memory.high while a large request waits must defer that newly
+# impossible waiter immediately and unblock smaller waiters behind its bypass
+# barrier rather than stalling the queue until the deadline.
+"$bin" run --service --need-mib 24 -- sh -c "
+  touch '$hsvc/tight-r1-ready'
+  while ! test -f '$hsvc/tight-r1-release'; do sleep .01; done
+" 2>"$hsvc/tight-r1.err" &
+t_r1=$!
+for _ in {1..400}; do test -e "$hsvc/tight-r1-ready" && break; sleep .01; done
+
+"$bin" run --service --need-mib 44 --wait 30s -- touch "$hsvc/tight-l1-ran" 2>"$hsvc/tight-l1.err" &
+t_l1=$!
+for _ in {1..400}; do grep -q '^cede: queued ' "$hsvc/tight-l1.err" && break; sleep .01; done
+t_l1_id=$(awk '/^cede: receipt / {print $3}' "$hsvc/tight-l1.err")
+
+"$bin" run --service --need-mib 8 --wait 10s -- true 2>"$hsvc/tight-s1.err"
+
+"$bin" run --service --need-mib 16 --wait 10s -- sh -c "echo s2-ran >>'$hsvc/tight-s2-starts'" 2>"$hsvc/tight-s2.err" &
+t_s2=$!
+for _ in {1..400}; do grep -q '^cede: queued ' "$hsvc/tight-s2.err" && break; sleep .01; done
+t_s2_id=$(awk '/^cede: receipt / {print $3}' "$hsvc/tight-s2.err")
+
+"$bin" status --json | jq -e --arg l1 "$t_l1_id" --arg s2 "$t_s2_id" '
+  any(.workloads[]; .id == $l1 and .state == "queued" and .queue.queue_position == 1 and .queue.reason == "memory")
+  and any(.workloads[]; .id == $s2 and .state == "queued" and .queue.queue_position == 2 and .queue.reason == "queue")
+' >/dev/null
+
+systemctl --user set-property --runtime "$scope_unit" MemoryHigh=36M
+touch "$hsvc/tight-r1-release"
+wait "$t_r1"; t_r1=''
+t_l1_rc=0
+wait "$t_l1" || t_l1_rc=$?
+t_l1=''
+test "$t_l1_rc" = 75
+test ! -e "$hsvc/tight-l1-ran"
+wait "$t_s2"; t_s2=''
+printf 's2-ran\n' | cmp - "$hsvc/tight-s2-starts"
+"$bin" inspect "$t_l1_id" --json | jq -e '
+  .outcome == {kind:"deferred", reason:"memory"}
+  and .wait.resolution == "deferred"
+  and .memory.static_limit.kind == "memory_high"
+  and .memory.static_limit.limit_bytes == 37748736
+' >/dev/null
+"$bin" explain "$t_l1_id" >"$hsvc/tight-l1-explain.txt"
+grep -F 'Lower --need-mib or raise memory.high' "$hsvc/tight-l1-explain.txt" >/dev/null
+if grep -F 'Wait for memory or reservations to free up' "$hsvc/tight-l1-explain.txt"; then exit 1; fi
+HIGHSVC
+echo 'PASS: memory.high throttle enforced across leaf, ancestors, views and wait queue'
 
 # Create a temporary bounded parent slice so tighter-parent checks always run.
 systemctl --user set-property --runtime "$parent_slice" MemoryMax=64M MemorySwapMax=0

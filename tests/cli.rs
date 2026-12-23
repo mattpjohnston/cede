@@ -1431,6 +1431,149 @@ fn explain_and_inspect_report_host_reserve_refusals() {
     );
 }
 
+#[test]
+fn explain_combines_host_and_scope_limits() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let gib = 1024u64 * 1024 * 1024;
+    let total_8 = 8 * gib;
+    let reserve_8 = total_8 / 100 * 15;
+    let avail_8 = 6 * gib;
+
+    // Request exceeding both usable host memory (8 GiB host) and a 4 GiB scope
+    // limit must advise raising the memory limit on a host with more memory.
+    let host_and_scope = serde_json::json!({
+        "schema": 3, "id": ID, "host": "test-host", "uid": 1000,
+        "sampled_at_unix_ms": 1_700_000_005_000u64,
+        "recorded_at_unix_ms": 1_700_000_005_100u64,
+        "requested_bytes": 8 * gib,
+        "memory": {
+            "total_memory_bytes": total_8,
+            "available_bytes": avail_8,
+            "reserve_bytes": reserve_8,
+            "ceiling_bytes": 4 * gib,
+            "cgroup_free_bytes": 4 * gib,
+            "headroom_bytes": 4 * gib,
+            "binding_limit": {
+                "kind": "memory_max",
+                "path": "/pool/job.scope",
+                "limit_bytes": 4 * gib
+            },
+            "static_limit": {
+                "kind": "memory_max",
+                "path": "/pool/job.scope",
+                "limit_bytes": 4 * gib
+            },
+            "limits": [
+                {"path": "/pool/job.scope", "max_bytes": 4 * gib, "current_bytes": 0}
+            ]
+        },
+        "boundary": {
+            "kind": "created_scope",
+            "cgroup": "/pool/job.scope",
+            "requested_limit_bytes": 4 * gib,
+            "covers": ["command", "ordinary_children"],
+            "leaves_outside": ["caller_cgroup", "sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "outcome": {"kind": "deferred", "reason": "memory"}
+    });
+    std::fs::write(&file, host_and_scope.to_string()).unwrap();
+    let hs_explain = run_cede(state.path(), &["explain", ID, "--json"]);
+    assert!(hs_explain.status.success());
+    let hs_parsed: serde_json::Value = serde_json::from_slice(&hs_explain.stdout).unwrap();
+    assert_eq!(
+        hs_parsed["next_step"].as_str().unwrap(),
+        "Lower --need-mib or raise the memory limit on a host with more memory before submitting a new request. Cede did not queue this request."
+    );
+}
+
+#[test]
+fn inspect_and_explain_format_host_memory_expiry() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let gib = 1024u64 * 1024 * 1024;
+    let t0 = 1_700_000_000_000u64;
+    let total = 16 * gib;
+    let reserve = total / 100 * 15;
+    let available = 14 * gib;
+
+    // Expired wait bound by host memory must not say "below usable host memory".
+    let host_expired = serde_json::json!({
+        "schema": 3, "id": ID, "host": "test-host", "uid": 1000,
+        "sampled_at_unix_ms": t0 + 10_000,
+        "recorded_at_unix_ms": t0 + 10_100,
+        "requested_bytes": 13 * gib,
+        "memory": {
+            "total_memory_bytes": total,
+            "available_bytes": available,
+            "reserve_bytes": reserve,
+            "ceiling_bytes": total,
+            "cgroup_free_bytes": total,
+            "headroom_bytes": available - reserve,
+            "binding_limit": {
+                "kind": "host_memory",
+                "limit_bytes": available - reserve
+            },
+            "static_limit": {
+                "kind": "host_memory",
+                "limit_bytes": total - reserve
+            },
+            "limits": [
+                {"path": "/pool", "max_bytes": total, "current_bytes": 0}
+            ]
+        },
+        "boundary": {
+            "kind": "inherited_cgroup",
+            "cgroup": "/pool",
+            "covers": ["command", "ordinary_children", "same_cgroup_processes"],
+            "leaves_outside": ["sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "wait": wait_block(t0, t0 + 10_000, 10_000, t0 + 10_000, "memory", "expired"),
+        "outcome": {"kind": "deferred", "reason": "memory"}
+    });
+    std::fs::write(&file, host_expired.to_string()).unwrap();
+    let expired_inspect =
+        String::from_utf8(run_cede(state.path(), &["inspect", ID]).stdout).unwrap();
+    assert!(
+        expired_inspect.contains(
+            "The wait deadline expired because the host had too little memory available after the reserve."
+        ),
+        "unexpected host-expired inspect:\n{expired_inspect}"
+    );
+    assert!(!expired_inspect.contains("below usable host memory"));
+    let expired_explain =
+        String::from_utf8(run_cede(state.path(), &["explain", ID]).stdout).unwrap();
+    assert!(expired_explain.contains("after the host memory reserve."));
+    assert!(!expired_explain.contains("below usable host memory"));
+
+    // Competing reservations under host memory must be named when they push
+    // headroom below the request.
+    let mut host_reserved = host_expired;
+    host_reserved["requested_bytes"] = serde_json::json!(8 * gib);
+    host_reserved["memory"]["reserved_bytes"] = serde_json::json!(4 * gib);
+    host_reserved["memory"]["headroom_bytes"] = serde_json::json!((available - reserve) - 4 * gib);
+    std::fs::write(&file, host_reserved.to_string()).unwrap();
+    let hr_inspect = String::from_utf8(run_cede(state.path(), &["inspect", ID]).stdout).unwrap();
+    assert!(
+        hr_inspect.contains("host memory after the reserve and active reservations"),
+        "unexpected reserved host-expired inspect:\n{hr_inspect}"
+    );
+    assert!(!hr_inspect.contains("because the host had too little memory available"));
+
+    // Same for an immediate refusal where active reservations reduce headroom.
+    host_reserved.as_object_mut().unwrap().remove("wait");
+    std::fs::write(&file, host_reserved.to_string()).unwrap();
+    let hr_imm = String::from_utf8(run_cede(state.path(), &["inspect", ID]).stdout).unwrap();
+    assert!(
+        hr_imm.contains("Host memory after the reserve and active reservations left too little memory available."),
+        "unexpected reserved immediate inspect:\n{hr_imm}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn status_falls_back_to_legacy_control_version_3() {
@@ -1452,22 +1595,24 @@ fn status_falls_back_to_legacy_control_version_3() {
     net::listen(&listener, 4).unwrap();
 
     let server = thread::spawn(move || {
-        // First connection: new client sends version 5; old service rejects it.
-        let conn1 = net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
+        // First two connections: new client sends v6 then v5; old service rejects both.
         let mut buf = [0u8; 4096];
-        let n1 = rustix::io::read(&conn1, &mut buf).unwrap();
-        assert_eq!(buf[0], 5);
-        assert!(n1 > 1);
-        net::send(
-            &conn1,
-            b"cede: The service request version is unsupported.",
-            SendFlags::NOSIGNAL,
-        )
-        .unwrap();
-        net::send(&conn1, &[1u8], SendFlags::NOSIGNAL).unwrap();
-        drop(conn1);
+        for expected_ver in [6u8, 5u8] {
+            let conn = net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
+            let n = rustix::io::read(&conn, &mut buf).unwrap();
+            assert_eq!(buf[0], expected_ver);
+            assert!(n > 1);
+            net::send(
+                &conn,
+                b"cede: The service request version is unsupported.",
+                SendFlags::NOSIGNAL,
+            )
+            .unwrap();
+            net::send(&conn, &[1u8], SendFlags::NOSIGNAL).unwrap();
+            drop(conn);
+        }
 
-        // Second connection: client falls back to legacy version 3.
+        // Third connection: client falls back to legacy version 3.
         let conn2 = net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
         let n2 = rustix::io::read(&conn2, &mut buf).unwrap();
         assert_eq!(buf[0], 3);
@@ -1502,4 +1647,1062 @@ fn status_falls_back_to_legacy_control_version_3() {
     assert_eq!(parsed["host"], "legacy-service");
     assert_eq!(parsed["stale"], false);
     server.join().unwrap();
+}
+
+fn issue_23_incident_receipt() -> serde_json::Value {
+    let mib = 1024u64 * 1024;
+    // Issue #23 incident: 5,412 MiB in use, 8,192 MiB memory.high, 18,432 MiB memory.max.
+    // Requesting 4,096 MiB fits memory.max (13,020 MiB left) but fails memory.high (2,780 MiB left).
+    serde_json::json!({
+        "schema": 3, "id": ID, "host": "ws", "uid": 1000,
+        "sampled_at_unix_ms": 1_700_000_005_000u64,
+        "recorded_at_unix_ms": 1_700_000_005_100u64,
+        "requested_bytes": 4_096 * mib,
+        "memory": {
+            "total_memory_bytes": 32_768 * mib,
+            "available_bytes": 24_000 * mib,
+            "reserve_bytes": 4_915 * mib,
+            "ceiling_bytes": 8_192 * mib,
+            "cgroup_free_bytes": 2_780 * mib,
+            "headroom_bytes": 2_780 * mib,
+            "binding_limit": {
+                "kind": "memory_high",
+                "path": "/user.slice/compute.slice",
+                "limit_bytes": 8_192 * mib
+            },
+            "static_limit": {
+                "kind": "memory_high",
+                "path": "/user.slice/compute.slice",
+                "limit_bytes": 8_192 * mib
+            },
+            "limits": [
+                {
+                    "path": "/user.slice/compute.slice",
+                    "max_bytes": 18_432 * mib,
+                    "high_bytes": 8_192 * mib,
+                    "current_bytes": 5_412 * mib
+                }
+            ]
+        },
+        "boundary": {
+            "kind": "inherited_cgroup",
+            "cgroup": "/user.slice/compute.slice",
+            "covers": ["command", "ordinary_children", "same_cgroup_processes"],
+            "leaves_outside": ["sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "outcome": {"kind": "deferred", "reason": "memory"}
+    })
+}
+
+#[test]
+fn inspect_and_explain_report_memory_high_throttle() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let mib = 1024u64 * 1024;
+    let throttle_deferred = issue_23_incident_receipt();
+    std::fs::write(&file, throttle_deferred.to_string()).unwrap();
+
+    let inspect_json = run_cede(state.path(), &["inspect", ID, "--json"]);
+    assert!(inspect_json.status.success());
+    let inspected: serde_json::Value = serde_json::from_slice(&inspect_json.stdout).unwrap();
+    assert_eq!(inspected["memory"]["binding_limit"]["kind"], "memory_high");
+    assert_eq!(
+        inspected["memory"]["binding_limit"]["path"],
+        "/user.slice/compute.slice"
+    );
+    assert_eq!(inspected["memory"]["limits"][0]["high_bytes"], 8_192 * mib);
+
+    let inspect_text = String::from_utf8(run_cede(state.path(), &["inspect", ID]).stdout).unwrap();
+    assert!(inspect_text.contains(
+        "The memory.high throttle on /user.slice/compute.slice left too little memory available."
+    ));
+    assert!(inspect_text.contains("The binding limit was memory.high on /user.slice/compute.slice at 8 GiB (8589934592 bytes)."));
+    assert!(
+        inspect_text.contains(
+            "memory.max 18 GiB (19327352832 bytes), memory.high 8 GiB (8589934592 bytes)."
+        )
+    );
+
+    let explain_json = run_cede(state.path(), &["explain", ID, "--json"]);
+    assert!(explain_json.status.success());
+    let explained: serde_json::Value = serde_json::from_slice(&explain_json.stdout).unwrap();
+    assert_eq!(explained["binding_limit"]["kind"], "memory_high");
+    assert!(
+        explained["summary"]
+            .as_str()
+            .unwrap()
+            .contains("below the memory.high throttle on /user.slice/compute.slice")
+    );
+    assert!(
+        explained["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("Wait for memory or reservations to free up")
+    );
+
+    let explain_text = String::from_utf8(run_cede(state.path(), &["explain", ID]).stdout).unwrap();
+    assert!(explain_text.contains("The check-time binding limit was memory.high on /user.slice/compute.slice at 8 GiB (8589934592 bytes)."));
+    assert!(explain_text.contains(
+        "memory.max 18 GiB (19327352832 bytes) and memory.high 8 GiB (8589934592 bytes)"
+    ));
+
+    let status_recent = run_cede(state.path(), &["status", "--recent", "5", "--json"]);
+    assert!(status_recent.status.success());
+    let status_val: serde_json::Value = serde_json::from_slice(&status_recent.stdout).unwrap();
+    assert_eq!(
+        status_val["recent"][0]["binding_limit"]["kind"],
+        "memory_high"
+    );
+    let status_text =
+        String::from_utf8(run_cede(state.path(), &["status", "--recent", "5"]).stdout).unwrap();
+    assert!(
+        status_text
+            .contains("The check-time binding limit was memory.high on /user.slice/compute.slice")
+    );
+
+    // Static refusal exceeding memory.high while still below memory.max.
+    let mut ceiling_high = throttle_deferred;
+    ceiling_high["requested_bytes"] = serde_json::json!(9_000 * mib);
+    std::fs::write(&file, ceiling_high.to_string()).unwrap();
+    let ceil_inspect = String::from_utf8(run_cede(state.path(), &["inspect", ID]).stdout).unwrap();
+    assert!(ceil_inspect.contains("The request exceeds the cgroup memory.high throttle."));
+    let ceil_explain: serde_json::Value =
+        serde_json::from_slice(&run_cede(state.path(), &["explain", ID, "--json"]).stdout).unwrap();
+    assert!(
+        ceil_explain["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("Lower --need-mib or raise memory.high")
+    );
+}
+
+#[test]
+fn inspect_validates_ancestor_memory_high_with_reservations() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let mib = 1024u64 * 1024;
+
+    // Created scope with high-only ancestor where competing reservations pull
+    // shared_headroom below leaf_free so the ancestor memory.high binds.
+    let scoped_ancestor_high = serde_json::json!({
+        "schema": 3, "id": ID, "host": "ws", "uid": 1000,
+        "sampled_at_unix_ms": 1_700_000_005_000u64,
+        "recorded_at_unix_ms": 1_700_000_005_100u64,
+        "requested_bytes": 55 * mib,
+        "memory": {
+            "total_memory_bytes": 4_096 * mib,
+            "available_bytes": 2_048 * mib,
+            "reserve_bytes": 512 * mib,
+            "ceiling_bytes": 64 * mib,
+            "cgroup_free_bytes": 63 * mib,
+            "reserved_bytes": 20 * mib,
+            "headroom_bytes": 50 * mib,
+            "binding_limit": {
+                "kind": "memory_high",
+                "path": "/pool",
+                "limit_bytes": 80 * mib
+            },
+            "static_limit": {
+                "kind": "memory_max",
+                "path": "/pool/job.scope",
+                "limit_bytes": 64 * mib
+            },
+            "limits": [
+                {"path": "/pool/job.scope", "max_bytes": 64 * mib, "current_bytes": mib},
+                {"path": "/pool", "high_bytes": 80 * mib, "current_bytes": 10 * mib}
+            ]
+        },
+        "boundary": {
+            "kind": "created_scope",
+            "cgroup": "/pool/job.scope",
+            "requested_limit_bytes": 64 * mib,
+            "covers": ["command", "ordinary_children"],
+            "leaves_outside": ["caller_cgroup", "sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "outcome": {"kind": "deferred", "reason": "memory"}
+    });
+    std::fs::write(&file, scoped_ancestor_high.to_string()).unwrap();
+    assert!(
+        run_cede(state.path(), &["inspect", ID, "--json"])
+            .status
+            .success()
+    );
+
+    // Same scope deferred after waiting: ancestor memory.high binds headroom,
+    // so explain must not recommend raising --limit-mib on the child scope.
+    let mut scoped_after_wait = scoped_ancestor_high;
+    scoped_after_wait["wait"] = wait_block(
+        1_700_000_000_000,
+        1_700_000_010_000,
+        10_000,
+        1_700_000_005_000,
+        "memory",
+        "deferred",
+    );
+    std::fs::write(&file, scoped_after_wait.to_string()).unwrap();
+    let explain = run_cede(state.path(), &["explain", ID]);
+    assert!(explain.status.success());
+    let explain_str = String::from_utf8(explain.stdout).unwrap();
+    assert!(
+        explain_str.contains(
+            "After the request left the queue, Cede checked the scope and found 50 MiB (52428800 bytes) of headroom below the memory.high throttle on /pool."
+        ),
+        "unexpected explain text:\n{explain_str}"
+    );
+    assert!(
+        explain_str
+            .contains("Wait for memory or reservations to free up, then submit a new request."),
+        "unexpected next step:\n{explain_str}"
+    );
+    assert!(
+        !explain_str.contains("raise --limit-mib"),
+        "ancestor memory.high refusal must not advise raising --limit-mib:\n{explain_str}"
+    );
+}
+
+#[test]
+fn inspect_and_explain_separate_headroom_and_idle_limits() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let mib = 1024u64 * 1024;
+
+    // Distinct headroom binding_limit (parent memory.max) vs upfront static_limit (leaf memory.high),
+    // plus delegated cgroup namespace mount root "/" as outermost ancestor.
+    let split_limits = serde_json::json!({
+        "schema": 3, "id": ID, "host": "ws", "uid": 1000,
+        "sampled_at_unix_ms": 1_700_000_005_000u64,
+        "recorded_at_unix_ms": 1_700_000_005_100u64,
+        "requested_bytes": 72 * mib,
+        "memory": {
+            "total_memory_bytes": 4_096 * mib,
+            "available_bytes": 2_048 * mib,
+            "reserve_bytes": 512 * mib,
+            "ceiling_bytes": 64 * mib,
+            "cgroup_free_bytes": 16 * mib,
+            "headroom_bytes": 16 * mib,
+            "binding_limit": {
+                "kind": "memory_max",
+                "path": "/parent",
+                "limit_bytes": 96 * mib
+            },
+            "static_limit": {
+                "kind": "memory_high",
+                "path": "/parent/leaf",
+                "limit_bytes": 64 * mib
+            },
+            "limits": [
+                {"path": "/parent/leaf", "max_bytes": 128 * mib, "high_bytes": 64 * mib, "current_bytes": 4 * mib},
+                {"path": "/parent", "max_bytes": 96 * mib, "current_bytes": 80 * mib},
+                {"path": "/", "high_bytes": 256 * mib, "current_bytes": 90 * mib}
+            ]
+        },
+        "boundary": {
+            "kind": "inherited_cgroup",
+            "cgroup": "/parent/leaf",
+            "covers": ["command", "ordinary_children", "same_cgroup_processes"],
+            "leaves_outside": ["sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "outcome": {"kind": "deferred", "reason": "memory"}
+    });
+    std::fs::write(&file, split_limits.to_string()).unwrap();
+    let split_inspect = run_cede(state.path(), &["inspect", ID, "--json"]);
+    assert!(split_inspect.status.success());
+    let split_val: serde_json::Value = serde_json::from_slice(&split_inspect.stdout).unwrap();
+    assert_eq!(split_val["memory"]["binding_limit"]["kind"], "memory_max");
+    assert_eq!(split_val["memory"]["static_limit"]["kind"], "memory_high");
+    assert_eq!(split_val["memory"]["static_limit"]["path"], "/parent/leaf");
+
+    let split_explain_json = run_cede(state.path(), &["explain", ID, "--json"]);
+    assert!(split_explain_json.status.success());
+    let split_exp: serde_json::Value = serde_json::from_slice(&split_explain_json.stdout).unwrap();
+    assert_eq!(split_exp["binding_limit"]["kind"], "memory_max");
+    assert_eq!(split_exp["static_limit"]["kind"], "memory_high");
+    let split_exp_text =
+        String::from_utf8(run_cede(state.path(), &["explain", ID]).stdout).unwrap();
+    assert!(split_exp_text.contains("exceeds memory.high on /parent/leaf"));
+    assert!(split_exp_text.contains("The check-time binding limit was memory.max on /parent"));
+    assert!(split_exp_text.contains("The check-time idle limit was memory.high on /parent/leaf"));
+
+    let split_status = run_cede(state.path(), &["status", "--recent", "5", "--json"]);
+    assert!(split_status.status.success());
+    let split_st: serde_json::Value = serde_json::from_slice(&split_status.stdout).unwrap();
+    assert_eq!(split_st["recent"][0]["binding_limit"]["kind"], "memory_max");
+    assert_eq!(split_st["recent"][0]["static_limit"]["kind"], "memory_high");
+}
+
+#[test]
+fn inspect_rejects_mismatched_memory_high_receipts() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let mib = 1024u64 * 1024;
+    let throttle_deferred = issue_23_incident_receipt();
+
+    let mut wrong_kind = throttle_deferred.clone();
+    wrong_kind["memory"]["binding_limit"]["kind"] = serde_json::json!("memory_max");
+    wrong_kind["memory"]["binding_limit"]["limit_bytes"] = serde_json::json!(18_432 * mib);
+
+    let mut missing_binding = throttle_deferred.clone();
+    missing_binding["memory"]
+        .as_object_mut()
+        .unwrap()
+        .remove("binding_limit");
+
+    let mut ignored_high = throttle_deferred.clone();
+    ignored_high["memory"]["ceiling_bytes"] = serde_json::json!(18_432 * mib);
+    ignored_high["memory"]["cgroup_free_bytes"] = serde_json::json!(13_020 * mib);
+    ignored_high["memory"]["headroom_bytes"] = serde_json::json!(13_020 * mib);
+    ignored_high["memory"]["binding_limit"] = serde_json::json!({
+        "kind": "memory_max",
+        "path": "/user.slice/compute.slice",
+        "limit_bytes": 18_432 * mib
+    });
+    ignored_high["outcome"] = serde_json::json!({"kind": "exited", "code": 0});
+
+    let mut no_hard_limit = throttle_deferred.clone();
+    no_hard_limit["memory"]["limits"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("max_bytes");
+
+    let mut empty_group = throttle_deferred.clone();
+    empty_group["memory"]["limits"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("max_bytes");
+    empty_group["memory"]["limits"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("high_bytes");
+
+    let schema2_with_high = serde_json::json!({
+        "schema": 2, "id": ID, "host": "legacy-host", "uid": 1000,
+        "sampled_at_unix_ms": 1, "recorded_at_unix_ms": 2, "requested_bytes": 1,
+        "memory": {
+            "available_bytes": 10, "reserve_bytes": 1, "ceiling_bytes": 4,
+            "cgroup_free_bytes": 3, "headroom_bytes": 3,
+            "limits": [{"path": "/pool", "max_bytes": 8, "high_bytes": 4, "current_bytes": 1}]
+        },
+        "outcome": {"kind": "exited", "code": 0}
+    });
+
+    let mut wrong_static = throttle_deferred.clone();
+    wrong_static["memory"]["static_limit"]["kind"] = serde_json::json!("memory_max");
+    wrong_static["memory"]["static_limit"]["limit_bytes"] = serde_json::json!(18_432 * mib);
+
+    for (label, bad) in [
+        ("mismatched binding_limit kind", wrong_kind),
+        ("mismatched static_limit kind", wrong_static),
+        (
+            "missing binding_limit when high_bytes is present",
+            missing_binding,
+        ),
+        ("ceiling and free ignoring memory.high", ignored_high),
+        (
+            "receipt with memory.high only and no memory.max",
+            no_hard_limit,
+        ),
+        (
+            "group limit with neither max_bytes nor high_bytes",
+            empty_group,
+        ),
+        ("schema 2 receipt with high_bytes", schema2_with_high),
+    ] {
+        std::fs::write(&file, bad.to_string()).unwrap();
+        assert!(
+            !run_cede(state.path(), &["inspect", ID, "--json"])
+                .status
+                .success(),
+            "accepted {label}"
+        );
+    }
+}
+
+#[test]
+fn legacy_pre_issue_23_receipts_remain_readable_across_all_schemas() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let mib = 1024u64 * 1024;
+
+    let id1 = "50000000-0000-4000-8000-000000000001";
+    let id2 = "50000000-0000-4000-8000-000000000002";
+    let id3 = "50000000-0000-4000-8000-000000000003";
+
+    let s1 = serde_json::json!({
+        "schema": 1, "id": id1, "host": "old-host", "uid": 1000,
+        "sampled_at_unix_ms": 1_700_000_001_000u64,
+        "recorded_at_unix_ms": 1_700_000_001_100u64,
+        "requested_bytes": 4 * mib,
+        "memory": {
+            "available_bytes": 512 * mib, "reserve_bytes": 64 * mib,
+            "ceiling_bytes": 128 * mib, "cgroup_free_bytes": 100 * mib,
+            "headroom_bytes": 100 * mib
+        },
+        "outcome": {"kind": "exited", "code": 0}
+    });
+    let s2 = serde_json::json!({
+        "schema": 2, "id": id2, "host": "old-host", "uid": 1000,
+        "sampled_at_unix_ms": 1_700_000_002_000u64,
+        "recorded_at_unix_ms": 1_700_000_002_100u64,
+        "requested_bytes": 4 * mib,
+        "memory": {
+            "available_bytes": 512 * mib, "reserve_bytes": 64 * mib,
+            "ceiling_bytes": 128 * mib, "cgroup_free_bytes": 100 * mib,
+            "headroom_bytes": 100 * mib,
+            "limits": [
+                {"path": "/pool/job.scope", "max_bytes": 128 * mib, "current_bytes": 28 * mib}
+            ]
+        },
+        "outcome": {"kind": "exited", "code": 0}
+    });
+    let s3_pre23 = serde_json::json!({
+        "schema": 3, "id": id3, "host": "old-host", "uid": 1000,
+        "sampled_at_unix_ms": 1_700_000_003_000u64,
+        "recorded_at_unix_ms": 1_700_000_003_100u64,
+        "requested_bytes": 120 * mib,
+        "memory": {
+            "total_memory_bytes": 4_096 * mib,
+            "available_bytes": 512 * mib, "reserve_bytes": 64 * mib,
+            "ceiling_bytes": 128 * mib, "cgroup_free_bytes": 100 * mib,
+            "headroom_bytes": 100 * mib,
+            "limits": [
+                {"path": "/pool/job.scope", "max_bytes": 128 * mib, "current_bytes": 28 * mib}
+            ]
+        },
+        "boundary": {
+            "kind": "inherited_cgroup",
+            "cgroup": "/pool/job.scope",
+            "covers": ["command", "ordinary_children", "same_cgroup_processes"],
+            "leaves_outside": ["sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "outcome": {"kind": "deferred", "reason": "memory"}
+    });
+
+    for (id, payload) in [(id1, &s1), (id2, &s2), (id3, &s3_pre23)] {
+        std::fs::write(dir.join(format!("{id}.json")), payload.to_string()).unwrap();
+    }
+
+    for (id, expected) in [(id1, &s1), (id2, &s2)] {
+        let out = run_cede(state.path(), &["inspect", id, "--json"]);
+        assert!(out.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(&parsed, expected);
+    }
+
+    let out3 = run_cede(state.path(), &["inspect", id3, "--json"]);
+    assert!(out3.status.success());
+    let parsed3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert!(parsed3["memory"].get("binding_limit").is_none());
+    assert!(parsed3["memory"]["limits"][0].get("high_bytes").is_none());
+
+    for id in [id1, id2, id3] {
+        assert!(run_cede(state.path(), &["inspect", id]).status.success());
+        let exp = run_cede(state.path(), &["explain", id, "--json"]);
+        assert!(exp.status.success());
+        let exp_val: serde_json::Value = serde_json::from_slice(&exp.stdout).unwrap();
+        assert!(exp_val.get("binding_limit").is_none());
+        assert!(run_cede(state.path(), &["explain", id]).status.success());
+    }
+
+    let status_out = run_cede(state.path(), &["status", "--recent", "10", "--json"]);
+    assert!(status_out.status.success());
+    let status_val: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_val["receipt_scan_ok"], true);
+    assert_eq!(status_val["recent"].as_array().unwrap().len(), 3);
+}
+
+fn recheck_failed_receipt() -> serde_json::Value {
+    let mib = 1024u64 * 1024;
+    serde_json::json!({
+        "schema": 3, "id": ID, "host": "ws", "uid": 1000,
+        "sampled_at_unix_ms": 1_700_000_005_000u64,
+        "recorded_at_unix_ms": 1_700_000_005_100u64,
+        "requested_bytes": 40 * mib,
+        "memory": {
+            "total_memory_bytes": 4_096 * mib,
+            "available_bytes": 2_048 * mib,
+            "reserve_bytes": 512 * mib,
+            "ceiling_bytes": 64 * mib,
+            "cgroup_free_bytes": 50 * mib,
+            "headroom_bytes": 50 * mib,
+            "binding_limit": {
+                "kind": "memory_high",
+                "path": "/pool",
+                "limit_bytes": 64 * mib
+            },
+            "static_limit": {
+                "kind": "memory_high",
+                "path": "/pool",
+                "limit_bytes": 64 * mib
+            },
+            "limits": [
+                {"path": "/pool", "max_bytes": 128 * mib, "high_bytes": 64 * mib, "current_bytes": 14 * mib}
+            ]
+        },
+        "recheck_memory": {
+            "total_memory_bytes": 4_096 * mib,
+            "available_bytes": 2_048 * mib,
+            "reserve_bytes": 512 * mib,
+            "ceiling_bytes": 64 * mib,
+            "cgroup_free_bytes": 20 * mib,
+            "headroom_bytes": 20 * mib,
+            "binding_limit": {
+                "kind": "memory_high",
+                "path": "/pool",
+                "limit_bytes": 64 * mib
+            },
+            "static_limit": {
+                "kind": "memory_high",
+                "path": "/pool",
+                "limit_bytes": 64 * mib
+            },
+            "limits": [
+                {"path": "/pool", "max_bytes": 128 * mib, "high_bytes": 64 * mib, "current_bytes": 44 * mib}
+            ]
+        },
+        "boundary": {
+            "kind": "inherited_cgroup",
+            "cgroup": "/pool",
+            "covers": ["command", "ordinary_children", "same_cgroup_processes"],
+            "leaves_outside": ["sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "outcome": {"kind": "launch_failed"}
+    })
+}
+
+#[test]
+fn inspect_distinguishes_pre_scope_recheck_from_verification_failure() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let mib = 1024u64 * 1024;
+
+    let mut scoped_recheck = recheck_failed_receipt();
+    scoped_recheck["boundary"]["requested_limit_bytes"] = serde_json::json!(48 * mib);
+    scoped_recheck["memory"]["static_limit"] = serde_json::json!({
+        "kind": "memory_max",
+        "limit_bytes": 48 * mib
+    });
+    scoped_recheck["recheck_memory"]["static_limit"] = serde_json::json!({
+        "kind": "memory_max",
+        "limit_bytes": 48 * mib
+    });
+    std::fs::write(&file, scoped_recheck.to_string()).unwrap();
+    let pre_scope_text =
+        String::from_utf8(run_cede(state.path(), &["inspect", ID]).stdout).unwrap();
+    assert!(pre_scope_text.contains("You requested a new scope with a limit of 48 MiB"));
+    assert!(pre_scope_text.contains("Cede did not create that scope."));
+    assert!(!pre_scope_text.contains("Cede could not verify that scope."));
+
+    scoped_recheck
+        .as_object_mut()
+        .unwrap()
+        .remove("recheck_memory");
+    std::fs::write(&file, scoped_recheck.to_string()).unwrap();
+    let verify_fail_text =
+        String::from_utf8(run_cede(state.path(), &["inspect", ID]).stdout).unwrap();
+    assert!(verify_fail_text.contains("Cede could not verify that scope."));
+
+    // Final recheck where competing reservations push headroom below the request
+    // must report the recheck reservation in inspect, explain text, and JSON.
+    let mut reserved_recheck = recheck_failed_receipt();
+    reserved_recheck["recheck_memory"]["limits"][0]["current_bytes"] = serde_json::json!(18 * mib);
+    reserved_recheck["recheck_memory"]["cgroup_free_bytes"] = serde_json::json!(46 * mib);
+    reserved_recheck["recheck_memory"]["reserved_bytes"] = serde_json::json!(8 * mib);
+    reserved_recheck["recheck_memory"]["headroom_bytes"] = serde_json::json!(38 * mib);
+    std::fs::write(&file, reserved_recheck.to_string()).unwrap();
+    let rr_inspect = String::from_utf8(run_cede(state.path(), &["inspect", ID]).stdout).unwrap();
+    assert!(
+        rr_inspect
+            .contains("Other active workloads reserved 8 MiB (8388608 bytes) at the recheck."),
+        "missing recheck reservation in inspect:\n{rr_inspect}"
+    );
+    let rr_explain_out = run_cede(state.path(), &["explain", ID, "--json"]);
+    assert!(rr_explain_out.status.success());
+    let rr_exp: serde_json::Value = serde_json::from_slice(&rr_explain_out.stdout).unwrap();
+    assert_eq!(rr_exp["recheck_reserved_bytes"], 8 * mib);
+    assert!(
+        rr_exp["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Other active workloads reserved 8 MiB (8388608 bytes) at the recheck."),
+        "missing recheck reservation in explain summary: {}",
+        rr_exp["summary"]
+    );
+}
+
+fn scope_overhead_receipt() -> serde_json::Value {
+    let mib = 1024u64 * 1024;
+    serde_json::json!({
+        "schema": 3, "id": ID, "host": "ws", "uid": 1000,
+        "sampled_at_unix_ms": 1_700_000_005_000u64,
+        "recorded_at_unix_ms": 1_700_000_005_100u64,
+        "requested_bytes": 32 * mib,
+        "memory": {
+            "total_memory_bytes": 4_096 * mib,
+            "available_bytes": 2_048 * mib,
+            "reserve_bytes": 512 * mib,
+            "ceiling_bytes": 32 * mib,
+            "cgroup_free_bytes": 31 * mib,
+            "reserved_bytes": 20 * mib,
+            "headroom_bytes": 31 * mib,
+            "binding_limit": {
+                "kind": "memory_max",
+                "path": "/pool/job.scope",
+                "limit_bytes": 32 * mib
+            },
+            "static_limit": {
+                "kind": "memory_max",
+                "path": "/pool/job.scope",
+                "limit_bytes": 32 * mib
+            },
+            "limits": [
+                {"path": "/pool/job.scope", "max_bytes": 32 * mib, "current_bytes": mib},
+                {"path": "/pool", "max_bytes": 128 * mib, "high_bytes": 96 * mib, "current_bytes": 12 * mib}
+            ]
+        },
+        "boundary": {
+            "kind": "created_scope",
+            "cgroup": "/pool/job.scope",
+            "requested_limit_bytes": 32 * mib,
+            "covers": ["command", "ordinary_children"],
+            "leaves_outside": ["caller_cgroup", "sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "outcome": {"kind": "deferred", "reason": "memory"}
+    })
+}
+
+#[test]
+fn private_scope_overhead_does_not_blame_unrelated_reservations() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let mib = 1024u64 * 1024;
+
+    let scope_overhead = scope_overhead_receipt();
+    std::fs::write(&file, scope_overhead.to_string()).unwrap();
+    let inspect_text = String::from_utf8(run_cede(state.path(), &["inspect", ID]).stdout).unwrap();
+    assert!(
+        inspect_text
+            .contains("The memory.max limit on /pool/job.scope left too little memory available."),
+        "unexpected inspect text:\n{inspect_text}"
+    );
+    assert!(
+        !inspect_text.contains("and active reservations"),
+        "private scope overhead must not blame unrelated reservations:\n{inspect_text}"
+    );
+    let explain_text = String::from_utf8(run_cede(state.path(), &["explain", ID]).stdout).unwrap();
+    assert!(
+        explain_text.contains(
+            "Lower --need-mib or raise --limit-mib to leave room for scope overhead before submitting a new request. Cede did not queue this request."
+        ),
+        "unexpected explain text:\n{explain_text}"
+    );
+
+    // Same 32 MiB scope with 1 MiB overhead (31 MiB free) when an ancestor's
+    // memory.high only has 24 MiB free: ancestor binds, yet BOTH scope overhead
+    // and shared ancestor capacity block a 32 MiB request (immediate and post-wait).
+    let mut both_block = scope_overhead;
+    both_block["memory"]["limits"][1]["current_bytes"] = serde_json::json!(72 * mib);
+    both_block["memory"]["cgroup_free_bytes"] = serde_json::json!(24 * mib);
+    both_block["memory"]["reserved_bytes"] = serde_json::json!(0);
+    both_block["memory"]["headroom_bytes"] = serde_json::json!(24 * mib);
+    both_block["memory"]["binding_limit"] = serde_json::json!({
+        "kind": "memory_high",
+        "path": "/pool",
+        "limit_bytes": 96 * mib
+    });
+    std::fs::write(&file, both_block.to_string()).unwrap();
+    let both_imm = String::from_utf8(run_cede(state.path(), &["explain", ID]).stdout).unwrap();
+    assert!(
+        both_imm.contains(
+            "Lower --need-mib, or raise --limit-mib to leave room for scope overhead and wait for memory or reservations to free up before submitting a new request. Cede did not queue this request."
+        ),
+        "unexpected immediate both-block explain:\n{both_imm}"
+    );
+
+    both_block["wait"] = wait_block(
+        1_700_000_000_000,
+        1_700_000_010_000,
+        10_000,
+        1_700_000_005_000,
+        "memory",
+        "deferred",
+    );
+    std::fs::write(&file, both_block.to_string()).unwrap();
+    let both_wait = String::from_utf8(run_cede(state.path(), &["explain", ID]).stdout).unwrap();
+    assert!(
+        both_wait.contains(
+            "Lower --need-mib, or raise --limit-mib to leave room for scope overhead and wait for memory or reservations to free up before submitting a new request."
+        ),
+        "unexpected post-wait both-block explain:\n{both_wait}"
+    );
+
+    // Same 32 MiB scope with 1 MiB overhead (31 MiB free) when parent memory.high
+    // itself is 24 MiB (statically below 32 MiB): raising memory.high alone still
+    // leaves only 31 MiB in the scope, so explain must advise raising both.
+    let mut high_and_overhead = both_block;
+    high_and_overhead.as_object_mut().unwrap().remove("wait");
+    high_and_overhead["memory"]["limits"][1]["high_bytes"] = serde_json::json!(24 * mib);
+    high_and_overhead["memory"]["limits"][1]["current_bytes"] = serde_json::json!(0);
+    high_and_overhead["memory"]["ceiling_bytes"] = serde_json::json!(24 * mib);
+    high_and_overhead["memory"]["cgroup_free_bytes"] = serde_json::json!(24 * mib);
+    high_and_overhead["memory"]["headroom_bytes"] = serde_json::json!(24 * mib);
+    high_and_overhead["memory"]["binding_limit"] = serde_json::json!({
+        "kind": "memory_high",
+        "path": "/pool",
+        "limit_bytes": 24 * mib
+    });
+    high_and_overhead["memory"]["static_limit"] = serde_json::json!({
+        "kind": "memory_high",
+        "path": "/pool",
+        "limit_bytes": 24 * mib
+    });
+    std::fs::write(&file, high_and_overhead.to_string()).unwrap();
+    let ho_out = String::from_utf8(run_cede(state.path(), &["explain", ID]).stdout).unwrap();
+    assert!(
+        ho_out.contains(
+            "Lower --need-mib or raise memory.high and memory.max before submitting a new request. Cede did not queue this request."
+        ),
+        "unexpected high+overhead explain:\n{ho_out}"
+    );
+}
+
+#[test]
+fn inspect_and_explain_report_final_recheck_memory_failure() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let mib = 1024u64 * 1024;
+    let recheck_failed = recheck_failed_receipt();
+    std::fs::write(&file, recheck_failed.to_string()).unwrap();
+
+    let inspect_text = String::from_utf8(run_cede(state.path(), &["inspect", ID]).stdout).unwrap();
+    assert!(inspect_text.contains("Before launch, a final memory recheck found 20 MiB"));
+    assert!(inspect_text.contains("bound by memory.high on /pool at 64 MiB"));
+
+    let explain_text = String::from_utf8(run_cede(state.path(), &["explain", ID]).stdout).unwrap();
+    assert_eq!(
+        explain_text
+            .matches("final memory recheck before launch found 20 MiB")
+            .count(),
+        1,
+        "explain must not repeat the final memory recheck:\n{explain_text}"
+    );
+    assert!(explain_text.contains("bound by memory.high on /pool at 64 MiB"));
+
+    let explain_json = run_cede(state.path(), &["explain", ID, "--json"]);
+    assert!(explain_json.status.success());
+    let exp: serde_json::Value = serde_json::from_slice(&explain_json.stdout).unwrap();
+    assert_eq!(exp["recheck_headroom_bytes"], 20 * mib);
+    assert_eq!(exp["recheck_binding_limit"]["kind"], "memory_high");
+    assert!(
+        exp["summary"]
+            .as_str()
+            .unwrap()
+            .contains("final memory recheck before launch found 20 MiB")
+    );
+    assert!(
+        exp["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("Wait for memory or reservations to free up")
+    );
+    assert!(
+        !exp["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("Check the executable path")
+    );
+
+    // Tampered recheck_memory that still fits, appears on exited, or inherited
+    // requested_limit_bytes on an exited outcome must all fail validation.
+    let mut fits_recheck = recheck_failed.clone();
+    fits_recheck["recheck_memory"]["cgroup_free_bytes"] = serde_json::json!(50 * mib);
+    fits_recheck["recheck_memory"]["headroom_bytes"] = serde_json::json!(50 * mib);
+    fits_recheck["recheck_memory"]["limits"][0]["current_bytes"] = serde_json::json!(14 * mib);
+
+    let mut exited_with_recheck = recheck_failed.clone();
+    exited_with_recheck["outcome"] = serde_json::json!({"kind": "exited", "code": 0});
+
+    let mut unrelated_recheck = recheck_failed.clone();
+    unrelated_recheck["recheck_memory"]["binding_limit"]["path"] = serde_json::json!("/unrelated");
+    unrelated_recheck["recheck_memory"]["static_limit"]["path"] = serde_json::json!("/unrelated");
+    unrelated_recheck["recheck_memory"]["limits"][0]["path"] = serde_json::json!("/unrelated");
+
+    let mut exited_inherited_with_req_limit = recheck_failed;
+    exited_inherited_with_req_limit
+        .as_object_mut()
+        .unwrap()
+        .remove("recheck_memory");
+    exited_inherited_with_req_limit["outcome"] = serde_json::json!({"kind": "exited", "code": 0});
+    exited_inherited_with_req_limit["boundary"]["requested_limit_bytes"] =
+        serde_json::json!(48 * mib);
+
+    for (label, bad) in [
+        ("recheck_memory that fits requested_bytes", fits_recheck),
+        ("recheck_memory on exited outcome", exited_with_recheck),
+        ("recheck_memory from unrelated cgroup", unrelated_recheck),
+        (
+            "inherited_cgroup with requested_limit_bytes on exited outcome",
+            exited_inherited_with_req_limit,
+        ),
+    ] {
+        std::fs::write(&file, bad.to_string()).unwrap();
+        assert!(
+            !run_cede(state.path(), &["inspect", ID, "--json"])
+                .status
+                .success(),
+            "accepted {label}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_service_requires_throttle_aware_protocol_version() {
+    use rustix::net::{
+        self, AddressFamily, RecvAncillaryBuffer, RecvFlags, SendFlags, SocketAddrUnix,
+        SocketFlags, SocketType,
+    };
+    use std::io::IoSliceMut;
+    use std::mem::MaybeUninit;
+    use std::thread;
+
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let sock_path = dir.join("owner.sock");
+    let listener = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    net::bind(&listener, &SocketAddrUnix::new(&sock_path).unwrap()).unwrap();
+    net::listen(&listener, 4).unwrap();
+
+    // Simulate an older pre-#23 service that only knows run versions 2 and 4
+    // and rejects version 7 with UNSUPPORTED_VERSION_MSG + exit 1.
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let conn = net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
+            let mut buf = [0u8; 4096];
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
+            let mut control = RecvAncillaryBuffer::new(&mut space);
+            let msg = net::recvmsg(
+                &conn,
+                &mut [IoSliceMut::new(&mut buf)],
+                &mut control,
+                RecvFlags::CMSG_CLOEXEC,
+            )
+            .unwrap();
+            assert!(msg.bytes > 0);
+            assert_eq!(buf[0], 7, "client must send throttle-aware run version 7");
+            net::send(
+                &conn,
+                b"cede: The service request version is unsupported.",
+                SendFlags::NOSIGNAL,
+            )
+            .unwrap();
+            net::send(&conn, &[1u8], SendFlags::NOSIGNAL).unwrap();
+        }
+    });
+
+    let marker = state.path().join("ran");
+    let marker_str = marker.to_str().unwrap();
+    for args in [
+        vec![
+            "run",
+            "--service",
+            "--need-mib",
+            "1",
+            "--",
+            "touch",
+            marker_str,
+        ],
+        vec![
+            "run",
+            "--service",
+            "--need-mib",
+            "1",
+            "--wait",
+            "5s",
+            "--",
+            "touch",
+            marker_str,
+        ],
+    ] {
+        let out = run_cede(state.path(), &args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("version is unsupported"),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!marker.exists());
+    }
+    server.join().unwrap();
+}
+
+fn tightened_high_wait_receipt(t0: u64, wait: &serde_json::Value) -> serde_json::Value {
+    let mib = 1024u64 * 1024;
+    serde_json::json!({
+        "schema": 3, "id": ID, "host": "test-host", "uid": 1000,
+        "sampled_at_unix_ms": t0 + 1_000,
+        "recorded_at_unix_ms": t0 + 1_050,
+        "requested_bytes": 80 * mib,
+        "memory": {
+            "total_memory_bytes": 4096 * mib,
+            "available_bytes": 2048 * mib,
+            "reserve_bytes": 512 * mib,
+            "ceiling_bytes": 64 * mib,
+            "cgroup_free_bytes": 54 * mib,
+            "reserved_bytes": 0,
+            "headroom_bytes": 54 * mib,
+            "binding_limit": {
+                "kind": "memory_high",
+                "path": "/pool.slice/job.scope",
+                "limit_bytes": 64 * mib
+            },
+            "static_limit": {
+                "kind": "memory_high",
+                "path": "/pool.slice/job.scope",
+                "limit_bytes": 64 * mib
+            },
+            "limits": [{
+                "path": "/pool.slice/job.scope",
+                "max_bytes": 128 * mib,
+                "high_bytes": 64 * mib,
+                "current_bytes": 10 * mib
+            }]
+        },
+        "boundary": {
+            "kind": "inherited_cgroup",
+            "cgroup": "/pool.slice/job.scope",
+            "covers": ["command", "ordinary_children", "same_cgroup_processes"],
+            "leaves_outside": ["sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "wait": wait,
+        "outcome": {"kind": "deferred", "reason": "memory"}
+    })
+}
+
+#[test]
+fn inspect_and_explain_handle_tightened_memory_high_during_wait() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let t0 = 1_700_000_000_000u64;
+
+    let deferred = tightened_high_wait_receipt(
+        t0,
+        &wait_block(t0, t0 + 60_000, 60_000, t0 + 1_000, "memory", "deferred"),
+    );
+    std::fs::write(&file, deferred.to_string()).unwrap();
+
+    let inspect_txt = run_cede(state.path(), &["inspect", ID]);
+    assert!(
+        inspect_txt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&inspect_txt.stderr)
+    );
+    let inspect_str = String::from_utf8(inspect_txt.stdout).unwrap();
+    assert!(inspect_str.contains(
+        "The cgroup memory.high throttle became smaller than the request while it waited."
+    ));
+    assert!(!inspect_str.contains("verified boundary"));
+
+    let explain_txt = run_cede(state.path(), &["explain", ID]);
+    assert!(explain_txt.status.success());
+    let explain_str = String::from_utf8(explain_txt.stdout).unwrap();
+    assert!(explain_str.contains(
+        "While the request waited, 80 MiB (83886080 bytes) exceeded memory.high on /pool.slice/job.scope at 64 MiB (67108864 bytes)."
+    ));
+    assert!(
+        explain_str
+            .contains("Lower --need-mib or raise memory.high before submitting a new request.")
+    );
+    assert!(!explain_str.contains("Wait for memory or reservations to free up"));
+
+    // Waiter queued behind a busy lock whose memory.high tightened below its
+    // request preserves its observed wait reason while recording memory deferral.
+    let busy_deferred = tightened_high_wait_receipt(
+        t0,
+        &wait_block(t0, t0 + 60_000, 60_000, t0 + 1_000, "busy", "deferred"),
+    );
+    std::fs::write(&file, busy_deferred.to_string()).unwrap();
+    let bd_inspect = run_cede(state.path(), &["inspect", ID]);
+    assert!(bd_inspect.status.success());
+    let bd_str = String::from_utf8(bd_inspect.stdout).unwrap();
+    assert!(bd_str.contains("waiting for another request holding the slot."));
+    let bd_explain = String::from_utf8(run_cede(state.path(), &["explain", ID]).stdout).unwrap();
+    assert!(bd_explain.contains("waiting for another request holding the slot."));
+    assert!(bd_explain.contains("Lower --need-mib or raise memory.high"));
+
+    // Expired receipt whose memory.high tightened below request advises raising memory.high,
+    // both when expiry recorded memory and when a busy slot was held at expiry.
+    for (reason, outcome_reason) in [("memory", "memory"), ("busy", "busy")] {
+        let mut expired_tight = tightened_high_wait_receipt(
+            t0,
+            &wait_block(t0, t0 + 60_000, 60_000, t0 + 60_000, reason, "expired"),
+        );
+        expired_tight["outcome"] = serde_json::json!({
+            "kind": "deferred",
+            "reason": outcome_reason
+        });
+        std::fs::write(&file, expired_tight.to_string()).unwrap();
+        let exp_out = run_cede(state.path(), &["explain", ID]);
+        assert!(exp_out.status.success());
+        let exp_str = String::from_utf8(exp_out.stdout).unwrap();
+        assert!(exp_str.contains(
+            "Lower --need-mib or raise memory.high before submitting a new request. Cede removed the expired request from the queue."
+        ));
+        assert!(!exp_str.contains("Wait for memory or reservations to free up"));
+        assert!(!exp_str.contains("Wait for active or earlier queued workloads"));
+    }
+
+    // Immediate busy deferral for an impossible request (above memory.high) must
+    // advise lowering --need-mib or raising memory.high, not waiting for the slot.
+    let mut imm_busy = tightened_high_wait_receipt(t0, &serde_json::json!(null));
+    imm_busy.as_object_mut().unwrap().remove("wait");
+    imm_busy["outcome"] = serde_json::json!({"kind": "deferred", "reason": "busy"});
+    std::fs::write(&file, imm_busy.to_string()).unwrap();
+    let busy_out = run_cede(state.path(), &["explain", ID]);
+    assert!(busy_out.status.success());
+    let busy_str = String::from_utf8(busy_out.stdout).unwrap();
+    assert!(busy_str.contains(
+        "Lower --need-mib or raise memory.high before submitting a new request. Cede did not queue this request."
+    ));
+    assert!(!busy_str.contains("Wait for the active request to exit"));
+
+    // Request exceeding both memory.high (64 MiB) and memory.max (128 MiB) must
+    // advise raising both limits rather than raising memory.high alone.
+    let mib = 1024u64 * 1024;
+    let mut above_both = tightened_high_wait_receipt(t0, &serde_json::json!(null));
+    above_both.as_object_mut().unwrap().remove("wait");
+    above_both["requested_bytes"] = serde_json::json!(160 * mib);
+    std::fs::write(&file, above_both.to_string()).unwrap();
+    let both_out = run_cede(state.path(), &["explain", ID]);
+    assert!(both_out.status.success());
+    let both_str = String::from_utf8(both_out.stdout).unwrap();
+    assert!(
+        both_str.contains(
+            "Lower --need-mib or raise memory.high and memory.max before submitting a new request. Cede did not queue this request."
+        ),
+        "unexpected next step:\n{both_str}"
+    );
 }
