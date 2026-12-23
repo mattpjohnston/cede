@@ -5,8 +5,8 @@ starts a browser test. When you connect by SSH, the machine barely responds.
 Neither agent knew what the other was about to do.
 
 Cede is the scheduler agents use to run work safely on a computer someone is
-using. Many agents can ask at once. Cede decides what can start, what must wait
-and what each workload can use. It works the same way whichever agent or model
+using. Many agents can ask at once. Cede decides what can start and what must wait,
+and checks the limits each workload runs under. It works the same way whichever agent or model
 is asking.
 
 Cede should let background work use idle capacity while you can still type,
@@ -23,12 +23,14 @@ Today Cede enforces Linux cgroup v2 memory limits and verified systemd user
 scopes, supervises workloads across client disconnects with atomic in-service
 reservations, authorises live cancellation, scans saved receipts offline on
 Linux, macOS, and Windows, and provides a Linux script to measure
-responsiveness under bounded loads. It does not queue work yet, and its service
-accepts launches only from its own cgroup.
+responsiveness under bounded loads. It queues bounded waits, with up to four
+requests running or waiting at once. Its service accepts launches only from its
+own cgroup.
 
-Next, let any terminal or job use one queue, and replace the local scripts that
-each make their own capacity decision. Then compare measured interactive delay
-against a fixed policy before tuning desktop protection. Test each operating
+Next, let any terminal or job use one queue. Replace `bg-compute` and the
+separate capacity checks in the website test runner and review scripts. Then
+compare measured interactive delay against a fixed policy before tuning desktop
+protection. Test each operating
 system before promising enforcement there.
 
 ## What belongs elsewhere

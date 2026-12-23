@@ -1,5 +1,9 @@
 use anyhow::{Result, ensure};
-use cede::{Budget, Decision, is_same_or_descendant, is_valid_cgroup_path};
+use cede::{
+    Budget, Decision, EffectiveLimits, GroupMemory, HeadroomBound, MemoryLimitKind, StaticBound,
+    StaticLimits, WaitBlockReason, effective_cgroup_limits, is_same_or_descendant_limit,
+    is_valid_cgroup_path, is_valid_limit_path,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
@@ -68,6 +72,30 @@ fn format_duration_secs(secs: u64) -> String {
     }
 }
 
+pub fn format_wait_ms(ms: u64) -> String {
+    if ms == 0 {
+        return "0ms".to_owned();
+    }
+    let hours = ms / 3_600_000;
+    let mins = (ms % 3_600_000) / 60_000;
+    let secs = (ms % 60_000) / 1_000;
+    let rem_ms = ms % 1_000;
+    let mut parts = Vec::with_capacity(4);
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if mins > 0 {
+        parts.push(format!("{mins}m"));
+    }
+    if secs > 0 {
+        parts.push(format!("{secs}s"));
+    }
+    if rem_ms > 0 {
+        parts.push(format!("{rem_ms}ms"));
+    }
+    parts.join(" ")
+}
+
 pub fn format_timestamp(unix_ms: u64, now_ms: Option<u64>) -> String {
     let Some(now) = now_ms else {
         return format!("Unix time {unix_ms} ms");
@@ -81,7 +109,7 @@ pub fn format_timestamp(unix_ms: u64, now_ms: Option<u64>) -> String {
     } else {
         let ahead_ms = unix_ms - now;
         if ahead_ms < 1_000 {
-            format!("Unix time {unix_ms} ms (0s ago)")
+            format!("Unix time {unix_ms} ms (in {ahead_ms}ms)")
         } else {
             format!(
                 "Unix time {unix_ms} ms (in {})",
@@ -194,7 +222,55 @@ pub fn scan_receipts(state: &Path) -> ReceiptScan {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitReason {
+    Memory,
+    Busy,
+    Queue,
+}
+
+impl WaitReason {
+    pub fn phrase(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Busy => "another request holding the slot",
+            Self::Queue => "an earlier queued request",
+        }
+    }
+}
+
+impl From<WaitBlockReason> for WaitReason {
+    fn from(reason: WaitBlockReason) -> Self {
+        match reason {
+            WaitBlockReason::Memory => Self::Memory,
+            WaitBlockReason::Busy => Self::Busy,
+            WaitBlockReason::Queue => Self::Queue,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitResolution {
+    Admitted,
+    Deferred,
+    Expired,
+    Cancelled,
+    Aborted,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct WaitRecord {
+    pub queued_at_unix_ms: u64,
+    pub deadline_unix_ms: u64,
+    pub wait_ms: u64,
+    pub ended_at_unix_ms: u64,
+    pub reason: WaitReason,
+    pub resolution: WaitResolution,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Receipt {
     pub schema: u8,
     pub id: Uuid,
@@ -205,7 +281,11 @@ pub struct Receipt {
     pub requested_bytes: NonZeroU64,
     pub memory: Memory,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck_memory: Option<Memory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary: Option<Boundary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<WaitRecord>,
     pub outcome: Outcome,
 }
 
@@ -267,6 +347,14 @@ const INHERITED_ANCESTOR_OUTSIDE: &[ProcessGroup] = &[ProcessGroup::OtherCgroups
 #[cfg(target_os = "linux")]
 impl Boundary {
     pub fn inherited(cgroup: String, leaf_limited: bool) -> Self {
+        Self::inherited_with_requested_limit(cgroup, leaf_limited, None)
+    }
+
+    pub fn inherited_with_requested_limit(
+        cgroup: String,
+        leaf_limited: bool,
+        requested_limit_bytes: Option<NonZeroU64>,
+    ) -> Self {
         let (covers, leaves_outside) = if leaf_limited {
             (INHERITED_LEAF_COVERS, INHERITED_LEAF_OUTSIDE)
         } else {
@@ -275,7 +363,7 @@ impl Boundary {
         Self {
             kind: BoundaryKind::InheritedCgroup,
             cgroup,
-            requested_limit_bytes: None,
+            requested_limit_bytes,
             covers: covers.to_vec(),
             leaves_outside: leaves_outside.to_vec(),
         }
@@ -297,8 +385,87 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitKind {
+    MemoryMax,
+    MemoryHigh,
+    HostMemory,
+}
+
+impl From<MemoryLimitKind> for LimitKind {
+    fn from(kind: MemoryLimitKind) -> Self {
+        match kind {
+            MemoryLimitKind::MemoryMax => Self::MemoryMax,
+            MemoryLimitKind::MemoryHigh => Self::MemoryHigh,
+            MemoryLimitKind::HostMemory => Self::HostMemory,
+        }
+    }
+}
+
+impl LimitKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MemoryMax => "memory.max",
+            Self::MemoryHigh => "memory.high",
+            Self::HostMemory => "host memory after the reserve",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BindingLimit {
+    pub kind: LimitKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub limit_bytes: u64,
+}
+
+impl BindingLimit {
+    pub fn phrase(&self) -> String {
+        match (&self.kind, &self.path) {
+            (LimitKind::MemoryMax | LimitKind::MemoryHigh, Some(path)) => format!(
+                "{} on {} at {}",
+                self.kind.label(),
+                path.escape_default(),
+                format_bytes(self.limit_bytes)
+            ),
+            (LimitKind::MemoryMax | LimitKind::MemoryHigh, None) | (LimitKind::HostMemory, _) => {
+                format!(
+                    "{} at {}",
+                    self.kind.label(),
+                    format_bytes(self.limit_bytes)
+                )
+            }
+        }
+    }
+
+    pub fn short_label(&self) -> String {
+        match (&self.kind, &self.path) {
+            (LimitKind::MemoryMax, Some(path)) => {
+                format!("the memory.max limit on {}", path.escape_default())
+            }
+            (LimitKind::MemoryHigh, Some(path)) => {
+                format!("the memory.high throttle on {}", path.escape_default())
+            }
+            (LimitKind::MemoryMax, None) => "the memory.max limit".to_owned(),
+            (LimitKind::MemoryHigh, None) => "the memory.high throttle".to_owned(),
+            (LimitKind::HostMemory, _) => "usable host memory after the reserve".to_owned(),
+        }
+    }
+
+    pub fn headroom_clause(&self) -> String {
+        match self.kind {
+            LimitKind::MemoryMax | LimitKind::MemoryHigh => format!("below {}", self.short_label()),
+            LimitKind::HostMemory => "after the host memory reserve".to_owned(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Memory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_memory_bytes: Option<u64>,
     pub available_bytes: u64,
     pub reserve_bytes: u64,
     #[serde(rename = "ceiling_bytes")]
@@ -307,30 +474,55 @@ pub struct Memory {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reserved_bytes: u64,
     pub headroom_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_limit: Option<BindingLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_limit: Option<BindingLimit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limits: Vec<GroupLimit>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct GroupLimit {
     pub path: String,
-    pub max_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_bytes: Option<u64>,
     pub current_bytes: u64,
 }
 
-pub fn effective_limits(limits: &[GroupLimit]) -> Option<(u64, u64)> {
-    limits
+pub fn format_group_limit_spec(group: &GroupLimit) -> String {
+    match (group.max_bytes, group.high_bytes) {
+        (Some(max), Some(high)) => format!(
+            "memory.max {} and memory.high {}",
+            format_bytes(max),
+            format_bytes(high)
+        ),
+        (Some(max), None) => format_bytes(max),
+        (None, Some(high)) => format!("memory.high {}", format_bytes(high)),
+        (None, None) => "none".to_owned(),
+    }
+}
+
+pub fn effective_limits(limits: &[GroupLimit]) -> Option<EffectiveLimits> {
+    let groups: Vec<GroupMemory> = limits
         .iter()
-        .map(|g| (g.max_bytes, g.max_bytes.saturating_sub(g.current_bytes)))
-        .reduce(|(limit, free), (next_limit, next_free)| {
-            (limit.min(next_limit), free.min(next_free))
+        .map(|g| GroupMemory {
+            max_bytes: g.max_bytes,
+            high_bytes: g.high_bytes,
+            current_bytes: g.current_bytes,
         })
+        .collect();
+    effective_cgroup_limits(&groups)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Outcome {
+    Queued { reason: WaitReason },
     Deferred { reason: Reason },
+    Cancelled,
     // Written before spawn. Without a later observation we cannot even prove a start.
     Uncollected,
     LaunchFailed,
@@ -343,6 +535,19 @@ pub enum Outcome {
 pub enum Reason {
     Memory,
     Busy,
+    Queue,
+    Timeout,
+    Aborted,
+}
+
+impl From<WaitBlockReason> for Reason {
+    fn from(reason: WaitBlockReason) -> Self {
+        match reason {
+            WaitBlockReason::Memory => Self::Memory,
+            WaitBlockReason::Busy => Self::Busy,
+            WaitBlockReason::Queue => Self::Queue,
+        }
+    }
 }
 
 impl Memory {
@@ -354,7 +559,12 @@ impl Memory {
                 ..
             })
         ) {
-            Some(effective_limits(&self.limits[1..]).map_or(u64::MAX, |(_, free)| free))
+            Some(
+                self.limits
+                    .get(1..)
+                    .and_then(effective_limits)
+                    .map_or(u64::MAX, |e| e.free_bytes),
+            )
         } else {
             None
         };
@@ -366,91 +576,452 @@ impl Memory {
             reserved_bytes: self.reserved_bytes,
         }
     }
+
+    pub fn reservations_reduced_headroom(&self, boundary: Option<&Boundary>) -> bool {
+        if self.reserved_bytes == 0 {
+            return false;
+        }
+        let budget_with = self.budget(boundary);
+        let mut budget_without = budget_with;
+        budget_without.reserved_bytes = 0;
+        budget_with.headroom() < budget_without.headroom()
+    }
+
+    pub fn expected_binding_limit(&self, boundary: Option<&Boundary>) -> Option<BindingLimit> {
+        let eff = effective_limits(&self.limits)?;
+        let budget = self.budget(boundary);
+        let spare = self.available_bytes.saturating_sub(self.reserve_bytes);
+        match budget.headroom_bound() {
+            HeadroomBound::Cgroup => {
+                let group = &self.limits[eff.free_index];
+                Some(BindingLimit {
+                    kind: LimitKind::from(eff.free_kind),
+                    path: Some(group.path.clone()),
+                    limit_bytes: eff.free_limit_bytes,
+                })
+            }
+            HeadroomBound::SharedCgroup => {
+                if let Some(shared) = self.limits.get(1..).and_then(effective_limits) {
+                    let group = &self.limits[1 + shared.free_index];
+                    Some(BindingLimit {
+                        kind: LimitKind::from(shared.free_kind),
+                        path: Some(group.path.clone()),
+                        limit_bytes: shared.free_limit_bytes,
+                    })
+                } else {
+                    Some(BindingLimit {
+                        kind: LimitKind::HostMemory,
+                        path: None,
+                        limit_bytes: spare,
+                    })
+                }
+            }
+            HeadroomBound::HostMemory => Some(BindingLimit {
+                kind: LimitKind::HostMemory,
+                path: None,
+                limit_bytes: spare,
+            }),
+        }
+    }
+
+    pub fn expected_static_limit(&self, boundary: Option<&Boundary>) -> Option<BindingLimit> {
+        let eff = effective_limits(&self.limits)?;
+        let mut cgroup_limit = BindingLimit {
+            kind: LimitKind::from(eff.ceiling_kind),
+            path: Some(self.limits[eff.ceiling_index].path.clone()),
+            limit_bytes: eff.ceiling_bytes,
+        };
+        if let Some(b) = boundary
+            && let Some(requested_limit) = b.requested_limit_bytes
+            && (requested_limit.get(), 0u8)
+                < (
+                    cgroup_limit.limit_bytes,
+                    u8::from(cgroup_limit.kind == LimitKind::MemoryHigh),
+                )
+        {
+            cgroup_limit = BindingLimit {
+                kind: LimitKind::MemoryMax,
+                path: match b.kind {
+                    BoundaryKind::CreatedScope => Some(b.cgroup.clone()),
+                    BoundaryKind::InheritedCgroup => None,
+                },
+                limit_bytes: requested_limit.get(),
+            };
+        }
+        if let Some(total) = self.total_memory_bytes {
+            let static_limits = StaticLimits {
+                total_memory_bytes: total,
+                reserve_bytes: self.reserve_bytes,
+                ceiling_bytes: cgroup_limit.limit_bytes,
+            };
+            if static_limits.bound() == StaticBound::HostMemory {
+                return Some(BindingLimit {
+                    kind: LimitKind::HostMemory,
+                    path: None,
+                    limit_bytes: total.saturating_sub(self.reserve_bytes),
+                });
+            }
+        }
+        Some(cgroup_limit)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn apply_reservation(&mut self, reserved_bytes: u64, boundary: Option<&Boundary>) {
+        self.reserved_bytes = reserved_bytes;
+        self.headroom_bytes = self.budget(boundary).headroom();
+        self.binding_limit = self.expected_binding_limit(boundary);
+        self.static_limit = self.expected_static_limit(boundary);
+    }
 }
 
 impl Receipt {
-    pub fn validate(&self, id: Uuid) -> Result<()> {
-        ensure!(
-            self.id == id && matches!(self.schema, 1..=3),
-            "Unexpected receipt ID or schema."
-        );
-        let limits = &self.memory.limits;
-        let expected = if self.schema == 1 {
-            None
-        } else {
-            Some((self.memory.inherited_limit, self.memory.cgroup_free_bytes))
+    fn validate_wait(&self) -> Result<()> {
+        let Some(wait) = &self.wait else {
+            return Ok(());
         };
         ensure!(
-            effective_limits(limits) == expected
-                && limits.iter().all(|g| is_valid_cgroup_path(&g.path))
-                && limits.windows(2).all(|pair| {
-                    pair[0].path != pair[1].path
-                        && is_same_or_descendant(&pair[0].path, &pair[1].path)
-                }),
-            "The cgroup readings do not match the recorded limits."
+            wait.wait_ms > 0
+                && wait.wait_ms <= cede::MAX_WAIT_MS
+                && wait.queued_at_unix_ms.checked_add(wait.wait_ms) == Some(wait.deadline_unix_ms)
+                && wait.ended_at_unix_ms >= wait.queued_at_unix_ms,
+            "The wait timings in this receipt disagree."
         );
+        if wait.resolution == WaitResolution::Expired {
+            ensure!(
+                wait.ended_at_unix_ms >= wait.deadline_unix_ms,
+                "An expired wait cannot end before its deadline."
+            );
+        }
+        let wait_matches_outcome = match wait.resolution {
+            WaitResolution::Admitted => matches!(
+                self.outcome,
+                Outcome::Uncollected
+                    | Outcome::LaunchFailed
+                    | Outcome::Exited { .. }
+                    | Outcome::Signaled { .. }
+            ),
+            WaitResolution::Deferred => {
+                matches!(
+                    self.outcome,
+                    Outcome::Deferred {
+                        reason: Reason::Memory
+                    }
+                ) && match self.boundary.as_ref().map(|b| b.kind) {
+                    Some(BoundaryKind::CreatedScope) => true,
+                    Some(BoundaryKind::InheritedCgroup) => self.static_refusal().is_some(),
+                    None => false,
+                }
+            }
+            WaitResolution::Expired => match self.outcome {
+                Outcome::Deferred {
+                    reason: Reason::Memory,
+                } => wait.reason == WaitReason::Memory,
+                Outcome::Deferred {
+                    reason: Reason::Busy,
+                } => wait.reason == WaitReason::Busy,
+                Outcome::Deferred {
+                    reason: Reason::Queue,
+                } => wait.reason == WaitReason::Queue,
+                Outcome::Deferred {
+                    reason: Reason::Timeout,
+                } => true,
+                _ => false,
+            },
+            WaitResolution::Aborted => matches!(
+                self.outcome,
+                Outcome::Deferred {
+                    reason: Reason::Aborted
+                }
+            ),
+            WaitResolution::Cancelled => matches!(self.outcome, Outcome::Cancelled),
+        };
+        ensure!(
+            wait_matches_outcome,
+            "The wait resolution contradicts the recorded outcome."
+        );
+        Ok(())
+    }
+
+    fn validate_boundary(&self) -> Result<()> {
         if self.schema < 3 {
             ensure!(
                 self.boundary.is_none(),
                 "This receipt schema does not include boundary details."
             );
-        } else {
-            let Some(boundary) = &self.boundary else {
-                anyhow::bail!("The receipt is missing boundary details.");
-            };
             ensure!(
-                is_valid_cgroup_path(&boundary.cgroup),
-                "The boundary cgroup path is invalid."
+                self.wait.is_none(),
+                "This receipt schema does not include wait details."
             );
-            let innermost = limits
-                .first()
-                .ok_or_else(|| anyhow::anyhow!("The receipt is missing cgroup limits."))?;
-            match boundary.kind {
-                BoundaryKind::CreatedScope => {
-                    let Some(requested) = boundary.requested_limit_bytes else {
-                        anyhow::bail!("A created scope receipt must record the requested limit.");
-                    };
-                    ensure!(
-                        innermost.path == boundary.cgroup
-                            && innermost.max_bytes > 0
-                            && innermost.max_bytes <= requested.get()
-                            && boundary.covers == CREATED_COVERS
-                            && boundary.leaves_outside == CREATED_OUTSIDE,
-                        "The created scope boundary disagrees with the recorded cgroup limits."
-                    );
-                }
-                BoundaryKind::InheritedCgroup => {
-                    let (expected_covers, expected_outside) = if innermost.path == boundary.cgroup {
-                        (INHERITED_LEAF_COVERS, INHERITED_LEAF_OUTSIDE)
-                    } else {
-                        (INHERITED_ANCESTOR_COVERS, INHERITED_ANCESTOR_OUTSIDE)
-                    };
-                    ensure!(
-                        boundary.requested_limit_bytes.is_none()
-                            && is_same_or_descendant(&boundary.cgroup, &innermost.path)
-                            && boundary.covers == expected_covers
-                            && boundary.leaves_outside == expected_outside,
-                        "The inherited boundary disagrees with the recorded cgroup limits."
-                    );
-                }
+            return Ok(());
+        }
+        let Some(boundary) = &self.boundary else {
+            anyhow::bail!("The receipt is missing boundary details.");
+        };
+        ensure!(
+            is_valid_cgroup_path(&boundary.cgroup),
+            "The boundary cgroup path is invalid."
+        );
+        let innermost = self
+            .memory
+            .limits
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("The receipt is missing cgroup limits."))?;
+        match boundary.kind {
+            BoundaryKind::CreatedScope => {
+                let Some(requested) = boundary.requested_limit_bytes else {
+                    anyhow::bail!("A created scope receipt must record the requested limit.");
+                };
+                ensure!(
+                    innermost.path == boundary.cgroup
+                        && innermost
+                            .max_bytes
+                            .is_some_and(|m| m > 0 && m <= requested.get())
+                        && boundary.covers == CREATED_COVERS
+                        && boundary.leaves_outside == CREATED_OUTSIDE,
+                    "The created scope boundary disagrees with the recorded cgroup limits."
+                );
+            }
+            BoundaryKind::InheritedCgroup => {
+                let (expected_covers, expected_outside) = if innermost.path == boundary.cgroup {
+                    (INHERITED_LEAF_COVERS, INHERITED_LEAF_OUTSIDE)
+                } else {
+                    (INHERITED_ANCESTOR_COVERS, INHERITED_ANCESTOR_OUTSIDE)
+                };
+                let allow_requested_limit = matches!(
+                    self.outcome,
+                    Outcome::Queued { .. }
+                        | Outcome::Deferred { .. }
+                        | Outcome::Cancelled
+                        | Outcome::LaunchFailed
+                );
+                ensure!(
+                    (boundary.requested_limit_bytes.is_none() || allow_requested_limit)
+                        && is_same_or_descendant_limit(&boundary.cgroup, &innermost.path)
+                        && boundary.covers == expected_covers
+                        && boundary.leaves_outside == expected_outside,
+                    "The inherited boundary disagrees with the recorded cgroup limits."
+                );
             }
         }
-        let budget = self.memory.budget(self.boundary.as_ref());
+        Ok(())
+    }
+
+    pub fn static_refusal(&self) -> Option<BindingLimit> {
+        let requested = self.requested_bytes.get();
+        if let Some(limit) = self.memory.expected_static_limit(self.boundary.as_ref()) {
+            if requested > limit.limit_bytes {
+                return Some(limit);
+            }
+            return None;
+        }
+        if requested > self.memory.inherited_limit {
+            return Some(BindingLimit {
+                kind: LimitKind::MemoryMax,
+                path: None,
+                limit_bytes: self.memory.inherited_limit,
+            });
+        }
+        None
+    }
+
+    fn validate_memory_limits(schema: u8, mem: &Memory) -> Result<()> {
+        let limits = &mem.limits;
+        if schema == 1 {
+            ensure!(
+                limits.is_empty(),
+                "The cgroup readings do not match the recorded limits."
+            );
+            ensure!(
+                mem.binding_limit.is_none() && mem.static_limit.is_none(),
+                "This receipt schema does not include a binding limit."
+            );
+            return Ok(());
+        }
         ensure!(
-            self.memory.cgroup_free_bytes <= self.memory.inherited_limit
-                && self.memory.headroom_bytes == budget.headroom(),
+            !limits.is_empty()
+                && limits.iter().all(|g| {
+                    is_valid_limit_path(&g.path)
+                        && (g.max_bytes.is_some() || g.high_bytes.is_some())
+                })
+                && limits.iter().any(|g| g.max_bytes.is_some())
+                && limits.windows(2).all(|pair| {
+                    pair[0].path != pair[1].path
+                        && is_same_or_descendant_limit(&pair[0].path, &pair[1].path)
+                }),
+            "The cgroup readings do not match the recorded limits."
+        );
+        if schema < 3 {
+            ensure!(
+                limits
+                    .iter()
+                    .all(|g| g.max_bytes.is_some() && g.high_bytes.is_none()),
+                "This receipt schema does not include memory.high limits."
+            );
+            ensure!(
+                mem.binding_limit.is_none() && mem.static_limit.is_none(),
+                "This receipt schema does not include a binding limit."
+            );
+        }
+        let expected_eff = effective_limits(limits).ok_or_else(|| {
+            anyhow::anyhow!("The cgroup readings do not match the recorded limits.")
+        })?;
+        ensure!(
+            expected_eff.ceiling_bytes == mem.inherited_limit
+                && expected_eff.free_bytes == mem.cgroup_free_bytes,
+            "The cgroup readings do not match the recorded limits."
+        );
+        Ok(())
+    }
+
+    fn validate_memory_budget(
+        schema: u8,
+        mem: &Memory,
+        boundary: Option<&Boundary>,
+    ) -> Result<Budget> {
+        if schema < 3 {
+            ensure!(
+                mem.total_memory_bytes.is_none(),
+                "This receipt schema does not include total host memory."
+            );
+        }
+        if let Some(total) = mem.total_memory_bytes {
+            ensure!(
+                total > 0 && total >= mem.available_bytes && total >= mem.reserve_bytes,
+                "The total host memory in this receipt disagrees with the memory readings."
+            );
+        }
+        let budget = mem.budget(boundary);
+        ensure!(
+            mem.cgroup_free_bytes <= mem.inherited_limit && mem.headroom_bytes == budget.headroom(),
             "The memory readings in this receipt disagree."
         );
+        if schema >= 3 {
+            let uses_high = mem
+                .limits
+                .iter()
+                .any(|g| g.high_bytes.is_some() || g.max_bytes.is_none());
+            if uses_high {
+                ensure!(
+                    mem.binding_limit.is_some(),
+                    "A receipt with memory.high limits must record the binding limit."
+                );
+            }
+            if let Some(ref binding) = mem.binding_limit {
+                ensure!(
+                    Some(binding) == mem.expected_binding_limit(boundary).as_ref(),
+                    "The binding limit in this receipt disagrees with the memory readings."
+                );
+            }
+            if let Some(ref static_limit) = mem.static_limit {
+                ensure!(
+                    Some(static_limit) == mem.expected_static_limit(boundary).as_ref(),
+                    "The idle limit in this receipt disagrees with the memory readings."
+                );
+            }
+        }
+        Ok(budget)
+    }
+
+    fn validate_recheck_memory(&self) -> Result<()> {
+        let Some(ref recheck) = self.recheck_memory else {
+            return Ok(());
+        };
+        ensure!(
+            self.schema >= 3,
+            "This receipt schema does not include final recheck readings."
+        );
+        ensure!(
+            matches!(self.outcome, Outcome::LaunchFailed),
+            "Final recheck readings are only valid for launch_failed outcomes."
+        );
+        Self::validate_memory_limits(self.schema, recheck)?;
+        let boundary = self
+            .boundary
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("The receipt is missing boundary details."))?;
+        let innermost = recheck
+            .limits
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("The final recheck is missing cgroup limits."))?;
+        match boundary.kind {
+            BoundaryKind::CreatedScope => {
+                let requested = boundary.requested_limit_bytes.ok_or_else(|| {
+                    anyhow::anyhow!("A created scope receipt must record the requested limit.")
+                })?;
+                ensure!(
+                    innermost.path == boundary.cgroup
+                        && innermost
+                            .max_bytes
+                            .is_some_and(|m| m > 0 && m <= requested.get()),
+                    "The final recheck cgroup limits disagree with the created scope boundary."
+                );
+            }
+            BoundaryKind::InheritedCgroup => {
+                ensure!(
+                    is_same_or_descendant_limit(&boundary.cgroup, &innermost.path),
+                    "The final recheck cgroup limits disagree with the inherited boundary."
+                );
+            }
+        }
+        let recheck_budget = Self::validate_memory_budget(self.schema, recheck, Some(boundary))?;
+        ensure!(
+            recheck_budget.decide(self.requested_bytes, true) != Decision::Admit,
+            "A recorded final recheck failure must not fit the requested memory."
+        );
+        Ok(())
+    }
+
+    pub fn validate(&self, id: Uuid) -> Result<()> {
+        ensure!(
+            self.id == id && matches!(self.schema, 1..=3),
+            "Unexpected receipt ID or schema."
+        );
+        Self::validate_memory_limits(self.schema, &self.memory)?;
+        self.validate_boundary()?;
+        let budget =
+            Self::validate_memory_budget(self.schema, &self.memory, self.boundary.as_ref())?;
+        self.validate_wait()?;
+        self.validate_recheck_memory()?;
         // Version 1 records a busy slot only in the reason. We cannot infer
         // whether a busy request would otherwise have run.
         let fits = budget.decide(self.requested_bytes, true) == Decision::Admit;
         let consistent = match self.outcome {
+            Outcome::Queued { .. } => false,
             Outcome::Deferred {
                 reason: Reason::Busy,
             } => true,
             Outcome::Deferred {
+                reason: Reason::Queue,
+            } => self.schema >= 3 && fits,
+            Outcome::Deferred {
+                reason: Reason::Timeout,
+            } => {
+                self.schema >= 3
+                    && fits
+                    && self
+                        .wait
+                        .as_ref()
+                        .is_some_and(|w| w.resolution == WaitResolution::Expired)
+            }
+            Outcome::Deferred {
+                reason: Reason::Aborted,
+            } => {
+                self.schema >= 3
+                    && self
+                        .wait
+                        .as_ref()
+                        .is_some_and(|w| w.resolution == WaitResolution::Aborted)
+            }
+            Outcome::Deferred {
                 reason: Reason::Memory,
             } => !fits,
+            Outcome::Cancelled => {
+                self.schema >= 3
+                    && self
+                        .wait
+                        .as_ref()
+                        .is_some_and(|w| w.resolution == WaitResolution::Cancelled)
+            }
             Outcome::Signaled { signal } => fits && signal > 0,
             Outcome::Uncollected | Outcome::LaunchFailed | Outcome::Exited { .. } => fits,
         };
@@ -489,6 +1060,22 @@ impl Receipt {
                     "\nCede inherited cgroup {}.",
                     boundary.cgroup.escape_default()
                 )?;
+                if let Some(requested) = boundary.requested_limit_bytes {
+                    let status = match self.outcome {
+                        Outcome::Queued { .. } => "Cede has not yet created that scope.",
+                        Outcome::Uncollected => "Cede has not verified that scope.",
+                        Outcome::LaunchFailed if self.recheck_memory.is_some() => {
+                            "Cede did not create that scope."
+                        }
+                        Outcome::LaunchFailed => "Cede could not verify that scope.",
+                        _ => "Cede did not create that scope.",
+                    };
+                    write!(
+                        f,
+                        "\nYou requested a new scope with a limit of {}. {status}",
+                        format_bytes(requested.get())
+                    )?;
+                }
                 if self
                     .memory
                     .limits
@@ -510,10 +1097,264 @@ impl Receipt {
         }
         Ok(())
     }
-}
+    fn fmt_deferred_memory_immediate(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let with_res = if self
+            .memory
+            .reservations_reduced_headroom(self.boundary.as_ref())
+        {
+            " and active reservations"
+        } else {
+            ""
+        };
+        let detail = match self.static_refusal() {
+            Some(limit) if limit.kind == LimitKind::MemoryHigh => {
+                "The request exceeds the cgroup memory.high throttle.".to_owned()
+            }
+            Some(limit) if limit.kind == LimitKind::MemoryMax => {
+                "The request exceeds the cgroup memory.max limit.".to_owned()
+            }
+            Some(_) => "The request exceeds usable host memory after the reserve.".to_owned(),
+            None => match self.memory.binding_limit.as_ref() {
+                Some(binding) if binding.kind == LimitKind::MemoryHigh => {
+                    if let Some(path) = &binding.path {
+                        format!(
+                            "The memory.high throttle on {}{with_res} left too little memory available.",
+                            path.escape_default()
+                        )
+                    } else {
+                        format!(
+                            "The memory.high throttle{with_res} left too little memory available."
+                        )
+                    }
+                }
+                Some(binding) if binding.kind == LimitKind::MemoryMax => {
+                    if let Some(path) = &binding.path {
+                        format!(
+                            "The memory.max limit on {}{with_res} left too little memory available.",
+                            path.escape_default()
+                        )
+                    } else {
+                        format!("The memory.max limit{with_res} left too little memory available.")
+                    }
+                }
+                Some(_) => {
+                    format!(
+                        "Host memory after the reserve{with_res} left too little memory available."
+                    )
+                }
+                None => "The budget had too little memory available.".to_owned(),
+            },
+        };
+        writeln!(
+            f,
+            "The command did not start. {detail} Cede did not queue it."
+        )
+    }
 
-impl fmt::Display for Receipt {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt_deferred_memory(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self
+            .wait
+            .as_ref()
+            .is_some_and(|w| w.resolution == WaitResolution::Expired)
+        {
+            if let Some(binding) = &self.memory.binding_limit {
+                if binding.kind == LimitKind::HostMemory {
+                    if self
+                        .memory
+                        .reservations_reduced_headroom(self.boundary.as_ref())
+                    {
+                        return writeln!(
+                            f,
+                            "The command did not start. The wait deadline expired because host memory after the reserve and active reservations left too little memory available. Cede removed it from the queue."
+                        );
+                    }
+                    return writeln!(
+                        f,
+                        "The command did not start. The wait deadline expired because the host had too little memory available after the reserve. Cede removed it from the queue."
+                    );
+                }
+                return writeln!(
+                    f,
+                    "The command did not start. The wait deadline expired while waiting for memory below {}. Cede removed it from the queue.",
+                    binding.short_label()
+                );
+            }
+            return writeln!(
+                f,
+                "The command did not start. The wait deadline expired while waiting for memory. Cede removed it from the queue."
+            );
+        }
+        if self
+            .wait
+            .as_ref()
+            .is_some_and(|w| w.resolution == WaitResolution::Deferred)
+        {
+            if matches!(
+                self.boundary,
+                Some(Boundary {
+                    kind: BoundaryKind::InheritedCgroup,
+                    ..
+                })
+            ) {
+                let detail = match self.static_refusal() {
+                    Some(limit) if limit.kind == LimitKind::MemoryHigh => {
+                        "The cgroup memory.high throttle became smaller than the request while it waited."
+                    }
+                    Some(limit) if limit.kind == LimitKind::MemoryMax => {
+                        "The cgroup memory.max limit became smaller than the request while it waited."
+                    }
+                    Some(_) => {
+                        "Usable host memory after the reserve became smaller than the request while it waited."
+                    }
+                    None => "The memory limit became smaller than the request while it waited.",
+                };
+                return writeln!(
+                    f,
+                    "The command did not start. {detail} Cede removed it from the queue."
+                );
+            }
+            return writeln!(
+                f,
+                "The command did not start. The request waited in the queue, then the verified boundary had too little memory available."
+            );
+        }
+        self.fmt_deferred_memory_immediate(f)
+    }
+
+    fn fmt_deferred(&self, f: &mut fmt::Formatter<'_>, reason: Reason) -> fmt::Result {
+        if self
+            .wait
+            .as_ref()
+            .is_some_and(|w| w.resolution == WaitResolution::Aborted)
+        {
+            return writeln!(
+                f,
+                "The command did not start. Cede stopped waiting because it could not recheck host capacity while the request was queued."
+            );
+        }
+        let expired = self
+            .wait
+            .as_ref()
+            .filter(|w| w.resolution == WaitResolution::Expired);
+        match reason {
+            Reason::Memory => self.fmt_deferred_memory(f),
+            Reason::Busy => {
+                if let Some(wait) = expired {
+                    writeln!(
+                        f,
+                        "The command did not start. The wait deadline expired while waiting for {}. Cede removed it from the queue.",
+                        wait.reason.phrase()
+                    )
+                } else {
+                    writeln!(
+                        f,
+                        "The command did not start. Another request held the slot. Cede did not queue this request."
+                    )
+                }
+            }
+            Reason::Queue => {
+                if expired.is_some() {
+                    writeln!(
+                        f,
+                        "The command did not start. The wait deadline expired while waiting for an earlier queued request. Cede removed it from the queue."
+                    )
+                } else {
+                    writeln!(
+                        f,
+                        "The command did not start. An earlier queued request has priority in the queue. Cede did not queue this request."
+                    )
+                }
+            }
+            Reason::Timeout => writeln!(
+                f,
+                "The command did not start. The wait deadline expired before Cede could admit the request. Cede removed it from the queue."
+            ),
+            Reason::Aborted => writeln!(
+                f,
+                "The command did not start. Cede stopped waiting because it could not recheck host capacity. Cede removed it from the queue."
+            ),
+        }
+    }
+
+    fn fmt_outcome(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.outcome {
+            Outcome::Queued { reason } => writeln!(
+                f,
+                "The command has not started. It is queued waiting for {}.",
+                reason.phrase()
+            ),
+            Outcome::Deferred { reason } => self.fmt_deferred(f, reason),
+            Outcome::Cancelled => writeln!(
+                f,
+                "The command did not start. Cede cancelled the queued request before it started."
+            ),
+            Outcome::Uncollected => writeln!(
+                f,
+                "Cede has no final result. Check whether the command ran and what it changed before you retry."
+            ),
+            Outcome::LaunchFailed => writeln!(f, "Cede could not start the command."),
+            Outcome::Exited { code } => writeln!(f, "The command exited {code}."),
+            Outcome::Signaled { signal } => writeln!(
+                f,
+                "Signal {signal} ended the command. Cede does not know why."
+            ),
+        }
+    }
+    fn fmt_limits_and_recheck(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for group in &self.memory.limits {
+            match (group.max_bytes, group.high_bytes) {
+                (Some(max), Some(high)) => write!(
+                    f,
+                    "\n{}: {} in use at the check, memory.max {}, memory.high {}.",
+                    group.path.escape_default(),
+                    format_bytes(group.current_bytes),
+                    format_bytes(max),
+                    format_bytes(high)
+                )?,
+                (Some(max), None) => write!(
+                    f,
+                    "\n{}: {} in use at the check, memory.max {}.",
+                    group.path.escape_default(),
+                    format_bytes(group.current_bytes),
+                    format_bytes(max)
+                )?,
+                (None, Some(high)) => write!(
+                    f,
+                    "\n{}: {} in use at the check, memory.high {}.",
+                    group.path.escape_default(),
+                    format_bytes(group.current_bytes),
+                    format_bytes(high)
+                )?,
+                (None, None) => {}
+            }
+        }
+        if let Some(recheck) = &self.recheck_memory {
+            if let Some(binding) = &recheck.binding_limit {
+                write!(
+                    f,
+                    "\nBefore launch, a final memory recheck found {} available, bound by {}.",
+                    format_bytes(recheck.headroom_bytes),
+                    binding.phrase()
+                )?;
+            } else {
+                write!(
+                    f,
+                    "\nBefore launch, a final memory recheck found {} available.",
+                    format_bytes(recheck.headroom_bytes)
+                )?;
+            }
+            if recheck.reserved_bytes > 0 {
+                write!(
+                    f,
+                    " Other active workloads reserved {} at the recheck.",
+                    format_bytes(recheck.reserved_bytes)
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn fmt_display(&self, f: &mut fmt::Formatter<'_>, saved_on_disk: bool) -> fmt::Result {
         writeln!(
             f,
             "{} · {} · uid {}",
@@ -521,37 +1362,7 @@ impl fmt::Display for Receipt {
             self.host.escape_default(),
             self.uid
         )?;
-        match self.outcome {
-            Outcome::Deferred {
-                reason: Reason::Memory,
-            } => {
-                let reason = if self.requested_bytes.get() > self.memory.inherited_limit {
-                    "The request exceeds the cgroup limit."
-                } else {
-                    "The budget had too little memory available."
-                };
-                writeln!(
-                    f,
-                    "The command did not start. {reason} Cede did not queue it."
-                )?;
-            }
-            Outcome::Deferred {
-                reason: Reason::Busy,
-            } => writeln!(
-                f,
-                "The command did not start. Another request held the slot. Cede did not queue this request."
-            )?,
-            Outcome::Uncollected => writeln!(
-                f,
-                "Cede has no final result. Check whether the command ran and what it changed before you retry."
-            )?,
-            Outcome::LaunchFailed => writeln!(f, "Cede could not start the command.")?,
-            Outcome::Exited { code } => writeln!(f, "The command exited {code}.")?,
-            Outcome::Signaled { signal } => writeln!(
-                f,
-                "Signal {signal} ended the command. Cede does not know why."
-            )?,
-        }
+        self.fmt_outcome(f)?;
         let now_ms = now_unix_ms().ok();
         writeln!(
             f,
@@ -560,12 +1371,61 @@ impl fmt::Display for Receipt {
             format_bytes(self.requested_bytes.get()),
             format_bytes(self.memory.headroom_bytes)
         )?;
-        write!(
-            f,
-            "The cgroup limit was {}. Cede saved this result at {}.",
-            format_bytes(self.memory.inherited_limit),
-            format_timestamp(self.recorded_at_unix_ms, now_ms)
-        )?;
+        if let Some(binding) = &self.memory.binding_limit {
+            if matches!(self.outcome, Outcome::Queued { .. }) {
+                write!(
+                    f,
+                    "The binding limit at the last check was {}. ",
+                    binding.phrase()
+                )?;
+            } else {
+                write!(f, "The binding limit was {}. ", binding.phrase())?;
+            }
+        }
+        if let Some(static_limit) = &self.memory.static_limit
+            && Some(static_limit) != self.memory.binding_limit.as_ref()
+        {
+            write!(f, "The idle limit was {}. ", static_limit.phrase())?;
+        }
+        if !saved_on_disk || matches!(self.outcome, Outcome::Queued { .. }) {
+            let label = match self.outcome {
+                Outcome::Queued { .. } => "queued",
+                Outcome::Uncollected => "starting",
+                _ => "finalising",
+            };
+            write!(
+                f,
+                "The cgroup ceiling was {}. This {label} state is live in the service and not saved to disk yet.",
+                format_bytes(self.memory.inherited_limit)
+            )?;
+        } else {
+            write!(
+                f,
+                "The cgroup ceiling was {}. Cede saved this result at {}.",
+                format_bytes(self.memory.inherited_limit),
+                format_timestamp(self.recorded_at_unix_ms, now_ms)
+            )?;
+        }
+        if let Some(wait) = &self.wait {
+            let waited_ms = wait.ended_at_unix_ms.saturating_sub(wait.queued_at_unix_ms);
+            let resolution = match wait.resolution {
+                WaitResolution::Admitted => "admitted",
+                WaitResolution::Deferred => "deferred",
+                WaitResolution::Expired => "expired",
+                WaitResolution::Cancelled => "cancelled",
+                WaitResolution::Aborted => "aborted",
+            };
+            write!(
+                f,
+                "\nCede queued this request at {} with a deadline of {} (wait budget {}). The wait ended as {} after {} waiting for {}.",
+                format_timestamp(wait.queued_at_unix_ms, now_ms),
+                format_timestamp(wait.deadline_unix_ms, now_ms),
+                format_wait_ms(wait.wait_ms),
+                resolution,
+                format_wait_ms(waited_ms),
+                wait.reason.phrase()
+            )?;
+        }
         if self.memory.reserved_bytes > 0 {
             write!(
                 f,
@@ -573,15 +1433,13 @@ impl fmt::Display for Receipt {
                 format_bytes(self.memory.reserved_bytes)
             )?;
         }
-        for group in &self.memory.limits {
-            write!(
-                f,
-                "\n{}: {} in use at the check, {} allowed.",
-                group.path.escape_default(),
-                format_bytes(group.current_bytes),
-                format_bytes(group.max_bytes)
-            )?;
-        }
+        self.fmt_limits_and_recheck(f)?;
         self.fmt_boundary(f)
+    }
+}
+
+impl fmt::Display for Receipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_display(f, true)
     }
 }

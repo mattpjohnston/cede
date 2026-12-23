@@ -20,16 +20,17 @@ private Unix socket instead of the `systemd-run` command line so systemd does
 not expand variables in them. If any check fails, the helper exits without
 starting the command.
 
-The Linux reader checks each visible ancestor. The smallest finite
-`memory.max` sets the ceiling. A sibling may use part of the parent's budget,
-so Cede also checks `memory.current` at each limit. Cede uses the smallest
-remaining allowance or the host's available memory after a 15% reserve,
-whichever is lower. The reserve is a starting estimate, not a guarantee.
-
-Cede does not read `memory.high` yet. Linux throttles a cgroup above that value,
-even when `memory.max` leaves room. Cede can therefore admit work that causes
-throttling. The resulting memory pressure may lead `systemd-oomd` to kill a
-workload in the group. The roadmap puts this fix first in M2.
+The Linux reader checks each visible ancestor for both the `memory.max` hard
+limit and the `memory.high` throttle. Admission requires at least one finite
+`memory.max` hard limit in the visible tree, and creating a new scope preserves
+every bounded ancestor's finite `memory.max` and `memory.high` values. The
+smallest finite `memory.max` or `memory.high` sets the ceiling. A sibling may
+use part of the parent's budget, so Cede also checks `memory.current` at each
+limit. Cede uses the smallest remaining allowance across both `memory.max` and
+`memory.high` on every visible group, or the host's available memory after a
+15% reserve, whichever is lower. The reserve is a starting estimate, not a
+guarantee. Cede records the binding limit as `memory_high`, `memory_max`, or
+`host_memory` in the receipt and shows it in text and JSON output.
 
 A direct `cede run` holds an exclusive file lock on the state directory so one
 direct command runs at a time. When running through `cede serve`, active
@@ -39,9 +40,26 @@ idle requests cannot reserve the same memory. When a client descends from an
 active workload, the service counts the larger of the parent reservation and
 the sum of its child reservations. Any nested demand above the parent
 reservation adds only the excess. Reservations release after a confirmed exit,
-a confirmed signal or a failed launch. Competing requests that do not fit
-return immediately. Separate users, different state directories and children
-that outlive Cede can consume memory outside this check.
+a confirmed signal or a failed launch.
+
+Without `--wait` (or with `--wait 0`), competing requests that do not fit
+return immediately. With `--service --wait <duration>`, Cede first checks
+whether the request can ever fit the cgroup ceiling and host memory minus the
+15% reserve when idle. Requests that cannot fit even when idle are refused
+immediately without queueing. Feasible requests enter an in-service wait queue
+with their request ID and deadline without reserving capacity while waiting.
+When a running workload releases its reservation, a queued workload is
+cancelled, or external memory usage drops during bounded polling, Cede rechecks
+current limits and promotes eligible queued entries atomically into active
+reservations. Queued admission uses arrival order with bounded backfilling
+(at most one bypass per earlier waiting entry) so a large waiting request does
+not block one smaller job and a stream of smaller jobs cannot starve the large
+request. Zero-delta nested children covered by an active ancestor reservation
+can proceed without deadlocking behind unrelated queued requests. Cancelling a
+queued workload or letting its deadline expire removes it from the queue and
+writes a final receipt so freeing capacity later never starts it. Separate
+users, different state directories and children that outlive Cede can consume
+memory outside this check.
 
 ## Record the decision before starting the command
 
@@ -64,15 +82,22 @@ different groups. Cede checks both against the saved readings. It can still
 read schema 1 without inventing the missing group names. Schema 3 adds the
 verified boundary record with the leaf cgroup and whether Cede created or
 inherited it. It also lists which processes the limit covers and which it
-leaves outside. Cede still reads schemas 1 and 2.
+leaves outside. Schema 3 also records optional `high_bytes` on each cgroup
+limit entry. It records `binding_limit` for check-time headroom and
+`static_limit` for idle feasibility. Each limit object names its kind as
+`memory_high`, `memory_max`, or `host_memory`, along with the cgroup path when
+applicable and the byte limit. Older schema 1, 2, and pre-throttle schema 3
+receipts remain readable without inventing missing readings.
 
 ## What the checks establish
 
 The Rust policy has no OS dependencies. The external test compares its decisions
-with an independent sum in wider integers. Z3 checks the arithmetic model for
-all nonnegative byte counts and positive requests. That proof covers the model
-only. It says nothing about the accuracy of a kernel reading or a race between
-processes. Linux tests exercise those boundaries with real commands.
+with an independent sum in wider integers and tests the bounded-wait and queue
+fairness rules. Z3 checks both `formal/admission.smt2` and `formal/queue.smt2`
+for all nonnegative byte counts, positive requests and bypass counters. Those
+proofs cover the models only. They say nothing about the accuracy of a kernel
+reading or a race between processes. Linux tests exercise those boundaries with
+real commands.
 
 ## Who collects the exit
 
@@ -82,17 +107,21 @@ check the peer's user ID and cgroup membership. A sibling scope can have a
 different memory budget, so this version refuses it. There is no fallback.
 
 The service accepts up to eight socket connections at once, with at most four
-active run handlers. When four workloads are active, four connection slots
-remain available for control queries and cancellation. Eight idle connections
-still reach the socket cap. Launch requests require the same user ID and cgroup
-as the service. Each launch request sends the working directory, arguments and
-three file descriptors in one packet of at most 64 KiB. Read-only `status` and
-`inspect` queries require the same user ID so a user can reconnect from another terminal. Cancellation requires the same
-user ID and the service's private `owner.token` verified in constant time.
-The service opens a Linux `pidfd` and records `/proc/<pid>/stat` start time
-when starting each workload so stale cancellation requests cannot signal a
-reused process ID. Cancellation reports `cancel_pending` until the host
-confirms exit.
+active run handlers (including queued waiters). When four run handlers are
+active, four connection slots remain available for control queries and
+cancellation. Eight idle connections still reach the socket cap. Launch
+requests require the same user ID and cgroup as the service. Each launch
+request sends the working directory, arguments and three file descriptors in
+one packet of at most 64 KiB. Read-only `status` and `inspect` queries require
+the same user ID so a user can reconnect from another terminal. Cancellation
+requires the same user ID and the service's private `owner.token` verified in
+constant time. For running workloads, the service opens a Linux `pidfd` and
+records `/proc/<pid>/stat` start time when starting each workload so stale
+cancellation requests cannot signal a reused process ID, and cancellation
+reports `cancel_pending` until the host confirms exit. For queued workloads,
+cancellation removes the waiting entry immediately before launch, rejects any
+`--expect-pid` or `--expect-start-ticks` filter, writes a final `cancelled`
+receipt, and reports state `cancelled`.
 
 On restart the service checks stored receipts before it accepts requests.
 It refuses to start with an unresolved attempt and never replays a command.
@@ -103,8 +132,9 @@ The lock does not reserve bytes across users.
 Cede schedules work on one host. It does not choose a model, provider or
 subscription, and it does not read their credentials or allowances. A caller
 such as OAP can make that choice before it asks Cede to run the work. Callers can
-request different limits. Each launch must keep every visible ancestor that has a
-finite `memory.max`, or Cede refuses it.
+request different limits. Each launch must keep every visible ancestor with a
+finite `memory.max` or `memory.high`, with limits at least as strict. Otherwise
+Cede refuses it.
 
 ## Other operating systems
 

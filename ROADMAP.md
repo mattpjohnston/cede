@@ -11,7 +11,7 @@ test. A plan does not imply platform support.
 | --- | --- | --- |
 | [M0. Foundations](https://github.com/mattpjohnston/cede/milestone/1) | Implemented on Linux | Tell which command ran when both attempts returned 75. |
 | [M1. Trust one workload](https://github.com/mattpjohnston/cede/milestone/2) | Implemented on Linux; quiet-machine sample pending in [#7](https://github.com/mattpjohnston/cede/issues/7) | Reconnect while the command runs. Inspect its limits and cancel the right workload. |
-| [M2. Share one machine](https://github.com/mattpjohnston/cede/milestone/3) | Memory reservations implemented; queue and shared service pending | Queue work when the host is busy. Let every session progress without counting the same memory twice. |
+| [M2. Share one machine](https://github.com/mattpjohnston/cede/milestone/3) | Memory reservations, throttle checks and a bounded wait queue implemented on Linux; requests from other cgroups, pressure holds and script migration pending | Queue work when the host is busy. Let every session progress without counting the same memory twice. |
 | [M3. Protect the desktop](https://github.com/mattpjohnston/cede/milestone/4) | Measurement script implemented; policy comparison pending | Compare completed work and interactive delay before and after a policy change. |
 | [M4. Retire agentjob](https://github.com/mattpjohnston/cede/milestone/8) | Planned in [#29](https://github.com/mattpjohnston/cede/issues/29) | Run the same jobs without `agentjob` and lose no function that someone still uses. |
 | [M5. Check native controls](https://github.com/mattpjohnston/cede/milestone/5) | Offline receipt scanning implemented; native enforcement pending | Test the limits Windows and macOS can enforce. |
@@ -33,8 +33,8 @@ led to the kills.
 
 Build these parts in order:
 
-1. **Count the throttle** ([#23](https://github.com/mattpjohnston/cede/issues/23)). Check `memory.high` as well as `memory.max` before
-   admitting work. Use the December case as the failing example.
+1. **Count the throttle** ([#23](https://github.com/mattpjohnston/cede/issues/23)). Done. Cede checks `memory.high` as well as
+   `memory.max` before admitting work.
 2. **Accept work from any session** ([#24](https://github.com/mattpjohnston/cede/issues/24)). Let one service take requests from other
    terminals and jobs. Place each command in a verified pool that keeps every
    limit on the caller's ancestors, or refuse it. Use the caller's environment
@@ -42,7 +42,7 @@ Build these parts in order:
 3. **Separate agents from their builds** ([#25](https://github.com/mattpjohnston/cede/issues/25)). Give agent sessions and the commands
    they start different limits. A build should stop before an unrelated agent
    session does.
-4. **Wait for capacity.** See [#8](https://github.com/mattpjohnston/cede/issues/8) and the section below.
+4. **Wait for capacity** ([#8](https://github.com/mattpjohnston/cede/issues/8)). The queue is done. The pressure holds and pause control below are not.
 5. **Name a pressure kill** ([#26](https://github.com/mattpjohnston/cede/issues/26)). Record it only when the host reports it, so an
    agent does not repeat the same command without a change.
 6. **Keep the service available** ([#27](https://github.com/mattpjohnston/cede/issues/27)). Start it at login. After a crash, find any
@@ -55,25 +55,27 @@ Build these parts in order:
 
 ### Wait for capacity
 
-Let callers choose a deadline or ask for an immediate decision. When two builds
-fit separately but only one fits at a time, queue the second. As soon as
-capacity returns, recheck the limits and start it once without asking the agent
-to resubmit. Refuse requests the host cannot enforce.
+With `--service --wait 10s`, Cede queues a request that could fit later. Up to
+four requests can run or wait at once, and it refuses a fifth immediately.
+Without a wait, Cede decides immediately. It checks the limits again before starting
+queued work. If a tighter limit makes the request impossible, Cede defers it
+without waiting for the deadline.
 
-Hold new work while disk or memory pressure is high, or while free disk space
-is below a set floor. Count jobs that have started but not yet reached their
-expected memory use. Use CPU priority instead of a CPU admission check. Let the
-owner stop new launches without stopping running work.
+A caller can reconnect with the request ID to check the wait reason, deadline
+and cancellation permission. The request survives a client disconnect.
+Cancelled and expired requests never start. Cede counts the memory each running
+job asked for, even before the job uses it.
 
-Reconnect from another terminal and use the same request ID to see why the
-build is waiting, when the wait expires and who can cancel it. The original
-client does not need to stay open. Cancel or let the deadline pass, then free
-capacity. Verify the build never starts.
+Still to build: hold new work while disk or memory pressure is high, or while
+free disk space is below a set floor. Use CPU priority instead of a CPU
+admission check. Let the owner pause and resume new launches without stopping
+running work.
 
-Do not rely on arrival order alone. In December, `agentjob` held one review for
-32 minutes, first behind another review and then for memory. Set a maximum wait
-before the test. Mix large and small requests and require both sizes to start
-within it.
+Cede lets one later request that fits pass a waiting request. A child job whose
+parent has already reserved its memory can also pass, and does not count
+towards that limit. Test this rule against the December workload. `agentjob` once held a review for 32
+minutes, first behind another review and then for memory. Set a maximum wait
+before the test, and require large and small requests to start within it.
 
 ## M3. Protect the desktop
 
@@ -99,11 +101,16 @@ Start `rex-agents` workers through Cede. Run the old and new paths side by
 side, then remove the script. Record each function you decide to drop. Check
 the state disk in the tool that stores the job state. Drop the model call that
 `agentjob` makes to refresh a missing Claude allowance, unless OAP needs it.
-OAP plans role routing for its M11. If `agentjob` must go sooner, decide which
+OAP plans to build role routing first. If `agentjob` must go sooner, decide which
 tool maintains the role table until then.
 
-Callers must read Cede's `outcome.kind` and reason, not the exit code alone.
-Cede returns 75 when it defers work, and also when a command runs and exits 75.
+The exit code alone is not enough. When there is a receipt, callers must read
+`outcome.kind`. Then check `outcome.reason` for queued or deferred requests,
+`outcome.code` for commands that exited, and `wait.resolution` when present. An
+expired wait can have the same reason as an immediate refusal. Some refusals
+have no receipt, so handle those separately. Cede returns 75 for a capacity deferral
+or an expired wait, and a command can also run and exit 75. If Cede aborts a
+wait because it cannot verify capacity, it returns 1 and records `aborted`.
 `agentjob` uses its own codes for refusals and timeouts. List each one and its
 replacement before moving a caller.
 

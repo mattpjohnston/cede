@@ -9,11 +9,16 @@ use receipt::Receipt;
 use std::{
     env,
     ffi::OsString,
+    io,
     path::{Path, PathBuf},
     process::ExitCode,
 };
 use uuid::Uuid;
 use view::{ExplainReport, InspectOutput};
+
+fn parse_wait_ms(input: &str) -> Result<u64, &'static str> {
+    cede::parse_duration_ms(input)
+}
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -56,6 +61,9 @@ enum Action {
         /// Let a running Cede service collect the exit even if this client disconnects.
         #[arg(long)]
         service: bool,
+        /// Wait up to this duration for capacity before deferring (for example 0, 500ms, 5s, 2m).
+        #[arg(long, value_name = "DURATION", value_parser = parse_wait_ms)]
+        wait: Option<u64>,
         #[arg(last = true, required = true, num_args=1..)]
         command: Vec<OsString>,
     },
@@ -87,34 +95,58 @@ enum Action {
     EnterScope,
 }
 
-fn read_validated_receipt(state: &Path, id: Uuid) -> Result<Receipt> {
-    let data = std::fs::read(state.join(format!("{id}.json")))
-        .context("Cede cannot read this receipt. Check the ID and state directory.")?;
+fn read_receipt_if_present(state: &Path, id: Uuid) -> Result<Option<Receipt>> {
+    let data = match std::fs::read(state.join(format!("{id}.json"))) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .context("Cede cannot read this receipt. Check the ID and state directory.");
+        }
+    };
     let receipt: Receipt = serde_json::from_slice(&data)?;
     receipt.validate(id)?;
-    Ok(receipt)
+    Ok(Some(receipt))
 }
 
 fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
     #[cfg(target_os = "linux")]
-    let (receipt, live) = {
-        let mut receipt = read_validated_receipt(state, id)?;
-        let live = if matches!(receipt.outcome, receipt::Outcome::Uncollected) {
-            let live = linux::service::query_inspect(state, id).ok().flatten();
-            if live.is_none()
-                && let Ok(refreshed) = read_validated_receipt(state, id)
-            {
-                receipt = refreshed;
-            }
-            live
-        } else {
-            None
-        };
-        (receipt, live)
-    };
+    {
+        if let Some(mut receipt) = read_receipt_if_present(state, id)? {
+            let live = if matches!(receipt.outcome, receipt::Outcome::Uncollected) {
+                let view = linux::service::query_inspect(state, id).ok().flatten();
+                if view.is_none()
+                    && let Ok(Some(refreshed)) = read_receipt_if_present(state, id)
+                {
+                    receipt = refreshed;
+                }
+                view
+            } else {
+                None
+            };
+            return Ok(InspectOutput::from_receipt(receipt, live));
+        }
+        if let Ok(Some(reply)) = linux::service::query_inspect_live(state, id)
+            && let Some(snapshot) = reply.snapshot
+        {
+            return Ok(InspectOutput::from_live_snapshot(snapshot, reply.view));
+        }
+        if let Some(refreshed) = read_receipt_if_present(state, id)? {
+            let live = if matches!(refreshed.outcome, receipt::Outcome::Uncollected) {
+                linux::service::query_inspect(state, id).ok().flatten()
+            } else {
+                None
+            };
+            return Ok(InspectOutput::from_receipt(refreshed, live));
+        }
+        anyhow::bail!("Cede cannot read this receipt. Check the ID and state directory.");
+    }
     #[cfg(not(target_os = "linux"))]
-    let (receipt, live) = (read_validated_receipt(state, id)?, None);
-    Ok(InspectOutput::from_receipt(receipt, live))
+    {
+        let receipt = read_receipt_if_present(state, id)?
+            .context("Cede cannot read this receipt. Check the ID and state directory.")?;
+        Ok(InspectOutput::from_receipt(receipt, None))
+    }
 }
 
 fn execute() -> Result<u8> {
@@ -187,7 +219,15 @@ fn execute() -> Result<u8> {
             limit_mib,
             command,
             service,
-        } => execute_run(&state, need_mib, limit_mib, &command, service),
+            wait,
+        } => execute_run(
+            &state,
+            need_mib,
+            limit_mib,
+            &command,
+            service,
+            wait.unwrap_or(0),
+        ),
         Action::EnterScope => {
             #[cfg(target_os = "linux")]
             {
@@ -205,7 +245,12 @@ fn execute_run(
     limit_mib: Option<u64>,
     command: &[OsString],
     service: bool,
+    wait_ms: u64,
 ) -> Result<u8> {
+    if wait_ms > 0 && !service {
+        eprintln!("cede: Waiting for capacity requires --service. Nothing started.");
+        return Ok(2);
+    }
     #[cfg(target_os = "linux")]
     {
         let bytes = need_mib
@@ -221,14 +266,14 @@ fn execute_run(
             None => None,
         };
         if service {
-            linux::service::submit(state, bytes, limit_bytes, command)
+            linux::service::submit(state, bytes, limit_bytes, wait_ms, command)
         } else {
             linux::run(state, bytes, limit_bytes, command)
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (state, need_mib, limit_mib, command, service);
+        let _ = (state, need_mib, limit_mib, command, service, wait_ms);
         anyhow::bail!("Cede needs Linux and a bounded cgroup v2 to run commands. Nothing started.")
     }
 }
