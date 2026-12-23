@@ -4,21 +4,24 @@ pub mod service;
 
 use crate::{
     receipt::{
-        Boundary, GroupLimit, MAX_RECEIPTS, Memory, Outcome, Reason, Receipt, effective_limits,
-        now_unix_ms, receipt_files, scan_receipts,
+        Boundary, GroupLimit, MAX_RECEIPTS, Memory, Outcome, Reason, Receipt, WaitRecord,
+        WaitResolution, effective_limits, now_unix_ms, receipt_files, scan_receipts,
     },
     view::{ActionPermission, DoctorReport, ServiceHealth, StatusReport},
 };
 use anyhow::{Context, Result, ensure};
-use cede::{Budget, Decision};
-use reservations::Reservations;
-use rustix::process::getuid;
+use cede::{Budget, Decision, StaticLimits};
+use reservations::{AdmitOutcome, QueueAnnouncement, Reservations};
+use rustix::{
+    fs::{Mode, OFlags, fstat, open},
+    process::getuid,
+};
 use std::{
     ffi::OsString,
     fs::{self, File, TryLockError},
     num::NonZeroU64,
     os::{
-        fd::OwnedFd,
+        fd::{AsRawFd, OwnedFd},
         unix::{
             fs::{DirBuilderExt, MetadataExt},
             process::ExitStatusExt,
@@ -29,12 +32,82 @@ use std::{
 };
 use uuid::Uuid;
 
+pub struct PinnedDir {
+    handle: OwnedFd,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl PinnedDir {
+    pub fn open(dir: &Path) -> Result<Self> {
+        // O_PATH pins the directory inode without requiring read permission,
+        // matching chdir(2) semantics on execute-only directories.
+        let handle = open(
+            dir,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .context("Cannot open the working directory. Nothing started.")?;
+        let stat =
+            fstat(&handle).context("Cannot inspect the working directory. Nothing started.")?;
+        Ok(Self {
+            handle,
+            dev: stat.st_dev,
+            ino: stat.st_ino,
+        })
+    }
+
+    pub fn verify_path(&self, dir: &Path) -> Result<()> {
+        let current = fs::metadata(dir)
+            .context("The working directory is no longer available. Nothing started.")?;
+        ensure!(
+            current.is_dir() && current.dev() == self.dev && current.ino() == self.ino,
+            "The working directory changed while waiting to start. Nothing started."
+        );
+        Ok(())
+    }
+
+    fn proc_fd_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.handle.as_raw_fd()))
+    }
+}
+
 pub struct LaunchSpec {
     pub dir: Option<PathBuf>,
+    pub dir_pin: Option<PinnedDir>,
     pub program: OsString,
     pub args: Vec<OsString>,
     pub stdio: Option<(OwnedFd, OwnedFd, OwnedFd)>,
     pub limit_bytes: Option<NonZeroU64>,
+    pub wait_ms: u64,
+}
+
+pub enum RunNotice<'a> {
+    Queued(&'a QueueAnnouncement),
+    Receipt {
+        receipt: &'a Receipt,
+        already_announced_id: bool,
+    },
+}
+
+pub(super) struct MemorySample {
+    pub memory: Memory,
+    pub cgroup: String,
+    pub total_memory_bytes: u64,
+}
+
+impl MemorySample {
+    pub(super) fn static_limits(&self, limit_bytes: Option<NonZeroU64>) -> StaticLimits {
+        let ceiling_bytes = match limit_bytes {
+            Some(limit) => self.memory.inherited_limit.min(limit.get()),
+            None => self.memory.inherited_limit,
+        };
+        StaticLimits {
+            total_memory_bytes: self.total_memory_bytes,
+            reserve_bytes: self.memory.reserve_bytes,
+            ceiling_bytes,
+        }
+    }
 }
 
 fn hostname() -> Result<String> {
@@ -77,18 +150,53 @@ pub(super) fn read_limits_for_cgroup_path(cgroup_path: &str) -> Result<Vec<Group
     Ok(limits)
 }
 
-fn read_cgroup_limits() -> Result<(String, Vec<GroupLimit>)> {
+fn current_cgroup_path() -> Result<String> {
     let membership = fs::read_to_string("/proc/self/cgroup")?;
     let relative = membership
         .lines()
         .find_map(|s| s.strip_prefix("0::/"))
         .context("no unified cgroup v2 membership")?;
-    let cgroup_path = format!("/{relative}");
+    Ok(format!("/{relative}"))
+}
+
+fn verify_inherited_boundary(
+    expected_cgroup: &str,
+    expected_limits: &[GroupLimit],
+    requested_bytes: NonZeroU64,
+    competing_reserved: u64,
+) -> Result<()> {
+    let mut sampled = memory_with_cgroup()?;
+    ensure!(
+        sampled.cgroup == expected_cgroup,
+        "The service left cgroup {expected_cgroup} before launch. Nothing started."
+    );
+    for expected in expected_limits {
+        let preserved = sampled
+            .memory
+            .limits
+            .iter()
+            .any(|g| g.path == expected.path && g.max_bytes <= expected.max_bytes);
+        ensure!(
+            preserved,
+            "The memory limit on {} loosened before launch. Nothing started.",
+            expected.path
+        );
+    }
+    sampled.memory.reserved_bytes = competing_reserved;
+    ensure!(
+        sampled.memory.budget(None).decide(requested_bytes, true) == Decision::Admit,
+        "The memory budget could no longer fit the request before launch. Nothing started."
+    );
+    Ok(())
+}
+
+fn read_cgroup_limits() -> Result<(String, Vec<GroupLimit>)> {
+    let cgroup_path = current_cgroup_path()?;
     let limits = read_limits_for_cgroup_path(&cgroup_path)?;
     Ok((cgroup_path, limits))
 }
 
-fn memory_with_cgroup() -> Result<(Memory, String)> {
+fn memory_with_cgroup() -> Result<MemorySample> {
     let info = fs::read_to_string("/proc/meminfo")?;
     let bytes = |key: &str| -> Result<u64> {
         let line = info
@@ -103,7 +211,8 @@ fn memory_with_cgroup() -> Result<(Memory, String)> {
         kib.checked_mul(1024).context("memory reading overflow")
     };
     let available_bytes = bytes("MemAvailable:")?;
-    let reserve_bytes = bytes("MemTotal:")? / 100 * 15;
+    let total_memory_bytes = bytes("MemTotal:")?;
+    let reserve_bytes = total_memory_bytes / 100 * 15;
     let (cgroup, limits) = read_cgroup_limits()?;
     let (ceiling_bytes, cgroup_free_bytes) = effective_limits(&limits).context(
         "Cede found no memory limit. Pass --limit-mib or run this command in a bounded cgroup v2 scope.",
@@ -115,8 +224,9 @@ fn memory_with_cgroup() -> Result<(Memory, String)> {
         shared_free_bytes: None,
         reserved_bytes: 0,
     };
-    Ok((
-        Memory {
+    Ok(MemorySample {
+        memory: Memory {
+            total_memory_bytes: Some(total_memory_bytes),
             available_bytes,
             reserve_bytes,
             inherited_limit: ceiling_bytes,
@@ -126,14 +236,31 @@ fn memory_with_cgroup() -> Result<(Memory, String)> {
             headroom_bytes: budget.headroom(),
         },
         cgroup,
-    ))
+        total_memory_bytes,
+    })
 }
 
 fn memory() -> Result<Memory> {
-    Ok(memory_with_cgroup()?.0)
+    Ok(memory_with_cgroup()?.memory)
 }
 
-fn save(state: &Path, receipt: &Receipt) -> Result<()> {
+pub(super) fn try_acquire_shared_slot(state: &Path) -> Result<Option<File>> {
+    let file = File::options()
+        .create(true)
+        .append(true)
+        .open(state.join("foreground.lock"))?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+pub(super) fn save_with_on_persisted(
+    state: &Path,
+    receipt: &Receipt,
+    on_persisted: impl FnOnce(),
+) -> Result<()> {
     receipt.validate(receipt.id)?;
     let directory = File::open(state)?;
     directory.lock()?;
@@ -160,8 +287,15 @@ fn save(state: &Path, receipt: &Receipt) -> Result<()> {
     serde_json::to_writer(&mut tmp, receipt)?;
     tmp.as_file().sync_all()?;
     tmp.persist(target)?;
+    // Clear live finalising snapshots as soon as the final receipt is visible
+    // on disk so status, inspect and explain agree during directory sync.
+    on_persisted();
     directory.sync_all()?;
     Ok(())
+}
+
+pub(super) fn save(state: &Path, receipt: &Receipt) -> Result<()> {
+    save_with_on_persisted(state, receipt, || {})
 }
 
 fn prepare(state: &Path) -> Result<()> {
@@ -188,15 +322,35 @@ pub fn run(
     let (program, rest) = args.split_first().context("missing command")?;
     let spec = LaunchSpec {
         dir: None,
+        dir_pin: None,
         program: program.clone(),
         args: rest.to_vec(),
         stdio: None,
         limit_bytes,
+        wait_ms: 0,
     };
-    supervise(state, requested_bytes, spec, None, |receipt| {
-        eprintln!("cede: receipt {}", receipt.id);
-        if matches!(receipt.outcome, Outcome::Deferred { .. }) {
-            eprintln!("{receipt}");
+    supervise(state, requested_bytes, spec, None, |notice| match notice {
+        RunNotice::Queued(info) => {
+            eprintln!("cede: receipt {}", info.id);
+            eprintln!(
+                "cede: queued until Unix time {} ms waiting for {}.",
+                info.deadline_unix_ms,
+                info.reason.phrase()
+            );
+        }
+        RunNotice::Receipt {
+            receipt,
+            already_announced_id,
+        } => {
+            if !already_announced_id {
+                eprintln!("cede: receipt {}", receipt.id);
+            }
+            if matches!(
+                receipt.outcome,
+                Outcome::Deferred { .. } | Outcome::Cancelled
+            ) {
+                eprintln!("{receipt}");
+            }
         }
     })
 }
@@ -259,31 +413,52 @@ struct SlotLock {
     free: bool,
 }
 
-fn build_receipt(
+fn build_receipt_at(
     id: Uuid,
     requested_bytes: NonZeroU64,
     memory: Memory,
     boundary: Boundary,
-    free: bool,
+    outcome: Outcome,
+    wait: Option<WaitRecord>,
+    sampled_at_unix_ms: u64,
 ) -> Result<Receipt> {
-    let sampled_at_unix_ms = now_unix_ms()?;
-    let outcome = decision_outcome(memory.budget(Some(&boundary)).decide(requested_bytes, free));
+    let recorded_at_unix_ms = now_unix_ms()?.max(sampled_at_unix_ms);
     Ok(Receipt {
         schema: 3,
         id,
         uid: getuid().as_raw(),
-        host: fs::read_to_string("/proc/sys/kernel/hostname")?
-            .trim()
-            .to_owned(),
+        host: hostname()?,
         sampled_at_unix_ms,
-        recorded_at_unix_ms: sampled_at_unix_ms,
+        recorded_at_unix_ms,
         requested_bytes,
         memory,
         boundary: Some(boundary),
+        wait,
         outcome,
     })
 }
 
+fn build_receipt_with_outcome(
+    id: Uuid,
+    requested_bytes: NonZeroU64,
+    memory: Memory,
+    boundary: Boundary,
+    outcome: Outcome,
+    wait: Option<WaitRecord>,
+) -> Result<Receipt> {
+    let sampled_at_unix_ms = now_unix_ms()?;
+    build_receipt_at(
+        id,
+        requested_bytes,
+        memory,
+        boundary,
+        outcome,
+        wait,
+        sampled_at_unix_ms,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
 fn supervise_scoped(
     state: &Path,
     requested_bytes: NonZeroU64,
@@ -291,41 +466,187 @@ fn supervise_scoped(
     slot: SlotLock,
     spec: LaunchSpec,
     service: Option<&ServiceContext<'_>>,
-    announce: impl FnOnce(&Receipt),
+    mut announce: impl FnMut(RunNotice<'_>),
 ) -> Result<u8> {
+    scope::check_can_create_scope(requested_bytes, limit_bytes, &spec)?;
     let id = Uuid::new_v4();
-    let guard = if let Some(ctx) = service {
-        let (pre_memory, caller_cgroup, guard) = ctx.reservations.try_admit(
+    let mut announced_id = false;
+    let (slot, guard, mut wait_record, admitted_parent) = if let Some(ctx) = service {
+        let initial_slot = if slot.free { Some(slot.file) } else { None };
+        match ctx.reservations.admit_or_wait(
+            state,
             id,
             ctx.peer,
             requested_bytes,
-            slot.free,
+            Some(limit_bytes),
+            initial_slot,
+            spec.wait_ms,
             memory_with_cgroup,
-            None,
-        )?;
-        if guard.is_none() {
-            let leaf_limited = pre_memory
-                .limits
-                .first()
-                .is_some_and(|g| g.path == caller_cgroup);
-            let receipt = build_receipt(
-                id,
-                requested_bytes,
-                pre_memory,
-                Boundary::inherited(caller_cgroup, leaf_limited),
-                slot.free,
-            )?;
-            save(state, &receipt)
-                .context("Cede could not save the receipt. The command did not start.")?;
-            announce(&receipt);
-            return Ok(75);
+            |info| {
+                announced_id = true;
+                announce(RunNotice::Queued(info));
+            },
+        )? {
+            AdmitOutcome::Admitted {
+                memory,
+                cgroup,
+                sampled_at_unix_ms,
+                slot_file,
+                guard,
+                wait,
+            } => (
+                SlotLock {
+                    file: slot_file,
+                    free: true,
+                },
+                Some(guard),
+                wait,
+                Some((memory, cgroup, sampled_at_unix_ms)),
+            ),
+            AdmitOutcome::DeferredImmediate {
+                memory: pre_memory,
+                cgroup: caller_cgroup,
+                reason,
+            } => {
+                let leaf_limited = pre_memory
+                    .limits
+                    .first()
+                    .is_some_and(|g| g.path == caller_cgroup);
+                let receipt = build_receipt_with_outcome(
+                    id,
+                    requested_bytes,
+                    pre_memory,
+                    Boundary::inherited(caller_cgroup, leaf_limited),
+                    Outcome::Deferred {
+                        reason: Reason::from(reason),
+                    },
+                    None,
+                )?;
+                save(state, &receipt)
+                    .context("Cede could not save the receipt. The command did not start.")?;
+                announce(RunNotice::Receipt {
+                    receipt: &receipt,
+                    already_announced_id: announced_id,
+                });
+                return Ok(75);
+            }
+            AdmitOutcome::RefusedScopedExceedsLimit => {
+                let (mut memory, boundary) = scope::verify_refused_scope(state, id, limit_bytes)?;
+                ctx.reservations.refresh_scoped_unreserved(
+                    ctx.peer,
+                    requested_bytes,
+                    &mut memory,
+                    &boundary,
+                )?;
+                let receipt = build_receipt_with_outcome(
+                    id,
+                    requested_bytes,
+                    memory,
+                    boundary,
+                    Outcome::Deferred {
+                        reason: Reason::Memory,
+                    },
+                    None,
+                )?;
+                save(state, &receipt)
+                    .context("Cede could not save the receipt. The command did not start.")?;
+                announce(RunNotice::Receipt {
+                    receipt: &receipt,
+                    already_announced_id: announced_id,
+                });
+                return Ok(75);
+            }
+            AdmitOutcome::WaitExpired {
+                mut receipt,
+                finalizing,
+            } => {
+                receipt.recorded_at_unix_ms = now_unix_ms()?.max(receipt.sampled_at_unix_ms);
+                save_with_on_persisted(state, &receipt, move || drop(finalizing))
+                    .context("Cede could not save the receipt. The command did not start.")?;
+                announce(RunNotice::Receipt {
+                    receipt: &receipt,
+                    already_announced_id: announced_id,
+                });
+                return Ok(75);
+            }
+            AdmitOutcome::WaitCancelled {
+                receipt,
+                save_error,
+            } => {
+                if let Some(err) = save_error {
+                    anyhow::bail!(
+                        "Workload {id} was cancelled while waiting and did not start, but Cede could not save the receipt. {err}"
+                    );
+                }
+                announce(RunNotice::Receipt {
+                    receipt: &receipt,
+                    already_announced_id: announced_id,
+                });
+                return Ok(1);
+            }
         }
-        guard
     } else {
-        None
+        (slot, None, None, None)
     };
 
-    let mut prepared = scope::prepare(state, id, limit_bytes, spec)?;
+    let mut prepared = match admitted_parent
+        .as_ref()
+        .zip(service)
+        .map_or(Ok(()), |((parent_memory, parent_cgroup, _), ctx)| {
+            let competing = ctx.reservations.competing_reserved(id, requested_bytes)?;
+            verify_inherited_boundary(
+                parent_cgroup,
+                &parent_memory.limits,
+                requested_bytes,
+                competing,
+            )
+        })
+        .and_then(|()| scope::prepare(state, id, requested_bytes, limit_bytes, spec))
+    {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            // If this request was already announced while queued, persist a
+            // launch_failed receipt with the original admission memory sample
+            // timestamp so a disconnected client can inspect what happened.
+            if announced_id
+                && let Some((parent_memory, parent_cgroup, sampled_at)) = admitted_parent
+            {
+                let leaf_limited = parent_memory
+                    .limits
+                    .first()
+                    .is_some_and(|g| g.path == parent_cgroup);
+                let boundary = Boundary::inherited(parent_cgroup, leaf_limited);
+                let persist = now_unix_ms()
+                    .and_then(|recorded_at| {
+                        Ok(Receipt {
+                            schema: 3,
+                            id,
+                            uid: getuid().as_raw(),
+                            host: hostname()?,
+                            sampled_at_unix_ms: sampled_at,
+                            recorded_at_unix_ms: recorded_at.max(sampled_at),
+                            requested_bytes,
+                            memory: parent_memory,
+                            boundary: Some(boundary),
+                            wait: wait_record,
+                            outcome: Outcome::LaunchFailed,
+                        })
+                    })
+                    .and_then(|failed| {
+                        let finalizing = guard.zip(service).map(|(g, ctx)| {
+                            ctx.reservations.release_to_finalizing(g, failed.clone())
+                        });
+                        save_with_on_persisted(state, &failed, move || drop(finalizing))
+                    });
+                if let Err(save_err) = persist {
+                    anyhow::bail!(
+                        "{error:#} Cede also could not save the launch_failed receipt for {id}: {save_err:#}"
+                    );
+                }
+            }
+            return Err(error);
+        }
+    };
     if let Some(ctx) = service {
         ctx.reservations.refresh_scoped(
             id,
@@ -334,34 +655,60 @@ fn supervise_scoped(
             &prepared.boundary,
         )?;
     }
-    let mut receipt = build_receipt(
+    let final_decision = prepared
+        .memory
+        .budget(Some(&prepared.boundary))
+        .decide(requested_bytes, slot.free);
+    if final_decision != Decision::Admit
+        && let Some(ref mut wait) = wait_record
+    {
+        wait.resolution = WaitResolution::Deferred;
+    }
+    let mut receipt = build_receipt_with_outcome(
         id,
         requested_bytes,
         prepared.memory.clone(),
         prepared.boundary.clone(),
-        slot.free,
+        decision_outcome(final_decision),
+        wait_record,
     )?;
-    if let Err(error) = save(state, &receipt) {
-        prepared.abort();
-        return Err(error).context("Cede could not save the receipt. The command did not start.");
-    }
-    announce(&receipt);
     if let Outcome::Deferred { .. } = receipt.outcome {
         prepared.abort();
-        if let Some(g) = guard {
-            g.release();
-        }
+        let finalizing = guard
+            .zip(service)
+            .map(|(g, ctx)| ctx.reservations.release_to_finalizing(g, receipt.clone()));
+        save_with_on_persisted(state, &receipt, move || drop(finalizing))
+            .context("Cede could not save the receipt. The command did not start.")?;
+        announce(RunNotice::Receipt {
+            receipt: &receipt,
+            already_announced_id: announced_id,
+        });
         return Ok(75);
     }
     if let Some(ctx) = service {
         ctx.reservations.set_boundary(
             id,
             prepared.boundary.clone(),
-            prepared.memory.limits.clone(),
+            prepared.memory.clone(),
+            receipt.sampled_at_unix_ms,
         )?;
+    }
+    if let Err(error) = save(state, &receipt) {
+        prepared.abort();
+        return Err(error).context("Cede could not save the receipt. The command did not start.");
+    }
+    announce(RunNotice::Receipt {
+        receipt: &receipt,
+        already_announced_id: announced_id,
+    });
+    if let Some(ctx) = service {
         ctx.reservations.register_pid(id, prepared.child_pid())?;
     }
-    let status = match prepared.launch_and_wait() {
+    let launch_reserved = match service {
+        Some(ctx) => ctx.reservations.competing_reserved(id, requested_bytes)?,
+        None => 0,
+    };
+    let status = match prepared.launch_and_wait(launch_reserved) {
         Ok(scope::ScopeOutcome::Exited(status)) => status,
         Ok(scope::ScopeOutcome::LaunchFailed(message)) => {
             finish_launch_failed(state, &mut receipt, guard)?;
@@ -384,12 +731,13 @@ fn supervise_scoped(
     exit
 }
 
+#[allow(clippy::too_many_lines)]
 fn supervise(
     state: &Path,
     requested_bytes: NonZeroU64,
     spec: LaunchSpec,
     service: Option<&ServiceContext<'_>>,
-    announce: impl FnOnce(&Receipt),
+    mut announce: impl FnMut(RunNotice<'_>),
 ) -> Result<u8> {
     // Direct launches take an exclusive lock on foreground.lock. Service
     // launches take a shared lock and serialize capacity through Reservations.
@@ -421,36 +769,174 @@ fn supervise(
     }
 
     let id = Uuid::new_v4();
-    let (memory, cgroup, guard) = if let Some(ctx) = service {
-        ctx.reservations.try_admit(
+    let mut announced_id = false;
+    let (memory, cgroup, sampled_at_unix_ms, slot, guard, wait_record) = if let Some(ctx) = service
+    {
+        let initial_slot = if slot.free { Some(slot.file) } else { None };
+        match ctx.reservations.admit_or_wait(
+            state,
             id,
             ctx.peer,
             requested_bytes,
-            slot.free,
-            memory_with_cgroup,
             None,
-        )?
+            initial_slot,
+            spec.wait_ms,
+            memory_with_cgroup,
+            |info| {
+                announced_id = true;
+                announce(RunNotice::Queued(info));
+            },
+        )? {
+            AdmitOutcome::Admitted {
+                memory,
+                cgroup,
+                sampled_at_unix_ms,
+                slot_file,
+                guard,
+                wait,
+            } => (
+                memory,
+                cgroup,
+                sampled_at_unix_ms,
+                SlotLock {
+                    file: slot_file,
+                    free: true,
+                },
+                Some(guard),
+                wait,
+            ),
+            AdmitOutcome::DeferredImmediate {
+                memory,
+                cgroup,
+                reason,
+            } => {
+                let leaf_limited = memory.limits.first().is_some_and(|g| g.path == cgroup);
+                let receipt = build_receipt_with_outcome(
+                    id,
+                    requested_bytes,
+                    memory,
+                    Boundary::inherited(cgroup, leaf_limited),
+                    Outcome::Deferred {
+                        reason: Reason::from(reason),
+                    },
+                    None,
+                )?;
+                save(state, &receipt)
+                    .context("Cede could not save the receipt. The command did not start.")?;
+                announce(RunNotice::Receipt {
+                    receipt: &receipt,
+                    already_announced_id: announced_id,
+                });
+                return Ok(75);
+            }
+            AdmitOutcome::RefusedScopedExceedsLimit => {
+                unreachable!("non-scoped requests have no requested scope limit")
+            }
+            AdmitOutcome::WaitExpired {
+                mut receipt,
+                finalizing,
+            } => {
+                receipt.recorded_at_unix_ms = now_unix_ms()?.max(receipt.sampled_at_unix_ms);
+                save_with_on_persisted(state, &receipt, move || drop(finalizing))
+                    .context("Cede could not save the receipt. The command did not start.")?;
+                announce(RunNotice::Receipt {
+                    receipt: &receipt,
+                    already_announced_id: announced_id,
+                });
+                return Ok(75);
+            }
+            AdmitOutcome::WaitCancelled {
+                receipt,
+                save_error,
+            } => {
+                if let Some(err) = save_error {
+                    anyhow::bail!(
+                        "Workload {id} was cancelled while waiting and did not start, but Cede could not save the receipt. {err}"
+                    );
+                }
+                announce(RunNotice::Receipt {
+                    receipt: &receipt,
+                    already_announced_id: announced_id,
+                });
+                return Ok(1);
+            }
+        }
     } else {
-        let (memory, cgroup) = memory_with_cgroup()?;
-        (memory, cgroup, None)
+        let sampled = memory_with_cgroup()?;
+        (
+            sampled.memory,
+            sampled.cgroup,
+            now_unix_ms()?,
+            slot,
+            None,
+            None,
+        )
     };
     let leaf_limited = memory.limits.first().is_some_and(|g| g.path == cgroup);
+    let expected_cgroup = cgroup.clone();
     let boundary = Boundary::inherited(cgroup, leaf_limited);
-    let limits_snapshot = memory.limits.clone();
-    let mut receipt = build_receipt(id, requested_bytes, memory, boundary.clone(), slot.free)?;
+    let decision = memory
+        .budget(Some(&boundary))
+        .decide(requested_bytes, slot.free);
+    let mut receipt = build_receipt_at(
+        id,
+        requested_bytes,
+        memory,
+        boundary.clone(),
+        decision_outcome(decision),
+        wait_record,
+        sampled_at_unix_ms,
+    )?;
+    if let Some(ctx) = service
+        && !matches!(receipt.outcome, Outcome::Deferred { .. })
+    {
+        ctx.reservations.set_boundary(
+            id,
+            boundary,
+            receipt.memory.clone(),
+            receipt.sampled_at_unix_ms,
+        )?;
+    }
     save(state, &receipt).context("Cede could not save the receipt. The command did not start.")?;
-    announce(&receipt);
+    announce(RunNotice::Receipt {
+        receipt: &receipt,
+        already_announced_id: announced_id,
+    });
     if let Outcome::Deferred { .. } = receipt.outcome {
         return Ok(75);
     }
+
     if let Some(ctx) = service {
-        ctx.reservations
-            .set_boundary(id, boundary, limits_snapshot)?;
+        let recheck = ctx
+            .reservations
+            .competing_reserved(id, requested_bytes)
+            .and_then(|competing| {
+                verify_inherited_boundary(
+                    &expected_cgroup,
+                    &receipt.memory.limits,
+                    requested_bytes,
+                    competing,
+                )
+            });
+        if let Err(error) = recheck {
+            finish_launch_failed(state, &mut receipt, guard)?;
+            return Err(error);
+        }
+    }
+    if let (Some(dir), Some(pin)) = (&spec.dir, &spec.dir_pin)
+        && let Err(error) = pin.verify_path(dir)
+    {
+        finish_launch_failed(state, &mut receipt, guard)?;
+        return Err(error);
     }
 
     let mut command = Command::new(&spec.program);
     command.args(&spec.args);
-    if let Some(dir) = &spec.dir {
+    if let Some(pin) = &spec.dir_pin {
+        // Resolve the child working directory through the pinned O_PATH fd so
+        // a concurrent directory swap after verify_path cannot redirect spawn.
+        command.current_dir(pin.proc_fd_path());
+    } else if let Some(dir) = &spec.dir {
         command.current_dir(dir);
     }
     if let Some((input, output, error)) = spec.stdio {
@@ -465,6 +951,7 @@ fn supervise(
         drop(command);
         res
     };
+    drop(spec.dir_pin);
     let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
@@ -574,4 +1061,49 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
         unresolved_receipts: scan.unresolved.into_iter().map(|r| r.id).collect(),
         permissions,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn pinned_dir_handles_search_only_and_avoids_post_verify_swap() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = root.path().join("worktree");
+        fs::create_dir(&target).expect("mkdir");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o111)).expect("chmod 0111");
+
+        let pin = PinnedDir::open(&target).expect("open execute-only dir with O_PATH");
+        pin.verify_path(&target).expect("verify unchanged dir");
+
+        let out = Command::new("pwd")
+            .current_dir(pin.proc_fd_path())
+            .output()
+            .expect("spawn pwd via pinned fd");
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            target.to_string_lossy()
+        );
+
+        // Replace target at the same path after pinning: verify_path must fail,
+        // and spawning through pin.proc_fd_path() must never enter the replacement.
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        fs::remove_dir(&target).expect("rmdir original");
+        fs::create_dir(&target).expect("mkdir replacement");
+        assert!(pin.verify_path(&target).is_err());
+
+        let swap_out = Command::new("sh")
+            .args(["-c", "touch marker 2>/dev/null || true"])
+            .current_dir(pin.proc_fd_path())
+            .output()
+            .expect("spawn in pinned fd");
+        assert!(swap_out.status.success());
+        assert!(
+            !target.join("marker").exists(),
+            "command must not run inside the replacement directory"
+        );
+    }
 }

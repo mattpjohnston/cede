@@ -1,7 +1,7 @@
 //! Shared CLI and JSON views for doctor, status, inspect, explain and cancel.
 use crate::receipt::{
-    Boundary, GroupLimit, Outcome, Reason, Receipt, ReceiptScan, format_bytes, format_timestamp,
-    now_unix_ms,
+    Boundary, GroupLimit, Outcome, Reason, Receipt, ReceiptScan, WaitReason, WaitRecord,
+    WaitResolution, format_bytes, format_timestamp, format_wait_ms, now_unix_ms,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
@@ -40,10 +40,12 @@ fn format_permissions(perms: &[ActionPermission]) -> String {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkloadState {
+    Queued,
     Starting,
     Running,
     CancelPending,
     Deferred,
+    Cancelled,
     LaunchFailed,
     Completed,
     Unknown,
@@ -52,32 +54,54 @@ pub enum WorkloadState {
 impl WorkloadState {
     pub fn from_outcome(outcome: &Outcome) -> Self {
         match outcome {
+            Outcome::Queued { .. } => Self::Queued,
             Outcome::Uncollected => Self::Unknown,
             Outcome::Deferred { .. } => Self::Deferred,
+            Outcome::Cancelled => Self::Cancelled,
             Outcome::LaunchFailed => Self::LaunchFailed,
             Outcome::Exited { .. } | Outcome::Signaled { .. } => Self::Completed,
         }
     }
 
     pub fn is_live(self) -> bool {
-        matches!(self, Self::Starting | Self::Running | Self::CancelPending)
+        matches!(
+            self,
+            Self::Queued | Self::Starting | Self::Running | Self::CancelPending
+        )
     }
 
     pub fn is_final(self) -> bool {
-        matches!(self, Self::Deferred | Self::LaunchFailed | Self::Completed)
+        matches!(
+            self,
+            Self::Deferred | Self::Cancelled | Self::LaunchFailed | Self::Completed
+        )
     }
 
     fn label(self) -> &'static str {
         match self {
+            Self::Queued => "queued",
             Self::Starting => "starting",
             Self::Running => "running",
             Self::CancelPending => "cancel_pending",
             Self::Deferred => "deferred",
+            Self::Cancelled => "cancelled",
             Self::LaunchFailed => "launch_failed",
             Self::Completed => "completed",
             Self::Unknown => "unknown",
         }
     }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct QueueWaitView {
+    pub reason: WaitReason,
+    pub queued_at_unix_ms: u64,
+    pub deadline_unix_ms: u64,
+    pub wait_ms: u64,
+    pub queue_position: usize,
+    pub sampled_at_unix_ms: u64,
+    pub headroom_bytes: u64,
+    pub reserved_bytes: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +135,8 @@ pub struct LiveInfo {
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_time_ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<QueueWaitView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enforced_limits: Vec<GroupLimit>,
 }
@@ -121,10 +147,21 @@ pub struct InspectOutput {
     pub receipt: Receipt,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view: Option<LiveInfo>,
+    #[serde(skip)]
+    saved_on_disk: bool,
 }
 
 impl InspectOutput {
     pub fn from_receipt(receipt: Receipt, live: Option<WorkloadView>) -> Self {
+        Self::build(receipt, live, true)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn from_live_snapshot(receipt: Receipt, live: WorkloadView) -> Self {
+        Self::build(receipt, Some(live), false)
+    }
+
+    fn build(receipt: Receipt, live: Option<WorkloadView>, saved_on_disk: bool) -> Self {
         let view = if let Some(active) = live {
             Some(LiveInfo {
                 actor: active.actor,
@@ -134,6 +171,7 @@ impl InspectOutput {
                 permissions: active.permissions,
                 pid: active.pid,
                 start_time_ticks: active.start_time_ticks,
+                queue: active.queue,
                 enforced_limits: active.enforced_limits,
             })
         } else if receipt.schema >= 3 {
@@ -147,19 +185,24 @@ impl InspectOutput {
                 permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
                 pid: None,
                 start_time_ticks: None,
+                queue: None,
                 enforced_limits: receipt.memory.limits.clone(),
             })
         } else {
             None
         };
-        Self { receipt, view }
+        Self {
+            receipt,
+            view,
+            saved_on_disk,
+        }
     }
 }
 
 impl fmt::Display for InspectOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let now_ms = now_unix_ms().ok();
-        write!(f, "{}", self.receipt)?;
+        self.receipt.fmt_display(f, self.saved_on_disk)?;
         if let Some(view) = &self.view {
             write!(
                 f,
@@ -169,7 +212,12 @@ impl fmt::Display for InspectOutput {
                 format_timestamp(view.observed_at_unix_ms, now_ms)
             )?;
             if view.stale {
-                if view.state == WorkloadState::Unknown {
+                if !self.saved_on_disk && view.state.is_final() {
+                    write!(
+                        f,
+                        "\nThis reading is stale. Cede is still saving the final receipt to disk."
+                    )?;
+                } else if view.state == WorkloadState::Unknown {
                     write!(
                         f,
                         "\nThis reading is stale. Cede could not confirm live status with the service."
@@ -189,6 +237,15 @@ impl fmt::Display for InspectOutput {
                 write!(
                     f,
                     "\nThe live process ID is {pid} with start time {start} ticks."
+                )?;
+            }
+            if let Some(q) = &view.queue {
+                write!(
+                    f,
+                    "\nThis request is queued at position {} waiting for {}. The wait deadline is {}.",
+                    q.queue_position,
+                    q.reason.phrase(),
+                    format_timestamp(q.deadline_unix_ms, now_ms)
                 )?;
             }
             if !view.enforced_limits.is_empty() && !view.stale && view.state.is_live() {
@@ -230,6 +287,10 @@ pub struct WorkloadView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_time_ticks: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<QueueWaitView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<WaitRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Outcome>,
 }
 
@@ -250,6 +311,8 @@ impl WorkloadView {
             boundary: saved.boundary,
             pid: None,
             start_time_ticks: None,
+            queue: None,
+            wait: saved.wait,
             outcome: Some(saved.outcome),
         }
     }
@@ -343,6 +406,93 @@ impl StatusReport {
     }
 }
 
+fn fmt_workload_outcome(
+    f: &mut fmt::Formatter<'_>,
+    outcome: &Outcome,
+    wait: Option<&WaitRecord>,
+) -> fmt::Result {
+    match outcome {
+        Outcome::Queued { reason } => write!(
+            f,
+            "\nOutcome is queued waiting for {}. The command has not started.",
+            reason.phrase()
+        ),
+        Outcome::Deferred {
+            reason: Reason::Memory,
+        } => {
+            if wait.is_some_and(|w| w.resolution == WaitResolution::Expired) {
+                write!(
+                    f,
+                    "\nOutcome is deferred because the wait deadline expired while waiting for memory. The command did not start."
+                )
+            } else if wait.is_some_and(|w| w.resolution == WaitResolution::Deferred) {
+                write!(
+                    f,
+                    "\nOutcome is deferred because memory was insufficient at launch after waiting. The command did not start."
+                )
+            } else {
+                write!(
+                    f,
+                    "\nOutcome is deferred because of memory. The command did not start."
+                )
+            }
+        }
+        Outcome::Deferred {
+            reason: Reason::Busy,
+        } => {
+            if let Some(w) = wait.filter(|w| w.resolution == WaitResolution::Expired) {
+                write!(
+                    f,
+                    "\nOutcome is deferred because the wait deadline expired while waiting for {}. The command did not start.",
+                    w.reason.phrase()
+                )
+            } else {
+                write!(
+                    f,
+                    "\nOutcome is deferred because another request held the slot. The command did not start."
+                )
+            }
+        }
+        Outcome::Deferred {
+            reason: Reason::Queue,
+        } => {
+            if wait.is_some_and(|w| w.resolution == WaitResolution::Expired) {
+                write!(
+                    f,
+                    "\nOutcome is deferred because the wait deadline expired while waiting for an earlier queued request. The command did not start."
+                )
+            } else {
+                write!(
+                    f,
+                    "\nOutcome is deferred because an earlier queued request has priority in the queue. The command did not start."
+                )
+            }
+        }
+        Outcome::Deferred {
+            reason: Reason::Timeout,
+        } => write!(
+            f,
+            "\nOutcome is deferred because the wait deadline expired before Cede could admit the request. The command did not start."
+        ),
+        Outcome::Deferred {
+            reason: Reason::Aborted,
+        } => write!(
+            f,
+            "\nOutcome is deferred because Cede could not recheck host capacity while the request waited. The command did not start."
+        ),
+        Outcome::Cancelled => write!(
+            f,
+            "\nOutcome is cancelled. Cede removed the queued request before it started."
+        ),
+        Outcome::LaunchFailed => {
+            write!(f, "\nOutcome is launch_failed. The command did not start.")
+        }
+        Outcome::Exited { code } => write!(f, "\nOutcome is exited with status {code}."),
+        Outcome::Signaled { signal } => write!(f, "\nOutcome is signaled with signal {signal}."),
+        Outcome::Uncollected => write!(f, "\nOutcome is uncollected. Cede has no final result."),
+    }
+}
+
 fn fmt_workload_view(
     f: &mut fmt::Formatter<'_>,
     w: &WorkloadView,
@@ -365,31 +515,18 @@ fn fmt_workload_view(
             "\nThe live process ID is {pid} with start time {start} ticks."
         )?;
     }
+    if let Some(q) = &w.queue {
+        write!(
+            f,
+            "\nThis request is queued at position {} waiting for {}. The wait deadline is {}. Headroom at the last check was {}.",
+            q.queue_position,
+            q.reason.phrase(),
+            format_timestamp(q.deadline_unix_ms, now_ms),
+            format_bytes(q.headroom_bytes)
+        )?;
+    }
     if let Some(outcome) = &w.outcome {
-        match outcome {
-            Outcome::Deferred {
-                reason: Reason::Memory,
-            } => write!(
-                f,
-                "\nOutcome is deferred because of memory. The command did not start."
-            )?,
-            Outcome::Deferred {
-                reason: Reason::Busy,
-            } => write!(
-                f,
-                "\nOutcome is deferred because another request held the slot. The command did not start."
-            )?,
-            Outcome::LaunchFailed => {
-                write!(f, "\nOutcome is launch_failed. The command did not start.")?;
-            }
-            Outcome::Exited { code } => write!(f, "\nOutcome is exited with status {code}.")?,
-            Outcome::Signaled { signal } => {
-                write!(f, "\nOutcome is signaled with signal {signal}.")?;
-            }
-            Outcome::Uncollected => {
-                write!(f, "\nOutcome is uncollected. Cede has no final result.")?;
-            }
-        }
+        fmt_workload_outcome(f, outcome, w.wait.as_ref())?;
     }
     let live_limits = w.state.is_live() && !w.stale;
     for group in &w.enforced_limits {
@@ -536,6 +673,10 @@ pub struct ExplainReport {
     pub enforced_limits: Vec<GroupLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary: Option<Boundary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<QueueWaitView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<WaitRecord>,
     pub outcome: Outcome,
     pub summary: String,
     pub next_step: String,
@@ -544,7 +685,7 @@ pub struct ExplainReport {
 impl ExplainReport {
     pub fn from_inspect(output: &InspectOutput) -> Self {
         let receipt = &output.receipt;
-        let (actor, observed_at_unix_ms, is_stale, state, permissions, enforced_limits) =
+        let (actor, observed_at_unix_ms, is_stale, state, permissions, enforced_limits, queue) =
             if let Some(view) = &output.view {
                 (
                     view.actor,
@@ -553,6 +694,7 @@ impl ExplainReport {
                     view.state,
                     view.permissions.clone(),
                     view.enforced_limits.clone(),
+                    view.queue.clone(),
                 )
             } else {
                 let state = WorkloadState::from_outcome(&receipt.outcome);
@@ -564,24 +706,37 @@ impl ExplainReport {
                     state,
                     vec![ActionPermission::Inspect, ActionPermission::Explain],
                     receipt.memory.limits.clone(),
+                    None,
                 )
             };
         let can_cancel = permissions.contains(&ActionPermission::Cancel);
-        let (summary, next_step) = explain_text(receipt, state, is_stale, can_cancel);
+        let (summary, next_step) =
+            explain_text(receipt, state, is_stale, can_cancel, queue.as_ref());
+        let (sampled_at_unix_ms, headroom_bytes, reserved_bytes) = if let Some(q) = &queue {
+            (q.sampled_at_unix_ms, q.headroom_bytes, q.reserved_bytes)
+        } else {
+            (
+                receipt.sampled_at_unix_ms,
+                receipt.memory.headroom_bytes,
+                receipt.memory.reserved_bytes,
+            )
+        };
         Self {
             id: receipt.id,
             host: receipt.host.clone(),
             actor,
-            sampled_at_unix_ms: receipt.sampled_at_unix_ms,
+            sampled_at_unix_ms,
             observed_at_unix_ms,
             stale: is_stale,
             state,
             permissions,
             requested_bytes: receipt.requested_bytes,
-            headroom_bytes: receipt.memory.headroom_bytes,
-            reserved_bytes: receipt.memory.reserved_bytes,
+            headroom_bytes,
+            reserved_bytes,
             enforced_limits,
             boundary: receipt.boundary.clone(),
+            queue,
+            wait: receipt.wait.clone(),
             outcome: receipt.outcome.clone(),
             summary,
             next_step,
@@ -589,9 +744,15 @@ impl ExplainReport {
     }
 }
 
-fn exceeds_static_ceiling(receipt: &Receipt) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticRefusal {
+    CgroupLimit,
+    HostReserve,
+}
+
+fn static_refusal(receipt: &Receipt) -> Option<StaticRefusal> {
     let requested = receipt.requested_bytes.get();
-    requested > receipt.memory.inherited_limit
+    if requested > receipt.memory.inherited_limit
         || receipt
             .memory
             .limits
@@ -601,6 +762,180 @@ fn exceeds_static_ceiling(receipt: &Receipt) -> bool {
             b.requested_limit_bytes
                 .is_some_and(|limit| requested > limit.get())
         })
+    {
+        return Some(StaticRefusal::CgroupLimit);
+    }
+    if receipt.memory.total_memory_bytes.is_some_and(|total| {
+        !cede::StaticLimits {
+            total_memory_bytes: total,
+            reserve_bytes: receipt.memory.reserve_bytes,
+            ceiling_bytes: receipt.memory.inherited_limit,
+        }
+        .can_ever_fit(receipt.requested_bytes)
+    }) {
+        return Some(StaticRefusal::HostReserve);
+    }
+    None
+}
+
+fn explain_queued(
+    receipt: &Receipt,
+    can_cancel: bool,
+    queue: Option<&QueueWaitView>,
+) -> (String, String) {
+    let summary = if let Some(q) = queue {
+        let req = format_bytes(receipt.requested_bytes.get());
+        let headroom = format_bytes(q.headroom_bytes);
+        match q.reason {
+            WaitReason::Memory => format!(
+                "The command has not started. It is queued at position {} waiting for memory because you requested {req} when headroom was {headroom}.",
+                q.queue_position
+            ),
+            WaitReason::Busy => format!(
+                "The command has not started. It is queued at position {} waiting for another request holding the slot. You requested {req} and headroom was {headroom}.",
+                q.queue_position
+            ),
+            WaitReason::Queue => format!(
+                "The command has not started. It is queued at position {} waiting for an earlier queued request. You requested {req} and headroom was {headroom}.",
+                q.queue_position
+            ),
+        }
+    } else {
+        format!(
+            "The command has not started. It is queued waiting for {}.",
+            match receipt.outcome {
+                Outcome::Queued { reason } => reason.phrase(),
+                _ => "capacity",
+            }
+        )
+    };
+    let next_step = if can_cancel {
+        format!(
+            "Wait for capacity to return or run cede cancel {} to remove it from the queue before it starts. User ID {} with the service authorization token can cancel it.",
+            receipt.id, receipt.uid
+        )
+    } else {
+        format!(
+            "Wait for capacity to return and run cede inspect {} to read the result. User ID {} with the service authorization token can cancel it.",
+            receipt.id, receipt.uid
+        )
+    };
+    (summary, next_step)
+}
+
+fn memory_refusal_next_step(receipt: &Receipt, deferred_after_wait: bool) -> String {
+    match (static_refusal(receipt), deferred_after_wait) {
+        (Some(StaticRefusal::CgroupLimit), true) => {
+            "Lower --need-mib or raise the memory limit before submitting a new request."
+        }
+        (Some(StaticRefusal::HostReserve), true) => {
+            "Lower --need-mib or run on a host with more memory before submitting a new request."
+        }
+        (None, true) => {
+            "Lower --need-mib or raise --limit-mib to leave room for scope overhead, or wait for memory to free up before submitting a new request."
+        }
+        (Some(StaticRefusal::CgroupLimit), false) => {
+            "Lower --need-mib or raise the memory limit before submitting a new request. Cede did not queue this request."
+        }
+        (Some(StaticRefusal::HostReserve), false) => {
+            "Lower --need-mib or run on a host with more memory before submitting a new request. Cede did not queue this request."
+        }
+        (None, false) => {
+            "Wait for memory or reservations to free up, then submit a new request. Cede did not queue this request."
+        }
+    }
+    .to_owned()
+}
+
+fn explain_deferred(receipt: &Receipt, reason: Reason) -> (String, String) {
+    if receipt
+        .wait
+        .as_ref()
+        .is_some_and(|w| w.resolution == WaitResolution::Aborted)
+    {
+        return (
+            "The command did not start. Cede stopped waiting because it could not recheck host capacity while the request was queued.".to_owned(),
+            "Run cede doctor to check the host cgroup limits and state directory before submitting a new request.".to_owned(),
+        );
+    }
+    let expired = receipt
+        .wait
+        .as_ref()
+        .filter(|w| w.resolution == WaitResolution::Expired);
+    match reason {
+        Reason::Memory => {
+            if let Some(wait) = expired {
+                (
+                    format!(
+                        "The command did not start. The wait deadline expired while waiting for {}. You requested {} when headroom was {}.",
+                        wait.reason.phrase(),
+                        format_bytes(receipt.requested_bytes.get()),
+                        format_bytes(receipt.memory.headroom_bytes)
+                    ),
+                    "Wait for memory or reservations to free up, then submit a new request. Cede removed the expired request from the queue.".to_owned(),
+                )
+            } else if receipt
+                .wait
+                .as_ref()
+                .is_some_and(|w| w.resolution == WaitResolution::Deferred)
+            {
+                (
+                    format!(
+                        "The command did not start. The request waited in the queue for {}, then scope verification found {} of headroom.",
+                        format_bytes(receipt.requested_bytes.get()),
+                        format_bytes(receipt.memory.headroom_bytes)
+                    ),
+                    memory_refusal_next_step(receipt, true),
+                )
+            } else {
+                (
+                    format!(
+                        "The command did not start. You requested {} when headroom was {}.",
+                        format_bytes(receipt.requested_bytes.get()),
+                        format_bytes(receipt.memory.headroom_bytes)
+                    ),
+                    memory_refusal_next_step(receipt, false),
+                )
+            }
+        }
+        Reason::Busy => {
+            if let Some(wait) = expired {
+                (
+                    format!(
+                        "The command did not start. The wait deadline expired while waiting for {}.",
+                        wait.reason.phrase()
+                    ),
+                    "Wait for active or earlier queued workloads to finish, then submit a new request. Cede removed the expired request from the queue.".to_owned(),
+                )
+            } else {
+                (
+                    "The command did not start. Another request held the slot.".to_owned(),
+                    "Wait for the active request to exit, then run the command again. Cede did not queue this request.".to_owned(),
+                )
+            }
+        }
+        Reason::Queue => {
+            if expired.is_some() {
+                (
+                    "The command did not start. The wait deadline expired while waiting for an earlier queued request.".to_owned(),
+                    "Wait for earlier queued workloads to finish, then submit a new request. Cede removed the expired request from the queue.".to_owned(),
+                )
+            } else {
+                (
+                    "The command did not start. An earlier queued request has priority in the queue.".to_owned(),
+                    "Wait for earlier queued workloads to finish, or pass --wait to join the queue. Cede did not queue this request.".to_owned(),
+                )
+            }
+        }
+        Reason::Timeout => (
+            "The command did not start. The wait deadline expired before Cede could admit the request.".to_owned(),
+            "Submit a new request with a longer --wait deadline if you still need to run the command. Cede removed the expired request from the queue.".to_owned(),
+        ),
+        Reason::Aborted => (
+            "The command did not start. Cede stopped waiting because it could not recheck host capacity while the request was queued.".to_owned(),
+            "Run cede doctor to check the host cgroup limits and state directory before submitting a new request.".to_owned(),
+        ),
+    }
 }
 
 fn explain_text(
@@ -608,8 +943,12 @@ fn explain_text(
     state: WorkloadState,
     is_stale: bool,
     can_cancel: bool,
+    queue: Option<&QueueWaitView>,
 ) -> (String, String) {
     match (&receipt.outcome, state) {
+        (Outcome::Queued { .. }, _) | (_, WorkloadState::Queued) => {
+            explain_queued(receipt, can_cancel, queue)
+        }
         (Outcome::Uncollected, WorkloadState::Starting) => (
             format!(
                 "The command is starting with {} requested.",
@@ -653,39 +992,15 @@ fn explain_text(
             },
             "Check local processes and files before you retry the command.".to_owned(),
         ),
-        (
-            Outcome::Deferred {
-                reason: Reason::Memory,
-            },
-            _,
-        ) => {
-            let next_step = if exceeds_static_ceiling(receipt) {
-                "Lower --need-mib or raise the memory limit before submitting a new request. Cede did not queue this request.".to_owned()
-            } else {
-                "Wait for memory or reservations to free up, then submit a new request. Cede did not queue this request.".to_owned()
-            };
-            (
-                format!(
-                    "The command did not start. You requested {} when headroom was {}.",
-                    format_bytes(receipt.requested_bytes.get()),
-                    format_bytes(receipt.memory.headroom_bytes)
-                ),
-                next_step,
-            )
-        }
-        (
-            Outcome::Deferred {
-                reason: Reason::Busy,
-            },
-            _,
-        ) => (
-            "The command did not start. Another request held the slot.".to_owned(),
-            "Wait for the active request to exit, then run the command again. Cede did not queue this request.".to_owned(),
+        (Outcome::Deferred { reason }, _) => explain_deferred(receipt, *reason),
+        (Outcome::Cancelled, _) => (
+            "The command did not start. Cede cancelled the queued request before it started."
+                .to_owned(),
+            "Submit a new request if you still need to run the command.".to_owned(),
         ),
         (Outcome::LaunchFailed, _) => (
-            "Cede admitted the request, but the operating system could not start the command."
-                .to_owned(),
-            "Check the executable path, permissions and working directory before retrying."
+            "Cede admitted the request, but it could not start the command.".to_owned(),
+            "Check the executable path, permissions, working directory and scope setup before retrying."
                 .to_owned(),
         ),
         (Outcome::Exited { code: 0 }, _) => (
@@ -737,6 +1052,35 @@ impl fmt::Display for ExplainReport {
             self.stale,
             format_permissions(&self.permissions)
         )?;
+        if let Some(q) = &self.queue {
+            writeln!(
+                f,
+                "Cede queued this request at {}. It is currently at queue position {} waiting for {}. The wait deadline expires at {}.",
+                format_timestamp(q.queued_at_unix_ms, now_ms),
+                q.queue_position,
+                q.reason.phrase(),
+                format_timestamp(q.deadline_unix_ms, now_ms)
+            )?;
+        }
+        if let Some(w) = &self.wait {
+            let waited_ms = w.ended_at_unix_ms.saturating_sub(w.queued_at_unix_ms);
+            let resolution = match w.resolution {
+                WaitResolution::Admitted => "admitted",
+                WaitResolution::Deferred => "deferred",
+                WaitResolution::Expired => "expired",
+                WaitResolution::Cancelled => "cancelled",
+                WaitResolution::Aborted => "aborted",
+            };
+            writeln!(
+                f,
+                "Cede queued this request at {} with a deadline of {}. The wait ended as {} after {} waiting for {}.",
+                format_timestamp(w.queued_at_unix_ms, now_ms),
+                format_timestamp(w.deadline_unix_ms, now_ms),
+                resolution,
+                format_wait_ms(waited_ms),
+                w.reason.phrase()
+            )?;
+        }
         if let Some(boundary) = &self.boundary {
             writeln!(
                 f,
@@ -779,28 +1123,45 @@ pub struct CancelReport {
     pub state: WorkloadState,
     pub permissions: Vec<ActionPermission>,
     pub enforced_limits: Vec<GroupLimit>,
-    pub pid: u32,
-    pub start_time_ticks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time_ticks: Option<u64>,
 }
 
 #[cfg(target_os = "linux")]
 impl fmt::Display for CancelReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let now_ms = now_unix_ms().ok();
-        writeln!(
-            f,
-            "Cancellation is pending for workload {} on {} for user ID {}.",
-            self.id,
-            self.host.escape_default(),
-            self.actor
-        )?;
-        writeln!(
-            f,
-            "Cede signalled process {} with start time {} ticks at {}.",
-            self.pid,
-            self.start_time_ticks,
-            format_timestamp(self.observed_at_unix_ms, now_ms)
-        )?;
+        if let (Some(pid), Some(start_time_ticks)) = (self.pid, self.start_time_ticks) {
+            writeln!(
+                f,
+                "Cancellation is pending for workload {} on {} for user ID {}.",
+                self.id,
+                self.host.escape_default(),
+                self.actor
+            )?;
+            writeln!(
+                f,
+                "Cede signalled process {} with start time {} ticks at {}.",
+                pid,
+                start_time_ticks,
+                format_timestamp(self.observed_at_unix_ms, now_ms)
+            )?;
+        } else {
+            writeln!(
+                f,
+                "Cede cancelled queued workload {} on {} for user ID {}. The command never started.",
+                self.id,
+                self.host.escape_default(),
+                self.actor
+            )?;
+            writeln!(
+                f,
+                "Cede removed it from the queue at {}.",
+                format_timestamp(self.observed_at_unix_ms, now_ms)
+            )?;
+        }
         writeln!(
             f,
             "State is {}. Stale is {}. Permitted actions are {}.",

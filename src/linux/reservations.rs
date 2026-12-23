@@ -1,30 +1,114 @@
-//! Atomic in-service memory reservations with arbitrary-depth nested accounting
-//! and pidfd-backed cancellation.
-use super::read_limits_for_cgroup_path;
+//! Atomic in-service memory reservations, bounded wait queue with fair
+//! admission, arbitrary-depth nested accounting and pidfd-backed cancellation.
+use super::{
+    MemorySample, hostname, read_limits_for_cgroup_path, save_with_on_persisted,
+    try_acquire_shared_slot,
+};
 use crate::{
-    receipt::{Boundary, GroupLimit, Memory},
-    view::{ActionPermission, CancelReport, WorkloadState, WorkloadView},
+    receipt::{
+        Boundary, GroupLimit, Memory, Outcome, Reason, Receipt, WaitReason, WaitRecord,
+        WaitResolution, now_unix_ms,
+    },
+    view::{ActionPermission, CancelReport, QueueWaitView, WorkloadState, WorkloadView},
 };
 use anyhow::{Context, Result, ensure};
-use cede::{Decision, competing_reserved_bytes, subtree_reserved_bytes, target_identity_matches};
-use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+use cede::{
+    AdmissionAction, Decision, MAX_QUEUE_BYPASSES, QueueAction, QueueCandidate, WaitBlockReason,
+    arrival_can_bypass_queue, competing_reserved_bytes, decide_with_wait, is_deadline_reached,
+    select_queued_to_admit, subtree_reserved_bytes, target_identity_matches,
+};
+use rustix::{
+    process::{Pid, PidfdFlags, Signal, getuid, pidfd_open, pidfd_send_signal},
+    time::{ClockId, clock_gettime},
+};
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io,
     num::NonZeroU64,
     os::fd::OwnedFd,
+    path::Path,
     process::{Child, Command},
-    sync::Mutex,
+    sync::{Condvar, Mutex},
+    time::Duration,
 };
 use uuid::Uuid;
 
+const QUEUE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+fn boottime_now() -> Duration {
+    let ts = clock_gettime(ClockId::Boottime);
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nanos = u32::try_from(ts.tv_nsec).unwrap_or(0);
+    Duration::new(secs, nanos)
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct InspectReply {
+    pub view: WorkloadView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Receipt>,
+}
+
+pub struct QueueAnnouncement {
+    pub id: Uuid,
+    pub reason: WaitReason,
+    pub deadline_unix_ms: u64,
+}
+
+pub struct FinalizingGuard<'a> {
+    table: &'a Reservations,
+    id: Uuid,
+}
+
+impl Drop for FinalizingGuard<'_> {
+    fn drop(&mut self) {
+        self.table.finish_finalizing_queued(self.id);
+    }
+}
+
+pub enum AdmitOutcome<'a> {
+    Admitted {
+        memory: Memory,
+        cgroup: String,
+        sampled_at_unix_ms: u64,
+        slot_file: File,
+        guard: ReservationGuard<'a>,
+        wait: Option<WaitRecord>,
+    },
+    DeferredImmediate {
+        memory: Memory,
+        cgroup: String,
+        reason: WaitBlockReason,
+    },
+    /// Scoped request exceeded its own `--limit-mib` while parent had room:
+    /// verify and abort the scope without encoding command arguments or
+    /// reserving capacity so a consistent `created_scope` refusal is saved.
+    RefusedScopedExceedsLimit,
+    WaitExpired {
+        receipt: Receipt,
+        finalizing: FinalizingGuard<'a>,
+    },
+    WaitCancelled {
+        receipt: Receipt,
+        save_error: Option<String>,
+    },
+}
+
 pub struct Reservations {
     inner: Mutex<ReservationState>,
+    changed: Condvar,
 }
 
 #[derive(Default)]
 struct ReservationState {
     nodes: Vec<ReservationNode>,
+    queue: Vec<QueuedEntry>,
+    queue_results: HashMap<Uuid, QueueResolution>,
+    // Terminal receipts for removed queued entries kept visible until durable
+    // save completes so status, inspect and explain never lose an announced ID.
+    finalizing_queued: HashMap<Uuid, Receipt>,
     // Shared foreground.lock handles retained for workloads whose exit status
     // could not be confirmed so direct launches cannot bypass them.
     kept_locks: Vec<File>,
@@ -48,8 +132,46 @@ struct ReservationNode {
     pidfd: Option<OwnedFd>,
     boundary: Option<Boundary>,
     enforced_limits: Vec<GroupLimit>,
+    sampled_at_unix_ms: u64,
+    memory: Option<Memory>,
+    wait: Option<WaitRecord>,
     lifecycle: NodeLifecycle,
     cancel_pending: bool,
+}
+
+struct QueuedEntry {
+    id: Uuid,
+    parent_id: Option<Uuid>,
+    bytes: NonZeroU64,
+    queued_at_unix_ms: u64,
+    deadline_unix_ms: u64,
+    wait_ms: u64,
+    deadline_boot: Duration,
+    bypasses: u32,
+    reason: WaitReason,
+    last_sampled_at_unix_ms: u64,
+    last_memory: Memory,
+    last_boundary: Boundary,
+}
+
+enum QueueResolution {
+    Admitted {
+        memory: Memory,
+        cgroup: String,
+        sampled_at_unix_ms: u64,
+        slot_file: File,
+        wait: WaitRecord,
+    },
+    Cancelling,
+    Cancelled {
+        receipt: Receipt,
+        save_error: Option<String>,
+    },
+    Expired(Receipt),
+    Aborted {
+        receipt: Receipt,
+        message: String,
+    },
 }
 
 pub struct ReservationGuard<'a> {
@@ -87,6 +209,68 @@ impl Drop for ReservationGuard<'_> {
     }
 }
 
+struct QueueCleanupGuard<'a> {
+    table: &'a Reservations,
+    id: Uuid,
+    armed: bool,
+}
+
+impl QueueCleanupGuard<'_> {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for QueueCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.table.cleanup_queued(self.id);
+        }
+    }
+}
+
+struct CancelSaveGuard<'a> {
+    table: &'a Reservations,
+    id: Uuid,
+    fallback: Option<Receipt>,
+}
+
+impl CancelSaveGuard<'_> {
+    fn complete(mut self, receipt: Receipt, save_error: Option<String>) {
+        self.fallback = None;
+        if let Ok(mut state) = self.table.inner.lock() {
+            state.queue_results.insert(
+                self.id,
+                QueueResolution::Cancelled {
+                    receipt,
+                    save_error,
+                },
+            );
+            self.table.changed.notify_all();
+        }
+    }
+}
+
+impl Drop for CancelSaveGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(receipt) = self.fallback.take()
+            && let Ok(mut state) = self.table.inner.lock()
+        {
+            state.queue_results.insert(
+                self.id,
+                QueueResolution::Cancelled {
+                    receipt,
+                    save_error: Some(
+                        "Cede did not finish saving the cancellation receipt.".to_owned(),
+                    ),
+                },
+            );
+            self.table.changed.notify_all();
+        }
+    }
+}
+
 impl ReservationState {
     fn subtree_bytes(&self, node_id: Uuid) -> Result<u128> {
         let node = self
@@ -109,6 +293,35 @@ impl ReservationState {
             total = total.saturating_add(eff);
         }
         Ok(total)
+    }
+
+    fn compute_competing(
+        &mut self,
+        id: Uuid,
+        parent_id: Option<Uuid>,
+        requested_bytes: NonZeroU64,
+    ) -> Result<(u64, u128)> {
+        let total_before = self.total_reserved()?;
+        self.nodes.push(ReservationNode {
+            id,
+            parent_id,
+            bytes: requested_bytes,
+            child: None,
+            pidfd: None,
+            boundary: None,
+            enforced_limits: Vec::new(),
+            sampled_at_unix_ms: 0,
+            memory: None,
+            wait: None,
+            lifecycle: NodeLifecycle::Starting,
+            cancel_pending: false,
+        });
+        let total_after = self.total_reserved();
+        self.nodes.pop();
+        let total_after = total_after?;
+        let delta = total_after.saturating_sub(total_before);
+        let competing = competing_reserved_bytes(total_before, requested_bytes.get(), delta);
+        Ok((competing, delta))
     }
 
     fn find_immediate_parent(&self, ancestors: &[(u32, u64)]) -> Option<Uuid> {
@@ -139,10 +352,18 @@ impl ReservationState {
         }
     }
 
-    fn set_boundary(&mut self, id: Uuid, boundary: Boundary, enforced_limits: Vec<GroupLimit>) {
+    fn set_boundary(
+        &mut self,
+        id: Uuid,
+        boundary: Boundary,
+        memory: Memory,
+        sampled_at_unix_ms: u64,
+    ) {
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
+            node.enforced_limits.clone_from(&memory.limits);
+            node.memory = Some(memory);
+            node.sampled_at_unix_ms = sampled_at_unix_ms;
             node.boundary = Some(boundary);
-            node.enforced_limits = enforced_limits;
         }
     }
 
@@ -169,24 +390,28 @@ impl ReservationState {
             return;
         };
         let removed = self.nodes.remove(pos);
-        // Reparent any still-active descendants to the removed node's parent
-        // so their own parent-child hierarchy remains intact.
+        // Reparent any still-active or queued descendants to the removed node's
+        // parent so their parent-child hierarchy stays intact.
         for node in &mut self.nodes {
             if node.parent_id == Some(removed.id) {
                 node.parent_id = removed.parent_id;
             }
         }
+        for entry in &mut self.queue {
+            if entry.parent_id == Some(removed.id) {
+                entry.parent_id = removed.parent_id;
+            }
+        }
     }
 
-    fn live_limits(node: &ReservationNode) -> (Vec<GroupLimit>, bool) {
-        if let Some(limits) = node
-            .boundary
-            .as_ref()
-            .and_then(|b| read_limits_for_cgroup_path(&b.cgroup).ok())
-        {
+    fn live_limits(
+        boundary: Option<&Boundary>,
+        fallback: &[GroupLimit],
+    ) -> (Vec<GroupLimit>, bool) {
+        if let Some(limits) = boundary.and_then(|b| read_limits_for_cgroup_path(&b.cgroup).ok()) {
             (limits, true)
         } else {
-            (node.enforced_limits.clone(), false)
+            (fallback.to_vec(), false)
         }
     }
 
@@ -208,6 +433,8 @@ impl ReservationState {
                 boundary: node.boundary.clone(),
                 pid: None,
                 start_time_ticks: None,
+                queue: None,
+                wait: node.wait.clone(),
                 outcome: None,
             };
         }
@@ -222,7 +449,8 @@ impl ReservationState {
         if node.child.is_some() && node.pidfd.is_some() {
             permissions.push(ActionPermission::Cancel);
         }
-        let (enforced_limits, limits_live) = Self::live_limits(node);
+        let (enforced_limits, limits_live) =
+            Self::live_limits(node.boundary.as_ref(), &node.enforced_limits);
         WorkloadView {
             id: node.id,
             host: host.to_owned(),
@@ -236,8 +464,472 @@ impl ReservationState {
             boundary: node.boundary.clone(),
             pid: node.child.map(|(p, _)| p),
             start_time_ticks: node.child.map(|(_, s)| s),
+            queue: None,
+            wait: node.wait.clone(),
             outcome: None,
         }
+    }
+
+    fn node_snapshot(node: &ReservationNode, host: &str, actor: u32) -> Option<Receipt> {
+        let memory = node.memory.clone()?;
+        let boundary = node.boundary.clone()?;
+        Some(Receipt {
+            schema: 3,
+            id: node.id,
+            host: host.to_owned(),
+            uid: actor,
+            sampled_at_unix_ms: node.sampled_at_unix_ms,
+            recorded_at_unix_ms: node.sampled_at_unix_ms,
+            requested_bytes: node.bytes,
+            memory,
+            boundary: Some(boundary),
+            wait: node.wait.clone(),
+            outcome: Outcome::Uncollected,
+        })
+    }
+
+    fn queued_view(
+        entry: &QueuedEntry,
+        queue_position: usize,
+        host: &str,
+        actor: u32,
+        now_ms: u64,
+    ) -> WorkloadView {
+        let (enforced_limits, limits_live) =
+            Self::live_limits(Some(&entry.last_boundary), &entry.last_memory.limits);
+        WorkloadView {
+            id: entry.id,
+            host: host.to_owned(),
+            actor,
+            observed_at_unix_ms: now_ms,
+            stale: !limits_live,
+            state: WorkloadState::Queued,
+            permissions: vec![
+                ActionPermission::Inspect,
+                ActionPermission::Explain,
+                ActionPermission::Cancel,
+            ],
+            requested_bytes: entry.bytes,
+            enforced_limits,
+            boundary: Some(entry.last_boundary.clone()),
+            pid: None,
+            start_time_ticks: None,
+            queue: Some(QueueWaitView {
+                reason: entry.reason,
+                queued_at_unix_ms: entry.queued_at_unix_ms,
+                deadline_unix_ms: entry.deadline_unix_ms,
+                wait_ms: entry.wait_ms,
+                queue_position,
+                sampled_at_unix_ms: entry.last_sampled_at_unix_ms,
+                headroom_bytes: entry.last_memory.headroom_bytes,
+                reserved_bytes: entry.last_memory.reserved_bytes,
+            }),
+            wait: None,
+            outcome: Some(Outcome::Queued {
+                reason: entry.reason,
+            }),
+        }
+    }
+
+    fn queued_snapshot(entry: &QueuedEntry, host: &str, actor: u32) -> Receipt {
+        Receipt {
+            schema: 3,
+            id: entry.id,
+            host: host.to_owned(),
+            uid: actor,
+            sampled_at_unix_ms: entry.last_sampled_at_unix_ms,
+            recorded_at_unix_ms: entry.queued_at_unix_ms,
+            requested_bytes: entry.bytes,
+            memory: entry.last_memory.clone(),
+            boundary: Some(entry.last_boundary.clone()),
+            wait: None,
+            outcome: Outcome::Queued {
+                reason: entry.reason,
+            },
+        }
+    }
+
+    fn finalizing_view(receipt: &Receipt, host: &str, actor: u32, now_ms: u64) -> WorkloadView {
+        WorkloadView {
+            id: receipt.id,
+            host: host.to_owned(),
+            actor,
+            observed_at_unix_ms: now_ms,
+            stale: true,
+            state: WorkloadState::from_outcome(&receipt.outcome),
+            permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
+            requested_bytes: receipt.requested_bytes,
+            enforced_limits: receipt.memory.limits.clone(),
+            boundary: receipt.boundary.clone(),
+            pid: None,
+            start_time_ticks: None,
+            queue: None,
+            wait: receipt.wait.clone(),
+            outcome: Some(receipt.outcome.clone()),
+        }
+    }
+
+    fn expire_entry_at(
+        &mut self,
+        idx: usize,
+        sampled: &MemorySample,
+        sampled_boundary: &Boundary,
+        slot_free: bool,
+        bypass_blocked: bool,
+        now_ms: u64,
+    ) -> Result<()> {
+        let (entry_id, parent_id, entry_bytes) = {
+            let entry = &self.queue[idx];
+            (entry.id, entry.parent_id, entry.bytes)
+        };
+        // Complete all fallible checks before removing the entry so an error
+        // while another handler checks the queue can never orphan a waiter.
+        let (competing, delta) = self.compute_competing(entry_id, parent_id, entry_bytes)?;
+        let host = hostname()?;
+        let mut mem = sampled.memory.clone();
+        mem.reserved_bytes = competing;
+        mem.headroom_bytes = mem.budget(None).headroom();
+        let fits = mem.budget(None).decide(entry_bytes, true) == Decision::Admit;
+        let is_zero_delta_nested = parent_id.is_some() && delta == 0;
+        let blocked_by_queue = bypass_blocked && !is_zero_delta_nested;
+        let entry = self.queue.remove(idx);
+        let final_reason = if !slot_free {
+            WaitReason::Busy
+        } else if !fits {
+            WaitReason::Memory
+        } else if blocked_by_queue {
+            WaitReason::Queue
+        } else {
+            entry.reason
+        };
+        let outcome_reason = if !slot_free {
+            Reason::Busy
+        } else if !fits {
+            Reason::Memory
+        } else if blocked_by_queue {
+            Reason::Queue
+        } else {
+            Reason::Timeout
+        };
+        let wait = WaitRecord {
+            queued_at_unix_ms: entry.queued_at_unix_ms,
+            deadline_unix_ms: entry.deadline_unix_ms,
+            wait_ms: entry.wait_ms,
+            ended_at_unix_ms: now_ms.max(entry.deadline_unix_ms),
+            reason: final_reason,
+            resolution: WaitResolution::Expired,
+        };
+        let receipt = Receipt {
+            schema: 3,
+            id: entry.id,
+            uid: getuid().as_raw(),
+            host,
+            sampled_at_unix_ms: now_ms,
+            recorded_at_unix_ms: now_ms,
+            requested_bytes: entry.bytes,
+            memory: mem,
+            boundary: Some(sampled_boundary.clone()),
+            wait: Some(wait),
+            outcome: Outcome::Deferred {
+                reason: outcome_reason,
+            },
+        };
+        self.finalizing_queued.insert(entry.id, receipt.clone());
+        self.queue_results
+            .insert(entry.id, QueueResolution::Expired(receipt));
+        Ok(())
+    }
+
+    fn expire_deadlines(
+        &mut self,
+        sampled: &MemorySample,
+        sampled_boundary: &Boundary,
+        slot_free: bool,
+        now_boot: Duration,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let expired_indices: Vec<usize> = self
+            .queue
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                is_deadline_reached(now_boot.as_nanos(), entry.deadline_boot.as_nanos())
+                    .then_some(idx)
+            })
+            .collect();
+        if expired_indices.is_empty() {
+            return Ok(false);
+        }
+        let blocked_flags: Vec<bool> = self
+            .queue
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                self.queue[..idx].iter().any(|prev| {
+                    prev.bypasses >= MAX_QUEUE_BYPASSES
+                        && (!is_deadline_reached(
+                            now_boot.as_nanos(),
+                            prev.deadline_boot.as_nanos(),
+                        ) || prev.deadline_boot > entry.deadline_boot)
+                })
+            })
+            .collect();
+        for &idx in expired_indices.iter().rev() {
+            self.expire_entry_at(
+                idx,
+                sampled,
+                sampled_boundary,
+                slot_free,
+                blocked_flags[idx],
+                now_ms,
+            )?;
+        }
+        Ok(true)
+    }
+
+    fn update_wait_reasons(&mut self, slot_free: bool, computed: &[(Memory, bool, bool)]) {
+        let mut bypass_blocked = false;
+        for (entry, (_, fits, is_zero_delta_nested)) in self.queue.iter_mut().zip(computed.iter()) {
+            entry.reason = if !slot_free {
+                WaitReason::Busy
+            } else if !*fits {
+                WaitReason::Memory
+            } else if bypass_blocked && !*is_zero_delta_nested {
+                WaitReason::Queue
+            } else {
+                WaitReason::Memory
+            };
+            if entry.bypasses >= MAX_QUEUE_BYPASSES {
+                bypass_blocked = true;
+            }
+        }
+    }
+
+    fn admit_entry_at(
+        &mut self,
+        idx: usize,
+        mem: Memory,
+        cgroup: String,
+        sampled_boundary: &Boundary,
+        slot_file: File,
+        now_ms: u64,
+    ) {
+        let entry = self.queue.remove(idx);
+        let wait = WaitRecord {
+            queued_at_unix_ms: entry.queued_at_unix_ms,
+            deadline_unix_ms: entry.deadline_unix_ms,
+            wait_ms: entry.wait_ms,
+            ended_at_unix_ms: now_ms.max(entry.queued_at_unix_ms),
+            reason: entry.reason,
+            resolution: WaitResolution::Admitted,
+        };
+        self.nodes.push(ReservationNode {
+            id: entry.id,
+            parent_id: entry.parent_id,
+            bytes: entry.bytes,
+            child: None,
+            pidfd: None,
+            boundary: Some(sampled_boundary.clone()),
+            enforced_limits: mem.limits.clone(),
+            sampled_at_unix_ms: now_ms,
+            memory: Some(mem.clone()),
+            wait: Some(wait.clone()),
+            lifecycle: NodeLifecycle::Starting,
+            cancel_pending: false,
+        });
+        self.queue_results.insert(
+            entry.id,
+            QueueResolution::Admitted {
+                memory: mem,
+                cgroup,
+                sampled_at_unix_ms: now_ms,
+                slot_file,
+                wait,
+            },
+        );
+    }
+
+    fn promote_eligible(
+        &mut self,
+        acquire_slot: &impl Fn() -> Result<Option<File>>,
+        sampled: &MemorySample,
+        sampled_boundary: &Boundary,
+        mut slot_probe: Option<File>,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let mut slot_free = slot_probe.is_some();
+        let mut changed = false;
+        loop {
+            if self.queue.is_empty() {
+                break;
+            }
+            let len = self.queue.len();
+            let mut candidates = Vec::with_capacity(len);
+            let mut computed = Vec::with_capacity(len);
+            for i in 0..len {
+                let (entry_id, parent_id, entry_bytes, bypasses) = {
+                    let e = &self.queue[i];
+                    (e.id, e.parent_id, e.bytes, e.bypasses)
+                };
+                let (competing, delta) =
+                    self.compute_competing(entry_id, parent_id, entry_bytes)?;
+                let mut mem = sampled.memory.clone();
+                mem.reserved_bytes = competing;
+                mem.headroom_bytes = mem.budget(None).headroom();
+                let fits = mem.budget(None).decide(entry_bytes, true) == Decision::Admit;
+                let is_zero_delta_nested = parent_id.is_some() && delta == 0;
+                self.queue[i].last_sampled_at_unix_ms = now_ms;
+                self.queue[i].last_memory = mem.clone();
+                self.queue[i].last_boundary = sampled_boundary.clone();
+                candidates.push(QueueCandidate {
+                    fits,
+                    bypasses,
+                    is_zero_delta_nested,
+                });
+                computed.push((mem, fits, is_zero_delta_nested));
+            }
+            match select_queued_to_admit(&candidates, slot_free, MAX_QUEUE_BYPASSES) {
+                QueueAction::Wait => {
+                    self.update_wait_reasons(slot_free, &computed);
+                    break;
+                }
+                QueueAction::AdmitIndex(idx) => {
+                    let slot_file = if let Some(file) = slot_probe.take() {
+                        file
+                    } else if let Some(file) = acquire_slot()? {
+                        file
+                    } else {
+                        slot_free = false;
+                        continue;
+                    };
+                    // Re-check the suspend-aware boottime deadline right before
+                    // promotion so a scheduling delay or suspend cannot start an
+                    // expired request.
+                    let promote_boot = boottime_now();
+                    if is_deadline_reached(
+                        promote_boot.as_nanos(),
+                        self.queue[idx].deadline_boot.as_nanos(),
+                    ) {
+                        let bypass_blocked = self.queue[..idx]
+                            .iter()
+                            .any(|e| e.bypasses >= MAX_QUEUE_BYPASSES);
+                        let expire_ms = now_unix_ms()?;
+                        self.expire_entry_at(
+                            idx,
+                            sampled,
+                            sampled_boundary,
+                            true,
+                            bypass_blocked,
+                            expire_ms,
+                        )?;
+                        slot_probe = Some(slot_file);
+                        changed = true;
+                        continue;
+                    }
+                    let (mem, _, is_zero_delta_nested) = computed.swap_remove(idx);
+                    if !is_zero_delta_nested {
+                        for skipped in &mut self.queue[..idx] {
+                            skipped.bypasses = skipped.bypasses.saturating_add(1);
+                        }
+                    }
+                    self.admit_entry_at(
+                        idx,
+                        mem,
+                        sampled.cgroup.clone(),
+                        sampled_boundary,
+                        slot_file,
+                        now_ms,
+                    );
+                    changed = true;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    fn abort_migrated_entries(&mut self, current_cgroup: &str, now_ms: u64) -> Result<bool> {
+        let migrated_indices: Vec<usize> = self
+            .queue
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                (entry.last_boundary.cgroup != current_cgroup).then_some(idx)
+            })
+            .collect();
+        if migrated_indices.is_empty() {
+            return Ok(false);
+        }
+        // Read hostname before removing entries so a descriptor error cannot
+        // orphan a waiter.
+        let host = hostname()?;
+        for &idx in migrated_indices.iter().rev() {
+            let entry = self.queue.remove(idx);
+            let submitted = entry.last_boundary.cgroup.clone();
+            let receipt =
+                Reservations::build_aborted_wait_receipt_with_host(&entry, host.clone(), now_ms);
+            self.finalizing_queued.insert(entry.id, receipt.clone());
+            self.queue_results.insert(
+                entry.id,
+                QueueResolution::Aborted {
+                    receipt,
+                    message: format!(
+                        "The service left cgroup {submitted} while the request was waiting. Nothing started."
+                    ),
+                },
+            );
+        }
+        Ok(true)
+    }
+
+    fn evaluate_queue_with_sample(
+        &mut self,
+        sampled: &MemorySample,
+        acquire_slot: &impl Fn() -> Result<Option<File>>,
+    ) -> Result<bool> {
+        if self.queue.is_empty() {
+            return Ok(false);
+        }
+        let now_ms = now_unix_ms()?;
+        // Abort any waiter whose submission cgroup no longer matches the
+        // service cgroup before checking expiry or promotion so a queued
+        // workload can never escape its original boundary.
+        let migrated = self.abort_migrated_entries(&sampled.cgroup, now_ms)?;
+        if self.queue.is_empty() {
+            return Ok(migrated);
+        }
+        let slot_probe = acquire_slot()?;
+        let now_boot = boottime_now();
+        let leaf_limited = sampled
+            .memory
+            .limits
+            .first()
+            .is_some_and(|g| g.path == sampled.cgroup);
+        let sampled_boundary = Boundary::inherited(sampled.cgroup.clone(), leaf_limited);
+
+        // Expire past-deadline entries first so an expired entry can never be
+        // admitted even if capacity frees at the same instant.
+        let expired = self.expire_deadlines(
+            sampled,
+            &sampled_boundary,
+            slot_probe.is_some(),
+            now_boot,
+            now_ms,
+        )?;
+        let promoted =
+            self.promote_eligible(acquire_slot, sampled, &sampled_boundary, slot_probe, now_ms)?;
+        Ok(migrated || expired || promoted)
+    }
+
+    fn evaluate_queue(
+        &mut self,
+        sample: &impl Fn() -> Result<MemorySample>,
+        acquire_slot: &impl Fn() -> Result<Option<File>>,
+    ) -> Result<bool> {
+        if self.queue.is_empty() {
+            return Ok(false);
+        }
+        let sampled = sample()?;
+        self.evaluate_queue_with_sample(&sampled, acquire_slot)
     }
 }
 
@@ -294,77 +986,366 @@ impl Reservations {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(ReservationState::default()),
+            changed: Condvar::new(),
         }
     }
 
-    pub fn try_admit(
+    fn finish_resolution(
         &self,
+        state_dir: &Path,
+        id: Uuid,
+        resolution: QueueResolution,
+    ) -> Result<AdmitOutcome<'_>> {
+        match resolution {
+            QueueResolution::Admitted {
+                memory,
+                cgroup,
+                sampled_at_unix_ms,
+                slot_file,
+                wait,
+            } => Ok(AdmitOutcome::Admitted {
+                memory,
+                cgroup,
+                sampled_at_unix_ms,
+                slot_file,
+                guard: ReservationGuard {
+                    table: self,
+                    id,
+                    armed: true,
+                },
+                wait: Some(wait),
+            }),
+            QueueResolution::Cancelled {
+                receipt,
+                save_error,
+            } => Ok(AdmitOutcome::WaitCancelled {
+                receipt,
+                save_error,
+            }),
+            QueueResolution::Expired(receipt) => Ok(AdmitOutcome::WaitExpired {
+                receipt,
+                finalizing: FinalizingGuard { table: self, id },
+            }),
+            QueueResolution::Aborted { receipt, message } => {
+                let finalizing = FinalizingGuard { table: self, id };
+                if let Err(save_err) =
+                    save_with_on_persisted(state_dir, &receipt, move || drop(finalizing))
+                {
+                    anyhow::bail!(
+                        "{message} Cede also could not save the aborted wait receipt for {id}: {save_err:#}"
+                    );
+                }
+                anyhow::bail!("{message}");
+            }
+            QueueResolution::Cancelling => {
+                unreachable!("Cancelling resolution must not be consumed directly")
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_or_wait(
+        &self,
+        state_dir: &Path,
         id: Uuid,
         peer: Option<(u32, u64)>,
         requested_bytes: NonZeroU64,
-        slot_free: bool,
-        sample: impl FnOnce() -> Result<(Memory, String)>,
-        boundary: Option<&Boundary>,
-    ) -> Result<(Memory, String, Option<ReservationGuard<'_>>)> {
+        limit_bytes: Option<NonZeroU64>,
+        initial_slot: Option<File>,
+        wait_ms: u64,
+        sample: impl Fn() -> Result<MemorySample>,
+        on_queued: impl FnOnce(&QueueAnnouncement),
+    ) -> Result<AdmitOutcome<'_>> {
+        self.admit_or_wait_with_slot(
+            state_dir,
+            id,
+            peer,
+            requested_bytes,
+            limit_bytes,
+            initial_slot,
+            wait_ms,
+            sample,
+            || try_acquire_shared_slot(state_dir),
+            on_queued,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn admit_or_wait_with_slot(
+        &self,
+        state_dir: &Path,
+        id: Uuid,
+        peer: Option<(u32, u64)>,
+        requested_bytes: NonZeroU64,
+        limit_bytes: Option<NonZeroU64>,
+        initial_slot: Option<File>,
+        wait_ms: u64,
+        sample: impl Fn() -> Result<MemorySample>,
+        acquire_slot: impl Fn() -> Result<Option<File>>,
+        on_queued: impl FnOnce(&QueueAnnouncement),
+    ) -> Result<AdmitOutcome<'_>> {
         let mut state = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
-        // Sample memory under the reservation mutex so a concurrent release
-        // cannot pair with a stale pre-exit memory reading.
-        let (mut memory, cgroup) = sample()?;
-        let total_before = state.total_reserved()?;
-        let ancestors = ancestor_identities(peer);
-        let parent_id = state.find_immediate_parent(&ancestors);
 
-        // Temporarily insert the candidate node to compute the exact tree delta.
-        state.nodes.push(ReservationNode {
-            id,
-            parent_id,
-            bytes: requested_bytes,
-            child: None,
-            pidfd: None,
-            boundary: None,
-            enforced_limits: memory.limits.clone(),
-            lifecycle: NodeLifecycle::Starting,
-            cancel_pending: false,
-        });
-        let total_after = match state.total_reserved() {
-            Ok(total) => total,
-            Err(error) => {
-                state.nodes.pop();
-                return Err(error);
+        let sampled = sample()?;
+        let sampled_at_unix_ms = now_unix_ms()?;
+        // Drain any already-eligible queued entries using the same memory
+        // sample so a newly arriving request cannot overtake a waiter that fits
+        // the current reading.
+        if !state.queue.is_empty() {
+            match state.evaluate_queue_with_sample(&sampled, &acquire_slot) {
+                Ok(true) => self.changed.notify_all(),
+                Ok(false) => {}
+                Err(error) => {
+                    // Wake any waiter already resolved before the error occurred.
+                    self.changed.notify_all();
+                    return Err(error);
+                }
             }
-        };
-        let delta = total_after.saturating_sub(total_before);
-        let competing_reserved =
-            competing_reserved_bytes(total_before, requested_bytes.get(), delta);
-
-        memory.reserved_bytes = competing_reserved;
-        memory.headroom_bytes = memory.budget(boundary).headroom();
-        if memory.budget(boundary).decide(requested_bytes, slot_free) != Decision::Admit {
-            state.nodes.pop();
-            return Ok((memory, cgroup, None));
         }
 
-        Ok((
-            memory,
-            cgroup,
-            Some(ReservationGuard {
-                table: self,
-                id,
-                armed: true,
+        let ancestors = ancestor_identities(peer);
+        let parent_id = state.find_immediate_parent(&ancestors);
+        let (competing_reserved, delta) =
+            state.compute_competing(id, parent_id, requested_bytes)?;
+        let mut memory = sampled.memory.clone();
+        memory.reserved_bytes = competing_reserved;
+        memory.headroom_bytes = memory.budget(None).headroom();
+
+        let slot_free = initial_slot.is_some();
+        let is_zero_delta_nested = parent_id.is_some() && delta == 0;
+        let queued_bypasses: Vec<u32> = state.queue.iter().map(|q| q.bypasses).collect();
+        let queue_allows_now =
+            arrival_can_bypass_queue(&queued_bypasses, is_zero_delta_nested, MAX_QUEUE_BYPASSES);
+
+        let static_limits = sampled.static_limits(limit_bytes);
+        let exceeds_requested_limit = limit_bytes.is_some_and(|l| requested_bytes > l);
+
+        let action = decide_with_wait(
+            memory.budget(None),
+            static_limits,
+            requested_bytes,
+            slot_free,
+            queue_allows_now,
+            wait_ms > 0,
+        );
+        match action {
+            AdmissionAction::Admit => {
+                let Some(slot_file) = initial_slot else {
+                    unreachable!("AdmissionAction::Admit requires slot_free");
+                };
+                if !state.queue.is_empty() && !is_zero_delta_nested {
+                    for entry in &mut state.queue {
+                        entry.bypasses = entry.bypasses.saturating_add(1);
+                    }
+                }
+                let leaf_limited = memory
+                    .limits
+                    .first()
+                    .is_some_and(|g| g.path == sampled.cgroup);
+                state.nodes.push(ReservationNode {
+                    id,
+                    parent_id,
+                    bytes: requested_bytes,
+                    child: None,
+                    pidfd: None,
+                    boundary: Some(Boundary::inherited(sampled.cgroup.clone(), leaf_limited)),
+                    enforced_limits: memory.limits.clone(),
+                    sampled_at_unix_ms,
+                    memory: Some(memory.clone()),
+                    wait: None,
+                    lifecycle: NodeLifecycle::Starting,
+                    cancel_pending: false,
+                });
+                Ok(AdmitOutcome::Admitted {
+                    memory,
+                    cgroup: sampled.cgroup,
+                    sampled_at_unix_ms,
+                    slot_file,
+                    guard: ReservationGuard {
+                        table: self,
+                        id,
+                        armed: true,
+                    },
+                    wait: None,
+                })
+            }
+            AdmissionAction::Defer(WaitBlockReason::Memory) if exceeds_requested_limit => {
+                Ok(AdmitOutcome::RefusedScopedExceedsLimit)
+            }
+            AdmissionAction::Defer(reason) => Ok(AdmitOutcome::DeferredImmediate {
+                memory,
+                cgroup: sampled.cgroup,
+                reason,
             }),
-        ))
+            AdmissionAction::Queue(block_reason) => {
+                // Release any shared foreground.lock while waiting so a queued
+                // request does not hold locks before admission.
+                drop(initial_slot);
+                let reason = WaitReason::from(block_reason);
+                // Sample wall and boottime clocks together at queue insertion
+                // so the advertised and enforced deadlines start together.
+                let queued_boot = boottime_now();
+                let queued_at_unix_ms = now_unix_ms()?;
+                let deadline_unix_ms = queued_at_unix_ms
+                    .checked_add(wait_ms)
+                    .context("Wait deadline exceeds the supported clock range.")?;
+                let deadline_boot = queued_boot
+                    .checked_add(Duration::from_millis(wait_ms))
+                    .context("Wait deadline exceeds the supported clock range.")?;
+                let leaf_limited = memory
+                    .limits
+                    .first()
+                    .is_some_and(|g| g.path == sampled.cgroup);
+                let boundary = Boundary::inherited(sampled.cgroup, leaf_limited);
+                state.queue.push(QueuedEntry {
+                    id,
+                    parent_id,
+                    bytes: requested_bytes,
+                    queued_at_unix_ms,
+                    deadline_unix_ms,
+                    wait_ms,
+                    deadline_boot,
+                    bypasses: 0,
+                    reason,
+                    last_sampled_at_unix_ms: sampled_at_unix_ms,
+                    last_memory: memory,
+                    last_boundary: boundary,
+                });
+                let announcement = QueueAnnouncement {
+                    id,
+                    reason,
+                    deadline_unix_ms,
+                };
+                let cleanup = QueueCleanupGuard {
+                    table: self,
+                    id,
+                    armed: true,
+                };
+                // Drop mutex before sending the queued notice over the socket.
+                drop(state);
+                on_queued(&announcement);
+
+                let mut state = self
+                    .inner
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
+                loop {
+                    if let Some(QueueResolution::Cancelling) = state.queue_results.get(&id) {
+                        let (next_state, _) = self
+                            .changed
+                            .wait_timeout(state, QUEUE_POLL_INTERVAL)
+                            .map_err(|_| {
+                                anyhow::anyhow!("The service reservation lock was poisoned.")
+                            })?;
+                        state = next_state;
+                        continue;
+                    }
+                    if let Some(resolution) = state.queue_results.remove(&id) {
+                        cleanup.disarm();
+                        drop(state);
+                        return self.finish_resolution(state_dir, id, resolution);
+                    }
+                    match state.evaluate_queue(&sample, &acquire_slot) {
+                        Ok(true) => {
+                            self.changed.notify_all();
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(eval_err) => {
+                            // Always wake other waiters in case earlier iterations
+                            // promoted or expired them before the error occurred.
+                            self.changed.notify_all();
+                            if let Some(QueueResolution::Cancelling) = state.queue_results.get(&id)
+                            {
+                                continue;
+                            }
+                            if let Some(resolution) = state.queue_results.remove(&id) {
+                                cleanup.disarm();
+                                drop(state);
+                                return self.finish_resolution(state_dir, id, resolution);
+                            }
+                            let aborted = state
+                                .queue
+                                .iter()
+                                .position(|e| e.id == id)
+                                .map(|pos| state.queue.remove(pos));
+                            let aborted_receipt = aborted
+                                .as_ref()
+                                .map(Self::build_aborted_wait_receipt)
+                                .transpose();
+                            let finalizing_guard = if let Ok(Some(ref receipt)) = aborted_receipt {
+                                state.finalizing_queued.insert(id, receipt.clone());
+                                Some(FinalizingGuard { table: self, id })
+                            } else {
+                                None
+                            };
+                            cleanup.disarm();
+                            drop(state);
+                            match aborted_receipt {
+                                Ok(Some(receipt)) => {
+                                    let save_res =
+                                        save_with_on_persisted(state_dir, &receipt, move || {
+                                            drop(finalizing_guard);
+                                        });
+                                    if let Err(save_err) = save_res {
+                                        anyhow::bail!(
+                                            "{eval_err:#} Cede also could not save the aborted wait receipt for {id}: {save_err:#}"
+                                        );
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(build_err) => {
+                                    anyhow::bail!(
+                                        "{eval_err:#} Cede also could not build the aborted wait receipt for {id}: {build_err:#}"
+                                    );
+                                }
+                            }
+                            return Err(eval_err);
+                        }
+                    }
+                    let now_boot = boottime_now();
+                    let wait_for = state
+                        .queue
+                        .iter()
+                        .map(|q| q.deadline_boot.saturating_sub(now_boot))
+                        .min()
+                        .map_or(QUEUE_POLL_INTERVAL, |earliest| {
+                            earliest.min(QUEUE_POLL_INTERVAL)
+                        });
+                    let (next_state, _) =
+                        self.changed.wait_timeout(state, wait_for).map_err(|_| {
+                            anyhow::anyhow!("The service reservation lock was poisoned.")
+                        })?;
+                    state = next_state;
+                }
+            }
+        }
     }
 
-    pub fn refresh_scoped(
+    pub fn refresh_scoped_unreserved(
         &self,
-        id: Uuid,
+        peer: Option<(u32, u64)>,
         requested_bytes: NonZeroU64,
         memory: &mut Memory,
         boundary: &Boundary,
     ) -> Result<()> {
+        let mut state = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
+        let ancestors = ancestor_identities(peer);
+        let parent_id = state.find_immediate_parent(&ancestors);
+        let (competing_reserved, _) =
+            state.compute_competing(Uuid::nil(), parent_id, requested_bytes)?;
+        memory.reserved_bytes = competing_reserved;
+        memory.headroom_bytes = memory.budget(Some(boundary)).headroom();
+        Ok(())
+    }
+
+    pub fn competing_reserved(&self, id: Uuid, requested_bytes: NonZeroU64) -> Result<u64> {
         let mut state = self
             .inner
             .lock()
@@ -378,9 +1359,21 @@ impl Reservations {
         state.nodes.insert(pos, node);
         let total_without_self = total_without_self?;
         let delta = total_with_self.saturating_sub(total_without_self);
-        let competing_reserved =
-            competing_reserved_bytes(total_without_self, requested_bytes.get(), delta);
-        memory.reserved_bytes = competing_reserved;
+        Ok(competing_reserved_bytes(
+            total_without_self,
+            requested_bytes.get(),
+            delta,
+        ))
+    }
+
+    pub fn refresh_scoped(
+        &self,
+        id: Uuid,
+        requested_bytes: NonZeroU64,
+        memory: &mut Memory,
+        boundary: &Boundary,
+    ) -> Result<()> {
+        memory.reserved_bytes = self.competing_reserved(id, requested_bytes)?;
         memory.headroom_bytes = memory.budget(Some(boundary)).headroom();
         Ok(())
     }
@@ -389,13 +1382,14 @@ impl Reservations {
         &self,
         id: Uuid,
         boundary: Boundary,
-        enforced_limits: Vec<GroupLimit>,
+        memory: Memory,
+        sampled_at_unix_ms: u64,
     ) -> Result<()> {
         let mut state = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
-        state.set_boundary(id, boundary, enforced_limits);
+        state.set_boundary(id, boundary, memory, sampled_at_unix_ms);
         Ok(())
     }
 
@@ -426,17 +1420,34 @@ impl Reservations {
         host: &str,
         actor: u32,
         now_ms: u64,
+        include_queued: bool,
     ) -> Result<(u64, Vec<WorkloadView>)> {
         let state = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
         let total = u64::try_from(state.total_reserved()?).unwrap_or(u64::MAX);
-        let views = state
+        let mut views: Vec<WorkloadView> = state
             .nodes
             .iter()
             .map(|n| ReservationState::node_view(n, host, actor, now_ms))
             .collect();
+        if include_queued {
+            for (idx, entry) in state.queue.iter().enumerate() {
+                views.push(ReservationState::queued_view(
+                    entry,
+                    idx + 1,
+                    host,
+                    actor,
+                    now_ms,
+                ));
+            }
+            for receipt in state.finalizing_queued.values() {
+                views.push(ReservationState::finalizing_view(
+                    receipt, host, actor, now_ms,
+                ));
+            }
+        }
         Ok((total, views))
     }
 
@@ -446,34 +1457,55 @@ impl Reservations {
         host: &str,
         actor: u32,
         now_ms: u64,
-    ) -> Result<Option<WorkloadView>> {
+    ) -> Result<Option<InspectReply>> {
         let state = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
-        Ok(state
-            .nodes
-            .iter()
-            .find(|n| n.id == id)
-            .map(|n| ReservationState::node_view(n, host, actor, now_ms)))
+        if let Some(node) = state.nodes.iter().find(|n| n.id == id) {
+            let view = ReservationState::node_view(node, host, actor, now_ms);
+            let snapshot = if node.lifecycle == NodeLifecycle::Starting {
+                ReservationState::node_snapshot(node, host, actor)
+            } else {
+                None
+            };
+            return Ok(Some(InspectReply { view, snapshot }));
+        }
+        if let Some((idx, entry)) = state.queue.iter().enumerate().find(|(_, e)| e.id == id) {
+            let view = ReservationState::queued_view(entry, idx + 1, host, actor, now_ms);
+            let snapshot = Some(ReservationState::queued_snapshot(entry, host, actor));
+            return Ok(Some(InspectReply { view, snapshot }));
+        }
+        if let Some(receipt) = state.finalizing_queued.get(&id) {
+            let view = ReservationState::finalizing_view(receipt, host, actor, now_ms);
+            return Ok(Some(InspectReply {
+                view,
+                snapshot: Some(receipt.clone()),
+            }));
+        }
+        if let Some(QueueResolution::Cancelled {
+            receipt,
+            save_error: None,
+        }) = state.queue_results.get(&id)
+        {
+            let view = WorkloadView::from_receipt(receipt.clone());
+            return Ok(Some(InspectReply {
+                view,
+                snapshot: Some(receipt.clone()),
+            }));
+        }
+        Ok(None)
     }
 
-    pub fn cancel(
-        &self,
-        id: Uuid,
+    fn cancel_running_node(
+        node: &mut ReservationNode,
         expected_pid: Option<u32>,
         expected_start_ticks: Option<u64>,
         host: &str,
         actor: u32,
         now_ms: u64,
-    ) -> Result<Option<CancelReport>> {
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
-        let Some(node) = state.nodes.iter_mut().find(|n| n.id == id) else {
-            return Ok(None);
-        };
+    ) -> Result<CancelReport> {
+        let id = node.id;
         match node.lifecycle {
             NodeLifecycle::Finalizing => {
                 anyhow::bail!("Workload {id} already finished. Nothing cancelled.");
@@ -520,8 +1552,9 @@ impl Reservations {
             }
         }
         node.cancel_pending = true;
-        let (enforced_limits, limits_live) = ReservationState::live_limits(node);
-        Ok(Some(CancelReport {
+        let (enforced_limits, limits_live) =
+            ReservationState::live_limits(node.boundary.as_ref(), &node.enforced_limits);
+        Ok(CancelReport {
             id,
             host: host.to_owned(),
             actor,
@@ -534,9 +1567,176 @@ impl Reservations {
                 ActionPermission::Cancel,
             ],
             enforced_limits,
-            pid,
-            start_time_ticks: start_ticks,
-        }))
+            pid: Some(pid),
+            start_time_ticks: Some(start_ticks),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cancel(
+        &self,
+        state_dir: &Path,
+        id: Uuid,
+        expected_pid: Option<u32>,
+        expected_start_ticks: Option<u64>,
+        host: &str,
+        actor: u32,
+        now_ms: u64,
+        allow_queued: bool,
+    ) -> Result<Option<CancelReport>> {
+        let queued_cancel = {
+            let mut state = self
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
+            if let Some(node) = state.nodes.iter_mut().find(|n| n.id == id) {
+                return Ok(Some(Self::cancel_running_node(
+                    node,
+                    expected_pid,
+                    expected_start_ticks,
+                    host,
+                    actor,
+                    now_ms,
+                )?));
+            }
+
+            if let Some(pos) = state.queue.iter().position(|e| e.id == id) {
+                if is_deadline_reached(
+                    boottime_now().as_nanos(),
+                    state.queue[pos].deadline_boot.as_nanos(),
+                ) {
+                    self.changed.notify_all();
+                    anyhow::bail!(
+                        "Workload {id} already expired. Cede did not cancel the request."
+                    );
+                }
+                ensure!(
+                    allow_queued,
+                    "Workload {id} is queued and requires a newer cede client to cancel. Cede did not cancel the request."
+                );
+                ensure!(
+                    expected_pid.is_none() && expected_start_ticks.is_none(),
+                    "Workload {id} is waiting in the queue and has no process ID yet. Cede did not cancel the request."
+                );
+                let entry = state.queue.remove(pos);
+                let receipt = Self::build_cancelled_wait_receipt(&entry, host, now_ms);
+                state.finalizing_queued.insert(id, receipt.clone());
+                state.queue_results.insert(id, QueueResolution::Cancelling);
+                self.changed.notify_all();
+                Some((entry, receipt))
+            } else if let Some(res) = state.queue_results.get(&id) {
+                match res {
+                    QueueResolution::Cancelling | QueueResolution::Cancelled { .. } => {
+                        anyhow::bail!(
+                            "Workload {id} was already cancelled. Cede did not cancel the request."
+                        );
+                    }
+                    QueueResolution::Expired(_) => {
+                        anyhow::bail!(
+                            "Workload {id} already expired. Cede did not cancel the request."
+                        );
+                    }
+                    QueueResolution::Aborted { .. } => {
+                        anyhow::bail!(
+                            "Workload {id} already stopped waiting. Cede did not cancel the request."
+                        );
+                    }
+                    QueueResolution::Admitted { .. } => {
+                        anyhow::bail!(
+                            "Workload {id} is starting and cannot be cancelled yet. Cede did not cancel the request."
+                        );
+                    }
+                }
+            } else if let Some(receipt) = state.finalizing_queued.get(&id) {
+                if matches!(receipt.outcome, Outcome::Cancelled) {
+                    anyhow::bail!(
+                        "Workload {id} was already cancelled. Cede did not cancel the request."
+                    );
+                }
+                if receipt
+                    .wait
+                    .as_ref()
+                    .is_some_and(|w| w.resolution == WaitResolution::Expired)
+                {
+                    anyhow::bail!(
+                        "Workload {id} already expired. Cede did not cancel the request."
+                    );
+                }
+                anyhow::bail!(
+                    "Workload {id} already stopped waiting. Cede did not cancel the request."
+                );
+            } else {
+                None
+            }
+        };
+
+        let Some((entry, receipt)) = queued_cancel else {
+            return Ok(None);
+        };
+        let finalizing = FinalizingGuard { table: self, id };
+        self.finish_queued_cancel(state_dir, &entry, receipt, finalizing, host, actor, now_ms)
+            .map(Some)
+    }
+
+    fn build_cancelled_wait_receipt(entry: &QueuedEntry, host: &str, now_ms: u64) -> Receipt {
+        let wait = WaitRecord {
+            queued_at_unix_ms: entry.queued_at_unix_ms,
+            deadline_unix_ms: entry.deadline_unix_ms,
+            wait_ms: entry.wait_ms,
+            ended_at_unix_ms: now_ms.max(entry.queued_at_unix_ms),
+            reason: entry.reason,
+            resolution: WaitResolution::Cancelled,
+        };
+        Receipt {
+            schema: 3,
+            id: entry.id,
+            host: hostname().unwrap_or_else(|_| host.to_owned()),
+            uid: getuid().as_raw(),
+            sampled_at_unix_ms: entry.last_sampled_at_unix_ms,
+            recorded_at_unix_ms: now_ms,
+            requested_bytes: entry.bytes,
+            memory: entry.last_memory.clone(),
+            boundary: Some(entry.last_boundary.clone()),
+            wait: Some(wait),
+            outcome: Outcome::Cancelled,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_queued_cancel(
+        &self,
+        state_dir: &Path,
+        entry: &QueuedEntry,
+        receipt: Receipt,
+        finalizing: FinalizingGuard<'_>,
+        host: &str,
+        actor: u32,
+        now_ms: u64,
+    ) -> Result<CancelReport> {
+        let id = entry.id;
+        let save_guard = CancelSaveGuard {
+            table: self,
+            id,
+            fallback: Some(receipt.clone()),
+        };
+        let save_result = save_with_on_persisted(state_dir, &receipt, move || drop(finalizing));
+        let save_error = save_result.as_ref().err().map(|err| format!("{err:#}"));
+        save_guard.complete(receipt, save_error);
+        save_result.context("Cede cancelled the queued request but could not save its receipt.")?;
+        let (enforced_limits, limits_live) =
+            ReservationState::live_limits(Some(&entry.last_boundary), &entry.last_memory.limits);
+        Ok(CancelReport {
+            id,
+            host: host.to_owned(),
+            actor,
+            observed_at_unix_ms: now_ms,
+            stale: !limits_live,
+            state: WorkloadState::Cancelled,
+            permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
+            enforced_limits,
+            pid: None,
+            start_time_ticks: None,
+        })
     }
 
     fn mark_exited(&self, id: Uuid) {
@@ -555,6 +1755,406 @@ impl Reservations {
     fn release(&self, id: Uuid) {
         if let Ok(mut state) = self.inner.lock() {
             state.release(id);
+            self.changed.notify_all();
         }
+    }
+
+    pub fn release_to_finalizing(
+        &self,
+        mut guard: ReservationGuard<'_>,
+        receipt: Receipt,
+    ) -> FinalizingGuard<'_> {
+        let id = guard.id;
+        guard.armed = false;
+        if let Ok(mut state) = self.inner.lock() {
+            state.finalizing_queued.insert(id, receipt);
+            state.release(id);
+            self.changed.notify_all();
+        }
+        FinalizingGuard { table: self, id }
+    }
+
+    fn finish_finalizing_queued(&self, id: Uuid) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.finalizing_queued.remove(&id);
+        }
+    }
+
+    fn build_aborted_wait_receipt_with_host(
+        entry: &QueuedEntry,
+        host: String,
+        now_ms: u64,
+    ) -> Receipt {
+        let wait = WaitRecord {
+            queued_at_unix_ms: entry.queued_at_unix_ms,
+            deadline_unix_ms: entry.deadline_unix_ms,
+            wait_ms: entry.wait_ms,
+            ended_at_unix_ms: now_ms.max(entry.queued_at_unix_ms),
+            reason: entry.reason,
+            resolution: WaitResolution::Aborted,
+        };
+        Receipt {
+            schema: 3,
+            id: entry.id,
+            host,
+            uid: getuid().as_raw(),
+            sampled_at_unix_ms: entry.last_sampled_at_unix_ms,
+            recorded_at_unix_ms: now_ms,
+            requested_bytes: entry.bytes,
+            memory: entry.last_memory.clone(),
+            boundary: Some(entry.last_boundary.clone()),
+            wait: Some(wait),
+            outcome: Outcome::Deferred {
+                reason: Reason::Aborted,
+            },
+        }
+    }
+
+    fn build_aborted_wait_receipt(entry: &QueuedEntry) -> Result<Receipt> {
+        let now_ms = now_unix_ms()?;
+        let host = hostname()?;
+        Ok(Self::build_aborted_wait_receipt_with_host(
+            entry, host, now_ms,
+        ))
+    }
+
+    fn cleanup_queued(&self, id: Uuid) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.queue.retain(|e| e.id != id);
+            state.finalizing_queued.remove(&id);
+            if let Some(QueueResolution::Admitted { .. }) = state.queue_results.remove(&id) {
+                state.release(id);
+            }
+            self.changed.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::thread;
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn sample_with_free(free_mib: u64) -> MemorySample {
+        let limit = 256 * MIB;
+        let current = limit.saturating_sub(free_mib * MIB);
+        let mem = Memory {
+            total_memory_bytes: Some(4 * 1024 * MIB),
+            available_bytes: 2 * 1024 * MIB,
+            reserve_bytes: 256 * MIB,
+            inherited_limit: limit,
+            cgroup_free_bytes: free_mib * MIB,
+            reserved_bytes: 0,
+            headroom_bytes: free_mib * MIB,
+            limits: vec![GroupLimit {
+                path: "/test.scope".to_owned(),
+                max_bytes: limit,
+                current_bytes: current,
+            }],
+        };
+        MemorySample {
+            memory: mem,
+            cgroup: "/test.scope".to_owned(),
+            total_memory_bytes: 4 * 1024 * MIB,
+        }
+    }
+
+    fn spawn_waiter(
+        reservations: &Arc<Reservations>,
+        state_dir: &Path,
+        id: Uuid,
+        capacity_open: &Arc<AtomicBool>,
+        promote_phase: &Arc<AtomicBool>,
+        slot_calls: &Arc<AtomicUsize>,
+        unblock_after_queue: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> (
+        thread::JoinHandle<Result<&'static str>>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reservations = Arc::clone(reservations);
+        let state_dir = state_dir.to_path_buf();
+        let capacity_open = Arc::clone(capacity_open);
+        let promote_phase = Arc::clone(promote_phase);
+        let slot_calls = Arc::clone(slot_calls);
+        let handle = thread::spawn(move || {
+            reservations
+                .admit_or_wait_with_slot(
+                    &state_dir,
+                    id,
+                    None,
+                    NonZeroU64::new(60 * MIB).expect("nonzero"),
+                    None,
+                    try_acquire_shared_slot(&state_dir).expect("slot"),
+                    5_000,
+                    || {
+                        let free = if capacity_open.load(Ordering::SeqCst) {
+                            promote_phase.store(true, Ordering::SeqCst);
+                            200
+                        } else {
+                            40
+                        };
+                        Ok(sample_with_free(free))
+                    },
+                    || {
+                        if promote_phase.load(Ordering::SeqCst)
+                            && slot_calls.fetch_add(1, Ordering::SeqCst) >= 1
+                        {
+                            anyhow::bail!("simulated slot lock failure on second promotion");
+                        }
+                        try_acquire_shared_slot(&state_dir)
+                    },
+                    |_| {
+                        let _ = tx.send(());
+                        if let Some(gate) = unblock_after_queue {
+                            let _ = gate.recv_timeout(Duration::from_secs(5));
+                        }
+                    },
+                )
+                .map(|outcome| match outcome {
+                    AdmitOutcome::Admitted { guard, wait, .. } => {
+                        assert_eq!(wait.expect("wait").resolution, WaitResolution::Admitted);
+                        guard.release();
+                        "admitted"
+                    }
+                    _ => "other",
+                })
+        });
+        (handle, rx)
+    }
+
+    fn assert_aborted_cleanly(reservations: &Reservations, state_dir: &Path, aborted_id: Uuid) {
+        let (total_reserved, active) = reservations
+            .snapshot("test-host", 1000, now_unix_ms().expect("now"), true)
+            .expect("snapshot");
+        assert_eq!(total_reserved, 0, "no reservation should leak");
+        assert!(
+            active.is_empty(),
+            "no active or queued workloads should remain"
+        );
+        let raw = fs::read(state_dir.join(format!("{aborted_id}.json"))).expect("aborted receipt");
+        let receipt: Receipt = serde_json::from_slice(&raw).expect("parse receipt");
+        receipt.validate(aborted_id).expect("valid aborted receipt");
+        assert_eq!(
+            receipt.outcome,
+            Outcome::Deferred {
+                reason: Reason::Aborted
+            }
+        );
+        assert_eq!(
+            receipt.wait.expect("wait record").resolution,
+            WaitResolution::Aborted
+        );
+    }
+
+    #[test]
+    fn self_promotion_before_second_slot_error_does_not_leak_reservation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().to_path_buf();
+        let reservations = Arc::new(Reservations::new());
+        let capacity_open = Arc::new(AtomicBool::new(false));
+        let promote_phase = Arc::new(AtomicBool::new(false));
+        let slot_calls = Arc::new(AtomicUsize::new(0));
+
+        let id1 = Uuid::new_v4();
+        let id2 = Uuid::new_v4();
+        let (t1, rx1) = spawn_waiter(
+            &reservations,
+            &state_dir,
+            id1,
+            &capacity_open,
+            &promote_phase,
+            &slot_calls,
+            None,
+        );
+        rx1.recv_timeout(Duration::from_secs(2))
+            .expect("waiter 1 queued");
+
+        // Block waiter 2 inside on_queued so waiter 2 is in the queue at index
+        // 1 while only waiter 1 can evaluate the queue when capacity returns.
+        let (unblock_w2_tx, unblock_w2_rx) = std::sync::mpsc::channel();
+        let (t2, rx2) = spawn_waiter(
+            &reservations,
+            &state_dir,
+            id2,
+            &capacity_open,
+            &promote_phase,
+            &slot_calls,
+            Some(unblock_w2_rx),
+        );
+        rx2.recv_timeout(Duration::from_secs(2))
+            .expect("waiter 2 queued");
+
+        capacity_open.store(true, Ordering::SeqCst);
+        reservations.changed.notify_all();
+
+        let r1 = t1.join().expect("t1 join");
+        assert_eq!(r1.expect("waiter 1 must receive its admission"), "admitted");
+
+        unblock_w2_tx.send(()).expect("unblock waiter 2");
+        let r2 = t2.join().expect("t2 join");
+        assert!(
+            r2.is_err(),
+            "waiter 2 should fail with simulated slot error"
+        );
+        assert_aborted_cleanly(&reservations, &state_dir, id2);
+    }
+
+    #[test]
+    fn peer_promotion_before_second_slot_error_wakes_promoted_waiter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().to_path_buf();
+        let reservations = Arc::new(Reservations::new());
+        let capacity_open = Arc::new(AtomicBool::new(false));
+        let promote_phase = Arc::new(AtomicBool::new(false));
+        let slot_calls = Arc::new(AtomicUsize::new(0));
+
+        let id1 = Uuid::new_v4();
+        let id2 = Uuid::new_v4();
+        // Block waiter 1 inside on_queued so waiter 2 runs evaluate_queue,
+        // promotes waiter 1, and fails on its own slot acquisition.
+        let (unblock_w1_tx, unblock_w1_rx) = std::sync::mpsc::channel();
+        let (t1, rx1) = spawn_waiter(
+            &reservations,
+            &state_dir,
+            id1,
+            &capacity_open,
+            &promote_phase,
+            &slot_calls,
+            Some(unblock_w1_rx),
+        );
+        rx1.recv_timeout(Duration::from_secs(2))
+            .expect("waiter 1 queued");
+
+        let (t2, rx2) = spawn_waiter(
+            &reservations,
+            &state_dir,
+            id2,
+            &capacity_open,
+            &promote_phase,
+            &slot_calls,
+            None,
+        );
+        rx2.recv_timeout(Duration::from_secs(2))
+            .expect("waiter 2 queued");
+
+        capacity_open.store(true, Ordering::SeqCst);
+        reservations.changed.notify_all();
+
+        let r2 = t2.join().expect("t2 join");
+        assert!(
+            r2.is_err(),
+            "waiter 2 should fail with simulated slot error"
+        );
+
+        unblock_w1_tx.send(()).expect("unblock waiter 1");
+        let r1 = t1.join().expect("t1 join");
+        assert_eq!(r1.expect("waiter 1 must receive its admission"), "admitted");
+        assert_aborted_cleanly(&reservations, &state_dir, id2);
+    }
+
+    #[test]
+    fn migrated_service_cgroup_aborts_queued_wait_instead_of_promoting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().to_path_buf();
+        let reservations = Arc::new(Reservations::new());
+        let migrated = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id = Uuid::new_v4();
+
+        let handle = {
+            let reservations = Arc::clone(&reservations);
+            let state_dir = state_dir.clone();
+            let migrated = Arc::clone(&migrated);
+            thread::spawn(move || {
+                reservations
+                    .admit_or_wait(
+                        &state_dir,
+                        id,
+                        None,
+                        NonZeroU64::new(80 * MIB).expect("nonzero"),
+                        None,
+                        try_acquire_shared_slot(&state_dir).expect("slot"),
+                        5_000,
+                        || {
+                            if migrated.load(Ordering::SeqCst) {
+                                // Service migrated to a wider sibling scope.
+                                let limit = 512 * MIB;
+                                let free = 480 * MIB;
+                                Ok(MemorySample {
+                                    memory: Memory {
+                                        total_memory_bytes: Some(4 * 1024 * MIB),
+                                        available_bytes: 2 * 1024 * MIB,
+                                        reserve_bytes: 256 * MIB,
+                                        inherited_limit: limit,
+                                        cgroup_free_bytes: free,
+                                        reserved_bytes: 0,
+                                        headroom_bytes: free,
+                                        limits: vec![GroupLimit {
+                                            path: "/slice/wider.scope".to_owned(),
+                                            max_bytes: limit,
+                                            current_bytes: limit - free,
+                                        }],
+                                    },
+                                    cgroup: "/slice/wider.scope".to_owned(),
+                                    total_memory_bytes: 4 * 1024 * MIB,
+                                })
+                            } else {
+                                let limit = 128 * MIB;
+                                let free = 40 * MIB;
+                                Ok(MemorySample {
+                                    memory: Memory {
+                                        total_memory_bytes: Some(4 * 1024 * MIB),
+                                        available_bytes: 2 * 1024 * MIB,
+                                        reserve_bytes: 256 * MIB,
+                                        inherited_limit: limit,
+                                        cgroup_free_bytes: free,
+                                        reserved_bytes: 0,
+                                        headroom_bytes: free,
+                                        limits: vec![GroupLimit {
+                                            path: "/slice/tight.scope".to_owned(),
+                                            max_bytes: limit,
+                                            current_bytes: limit - free,
+                                        }],
+                                    },
+                                    cgroup: "/slice/tight.scope".to_owned(),
+                                    total_memory_bytes: 4 * 1024 * MIB,
+                                })
+                            }
+                        },
+                        |_| {
+                            let _ = tx.send(());
+                        },
+                    )
+                    .map(|_| "unexpected_outcome")
+            })
+        };
+
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("waiter queued");
+        migrated.store(true, Ordering::SeqCst);
+        reservations.changed.notify_all();
+
+        let err = handle
+            .join()
+            .expect("thread join")
+            .expect_err("migrated cgroup must abort queued wait");
+        assert!(
+            format!("{err:#}").contains("/slice/tight.scope"),
+            "error should name the original cgroup: {err:#}"
+        );
+        assert_aborted_cleanly(&reservations, &state_dir, id);
+        let raw = fs::read(state_dir.join(format!("{id}.json"))).expect("saved receipt");
+        let receipt: Receipt = serde_json::from_slice(&raw).expect("parse receipt");
+        assert_eq!(
+            receipt.boundary.expect("boundary").cgroup,
+            "/slice/tight.scope"
+        );
     }
 }

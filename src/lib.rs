@@ -108,3 +108,203 @@ pub fn target_identity_matches(
     expected_pid.is_none_or(|pid| pid == live_pid)
         && expected_start_ticks.is_none_or(|ticks| ticks == live_start_ticks)
 }
+
+/// Maximum bounded wait duration accepted by the CLI and service (24 hours).
+pub const MAX_WAIT_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// Maximum number of later requests allowed to bypass an earlier waiting
+/// request before a fairness barrier stops further bypassing.
+pub const MAX_QUEUE_BYPASSES: u32 = 1;
+
+/// Static idle capacity limits that cannot grow by waiting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticLimits {
+    pub total_memory_bytes: u64,
+    pub reserve_bytes: u64,
+    pub ceiling_bytes: u64,
+}
+
+impl StaticLimits {
+    #[must_use]
+    pub fn max_admissible_bytes(self) -> u64 {
+        self.total_memory_bytes
+            .saturating_sub(self.reserve_bytes)
+            .min(self.ceiling_bytes)
+    }
+
+    #[must_use]
+    pub fn can_ever_fit(self, request: NonZeroU64) -> bool {
+        request.get() <= self.max_admissible_bytes()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitBlockReason {
+    Memory,
+    Busy,
+    Queue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionAction {
+    Admit,
+    Queue(WaitBlockReason),
+    Defer(WaitBlockReason),
+}
+
+#[must_use]
+pub fn decide_with_wait(
+    budget: Budget,
+    static_limits: StaticLimits,
+    request: NonZeroU64,
+    slot_free: bool,
+    queue_allows_now: bool,
+    can_wait: bool,
+) -> AdmissionAction {
+    if !can_wait && !slot_free {
+        return AdmissionAction::Defer(WaitBlockReason::Busy);
+    }
+    if !static_limits.can_ever_fit(request) {
+        return AdmissionAction::Defer(WaitBlockReason::Memory);
+    }
+    let base = budget.decide(request, slot_free);
+    match (base, queue_allows_now) {
+        (Decision::Admit, true) => AdmissionAction::Admit,
+        (Decision::Admit, false) => {
+            if can_wait {
+                AdmissionAction::Queue(WaitBlockReason::Queue)
+            } else {
+                AdmissionAction::Defer(WaitBlockReason::Queue)
+            }
+        }
+        (Decision::Busy, _) => {
+            if can_wait {
+                AdmissionAction::Queue(WaitBlockReason::Busy)
+            } else {
+                AdmissionAction::Defer(WaitBlockReason::Busy)
+            }
+        }
+        (Decision::InsufficientMemory, _) => {
+            if can_wait {
+                AdmissionAction::Queue(WaitBlockReason::Memory)
+            } else {
+                AdmissionAction::Defer(WaitBlockReason::Memory)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueCandidate {
+    pub fits: bool,
+    pub bypasses: u32,
+    pub is_zero_delta_nested: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueAction {
+    AdmitIndex(usize),
+    Wait,
+}
+
+/// Pick the next queued request in arrival order with bounded backfilling.
+///
+/// An entry at index `idx` can start only if the slot is free, the entry fits
+/// current headroom, and either it is a zero-delta nested child of an active
+/// workload or every earlier waiting entry has fewer than `max_bypasses`
+/// bypasses.
+#[must_use]
+pub fn select_queued_to_admit(
+    candidates: &[QueueCandidate],
+    slot_free: bool,
+    max_bypasses: u32,
+) -> QueueAction {
+    if slot_free {
+        let mut bypass_blocked = false;
+        for (idx, candidate) in candidates.iter().enumerate() {
+            if candidate.fits && (!bypass_blocked || candidate.is_zero_delta_nested) {
+                return QueueAction::AdmitIndex(idx);
+            }
+            if candidate.bypasses >= max_bypasses {
+                bypass_blocked = true;
+            }
+        }
+    }
+    QueueAction::Wait
+}
+
+/// Decide whether a newly arriving request may bypass currently queued waiters.
+#[must_use]
+pub fn arrival_can_bypass_queue(
+    queued_bypasses: &[u32],
+    is_zero_delta_nested: bool,
+    max_bypasses: u32,
+) -> bool {
+    is_zero_delta_nested
+        || queued_bypasses
+            .iter()
+            .all(|&bypasses| bypasses < max_bypasses)
+}
+
+/// Parse a bounded wait duration into milliseconds.
+///
+/// Accepts `0` or one or more `<digits><unit>` segments using `ms`, `s`, `m`
+/// or `h` (for example `500ms`, `5s`, `1m30s`, `2h`), up to 24 hours.
+///
+/// # Errors
+///
+/// Returns a static error string when the input is empty, lacks a valid unit,
+/// contains invalid characters, overflows, or exceeds 24 hours.
+pub fn parse_duration_ms(input: &str) -> Result<u64, &'static str> {
+    if input.is_empty() {
+        return Err("Wait duration cannot be empty.");
+    }
+    if input == "0" {
+        return Ok(0);
+    }
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut total_ms = 0u64;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err("Wait duration must use digits followed by ms, s, m or h, or 0.");
+        }
+        let Ok(value) = input[num_start..i].parse::<u64>() else {
+            return Err("Wait duration exceeds the supported range.");
+        };
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i == unit_start {
+            return Err("Include a unit such as ms, s, m or h, or use 0 for no wait.");
+        }
+        let mult: u64 = match &input[unit_start..i] {
+            "ms" => 1,
+            "s" => 1_000,
+            "m" => 60 * 1_000,
+            "h" => 60 * 60 * 1_000,
+            _ => return Err("Cede does not recognise this wait unit. Use ms, s, m or h."),
+        };
+        let segment = value
+            .checked_mul(mult)
+            .ok_or("Wait duration exceeds the supported range.")?;
+        total_ms = total_ms
+            .checked_add(segment)
+            .ok_or("Wait duration exceeds the supported range.")?;
+    }
+    if total_ms > MAX_WAIT_MS {
+        return Err("Wait duration cannot exceed 24h.");
+    }
+    Ok(total_ms)
+}
+
+/// Decide whether a suspend-aware boottime deadline has been reached.
+#[must_use]
+pub fn is_deadline_reached(now_boottime_ns: u128, deadline_boottime_ns: u128) -> bool {
+    now_boottime_ns >= deadline_boottime_ns
+}

@@ -10,6 +10,8 @@ bystander=''
 locker=''
 r1=''
 r2=''
+r3=''
+ext_pid=''
 reader=''
 four_pids=()
 cleaning=0
@@ -19,12 +21,12 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/fin-release" "$state/fin-lock-release" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" 2>/dev/null || true
   if [[ -s "$state/trap-pid" ]]; then
     kill -KILL "$(<"$state/trap-pid")" 2>/dev/null || true
   fi
   local p
-  for p in "$locker" "$bystander" "$client" "$owner" "$r1" "$r2" "$reader"; do
+  for p in "$locker" "$bystander" "$client" "$owner" "$r1" "$r2" "$r3" "$ext_pid" "$reader"; do
     if [[ -n $p ]]; then
       kill "$p" 2>/dev/null || true
     fi
@@ -34,7 +36,7 @@ cleanup() {
       kill "$p" 2>/dev/null || true
     done
   fi
-  for p in "$locker" "$bystander" "$client" "$owner" "$r1" "$r2" "$reader"; do
+  for p in "$locker" "$bystander" "$client" "$owner" "$r1" "$r2" "$r3" "$ext_pid" "$reader"; do
     if [[ -n $p ]]; then
       wait "$p" 2>/dev/null || true
     fi
@@ -560,7 +562,554 @@ for p in "${four_pids[@]}"; do
 done
 four_pids=()
 "$bin" inspect "$cancel_four_id" --json | jq -e '.outcome.kind == "signaled"' >/dev/null
+wait_for service_idle
 echo 'PASS: four active runs rejected a fifth run while keeping status and cancel available'
+
+# M2: Upfront refusal of requests that can never fit the cgroup limit even when
+# idle must exit immediately without waiting for --wait, and must keep the
+# memory refusal reason even while a direct launch holds foreground.lock.
+rc=0
+timeout 2 "$bin" run --service --need-mib 129 --wait 10s -- touch unexpected 2>impossible.err || rc=$?
+test "$rc" = 75
+test ! -e unexpected
+impossible_id=$(awk '/^cede: receipt / {print $3}' impossible.err)
+"$bin" inspect "$impossible_id" --json | jq -e '
+  .outcome == {kind:"deferred", reason:"memory"} and .wait == null and .view.state == "deferred"
+' >/dev/null
+
+rm -f direct-busy-ready direct-busy-release
+"$bin" run --need-mib 1 -- sh -c '
+  touch direct-busy-ready
+  while ! test -f direct-busy-release; do sleep .01; done
+' 2>direct-busy.err &
+r1=$!
+wait_for test -e direct-busy-ready
+rc=0
+timeout 2 "$bin" run --service --need-mib 129 --wait 10s -- touch unexpected 2>impossible-busy.err || rc=$?
+test "$rc" = 75
+test ! -e unexpected
+impossible_busy_id=$(awk '/^cede: receipt / {print $3}' impossible-busy.err)
+"$bin" inspect "$impossible_busy_id" --json | jq -e '
+  .outcome == {kind:"deferred", reason:"memory"} and .wait == null and .view.state == "deferred"
+' >/dev/null
+"$bin" explain "$impossible_busy_id" | grep -F 'Lower --need-mib or raise the memory limit' >/dev/null
+touch direct-busy-release
+wait "$r1"
+r1=''
+echo 'PASS: impossible --wait request refused upfront with memory reason even when slot was busy'
+
+# M2: Two >50% workloads with --wait: second queues, is inspectable and
+# explainable from a reconnected sibling scope without double-counting, rejects
+# unauthorised or PID-targeted cancels, and starts once as soon as capacity returns.
+rm -f q-a-ready q-release-a q-starts qb.out
+"$bin" run --service --need-mib 80 -- sh -c '
+  touch q-a-ready
+  while ! test -f q-release-a; do sleep .01; done
+' 2>qa.err &
+r1=$!
+wait_for test -e q-a-ready
+wait_for grep -q '^cede: receipt ' qa.err
+
+# --wait 0 preserves immediate refusal while busy.
+rc=0
+"$bin" run --service --need-mib 80 --wait 0 -- touch unexpected 2>q-imm.err || rc=$?
+test "$rc" = 75
+test ! -e unexpected
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' q-imm.err)" --json |
+  jq -e '.outcome == {kind:"deferred", reason:"memory"} and .wait == null' >/dev/null
+
+"$bin" run --service --need-mib 80 --wait 10s -- sh -c '
+  echo B-ran >>q-starts
+  echo B-out
+  exit 17
+' >qb.out 2>qb.err &
+r2=$!
+wait_for grep -q '^cede: queued ' qb.err
+qb_id=$(awk '/^cede: receipt / {print $3}' qb.err)
+test -n "$qb_id"
+test ! -e q-starts
+
+systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.slice}" \
+  -p MemoryMax=64M -p MemorySwapMax=0 -p RuntimeMaxSec=20s -- \
+  bash -euo pipefail -s -- "$bin" "$state" "$qb_id" <<'RECONNECT_QUEUE'
+bin=$1 state=$2 qb_id=$3
+export XDG_STATE_HOME=$state
+
+# Status shows running + queued with only the running workload reserved (no double count).
+"$bin" status --json >"$state/q-status.json"
+jq -e --arg id "$qb_id" '
+  .service_state == "running"
+  and .stale == false
+  and .total_reserved_bytes == 83886080
+  and (.workloads | length) == 2
+  and any(.workloads[];
+    .id == $id
+    and .state == "queued"
+    and .stale == false
+    and .queue.reason == "memory"
+    and .queue.queue_position == 1
+    and .queue.wait_ms == 10000
+    and .queue.deadline_unix_ms == (.queue.queued_at_unix_ms + 10000)
+    and (.permissions | index("cancel") != null)
+    and (.enforced_limits | length) >= 1
+  )
+' "$state/q-status.json" >/dev/null
+
+"$bin" inspect "$qb_id" --json | jq -e --arg id "$qb_id" '
+  .id == $id
+  and .outcome == {kind:"queued", reason:"memory"}
+  and .view.state == "queued"
+  and .view.stale == false
+  and .view.queue.deadline_unix_ms > .view.queue.queued_at_unix_ms
+  and (.view.permissions | index("cancel") != null)
+' >/dev/null
+
+"$bin" inspect "$qb_id" >"$state/q-inspect.txt"
+grep -F 'This queued state is live in the service and not saved to disk yet.' "$state/q-inspect.txt" >/dev/null
+if grep -F 'Cede saved this result at' "$state/q-inspect.txt"; then exit 1; fi
+
+# Legacy version 3 control clients must never receive undecodable queued/cancelled
+# enum variants or silently cancel queued work before failing to decode.
+qa_id=$(awk '/^cede: receipt / {print $3}' "$state/qa.err")
+python3 - "$state/cede/owner.sock" "$state/cede/owner.token" "$qa_id" "$qb_id" <<'PYEOF'
+import json, pathlib, socket, sys
+
+sock_path, token_path, run_id, queue_id = sys.argv[1:5]
+token = pathlib.Path(token_path).read_text(encoding="utf-8").strip()
+legacy_states = {"starting", "running", "cancel_pending", "deferred", "launch_failed", "completed", "unknown"}
+
+def send_v3(payload):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
+        s.settimeout(5.0)
+        s.connect(sock_path)
+        s.send(b"\x03" + json.dumps(payload).encode())
+        return json.loads(s.recv(65536).decode())
+
+status = send_v3({"Status": {"token": token}})
+assert "Status" in status, status
+workloads = status["Status"]["workloads"]
+assert all(w["state"] in legacy_states for w in workloads), workloads
+assert all(w["id"] != queue_id for w in workloads), workloads
+assert any(w["id"] == run_id and w["state"] == "running" for w in workloads), workloads
+
+insp_run = send_v3({"Inspect": {"id": run_id, "token": None}})
+assert "Inspect" in insp_run and insp_run["Inspect"]["id"] == run_id and insp_run["Inspect"]["state"] == "running", insp_run
+assert "cancel" not in insp_run["Inspect"]["permissions"], insp_run
+
+insp_q = send_v3({"Inspect": {"id": queue_id, "token": token}})
+assert "Error" in insp_q and "newer cede client" in insp_q["Error"], insp_q
+
+cancel_q = send_v3({
+    "Cancel": {
+        "token": token,
+        "id": queue_id,
+        "expected_pid": None,
+        "expected_start_ticks": None,
+    }
+})
+assert "Error" in cancel_q and "newer cede client" in cancel_q["Error"], cancel_q
+PYEOF
+# Confirm the legacy v3 cancel refusal left qb_id untouched in the queue.
+"$bin" status --json | jq -e --arg id "$qb_id" 'any(.workloads[]; .id == $id and .state == "queued")' >/dev/null
+
+"$bin" explain "$qb_id" --json | jq -e --arg id "$qb_id" '
+  .id == $id
+  and .state == "queued"
+  and .stale == false
+  and .queue.reason == "memory"
+  and .queue.queue_position == 1
+  and .queue.deadline_unix_ms > .queue.queued_at_unix_ms
+  and (.permissions | index("cancel") != null)
+' >/dev/null
+"$bin" explain "$qb_id" >"$state/q-explain.txt"
+grep -F 'waiting for memory' "$state/q-explain.txt" >/dev/null
+grep -F 'The wait deadline expires at ' "$state/q-explain.txt" >/dev/null
+grep -F "cede cancel $qb_id" "$state/q-explain.txt" >/dev/null
+
+# Unauthorised cancel of queued workload is rejected.
+python3 - "$state/cede/owner.sock" "$qb_id" <<'PYEOF'
+import json, socket, sys
+sock_path, wid = sys.argv[1], sys.argv[2]
+req = b"\x03" + json.dumps({
+    "Cancel": {
+        "token": "0" * 64,
+        "id": wid,
+        "expected_pid": None,
+        "expected_start_ticks": None,
+    }
+}).encode()
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
+    s.settimeout(5.0)
+    s.connect(sock_path)
+    s.send(req)
+    reply = json.loads(s.recv(65536).decode())
+    assert "Error" in reply and "not authorised" in reply["Error"], reply
+PYEOF
+
+# PID-targeted cancel on a queued workload with no PID is rejected.
+if "$bin" cancel "$qb_id" --expect-pid 12345 2>"$state/q-pid-cancel.err"; then exit 1; fi
+grep -F 'waiting in the queue and has no process ID yet' "$state/q-pid-cancel.err" >/dev/null
+RECONNECT_QUEUE
+
+touch q-release-a
+wait "$r1"
+r1=''
+rc=0; wait "$r2" || rc=$?
+r2=''
+test "$rc" = 17
+printf 'B-ran\n' | cmp - q-starts
+printf 'B-out\n' | cmp - qb.out
+test "$(grep -c '^cede: receipt ' qb.err)" = 1
+"$bin" inspect "$qb_id" --json | jq -e '
+  .outcome == {kind:"exited", code:17}
+  and .view.state == "completed"
+  and .wait.resolution == "admitted"
+  and .wait.reason == "memory"
+' >/dev/null
+wait_for service_idle
+echo 'PASS: queued workload showed live wait details across terminals and started once when capacity returned'
+
+# M2: Cancel while waiting removes the workload cleanly so freeing capacity
+# afterward never starts it.
+rm -f qc-ready qc-release qc-started
+"$bin" run --service --need-mib 80 -- sh -c '
+  touch qc-ready
+  while ! test -f qc-release; do sleep .01; done
+' 2>qca.err &
+r1=$!
+wait_for test -e qc-ready
+"$bin" run --service --need-mib 80 --wait 10s -- sh -c 'touch qc-started' 2>qcb.err &
+r2=$!
+wait_for grep -q '^cede: queued ' qcb.err
+qcb_id=$(awk '/^cede: receipt / {print $3}' qcb.err)
+
+systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.slice}" \
+  -p MemoryMax=64M -p MemorySwapMax=0 -p RuntimeMaxSec=20s -- \
+  bash -euo pipefail -s -- "$bin" "$state" "$qcb_id" <<'CANCEL_QUEUE'
+bin=$1 state=$2 qcb_id=$3
+export XDG_STATE_HOME=$state
+"$bin" cancel "$qcb_id" --json | jq -e --arg id "$qcb_id" '
+  .id == $id and .state == "cancelled" and .stale == false and .pid == null and .start_time_ticks == null
+' >/dev/null
+"$bin" inspect "$qcb_id" --json | jq -e '
+  .outcome == {kind:"cancelled"} and .view.state == "cancelled" and .wait.resolution == "cancelled"
+' >/dev/null
+CANCEL_QUEUE
+
+rc=0; wait "$r2" || rc=$?
+r2=''
+test "$rc" = 1
+touch qc-release
+wait "$r1"
+r1=''
+wait_for service_idle
+"$bin" run --service --need-mib 80 -- true 2>after-qcancel.err
+test ! -e qc-started
+"$bin" explain "$qcb_id" --json | jq -e '.state == "cancelled" and .stale == false and .wait.resolution == "cancelled"' >/dev/null
+echo 'PASS: cancelling a queued workload prevented launch after capacity returned'
+
+# M2: Expired wait deadline removes the workload cleanly so freeing capacity
+# afterward never starts it.
+rm -f qe-ready qe-release qe-started
+"$bin" run --service --need-mib 80 -- sh -c '
+  touch qe-ready
+  while ! test -f qe-release; do sleep .01; done
+' 2>qea.err &
+r1=$!
+wait_for test -e qe-ready
+rc=0
+"$bin" run --service --need-mib 80 --wait 300ms -- sh -c 'touch qe-started' 2>qeb.err || rc=$?
+test "$rc" = 75
+qeb_id=$(awk '/^cede: receipt / {print $3}' qeb.err)
+"$bin" inspect "$qeb_id" --json | jq -e '
+  .outcome == {kind:"deferred", reason:"memory"}
+  and .view.state == "deferred"
+  and .wait.resolution == "expired"
+  and .wait.wait_ms == 300
+' >/dev/null
+"$bin" explain "$qeb_id" | grep -F 'wait deadline expired' >/dev/null
+touch qe-release
+wait "$r1"
+r1=''
+wait_for service_idle
+"$bin" run --service --need-mib 80 -- true 2>after-qexpire.err
+test ! -e qe-started
+echo 'PASS: expired wait deadline prevented launch after capacity returned'
+
+# M2: External non-Cede memory usage blocks a queued workload until external
+# memory drops, then starts it once without asking the caller to resubmit.
+rm -f ext-ready ext-release ext-starts
+python3 - "$state/ext-ready" "$state/ext-release" <<'PYEOF' &
+import os, pathlib, sys, time
+
+ready_path, release_path = sys.argv[1], sys.argv[2]
+buf = bytearray(72 * 1024 * 1024)
+for off in range(0, len(buf), 4096):
+    buf[off] = 1
+pathlib.Path(ready_path).write_text("ready\n", encoding="utf-8")
+deadline = time.monotonic() + 15.0
+while not os.path.exists(release_path) and time.monotonic() < deadline:
+    time.sleep(0.01)
+PYEOF
+ext_pid=$!
+wait_for test -e ext-ready
+"$bin" run --service --need-mib 80 --wait 10s -- sh -c 'echo ext-ran >>ext-starts' 2>extc.err &
+r1=$!
+wait_for grep -q '^cede: queued ' extc.err
+extc_id=$(awk '/^cede: receipt / {print $3}' extc.err)
+test ! -e ext-starts
+"$bin" status --json | jq -e --arg id "$extc_id" '
+  .total_reserved_bytes == 0
+  and any(.workloads[];
+    .id == $id and .state == "queued" and .queue.reason == "memory" and .queue.reserved_bytes == 0
+  )
+' >/dev/null
+touch ext-release
+wait "$ext_pid"
+ext_pid=''
+wait "$r1"
+r1=''
+printf 'ext-ran\n' | cmp - ext-starts
+"$bin" inspect "$extc_id" --json | jq -e '
+  .outcome == {kind:"exited", code:0} and .wait.resolution == "admitted" and .wait.reason == "memory"
+' >/dev/null
+wait_for service_idle
+echo 'PASS: external memory drop woke and admitted the queued workload once'
+
+# M2: Bounded-bypass fairness lets one smaller job progress while a large job
+# waits, then prevents further smaller jobs from starving the large job.
+rm -f fair-r1-ready fair-r1-release fair-order
+"$bin" run --service --need-mib 60 -- sh -c '
+  touch fair-r1-ready
+  while ! test -f fair-r1-release; do sleep .01; done
+' 2>fair-r1.err &
+r1=$!
+wait_for test -e fair-r1-ready
+"$bin" run --service --need-mib 80 --wait 10s -- sh -c 'echo L1 >>fair-order' 2>fair-l1.err &
+r2=$!
+wait_for grep -q '^cede: queued ' fair-l1.err
+fair_l1_id=$(awk '/^cede: receipt / {print $3}' fair-l1.err)
+
+# First small job bypasses L1 and completes while R1 still runs.
+"$bin" run --service --need-mib 20 --wait 10s -- sh -c 'echo S1 >>fair-order' 2>fair-s1.err
+printf 'S1\n' | cmp - fair-order
+
+# After one bypass, an immediate small job is refused with reason "queue"
+# (not "busy") so it cannot starve L1 and explains the observed cause accurately.
+rc=0
+"$bin" run --service --need-mib 20 --wait 0 -- touch unexpected 2>fair-s2.err || rc=$?
+test "$rc" = 75
+test ! -e unexpected
+fair_s2_id=$(awk '/^cede: receipt / {print $3}' fair-s2.err)
+"$bin" inspect "$fair_s2_id" --json |
+  jq -e '.outcome == {kind:"deferred", reason:"queue"}' >/dev/null
+"$bin" explain "$fair_s2_id" | grep -F 'An earlier queued request has priority in the queue.' >/dev/null
+if "$bin" explain "$fair_s2_id" | grep -F 'Another request held the slot.'; then exit 1; fi
+
+# A 52 MiB waiter fits alongside R1 (60+52=112<=128) but waits behind L1 due to
+# the bypass barrier, and cannot overlap with L1 (80+52=132>128).
+"$bin" run --service --need-mib 52 --wait 10s -- sh -c 'echo S3 >>fair-order' 2>fair-s3.err &
+r3=$!
+wait_for grep -q '^cede: queued ' fair-s3.err
+fair_s3_id=$(awk '/^cede: receipt / {print $3}' fair-s3.err)
+"$bin" status --json | jq -e --arg l1 "$fair_l1_id" --arg s3 "$fair_s3_id" '
+  any(.workloads[]; .id == $l1 and .state == "queued" and .queue.queue_position == 1 and .queue.reason == "memory")
+  and any(.workloads[]; .id == $s3 and .state == "queued" and .queue.queue_position == 2 and .queue.reason == "queue")
+' >/dev/null
+"$bin" explain "$fair_s3_id" >"$state/fair-s3-explain.txt"
+grep -F 'waiting for an earlier queued request. You requested ' "$state/fair-s3-explain.txt" >/dev/null
+if grep -F 'because you requested' "$state/fair-s3-explain.txt"; then exit 1; fi
+printf 'S1\n' | cmp - fair-order
+
+touch fair-r1-release
+wait "$r1"; r1=''
+wait "$r2"; r2=''
+wait "$r3"; r3=''
+printf 'S1\nL1\nS3\n' | cmp - fair-order
+wait_for service_idle
+echo 'PASS: bounded-bypass fairness prevented head-of-line blocking and starvation'
+
+# M2: Disconnecting the client while queued still runs and collects the exit.
+rm -f qd-ready qd-release qd-starts
+"$bin" run --service --need-mib 80 -- sh -c '
+  touch qd-ready
+  while ! test -f qd-release; do sleep .01; done
+' 2>qda.err &
+r1=$!
+wait_for test -e qd-ready
+"$bin" run --service --need-mib 80 --wait 10s -- sh -c 'echo D-ran >>qd-starts; exit 23' 2>qdb.err &
+r2=$!
+wait_for grep -q '^cede: queued ' qdb.err
+qdb_id=$(awk '/^cede: receipt / {print $3}' qdb.err)
+kill -KILL "$r2"
+wait "$r2" 2>/dev/null || true
+r2=''
+touch qd-release
+wait "$r1"
+r1=''
+qd_collected() {
+  "$bin" inspect "$qdb_id" --json |
+    jq -e '.outcome == {kind:"exited", code:23} and .wait.resolution == "admitted"' >/dev/null
+}
+wait_for qd_collected
+printf 'D-ran\n' | cmp - qd-starts
+wait_for service_idle
+echo 'PASS: queued workload ran and collected exit after client disconnect'
+
+# M2: Replacing a queued workload's working directory with a new directory at
+# the same path before promotion must refuse launch rather than running inside
+# the replacement directory, and must release the memory reservation.
+rm -rf wt-dir wt-ready wt-release
+mkdir wt-dir
+"$bin" run --service --need-mib 80 -- sh -c '
+  touch wt-ready
+  while ! test -f wt-release; do sleep .01; done
+' 2>wta.err &
+r1=$!
+wait_for test -e wt-ready
+(cd wt-dir && "$bin" run --service --need-mib 80 --wait 10s -- sh -c 'touch ran-in-replacement') 2>wtb.err &
+r2=$!
+wait_for grep -q '^cede: queued ' wtb.err
+wtb_id=$(awk '/^cede: receipt / {print $3}' wtb.err)
+rm -rf wt-dir
+mkdir wt-dir
+touch wt-release
+wait "$r1"
+r1=''
+rc=0; wait "$r2" || rc=$?
+r2=''
+test "$rc" = 1
+test ! -e wt-dir/ran-in-replacement
+grep -F 'working directory changed while waiting to start' wtb.err >/dev/null
+"$bin" inspect "$wtb_id" --json | jq -e '
+  .outcome == {kind:"launch_failed"} and .wait.resolution == "admitted"
+' >/dev/null
+wait_for service_idle
+"$bin" run --service --need-mib 80 -- true 2>after-wt.err
+# A search-only (0111) working directory has no read permission, yet chdir
+# succeeds; service launches must still work from it.
+rm -rf exec-only-dir
+mkdir -m 0700 exec-only-dir
+chmod 0111 exec-only-dir
+exec_only_pwd=$(cd exec-only-dir && "$bin" run --service --need-mib 4 -- pwd 2>"$state/exec-only.err")
+chmod 0700 exec-only-dir
+test "$exec_only_pwd" = "$state/exec-only-dir"
+echo 'PASS: replaced working directory refused launch after queue promotion'
+
+# M2: While cancellation or expiry of a queued workload is blocked on the
+# receipt directory lock, status, inspect and explain must keep reporting a
+# non-cancellable finalising snapshot instead of dropping the announced ID.
+rm -f qfin-ready qfin-release qfin-lock-held qfin-lock-release
+"$bin" run --service --need-mib 80 -- sh -c '
+  touch qfin-ready
+  while ! test -f qfin-release; do sleep .01; done
+' 2>qfin-hold.err &
+r1=$!
+wait_for test -e qfin-ready
+
+# Case 1: queued cancel blocked while saving receipt.
+"$bin" run --service --need-mib 80 --wait 10s -- touch unexpected 2>qfin-can.err &
+r2=$!
+wait_for grep -q '^cede: queued ' qfin-can.err
+qfin_can_id=$(awk '/^cede: receipt / {print $3}' qfin-can.err)
+python3 - "$state/cede" "$state/qfin-lock-held" "$state/qfin-lock-release" <<'PYEOF' &
+import fcntl, os, pathlib, sys, time
+
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    pathlib.Path(sys.argv[2]).write_text("locked\n", encoding="utf-8")
+    deadline = time.monotonic() + 10.0
+    while not os.path.exists(sys.argv[3]) and time.monotonic() < deadline:
+        time.sleep(0.01)
+finally:
+    os.close(fd)
+PYEOF
+locker=$!
+wait_for test -e qfin-lock-held
+"$bin" cancel "$qfin_can_id" --json >qfin-can-reply.json 2>qfin-can-cmd.err &
+can_pid=$!
+qfin_can_visible() {
+  "$bin" status --json | jq -e --arg id "$qfin_can_id" '
+    any(.workloads[]; .id == $id and .state == "cancelled" and .stale == true
+      and (.permissions | index("cancel") == null))
+  ' >/dev/null
+}
+wait_for qfin_can_visible
+"$bin" inspect "$qfin_can_id" --json | jq -e '
+  .outcome == {kind:"cancelled"} and .view.state == "cancelled" and .view.stale == true
+  and (.view.permissions | index("cancel") == null)
+' >/dev/null
+"$bin" inspect "$qfin_can_id" | grep -F 'This finalising state is live in the service' >/dev/null
+"$bin" inspect "$qfin_can_id" | grep -F 'Cede is still saving the final receipt to disk.' >/dev/null
+if "$bin" inspect "$qfin_can_id" | grep -F 'could not refresh live cgroup limits'; then exit 1; fi
+"$bin" explain "$qfin_can_id" --json | jq -e '
+  .state == "cancelled" and .stale == true and (.permissions | index("cancel") == null)
+' >/dev/null
+if "$bin" cancel "$qfin_can_id" 2>qfin-can2.err; then exit 1; fi
+grep -F 'already cancelled' qfin-can2.err >/dev/null
+touch qfin-lock-release
+wait "$locker"; locker=''
+wait "$can_pid"
+rc=0; wait "$r2" || rc=$?
+r2=''
+test "$rc" = 1
+"$bin" inspect "$qfin_can_id" --json | jq -e '.outcome == {kind:"cancelled"} and .view.stale == false' >/dev/null
+
+# Case 2: queued expiry blocked while saving receipt. Acquire the directory
+# lock before submitting so a slow runner cannot finish expiry before locking.
+rm -f qfin-lock-held qfin-lock-release
+python3 - "$state/cede" "$state/qfin-lock-held" "$state/qfin-lock-release" <<'PYEOF' &
+import fcntl, os, pathlib, sys, time
+
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    pathlib.Path(sys.argv[2]).write_text("locked\n", encoding="utf-8")
+    deadline = time.monotonic() + 10.0
+    while not os.path.exists(sys.argv[3]) and time.monotonic() < deadline:
+        time.sleep(0.01)
+finally:
+    os.close(fd)
+PYEOF
+locker=$!
+wait_for test -e qfin-lock-held
+"$bin" run --service --need-mib 80 --wait 250ms -- touch unexpected 2>qfin-exp.err &
+r2=$!
+wait_for grep -q '^cede: queued ' qfin-exp.err
+qfin_exp_id=$(awk '/^cede: receipt / {print $3}' qfin-exp.err)
+qfin_exp_visible() {
+  "$bin" status --json | jq -e --arg id "$qfin_exp_id" '
+    any(.workloads[]; .id == $id and .state == "deferred" and .stale == true
+      and (.permissions | index("cancel") == null))
+  ' >/dev/null
+}
+wait_for qfin_exp_visible
+"$bin" inspect "$qfin_exp_id" --json | jq -e '
+  .outcome == {kind:"deferred", reason:"memory"}
+  and .wait.resolution == "expired"
+  and .view.state == "deferred"
+  and .view.stale == true
+  and (.view.permissions | index("cancel") == null)
+' >/dev/null
+"$bin" explain "$qfin_exp_id" --json | jq -e '
+  .state == "deferred" and .stale == true and .wait.resolution == "expired"
+  and (.permissions | index("cancel") == null)
+' >/dev/null
+if "$bin" cancel "$qfin_exp_id" 2>qfin-exp-can.err; then exit 1; fi
+grep -F 'already expired' qfin-exp-can.err >/dev/null
+touch qfin-lock-release
+wait "$locker"; locker=''
+rc=0; wait "$r2" || rc=$?
+r2=''
+test "$rc" = 75
+"$bin" inspect "$qfin_exp_id" --json | jq -e '.outcome == {kind:"deferred", reason:"memory"} and .view.stale == false' >/dev/null
+
+touch qfin-release
+wait "$r1"; r1=''
+wait_for service_idle
+test ! -e unexpected
+echo 'PASS: queued cancellation and expiry stay visible while saving their receipts'
 
 # A corrupt receipt file must be reported by status and doctor rather than
 # silently ignored.
