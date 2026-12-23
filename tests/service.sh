@@ -592,7 +592,11 @@ impossible_busy_id=$(awk '/^cede: receipt / {print $3}' impossible-busy.err)
 "$bin" inspect "$impossible_busy_id" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"} and .wait == null and .view.state == "deferred"
 ' >/dev/null
-"$bin" explain "$impossible_busy_id" | grep -F 'Lower --need-mib or raise the memory limit' >/dev/null
+if "$bin" explain "$impossible_busy_id" --json | jq -e 'any(.enforced_limits[]; .high_bytes != null and .high_bytes < 135266304)' >/dev/null; then
+  "$bin" explain "$impossible_busy_id" | grep -F 'Lower --need-mib or raise memory.high' >/dev/null
+else
+  "$bin" explain "$impossible_busy_id" | grep -F 'Lower --need-mib or raise the memory limit' >/dev/null
+fi
 touch direct-busy-release
 wait "$r1"
 r1=''
@@ -878,26 +882,38 @@ echo 'PASS: external memory drop woke and admitted the queued workload once'
 
 # M2: Bounded-bypass fairness lets one smaller job progress while a large job
 # waits, then prevents further smaller jobs from starving the large job.
+# Derive request sizes from the live effective ceiling so custom CEDE_TEST_SLICE
+# throttles (for example MemoryHigh=96M) preserve all overlap and exclusion rules.
+fair_cap_mib=$("$bin" status --json | jq '
+  ([.enforced_limits[] | (.max_bytes // empty), (.high_bytes // empty)] | min / 1048576) | floor
+')
+fair_l1=$((fair_cap_mib * 11 / 16))
+fair_r1=$((fair_cap_mib * 3 / 8))
+fair_s1=$((fair_cap_mib / 8))
+fair_s3=$fair_r1
+test "$fair_s1" -ge 4
+test $((fair_r1 + fair_l1)) -gt "$fair_cap_mib"
+test $((fair_l1 + fair_s3)) -gt "$fair_cap_mib"
 rm -f fair-r1-ready fair-r1-release fair-order
-"$bin" run --service --need-mib 60 -- sh -c '
+"$bin" run --service --need-mib "$fair_r1" -- sh -c '
   touch fair-r1-ready
   while ! test -f fair-r1-release; do sleep .01; done
 ' 2>fair-r1.err &
 r1=$!
 wait_for test -e fair-r1-ready
-"$bin" run --service --need-mib 80 --wait 10s -- sh -c 'echo L1 >>fair-order' 2>fair-l1.err &
+"$bin" run --service --need-mib "$fair_l1" --wait 10s -- sh -c 'echo L1 >>fair-order' 2>fair-l1.err &
 r2=$!
 wait_for grep -q '^cede: queued ' fair-l1.err
 fair_l1_id=$(awk '/^cede: receipt / {print $3}' fair-l1.err)
 
 # First small job bypasses L1 and completes while R1 still runs.
-"$bin" run --service --need-mib 20 --wait 10s -- sh -c 'echo S1 >>fair-order' 2>fair-s1.err
+"$bin" run --service --need-mib "$fair_s1" --wait 10s -- sh -c 'echo S1 >>fair-order' 2>fair-s1.err
 printf 'S1\n' | cmp - fair-order
 
 # After one bypass, an immediate small job is refused with reason "queue"
 # (not "busy") so it cannot starve L1 and explains the observed cause accurately.
 rc=0
-"$bin" run --service --need-mib 20 --wait 0 -- touch unexpected 2>fair-s2.err || rc=$?
+"$bin" run --service --need-mib "$fair_s1" --wait 0 -- touch unexpected 2>fair-s2.err || rc=$?
 test "$rc" = 75
 test ! -e unexpected
 fair_s2_id=$(awk '/^cede: receipt / {print $3}' fair-s2.err)
@@ -906,9 +922,9 @@ fair_s2_id=$(awk '/^cede: receipt / {print $3}' fair-s2.err)
 "$bin" explain "$fair_s2_id" | grep -F 'An earlier queued request has priority in the queue.' >/dev/null
 if "$bin" explain "$fair_s2_id" | grep -F 'Another request held the slot.'; then exit 1; fi
 
-# A 52 MiB waiter fits alongside R1 (60+52=112<=128) but waits behind L1 due to
-# the bypass barrier, and cannot overlap with L1 (80+52=132>128).
-"$bin" run --service --need-mib 52 --wait 10s -- sh -c 'echo S3 >>fair-order' 2>fair-s3.err &
+# S3 fits alongside R1 (fair_r1 + fair_s3 <= 3/4 of effective capacity) but
+# waits behind L1 due to the bypass barrier, and cannot overlap with L1.
+"$bin" run --service --need-mib "$fair_s3" --wait 10s -- sh -c 'echo S3 >>fair-order' 2>fair-s3.err &
 r3=$!
 wait_for grep -q '^cede: queued ' fair-s3.err
 fair_s3_id=$(awk '/^cede: receipt / {print $3}' fair-s3.err)

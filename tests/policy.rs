@@ -1,9 +1,10 @@
 use cede::{
-    AdmissionAction, Budget, Decision, MAX_QUEUE_BYPASSES, MAX_WAIT_MS, QueueAction,
-    QueueCandidate, StaticLimits, WaitBlockReason, arrival_can_bypass_queue,
-    competing_reserved_bytes, constant_time_eq, decide_with_wait, is_deadline_reached,
-    is_same_or_descendant, is_valid_cgroup_path, parse_duration_ms, preserves_all_limits,
-    select_queued_to_admit, subtree_reserved_bytes, target_identity_matches,
+    AdmissionAction, Budget, Decision, GroupMemory, HeadroomBound, MAX_QUEUE_BYPASSES, MAX_WAIT_MS,
+    MemoryLimitKind, QueueAction, QueueCandidate, StaticBound, StaticLimits, WaitBlockReason,
+    arrival_can_bypass_queue, competing_reserved_bytes, constant_time_eq, decide_with_wait,
+    effective_cgroup_limits, is_deadline_reached, is_same_or_descendant,
+    is_same_or_descendant_limit, is_valid_cgroup_path, is_valid_limit_path, parse_duration_ms,
+    preserves_all_limits, select_queued_to_admit, subtree_reserved_bytes, target_identity_matches,
 };
 use std::num::NonZeroU64;
 
@@ -141,6 +142,14 @@ fn boundary_preservation_matches_ancestor_contract() {
         &["/user.slice/compute.slice"],
     ));
     assert!(!preserves_all_limits("/", &[]));
+    assert!(is_valid_limit_path("/"));
+    assert!(is_same_or_descendant_limit("/pool/job.scope", "/"));
+    assert!(!is_same_or_descendant_limit("/", "/"));
+    assert!(preserves_all_limits("/pool/job.scope", &["/pool", "/"]));
+    assert!(!preserves_all_limits(
+        "/pool/job.scope",
+        &["/pool/caller", "/"],
+    ));
 }
 
 #[test]
@@ -214,6 +223,7 @@ fn wait_policy_refuses_impossible_requests_and_matches_immediate() {
         ceiling_bytes: 64,
     };
     assert_eq!(static_limits.max_admissible_bytes(), 64);
+    assert_eq!(static_limits.bound(), StaticBound::Cgroup);
     assert!(static_limits.can_ever_fit(NonZeroU64::new(64).unwrap()));
     assert!(!static_limits.can_ever_fit(NonZeroU64::new(65).unwrap()));
 
@@ -224,6 +234,7 @@ fn wait_policy_refuses_impossible_requests_and_matches_immediate() {
         ceiling_bytes: 128,
     };
     assert_eq!(host_tight.max_admissible_bytes(), 50);
+    assert_eq!(host_tight.bound(), StaticBound::HostMemory);
     assert!(host_tight.can_ever_fit(NonZeroU64::new(50).unwrap()));
     assert!(!host_tight.can_ever_fit(NonZeroU64::new(51).unwrap()));
 
@@ -411,4 +422,189 @@ fn wait_expiry_uses_boottime_deadline() {
     let deadline_ns = start_ns + 300_000_000_000;
     let after_suspend_ns = start_ns + 28_800_000_000_000;
     assert!(is_deadline_reached(after_suspend_ns, deadline_ns));
+}
+
+fn reference_effective(
+    groups: &[GroupMemory],
+) -> Option<(
+    u64,
+    MemoryLimitKind,
+    usize,
+    u64,
+    MemoryLimitKind,
+    usize,
+    u64,
+)> {
+    let mut ceiling: Option<(u64, u8, usize, MemoryLimitKind)> = None;
+    let mut free: Option<(u64, u8, usize, MemoryLimitKind, u64)> = None;
+    for (idx, g) in groups.iter().enumerate() {
+        for (kind, rank, val) in [
+            (MemoryLimitKind::MemoryMax, 0u8, g.max_bytes),
+            (MemoryLimitKind::MemoryHigh, 1u8, g.high_bytes),
+        ] {
+            let Some(limit) = val else { continue };
+            let c_key = (limit, rank, idx);
+            if ceiling.is_none_or(|b| c_key < (b.0, b.1, b.2)) {
+                ceiling = Some((limit, rank, idx, kind));
+            }
+            let rem = u128::from(limit).saturating_sub(u128::from(g.current_bytes));
+            let rem_u64 = u64::try_from(rem).unwrap();
+            let f_key = (rem_u64, rank, idx);
+            if free.is_none_or(|b| f_key < (b.0, b.1, b.2)) {
+                free = Some((rem_u64, rank, idx, kind, limit));
+            }
+        }
+    }
+    let c = ceiling?;
+    let f = free?;
+    Some((c.0, c.3, c.2, f.0, f.3, f.2, f.4))
+}
+
+fn assert_exhaustive_two_level_cgroup_limits() {
+    let opt_vals = [None, Some(0), Some(4), Some(8), Some(u64::MAX)];
+    let currents = [0, 3, 8, u64::MAX];
+    for l_max in opt_vals {
+        for l_high in opt_vals {
+            for l_cur in currents {
+                let leaf = GroupMemory {
+                    max_bytes: l_max,
+                    high_bytes: l_high,
+                    current_bytes: l_cur,
+                };
+                for p_max in [None, Some(4), Some(8)] {
+                    for p_high in [None, Some(3), Some(8)] {
+                        for p_cur in [0, 2, 6] {
+                            let parent = GroupMemory {
+                                max_bytes: p_max,
+                                high_bytes: p_high,
+                                current_bytes: p_cur,
+                            };
+                            let groups = [leaf, parent];
+                            let got = effective_cgroup_limits(&groups);
+                            let expected = reference_effective(&groups);
+                            assert_eq!(
+                                got.map(|e| (
+                                    e.ceiling_bytes,
+                                    e.ceiling_kind,
+                                    e.ceiling_index,
+                                    e.free_bytes,
+                                    e.free_kind,
+                                    e.free_index,
+                                    e.free_limit_bytes,
+                                )),
+                                expected,
+                                "groups={groups:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cgroup_limits_count_memory_high_throttle_and_ancestors() {
+    assert_eq!(effective_cgroup_limits(&[]), None);
+    assert_eq!(
+        effective_cgroup_limits(&[GroupMemory {
+            max_bytes: None,
+            high_bytes: None,
+            current_bytes: 10,
+        }]),
+        None
+    );
+
+    // Issue #23 incident: 5,412 MiB used, 8,192 MiB memory.high, 18,432 MiB memory.max.
+    // A 4,096 MiB request fits below memory.max (13,020 MiB left) but not below
+    // memory.high (2,780 MiB left).
+    let mib = 1024u64 * 1024;
+    let incident = effective_cgroup_limits(&[GroupMemory {
+        max_bytes: Some(18_432 * mib),
+        high_bytes: Some(8_192 * mib),
+        current_bytes: 5_412 * mib,
+    }])
+    .unwrap();
+    assert_eq!(incident.ceiling_bytes, 8_192 * mib);
+    assert_eq!(incident.ceiling_kind, MemoryLimitKind::MemoryHigh);
+    assert_eq!(incident.free_bytes, 2_780 * mib);
+    assert_eq!(incident.free_kind, MemoryLimitKind::MemoryHigh);
+    assert_eq!(incident.free_limit_bytes, 8_192 * mib);
+    let incident_budget = Budget {
+        available_bytes: 32_768 * mib,
+        reserve_bytes: 4_096 * mib,
+        cgroup_free_bytes: incident.free_bytes,
+        shared_free_bytes: None,
+        reserved_bytes: 0,
+    };
+    let req_4gib = NonZeroU64::new(4_096 * mib).unwrap();
+    assert_eq!(
+        incident_budget.decide(req_4gib, true),
+        Decision::InsufficientMemory
+    );
+    assert_eq!(incident_budget.headroom_bound(), HeadroomBound::Cgroup);
+    // Still feasible when idle (4,096 <= 8,192), so --wait queues instead of refusing upfront.
+    let incident_static = StaticLimits {
+        total_memory_bytes: 32_768 * mib,
+        reserve_bytes: 4_096 * mib,
+        ceiling_bytes: incident.ceiling_bytes,
+    };
+    assert_eq!(
+        decide_with_wait(incident_budget, incident_static, req_4gib, true, true, true),
+        AdmissionAction::Queue(WaitBlockReason::Memory)
+    );
+    // Request exceeding memory.high (9,000 > 8,192) refuses upfront even with --wait.
+    let req_9gib = NonZeroU64::new(9_000 * mib).unwrap();
+    assert_eq!(
+        decide_with_wait(incident_budget, incident_static, req_9gib, true, true, true),
+        AdmissionAction::Defer(WaitBlockReason::Memory)
+    );
+
+    // Tie-break: memory.max wins over memory.high at the same byte count even
+    // when memory.high is on an inner group and memory.max is on a parent.
+    let tie = effective_cgroup_limits(&[
+        GroupMemory {
+            max_bytes: None,
+            high_bytes: Some(80),
+            current_bytes: 10,
+        },
+        GroupMemory {
+            max_bytes: Some(80),
+            high_bytes: None,
+            current_bytes: 10,
+        },
+    ])
+    .unwrap();
+    assert_eq!(tie.ceiling_bytes, 80);
+    assert_eq!(tie.ceiling_kind, MemoryLimitKind::MemoryMax);
+    assert_eq!(tie.ceiling_index, 1);
+    assert_eq!(tie.free_bytes, 70);
+    assert_eq!(tie.free_kind, MemoryLimitKind::MemoryMax);
+    assert_eq!(tie.free_index, 1);
+
+    // Scoped budget: competing reservations pull parent memory.high below leaf memory.max.
+    let scoped = Budget {
+        available_bytes: 500,
+        reserve_bytes: 50,
+        cgroup_free_bytes: 63,
+        shared_free_bytes: Some(70),
+        reserved_bytes: 20,
+    };
+    assert_eq!(scoped.headroom(), 50);
+    assert_eq!(scoped.headroom_bound(), HeadroomBound::SharedCgroup);
+    let scoped_leaf = Budget {
+        reserved_bytes: 0,
+        ..scoped
+    };
+    assert_eq!(scoped_leaf.headroom(), 63);
+    assert_eq!(scoped_leaf.headroom_bound(), HeadroomBound::Cgroup);
+    let scoped_host = Budget {
+        available_bytes: 100,
+        reserve_bytes: 40,
+        ..scoped
+    };
+    assert_eq!(scoped_host.headroom(), 40);
+    assert_eq!(scoped_host.headroom_bound(), HeadroomBound::HostMemory);
+
+    assert_exhaustive_two_level_cgroup_limits();
 }

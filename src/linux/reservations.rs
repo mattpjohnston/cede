@@ -6,8 +6,8 @@ use super::{
 };
 use crate::{
     receipt::{
-        Boundary, GroupLimit, Memory, Outcome, Reason, Receipt, WaitReason, WaitRecord,
-        WaitResolution, now_unix_ms,
+        BindingLimit, Boundary, GroupLimit, Memory, Outcome, Reason, Receipt, WaitReason,
+        WaitRecord, WaitResolution, now_unix_ms,
     },
     view::{ActionPermission, CancelReport, QueueWaitView, WorkloadState, WorkloadView},
 };
@@ -55,6 +55,28 @@ pub struct QueueAnnouncement {
     pub id: Uuid,
     pub reason: WaitReason,
     pub deadline_unix_ms: u64,
+    pub binding_limit: Option<BindingLimit>,
+}
+
+impl QueueAnnouncement {
+    pub fn format_queued_line(&self) -> String {
+        if self.reason == WaitReason::Memory
+            && let Some(binding) = &self.binding_limit
+        {
+            format!(
+                "cede: queued until Unix time {} ms waiting for {}. The binding limit is {}.",
+                self.deadline_unix_ms,
+                self.reason.phrase(),
+                binding.phrase()
+            )
+        } else {
+            format!(
+                "cede: queued until Unix time {} ms waiting for {}.",
+                self.deadline_unix_ms,
+                self.reason.phrase()
+            )
+        }
+    }
 }
 
 pub struct FinalizingGuard<'a> {
@@ -87,6 +109,10 @@ pub enum AdmitOutcome<'a> {
     /// reserving capacity so a consistent `created_scope` refusal is saved.
     RefusedScopedExceedsLimit,
     WaitExpired {
+        receipt: Receipt,
+        finalizing: FinalizingGuard<'a>,
+    },
+    WaitDeferred {
         receipt: Receipt,
         finalizing: FinalizingGuard<'a>,
     },
@@ -143,6 +169,7 @@ struct QueuedEntry {
     id: Uuid,
     parent_id: Option<Uuid>,
     bytes: NonZeroU64,
+    limit_bytes: Option<NonZeroU64>,
     queued_at_unix_ms: u64,
     deadline_unix_ms: u64,
     wait_ms: u64,
@@ -168,6 +195,7 @@ enum QueueResolution {
         save_error: Option<String>,
     },
     Expired(Receipt),
+    Deferred(Receipt),
     Aborted {
         receipt: Receipt,
         message: String,
@@ -430,6 +458,8 @@ impl ReservationState {
                 permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
                 requested_bytes: node.bytes,
                 enforced_limits: node.enforced_limits.clone(),
+                binding_limit: node.memory.as_ref().and_then(|m| m.binding_limit.clone()),
+                static_limit: node.memory.as_ref().and_then(|m| m.static_limit.clone()),
                 boundary: node.boundary.clone(),
                 pid: None,
                 start_time_ticks: None,
@@ -461,6 +491,8 @@ impl ReservationState {
             permissions,
             requested_bytes: node.bytes,
             enforced_limits,
+            binding_limit: node.memory.as_ref().and_then(|m| m.binding_limit.clone()),
+            static_limit: node.memory.as_ref().and_then(|m| m.static_limit.clone()),
             boundary: node.boundary.clone(),
             pid: node.child.map(|(p, _)| p),
             start_time_ticks: node.child.map(|(_, s)| s),
@@ -482,6 +514,7 @@ impl ReservationState {
             recorded_at_unix_ms: node.sampled_at_unix_ms,
             requested_bytes: node.bytes,
             memory,
+            recheck_memory: None,
             boundary: Some(boundary),
             wait: node.wait.clone(),
             outcome: Outcome::Uncollected,
@@ -511,6 +544,8 @@ impl ReservationState {
             ],
             requested_bytes: entry.bytes,
             enforced_limits,
+            binding_limit: entry.last_memory.binding_limit.clone(),
+            static_limit: entry.last_memory.static_limit.clone(),
             boundary: Some(entry.last_boundary.clone()),
             pid: None,
             start_time_ticks: None,
@@ -523,6 +558,7 @@ impl ReservationState {
                 sampled_at_unix_ms: entry.last_sampled_at_unix_ms,
                 headroom_bytes: entry.last_memory.headroom_bytes,
                 reserved_bytes: entry.last_memory.reserved_bytes,
+                binding_limit: entry.last_memory.binding_limit.clone(),
             }),
             wait: None,
             outcome: Some(Outcome::Queued {
@@ -541,6 +577,7 @@ impl ReservationState {
             recorded_at_unix_ms: entry.queued_at_unix_ms,
             requested_bytes: entry.bytes,
             memory: entry.last_memory.clone(),
+            recheck_memory: None,
             boundary: Some(entry.last_boundary.clone()),
             wait: None,
             outcome: Outcome::Queued {
@@ -560,6 +597,8 @@ impl ReservationState {
             permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
             requested_bytes: receipt.requested_bytes,
             enforced_limits: receipt.memory.limits.clone(),
+            binding_limit: receipt.memory.binding_limit.clone(),
+            static_limit: receipt.memory.static_limit.clone(),
             boundary: receipt.boundary.clone(),
             pid: None,
             start_time_ticks: None,
@@ -573,22 +612,26 @@ impl ReservationState {
         &mut self,
         idx: usize,
         sampled: &MemorySample,
-        sampled_boundary: &Boundary,
+        leaf_limited: bool,
         slot_free: bool,
         bypass_blocked: bool,
         now_ms: u64,
     ) -> Result<()> {
-        let (entry_id, parent_id, entry_bytes) = {
+        let (entry_id, parent_id, entry_bytes, entry_limit) = {
             let entry = &self.queue[idx];
-            (entry.id, entry.parent_id, entry.bytes)
+            (entry.id, entry.parent_id, entry.bytes, entry.limit_bytes)
         };
         // Complete all fallible checks before removing the entry so an error
         // while another handler checks the queue can never orphan a waiter.
         let (competing, delta) = self.compute_competing(entry_id, parent_id, entry_bytes)?;
         let host = hostname()?;
+        let entry_boundary = Boundary::inherited_with_requested_limit(
+            sampled.cgroup.clone(),
+            leaf_limited,
+            entry_limit,
+        );
         let mut mem = sampled.memory.clone();
-        mem.reserved_bytes = competing;
-        mem.headroom_bytes = mem.budget(None).headroom();
+        mem.apply_reservation(competing, Some(&entry_boundary));
         let fits = mem.budget(None).decide(entry_bytes, true) == Decision::Admit;
         let is_zero_delta_nested = parent_id.is_some() && delta == 0;
         let blocked_by_queue = bypass_blocked && !is_zero_delta_nested;
@@ -628,7 +671,8 @@ impl ReservationState {
             recorded_at_unix_ms: now_ms,
             requested_bytes: entry.bytes,
             memory: mem,
-            boundary: Some(sampled_boundary.clone()),
+            recheck_memory: None,
+            boundary: Some(entry_boundary),
             wait: Some(wait),
             outcome: Outcome::Deferred {
                 reason: outcome_reason,
@@ -643,7 +687,7 @@ impl ReservationState {
     fn expire_deadlines(
         &mut self,
         sampled: &MemorySample,
-        sampled_boundary: &Boundary,
+        leaf_limited: bool,
         slot_free: bool,
         now_boot: Duration,
         now_ms: u64,
@@ -678,7 +722,7 @@ impl ReservationState {
             self.expire_entry_at(
                 idx,
                 sampled,
-                sampled_boundary,
+                leaf_limited,
                 slot_free,
                 blocked_flags[idx],
                 now_ms,
@@ -710,11 +754,16 @@ impl ReservationState {
         idx: usize,
         mem: Memory,
         cgroup: String,
-        sampled_boundary: &Boundary,
+        leaf_limited: bool,
         slot_file: File,
         now_ms: u64,
     ) {
         let entry = self.queue.remove(idx);
+        let boundary = Boundary::inherited_with_requested_limit(
+            cgroup.clone(),
+            leaf_limited,
+            entry.limit_bytes,
+        );
         let wait = WaitRecord {
             queued_at_unix_ms: entry.queued_at_unix_ms,
             deadline_unix_ms: entry.deadline_unix_ms,
@@ -729,7 +778,7 @@ impl ReservationState {
             bytes: entry.bytes,
             child: None,
             pidfd: None,
-            boundary: Some(sampled_boundary.clone()),
+            boundary: Some(boundary),
             enforced_limits: mem.limits.clone(),
             sampled_at_unix_ms: now_ms,
             memory: Some(mem.clone()),
@@ -753,7 +802,7 @@ impl ReservationState {
         &mut self,
         acquire_slot: &impl Fn() -> Result<Option<File>>,
         sampled: &MemorySample,
-        sampled_boundary: &Boundary,
+        leaf_limited: bool,
         mut slot_probe: Option<File>,
         now_ms: u64,
     ) -> Result<bool> {
@@ -767,20 +816,24 @@ impl ReservationState {
             let mut candidates = Vec::with_capacity(len);
             let mut computed = Vec::with_capacity(len);
             for i in 0..len {
-                let (entry_id, parent_id, entry_bytes, bypasses) = {
+                let (entry_id, parent_id, entry_bytes, entry_limit, bypasses) = {
                     let e = &self.queue[i];
-                    (e.id, e.parent_id, e.bytes, e.bypasses)
+                    (e.id, e.parent_id, e.bytes, e.limit_bytes, e.bypasses)
                 };
                 let (competing, delta) =
                     self.compute_competing(entry_id, parent_id, entry_bytes)?;
+                let entry_boundary = Boundary::inherited_with_requested_limit(
+                    sampled.cgroup.clone(),
+                    leaf_limited,
+                    entry_limit,
+                );
                 let mut mem = sampled.memory.clone();
-                mem.reserved_bytes = competing;
-                mem.headroom_bytes = mem.budget(None).headroom();
+                mem.apply_reservation(competing, Some(&entry_boundary));
                 let fits = mem.budget(None).decide(entry_bytes, true) == Decision::Admit;
                 let is_zero_delta_nested = parent_id.is_some() && delta == 0;
                 self.queue[i].last_sampled_at_unix_ms = now_ms;
                 self.queue[i].last_memory = mem.clone();
-                self.queue[i].last_boundary = sampled_boundary.clone();
+                self.queue[i].last_boundary = entry_boundary;
                 candidates.push(QueueCandidate {
                     fits,
                     bypasses,
@@ -817,7 +870,7 @@ impl ReservationState {
                         self.expire_entry_at(
                             idx,
                             sampled,
-                            sampled_boundary,
+                            leaf_limited,
                             true,
                             bypass_blocked,
                             expire_ms,
@@ -836,7 +889,7 @@ impl ReservationState {
                         idx,
                         mem,
                         sampled.cgroup.clone(),
-                        sampled_boundary,
+                        leaf_limited,
                         slot_file,
                         now_ms,
                     );
@@ -881,6 +934,75 @@ impl ReservationState {
         Ok(true)
     }
 
+    fn defer_impossible_entries(
+        &mut self,
+        sampled: &MemorySample,
+        leaf_limited: bool,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let impossible_indices: Vec<usize> = self
+            .queue
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                (!sampled
+                    .static_limits(entry.limit_bytes)
+                    .can_ever_fit(entry.bytes))
+                .then_some(idx)
+            })
+            .collect();
+        if impossible_indices.is_empty() {
+            return Ok(false);
+        }
+        // Complete all fallible lookups before removing queued entries so a
+        // descriptor error cannot orphan a waiter.
+        let host = hostname()?;
+        let mut planned = Vec::with_capacity(impossible_indices.len());
+        for &idx in &impossible_indices {
+            let entry = &self.queue[idx];
+            let (competing, _) = self.compute_competing(entry.id, entry.parent_id, entry.bytes)?;
+            planned.push((idx, competing));
+        }
+        for (idx, competing) in planned.into_iter().rev() {
+            let entry = self.queue.remove(idx);
+            let entry_boundary = Boundary::inherited_with_requested_limit(
+                sampled.cgroup.clone(),
+                leaf_limited,
+                entry.limit_bytes,
+            );
+            let mut mem = sampled.memory.clone();
+            mem.apply_reservation(competing, Some(&entry_boundary));
+            let wait = WaitRecord {
+                queued_at_unix_ms: entry.queued_at_unix_ms,
+                deadline_unix_ms: entry.deadline_unix_ms,
+                wait_ms: entry.wait_ms,
+                ended_at_unix_ms: now_ms.max(entry.queued_at_unix_ms),
+                reason: entry.reason,
+                resolution: WaitResolution::Deferred,
+            };
+            let receipt = Receipt {
+                schema: 3,
+                id: entry.id,
+                uid: getuid().as_raw(),
+                host: host.clone(),
+                sampled_at_unix_ms: now_ms,
+                recorded_at_unix_ms: now_ms,
+                requested_bytes: entry.bytes,
+                memory: mem,
+                recheck_memory: None,
+                boundary: Some(entry_boundary),
+                wait: Some(wait),
+                outcome: Outcome::Deferred {
+                    reason: Reason::Memory,
+                },
+            };
+            self.finalizing_queued.insert(entry.id, receipt.clone());
+            self.queue_results
+                .insert(entry.id, QueueResolution::Deferred(receipt));
+        }
+        Ok(true)
+    }
+
     fn evaluate_queue_with_sample(
         &mut self,
         sampled: &MemorySample,
@@ -904,20 +1026,23 @@ impl ReservationState {
             .limits
             .first()
             .is_some_and(|g| g.path == sampled.cgroup);
-        let sampled_boundary = Boundary::inherited(sampled.cgroup.clone(), leaf_limited);
 
         // Expire past-deadline entries first so an expired entry can never be
         // admitted even if capacity frees at the same instant.
         let expired = self.expire_deadlines(
             sampled,
-            &sampled_boundary,
+            leaf_limited,
             slot_probe.is_some(),
             now_boot,
             now_ms,
         )?;
+        // Defer entries whose request now exceeds the idle static limit (for
+        // example after memory.high or memory.max was lowered) so an
+        // impossible waiter cannot block smaller requests until its deadline.
+        let deferred = self.defer_impossible_entries(sampled, leaf_limited, now_ms)?;
         let promoted =
-            self.promote_eligible(acquire_slot, sampled, &sampled_boundary, slot_probe, now_ms)?;
-        Ok(migrated || expired || promoted)
+            self.promote_eligible(acquire_slot, sampled, leaf_limited, slot_probe, now_ms)?;
+        Ok(migrated || expired || deferred || promoted)
     }
 
     fn evaluate_queue(
@@ -1026,6 +1151,10 @@ impl Reservations {
                 receipt,
                 finalizing: FinalizingGuard { table: self, id },
             }),
+            QueueResolution::Deferred(receipt) => Ok(AdmitOutcome::WaitDeferred {
+                receipt,
+                finalizing: FinalizingGuard { table: self, id },
+            }),
             QueueResolution::Aborted { receipt, message } => {
                 let finalizing = FinalizingGuard { table: self, id };
                 if let Err(save_err) =
@@ -1110,9 +1239,18 @@ impl Reservations {
         let parent_id = state.find_immediate_parent(&ancestors);
         let (competing_reserved, delta) =
             state.compute_competing(id, parent_id, requested_bytes)?;
+        let leaf_limited = sampled
+            .memory
+            .limits
+            .first()
+            .is_some_and(|g| g.path == sampled.cgroup);
+        let entry_boundary = Boundary::inherited_with_requested_limit(
+            sampled.cgroup.clone(),
+            leaf_limited,
+            limit_bytes,
+        );
         let mut memory = sampled.memory.clone();
-        memory.reserved_bytes = competing_reserved;
-        memory.headroom_bytes = memory.budget(None).headroom();
+        memory.apply_reservation(competing_reserved, Some(&entry_boundary));
 
         let slot_free = initial_slot.is_some();
         let is_zero_delta_nested = parent_id.is_some() && delta == 0;
@@ -1141,17 +1279,13 @@ impl Reservations {
                         entry.bypasses = entry.bypasses.saturating_add(1);
                     }
                 }
-                let leaf_limited = memory
-                    .limits
-                    .first()
-                    .is_some_and(|g| g.path == sampled.cgroup);
                 state.nodes.push(ReservationNode {
                     id,
                     parent_id,
                     bytes: requested_bytes,
                     child: None,
                     pidfd: None,
-                    boundary: Some(Boundary::inherited(sampled.cgroup.clone(), leaf_limited)),
+                    boundary: Some(entry_boundary),
                     enforced_limits: memory.limits.clone(),
                     sampled_at_unix_ms,
                     memory: Some(memory.clone()),
@@ -1195,15 +1329,16 @@ impl Reservations {
                 let deadline_boot = queued_boot
                     .checked_add(Duration::from_millis(wait_ms))
                     .context("Wait deadline exceeds the supported clock range.")?;
-                let leaf_limited = memory
-                    .limits
-                    .first()
-                    .is_some_and(|g| g.path == sampled.cgroup);
-                let boundary = Boundary::inherited(sampled.cgroup, leaf_limited);
+                let announcement_binding = if reason == WaitReason::Memory {
+                    memory.binding_limit.clone()
+                } else {
+                    None
+                };
                 state.queue.push(QueuedEntry {
                     id,
                     parent_id,
                     bytes: requested_bytes,
+                    limit_bytes,
                     queued_at_unix_ms,
                     deadline_unix_ms,
                     wait_ms,
@@ -1212,12 +1347,13 @@ impl Reservations {
                     reason,
                     last_sampled_at_unix_ms: sampled_at_unix_ms,
                     last_memory: memory,
-                    last_boundary: boundary,
+                    last_boundary: entry_boundary,
                 });
                 let announcement = QueueAnnouncement {
                     id,
                     reason,
                     deadline_unix_ms,
+                    binding_limit: announcement_binding,
                 };
                 let cleanup = QueueCleanupGuard {
                     table: self,
@@ -1340,8 +1476,7 @@ impl Reservations {
         let parent_id = state.find_immediate_parent(&ancestors);
         let (competing_reserved, _) =
             state.compute_competing(Uuid::nil(), parent_id, requested_bytes)?;
-        memory.reserved_bytes = competing_reserved;
-        memory.headroom_bytes = memory.budget(Some(boundary)).headroom();
+        memory.apply_reservation(competing_reserved, Some(boundary));
         Ok(())
     }
 
@@ -1373,8 +1508,8 @@ impl Reservations {
         memory: &mut Memory,
         boundary: &Boundary,
     ) -> Result<()> {
-        memory.reserved_bytes = self.competing_reserved(id, requested_bytes)?;
-        memory.headroom_bytes = memory.budget(Some(boundary)).headroom();
+        let competing = self.competing_reserved(id, requested_bytes)?;
+        memory.apply_reservation(competing, Some(boundary));
         Ok(())
     }
 
@@ -1636,7 +1771,7 @@ impl Reservations {
                             "Workload {id} already expired. Cede did not cancel the request."
                         );
                     }
-                    QueueResolution::Aborted { .. } => {
+                    QueueResolution::Deferred(_) | QueueResolution::Aborted { .. } => {
                         anyhow::bail!(
                             "Workload {id} already stopped waiting. Cede did not cancel the request."
                         );
@@ -1696,6 +1831,7 @@ impl Reservations {
             recorded_at_unix_ms: now_ms,
             requested_bytes: entry.bytes,
             memory: entry.last_memory.clone(),
+            recheck_memory: None,
             boundary: Some(entry.last_boundary.clone()),
             wait: Some(wait),
             outcome: Outcome::Cancelled,
@@ -1802,6 +1938,7 @@ impl Reservations {
             recorded_at_unix_ms: now_ms,
             requested_bytes: entry.bytes,
             memory: entry.last_memory.clone(),
+            recheck_memory: None,
             boundary: Some(entry.last_boundary.clone()),
             wait: Some(wait),
             outcome: Outcome::Deferred {
@@ -1841,28 +1978,36 @@ mod tests {
 
     const MIB: u64 = 1024 * 1024;
 
-    fn sample_with_free(free_mib: u64) -> MemorySample {
-        let limit = 256 * MIB;
-        let current = limit.saturating_sub(free_mib * MIB);
-        let mem = Memory {
+    fn sample_for_cgroup(path: &str, limit_mib: u64, free_mib: u64) -> MemorySample {
+        let limit = limit_mib * MIB;
+        let free = free_mib * MIB;
+        let mut mem = Memory {
             total_memory_bytes: Some(4 * 1024 * MIB),
             available_bytes: 2 * 1024 * MIB,
             reserve_bytes: 256 * MIB,
             inherited_limit: limit,
-            cgroup_free_bytes: free_mib * MIB,
+            cgroup_free_bytes: free,
             reserved_bytes: 0,
-            headroom_bytes: free_mib * MIB,
+            headroom_bytes: 0,
+            binding_limit: None,
+            static_limit: None,
             limits: vec![GroupLimit {
-                path: "/test.scope".to_owned(),
-                max_bytes: limit,
-                current_bytes: current,
+                path: path.to_owned(),
+                max_bytes: Some(limit),
+                high_bytes: None,
+                current_bytes: limit.saturating_sub(free),
             }],
         };
+        mem.apply_reservation(0, None);
         MemorySample {
             memory: mem,
-            cgroup: "/test.scope".to_owned(),
+            cgroup: path.to_owned(),
             total_memory_bytes: 4 * 1024 * MIB,
         }
+    }
+
+    fn sample_with_free(free_mib: u64) -> MemorySample {
+        sample_for_cgroup("/test.scope", 256, free_mib)
     }
 
     fn spawn_waiter(
@@ -2085,47 +2230,9 @@ mod tests {
                         || {
                             if migrated.load(Ordering::SeqCst) {
                                 // Service migrated to a wider sibling scope.
-                                let limit = 512 * MIB;
-                                let free = 480 * MIB;
-                                Ok(MemorySample {
-                                    memory: Memory {
-                                        total_memory_bytes: Some(4 * 1024 * MIB),
-                                        available_bytes: 2 * 1024 * MIB,
-                                        reserve_bytes: 256 * MIB,
-                                        inherited_limit: limit,
-                                        cgroup_free_bytes: free,
-                                        reserved_bytes: 0,
-                                        headroom_bytes: free,
-                                        limits: vec![GroupLimit {
-                                            path: "/slice/wider.scope".to_owned(),
-                                            max_bytes: limit,
-                                            current_bytes: limit - free,
-                                        }],
-                                    },
-                                    cgroup: "/slice/wider.scope".to_owned(),
-                                    total_memory_bytes: 4 * 1024 * MIB,
-                                })
+                                Ok(sample_for_cgroup("/slice/wider.scope", 512, 480))
                             } else {
-                                let limit = 128 * MIB;
-                                let free = 40 * MIB;
-                                Ok(MemorySample {
-                                    memory: Memory {
-                                        total_memory_bytes: Some(4 * 1024 * MIB),
-                                        available_bytes: 2 * 1024 * MIB,
-                                        reserve_bytes: 256 * MIB,
-                                        inherited_limit: limit,
-                                        cgroup_free_bytes: free,
-                                        reserved_bytes: 0,
-                                        headroom_bytes: free,
-                                        limits: vec![GroupLimit {
-                                            path: "/slice/tight.scope".to_owned(),
-                                            max_bytes: limit,
-                                            current_bytes: limit - free,
-                                        }],
-                                    },
-                                    cgroup: "/slice/tight.scope".to_owned(),
-                                    total_memory_bytes: 4 * 1024 * MIB,
-                                })
+                                Ok(sample_for_cgroup("/slice/tight.scope", 128, 40))
                             }
                         },
                         |_| {
@@ -2156,5 +2263,258 @@ mod tests {
             receipt.boundary.expect("boundary").cgroup,
             "/slice/tight.scope"
         );
+    }
+
+    fn sample_with_high_mib(high_mib: u64) -> MemorySample {
+        let high = high_mib * MIB;
+        let max = 256 * MIB;
+        let used = 16 * MIB;
+        let mut mem = Memory {
+            total_memory_bytes: Some(4 * 1024 * MIB),
+            available_bytes: 2 * 1024 * MIB,
+            reserve_bytes: 256 * MIB,
+            inherited_limit: high.min(max),
+            cgroup_free_bytes: high.min(max).saturating_sub(used),
+            reserved_bytes: 0,
+            headroom_bytes: 0,
+            binding_limit: None,
+            static_limit: None,
+            limits: vec![GroupLimit {
+                path: "/pool/job.scope".to_owned(),
+                max_bytes: Some(max),
+                high_bytes: Some(high),
+                current_bytes: used,
+            }],
+        };
+        mem.apply_reservation(0, None);
+        MemorySample {
+            memory: mem,
+            cgroup: "/pool/job.scope".to_owned(),
+            total_memory_bytes: 4 * 1024 * MIB,
+        }
+    }
+
+    fn admit_now<'a>(
+        reservations: &'a Reservations,
+        state_dir: &Path,
+        need_mib: u64,
+        sample: impl Fn() -> Result<MemorySample>,
+    ) -> ReservationGuard<'a> {
+        match reservations
+            .admit_or_wait(
+                state_dir,
+                Uuid::new_v4(),
+                None,
+                NonZeroU64::new(need_mib * MIB).expect("nonzero"),
+                None,
+                try_acquire_shared_slot(state_dir).expect("slot"),
+                0,
+                sample,
+                |_| {},
+            )
+            .expect("admit")
+        {
+            AdmitOutcome::Admitted { guard, .. } => guard,
+            _ => panic!("expected immediate admission"),
+        }
+    }
+
+    fn spawn_high_waiter<T: Send + 'static>(
+        reservations: &Arc<Reservations>,
+        state_dir: &Path,
+        id: Uuid,
+        need_mib: u64,
+        high_mib: &Arc<std::sync::atomic::AtomicU64>,
+        expected_reason: WaitReason,
+        map_outcome: impl FnOnce(AdmitOutcome<'_>) -> T + Send + 'static,
+    ) -> (thread::JoinHandle<Result<T>>, std::sync::mpsc::Receiver<()>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reservations = Arc::clone(reservations);
+        let state_dir = state_dir.to_path_buf();
+        let high_mib = Arc::clone(high_mib);
+        let handle = thread::spawn(move || {
+            reservations
+                .admit_or_wait(
+                    &state_dir,
+                    id,
+                    None,
+                    NonZeroU64::new(need_mib * MIB).expect("nonzero"),
+                    None,
+                    try_acquire_shared_slot(&state_dir).expect("slot"),
+                    60_000,
+                    move || Ok(sample_with_high_mib(high_mib.load(Ordering::SeqCst))),
+                    |info| {
+                        assert_eq!(info.reason, expected_reason);
+                        let _ = tx.send(());
+                    },
+                )
+                .map(map_outcome)
+        });
+        (handle, rx)
+    }
+
+    #[test]
+    fn tightened_memory_high_defers_impossible_waiter_and_unblocks_smaller_waiter() {
+        use std::sync::atomic::AtomicU64;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().to_path_buf();
+        let reservations = Arc::new(Reservations::new());
+        let high_mib = Arc::new(AtomicU64::new(128));
+        let make_sample = || Ok(sample_with_high_mib(high_mib.load(Ordering::SeqCst)));
+
+        let r1_guard = admit_now(&reservations, &state_dir, 50, make_sample);
+
+        let l1_id = Uuid::new_v4();
+        let (l1_handle, l1_q_rx) = spawn_high_waiter(
+            &reservations,
+            &state_dir,
+            l1_id,
+            80,
+            &high_mib,
+            WaitReason::Memory,
+            |outcome| match outcome {
+                AdmitOutcome::WaitDeferred {
+                    receipt,
+                    finalizing,
+                } => {
+                    drop(finalizing);
+                    receipt
+                }
+                _ => panic!("expected L1 deferred when memory.high tightened"),
+            },
+        );
+        l1_q_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("L1 queued");
+
+        admit_now(&reservations, &state_dir, 20, make_sample).release();
+
+        let (s2_handle, s2_q_rx) = spawn_high_waiter(
+            &reservations,
+            &state_dir,
+            Uuid::new_v4(),
+            40,
+            &high_mib,
+            WaitReason::Queue,
+            |outcome| match outcome {
+                AdmitOutcome::Admitted { guard, wait, .. } => {
+                    assert_eq!(wait.expect("wait").resolution, WaitResolution::Admitted);
+                    guard.release();
+                    "admitted"
+                }
+                _ => panic!("expected S2 admitted once impossible L1 is deferred"),
+            },
+        );
+        s2_q_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("S2 queued behind L1");
+
+        high_mib.store(64, Ordering::SeqCst);
+        r1_guard.release();
+
+        let l1_receipt = l1_handle.join().expect("L1 join").expect("L1 deferred");
+        l1_receipt.validate(l1_id).expect("valid L1 receipt");
+        assert_eq!(
+            l1_receipt.outcome,
+            Outcome::Deferred {
+                reason: Reason::Memory
+            }
+        );
+        assert_eq!(
+            l1_receipt.wait.as_ref().expect("wait").resolution,
+            WaitResolution::Deferred
+        );
+        assert_eq!(
+            l1_receipt
+                .memory
+                .static_limit
+                .as_ref()
+                .map(|l| (l.kind, l.limit_bytes)),
+            Some((crate::receipt::LimitKind::MemoryHigh, 64 * MIB))
+        );
+        assert!(l1_receipt.to_string().contains(
+            "The cgroup memory.high throttle became smaller than the request while it waited."
+        ));
+        let explain = crate::view::ExplainReport::from_inspect(
+            &crate::view::InspectOutput::from_receipt(l1_receipt, None),
+        );
+        assert!(
+            explain
+                .next_step
+                .contains("Lower --need-mib or raise memory.high")
+        );
+        assert!(
+            !explain
+                .next_step
+                .contains("Wait for memory or reservations")
+        );
+        assert_eq!(
+            s2_handle.join().expect("S2 join").expect("S2 admitted"),
+            "admitted"
+        );
+    }
+
+    #[test]
+    fn tightened_memory_high_preserves_busy_wait_reason_on_early_deferral() {
+        use std::sync::atomic::AtomicU64;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().to_path_buf();
+        let reservations = Arc::new(Reservations::new());
+        let high_mib = Arc::new(AtomicU64::new(128));
+        let id = Uuid::new_v4();
+        let (q_tx, q_rx) = std::sync::mpsc::channel();
+
+        let handle = {
+            let reservations = Arc::clone(&reservations);
+            let state_dir = state_dir.clone();
+            let high_mib = Arc::clone(&high_mib);
+            thread::spawn(move || {
+                reservations
+                    .admit_or_wait_with_slot(
+                        &state_dir,
+                        id,
+                        None,
+                        NonZeroU64::new(80 * MIB).expect("nonzero"),
+                        None,
+                        None,
+                        60_000,
+                        move || Ok(sample_with_high_mib(high_mib.load(Ordering::SeqCst))),
+                        || Ok(None),
+                        |info| {
+                            assert_eq!(info.reason, WaitReason::Busy);
+                            let _ = q_tx.send(());
+                        },
+                    )
+                    .map(|outcome| match outcome {
+                        AdmitOutcome::WaitDeferred {
+                            receipt,
+                            finalizing,
+                        } => {
+                            drop(finalizing);
+                            receipt
+                        }
+                        _ => panic!("expected early deferral when memory.high tightened"),
+                    })
+            })
+        };
+        q_rx.recv_timeout(Duration::from_secs(2))
+            .expect("busy waiter queued");
+
+        high_mib.store(64, Ordering::SeqCst);
+        reservations.changed.notify_all();
+
+        let receipt = handle.join().expect("join").expect("deferred receipt");
+        receipt.validate(id).expect("valid deferred receipt");
+        assert_eq!(
+            receipt.outcome,
+            Outcome::Deferred {
+                reason: Reason::Memory
+            }
+        );
+        let wait = receipt.wait.expect("wait record");
+        assert_eq!(wait.resolution, WaitResolution::Deferred);
+        assert_eq!(wait.reason, WaitReason::Busy);
     }
 }

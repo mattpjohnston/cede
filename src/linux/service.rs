@@ -1,8 +1,8 @@
 //! Each local connection carries one request. A run packet holds the request
 //! and all three streams together, so a partial request can never start a command.
 use super::{
-    LaunchSpec, Outcome, PinnedDir, Receipt, RunNotice, ServiceContext, hostname, memory, prepare,
-    read_cgroup_limits,
+    LaunchSpec, Outcome, PinnedDir, Receipt, RunNotice, ServiceContext, hostname, memory,
+    observe_live_service_binding, prepare, read_cgroup_limits,
     reservations::{InspectReply, Reservations, process_identity_for_raw_pid},
     supervise,
 };
@@ -55,6 +55,8 @@ const VERSION_RUN: u8 = 2;
 const VERSION_CONTROL: u8 = 3;
 const VERSION_RUN_WAIT: u8 = 4;
 const VERSION_CONTROL_WAIT: u8 = 5;
+const VERSION_CONTROL_THROTTLE: u8 = 6;
+const VERSION_RUN_THROTTLE: u8 = 7;
 const UNSUPPORTED_VERSION_MSG: &[u8] = b"cede: The service request version is unsupported.";
 const MAX_RUNS: usize = 4;
 const MAX_HANDLERS: usize = 8;
@@ -91,7 +93,7 @@ enum ControlRequest {
 enum ControlReply {
     Pong { cancel_authorized: bool },
     Status(StatusReport),
-    Inspect(Option<WorkloadView>),
+    Inspect(Option<Box<WorkloadView>>),
     InspectLive(Option<Box<InspectReply>>),
     Cancel(CancelReport),
     Error(String),
@@ -171,20 +173,12 @@ pub fn submit(
     let peer_pid = peer_uid(&client)?;
     ensure_same_cgroup(peer_pid)?;
     // Unix paths and arguments can contain non-UTF-8 bytes, but never NUL.
-    // Preserve wire version 2 when no wait deadline is requested so updated
-    // clients keep working with an already-running service.
-    let mut packet = if wait_ms > 0 {
-        let mut buf = vec![VERSION_RUN_WAIT];
-        buf.extend_from_slice(&bytes.get().to_be_bytes());
-        buf.extend_from_slice(&limit_bytes.map_or(0, NonZeroU64::get).to_be_bytes());
-        buf.extend_from_slice(&wait_ms.to_be_bytes());
-        buf
-    } else {
-        let mut buf = vec![VERSION_RUN];
-        buf.extend_from_slice(&bytes.get().to_be_bytes());
-        buf.extend_from_slice(&limit_bytes.map_or(0, NonZeroU64::get).to_be_bytes());
-        buf
-    };
+    // Always use wire version 7 so an older pre-throttle service refuses the
+    // launch instead of admitting work above memory.high.
+    let mut packet = vec![VERSION_RUN_THROTTLE];
+    packet.extend_from_slice(&bytes.get().to_be_bytes());
+    packet.extend_from_slice(&limit_bytes.map_or(0, NonZeroU64::get).to_be_bytes());
+    packet.extend_from_slice(&wait_ms.to_be_bytes());
     packet.extend_from_slice(std::env::current_dir()?.as_os_str().as_bytes());
     for arg in args {
         packet.push(0);
@@ -312,7 +306,9 @@ fn send_control_version(
         !response.is_empty(),
         "The service disconnected before replying."
     );
-    if version == VERSION_CONTROL_WAIT && response.starts_with(UNSUPPORTED_VERSION_MSG) {
+    if matches!(version, VERSION_CONTROL_WAIT | VERSION_CONTROL_THROTTLE)
+        && response.starts_with(UNSUPPORTED_VERSION_MSG)
+    {
         return Ok(Some(ControlReply::Error(
             "__unsupported_control_version__".to_owned(),
         )));
@@ -324,15 +320,16 @@ fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Optio
     if matches!(request, ControlRequest::Ping { .. }) {
         return send_control_version(state, VERSION_CONTROL, request);
     }
-    match send_control_version(state, VERSION_CONTROL_WAIT, request)? {
-        Some(ControlReply::Error(ref msg)) if msg == "__unsupported_control_version__" => {
-            if matches!(request, ControlRequest::InspectLive { .. }) {
-                return Ok(None);
-            }
-            send_control_version(state, VERSION_CONTROL, request)
+    for version in [VERSION_CONTROL_THROTTLE, VERSION_CONTROL_WAIT] {
+        match send_control_version(state, version, request)? {
+            Some(ControlReply::Error(ref msg)) if msg == "__unsupported_control_version__" => {}
+            other => return Ok(other),
         }
-        other => Ok(other),
     }
+    if matches!(request, ControlRequest::InspectLive { .. }) {
+        return Ok(None);
+    }
+    send_control_version(state, VERSION_CONTROL, request)
 }
 
 fn send_control(state: &Path, request: &ControlRequest) -> Result<ControlReply> {
@@ -384,7 +381,7 @@ pub fn query_inspect(state: &Path, id: Uuid) -> Result<Option<WorkloadView>> {
         return Ok(None);
     };
     match reply {
-        ControlReply::Inspect(view) => Ok(view),
+        ControlReply::Inspect(view) => Ok(view.map(|boxed| *boxed)),
         ControlReply::Error(message) => anyhow::bail!("{message}"),
         _ => anyhow::bail!("The service returned an unexpected inspect reply."),
     }
@@ -468,8 +465,9 @@ fn build_live_status(
     now_ms: u64,
     cancel_authorized: bool,
     include_queued: bool,
+    supports_optional_max: bool,
 ) -> ControlReply {
-    let (cgroup, limits) = match read_cgroup_limits() {
+    let (cgroup, mut enforced_limits) = match read_cgroup_limits() {
         Ok(v) => v,
         Err(error) => return ControlReply::Error(format!("{error:#}")),
     };
@@ -482,6 +480,7 @@ fn build_live_status(
             Ok(v) => v,
             Err(error) => return ControlReply::Error(format!("{error:#}")),
         };
+    let binding_limit = observe_live_service_binding(&enforced_limits, total_reserved_bytes);
     if !cancel_authorized {
         for w in &mut workloads {
             w.permissions.retain(|p| *p != ActionPermission::Cancel);
@@ -520,6 +519,13 @@ fn build_live_status(
             workloads.push(WorkloadView::from_receipt(saved));
         }
     }
+    if !supports_optional_max {
+        // Pre-throttle v3 and v5 control clients require max_bytes on every GroupLimit.
+        enforced_limits.retain(|g| g.max_bytes.is_some());
+        for w in &mut workloads {
+            w.enforced_limits.retain(|g| g.max_bytes.is_some());
+        }
+    }
     let mut permissions = vec![
         ActionPermission::Doctor,
         ActionPermission::Status,
@@ -536,7 +542,8 @@ fn build_live_status(
         stale: false,
         service_state: ServiceHealth::Running,
         service_cgroup: Some(cgroup),
-        enforced_limits: limits,
+        enforced_limits,
+        binding_limit,
         total_reserved_bytes: Some(total_reserved_bytes),
         receipt_scan_ok,
         receipt_scan_error,
@@ -551,6 +558,7 @@ struct ControlContext<'a> {
     uid: u32,
     now_ms: u64,
     supports_queue: bool,
+    supports_optional_max: bool,
 }
 
 fn handle_control_inspect(
@@ -562,7 +570,7 @@ fn handle_control_inspect(
 ) -> ControlReply {
     if live_reply && !ctx.supports_queue {
         return ControlReply::Error(
-            "Live queued inspection requires control protocol version 5.".to_owned(),
+            "Live queued inspection requires control protocol version 5 or newer.".to_owned(),
         );
     }
     match service
@@ -579,6 +587,18 @@ fn handle_control_inspect(
                         "Workload {id} is queued and requires a newer cede client to inspect."
                     ));
                 }
+                if !ctx.supports_optional_max {
+                    if live_reply
+                        && found.snapshot.as_ref().is_some_and(|snap| {
+                            snap.memory.limits.iter().any(|g| g.max_bytes.is_none())
+                        })
+                    {
+                        return ControlReply::Error(format!(
+                            "Workload {id} has a memory.high-only ancestor limit and requires a newer cede client to inspect."
+                        ));
+                    }
+                    found.view.enforced_limits.retain(|g| g.max_bytes.is_some());
+                }
                 if !cancel_authorized {
                     found
                         .view
@@ -589,14 +609,19 @@ fn handle_control_inspect(
             if live_reply {
                 ControlReply::InspectLive(reply.map(Box::new))
             } else {
-                ControlReply::Inspect(reply.map(|found| found.view))
+                ControlReply::Inspect(reply.map(|found| Box::new(found.view)))
             }
         }
         Err(error) => ControlReply::Error(format!("{error:#}")),
     }
 }
 
-fn handle_control(payload: &[u8], service: &ServiceState, supports_queue: bool) -> ControlReply {
+fn handle_control(
+    payload: &[u8],
+    service: &ServiceState,
+    supports_queue: bool,
+    supports_optional_max: bool,
+) -> ControlReply {
     let request: ControlRequest = match serde_json::from_slice(payload) {
         Ok(req) => req,
         Err(error) => return ControlReply::Error(format!("Invalid control request. {error}")),
@@ -615,6 +640,7 @@ fn handle_control(payload: &[u8], service: &ServiceState, supports_queue: bool) 
         uid,
         now_ms,
         supports_queue,
+        supports_optional_max,
     };
     let token_matches = |candidate: Option<&str>| {
         candidate.is_some_and(|t| constant_time_eq(t.as_bytes(), service.token.as_bytes()))
@@ -630,6 +656,7 @@ fn handle_control(payload: &[u8], service: &ServiceState, supports_queue: bool) 
             now_ms,
             token_matches(token.as_deref()),
             supports_queue,
+            supports_optional_max,
         ),
         ControlRequest::Inspect { id, token } => {
             handle_control_inspect(service, &ctx, id, token_matches(token.as_deref()), false)
@@ -658,7 +685,12 @@ fn handle_control(payload: &[u8], service: &ServiceState, supports_queue: bool) 
                 now_ms,
                 supports_queue,
             ) {
-                Ok(Some(report)) => ControlReply::Cancel(report),
+                Ok(Some(mut report)) => {
+                    if !supports_optional_max {
+                        report.enforced_limits.retain(|g| g.max_bytes.is_some());
+                    }
+                    ControlReply::Cancel(report)
+                }
                 Ok(None) => {
                     let receipt_path = service.dir.join(format!("{id}.json"));
                     if let Ok(bytes) = fs::read(receipt_path)
@@ -755,12 +787,7 @@ fn handle_run(
         Some(&ctx),
         |notice| match notice {
             RunNotice::Queued(info) => {
-                let message = format!(
-                    "cede: receipt {}\ncede: queued until Unix time {} ms waiting for {}.",
-                    info.id,
-                    info.deadline_unix_ms,
-                    info.reason.phrase()
-                );
+                let message = format!("cede: receipt {}\n{}", info.id, info.format_queued_line());
                 reply(connection, message.as_bytes());
             }
             RunNotice::Receipt {
@@ -831,43 +858,45 @@ fn handle(connection: &OwnedFd, service: &ServiceState) {
                 Err(error) => reject(connection, format!("cede: {error:#}").as_bytes()),
             }
         }
-        [VERSION_RUN_WAIT, payload @ ..] => {
+        [VERSION_RUN_WAIT | VERSION_RUN_THROTTLE, payload @ ..] => {
             match handle_run(connection, service, peer_pid, payload, true, &mut control) {
                 Ok(code) => reply(connection, &[code]),
                 Err(error) => reject(connection, format!("cede: {error:#}").as_bytes()),
             }
         }
         [VERSION_CONTROL, payload @ ..] => {
-            let response = if control.drain().next().is_some() {
-                ControlReply::Error("Control requests cannot include file descriptors.".to_owned())
-            } else {
-                handle_control(payload, service, false)
-            };
-            if let Ok(encoded) = serde_json::to_vec(&response) {
-                let _ = set_socket_timeout(connection, Timeout::Send, Some(Duration::from_secs(5)));
-                for chunk in encoded.chunks(MAX_PACKET) {
-                    if net::send(connection, chunk, SendFlags::NOSIGNAL).is_err() {
-                        break;
-                    }
-                }
-            }
+            send_control_reply(connection, &mut control, payload, service, false, false);
         }
         [VERSION_CONTROL_WAIT, payload @ ..] => {
-            let response = if control.drain().next().is_some() {
-                ControlReply::Error("Control requests cannot include file descriptors.".to_owned())
-            } else {
-                handle_control(payload, service, true)
-            };
-            if let Ok(encoded) = serde_json::to_vec(&response) {
-                let _ = set_socket_timeout(connection, Timeout::Send, Some(Duration::from_secs(5)));
-                for chunk in encoded.chunks(MAX_PACKET) {
-                    if net::send(connection, chunk, SendFlags::NOSIGNAL).is_err() {
-                        break;
-                    }
-                }
-            }
+            send_control_reply(connection, &mut control, payload, service, true, false);
+        }
+        [VERSION_CONTROL_THROTTLE, payload @ ..] => {
+            send_control_reply(connection, &mut control, payload, service, true, true);
         }
         _ => reject(connection, UNSUPPORTED_VERSION_MSG),
+    }
+}
+
+fn send_control_reply(
+    connection: &OwnedFd,
+    control: &mut RecvAncillaryBuffer<'_>,
+    payload: &[u8],
+    service: &ServiceState,
+    supports_queue: bool,
+    supports_optional_max: bool,
+) {
+    let response = if control.drain().next().is_some() {
+        ControlReply::Error("Control requests cannot include file descriptors.".to_owned())
+    } else {
+        handle_control(payload, service, supports_queue, supports_optional_max)
+    };
+    if let Ok(encoded) = serde_json::to_vec(&response) {
+        let _ = set_socket_timeout(connection, Timeout::Send, Some(Duration::from_secs(5)));
+        for chunk in encoded.chunks(MAX_PACKET) {
+            if net::send(connection, chunk, SendFlags::NOSIGNAL).is_err() {
+                break;
+            }
+        }
     }
 }
 

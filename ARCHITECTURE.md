@@ -20,11 +20,17 @@ private Unix socket instead of the `systemd-run` command line so systemd does
 not expand variables in them. If any check fails, the helper exits without
 starting the command.
 
-The Linux reader checks each visible ancestor. The smallest finite
-`memory.max` sets the ceiling. A sibling may use part of the parent's budget,
-so Cede also checks `memory.current` at each limit. Cede uses the smallest
-remaining allowance or the host's available memory after a 15% reserve,
-whichever is lower. The reserve is a starting estimate, not a guarantee.
+The Linux reader checks each visible ancestor for both the `memory.max` hard
+limit and the `memory.high` throttle. Admission requires at least one finite
+`memory.max` hard limit in the visible tree, and creating a new scope preserves
+every bounded ancestor's finite `memory.max` and `memory.high` values. The
+smallest finite `memory.max` or `memory.high` sets the ceiling. A sibling may
+use part of the parent's budget, so Cede also checks `memory.current` at each
+limit. Cede uses the smallest remaining allowance across both `memory.max` and
+`memory.high` on every visible group, or the host's available memory after a
+15% reserve, whichever is lower. The reserve is a starting estimate, not a
+guarantee. Cede records the binding limit as `memory_high`, `memory_max`, or
+`host_memory` in the receipt and shows it in text and JSON output.
 
 A direct `cede run` holds an exclusive file lock on the state directory so one
 direct command runs at a time. When running through `cede serve`, active
@@ -76,7 +82,12 @@ different groups. Cede checks both against the saved readings. It can still
 read schema 1 without inventing the missing group names. Schema 3 adds the
 verified boundary record with the leaf cgroup and whether Cede created or
 inherited it. It also lists which processes the limit covers and which it
-leaves outside. Cede still reads schemas 1 and 2.
+leaves outside. Schema 3 also records optional `high_bytes` on each cgroup
+limit entry. It records `binding_limit` for check-time headroom and
+`static_limit` for idle feasibility. Each limit object names its kind as
+`memory_high`, `memory_max`, or `host_memory`, along with the cgroup path when
+applicable and the byte limit. Older schema 1, 2, and pre-throttle schema 3
+receipts remain readable without inventing missing readings.
 
 ## What the checks establish
 
