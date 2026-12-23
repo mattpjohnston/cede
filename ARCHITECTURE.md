@@ -34,9 +34,26 @@ idle requests cannot reserve the same memory. When a client descends from an
 active workload, the service counts the larger of the parent reservation and
 the sum of its child reservations. Any nested demand above the parent
 reservation adds only the excess. Reservations release after a confirmed exit,
-a confirmed signal or a failed launch. Competing requests that do not fit
-return immediately. Separate users, different state directories and children
-that outlive Cede can consume memory outside this check.
+a confirmed signal or a failed launch.
+
+Without `--wait` (or with `--wait 0`), competing requests that do not fit
+return immediately. With `--service --wait <duration>`, Cede first checks
+whether the request can ever fit the cgroup ceiling and host memory minus the
+15% reserve when idle. Requests that cannot fit even when idle are refused
+immediately without queueing. Feasible requests enter an in-service wait queue
+with their request ID and deadline without reserving capacity while waiting.
+When a running workload releases its reservation, a queued workload is
+cancelled, or external memory usage drops during bounded polling, Cede rechecks
+current limits and promotes eligible queued entries atomically into active
+reservations. Queued admission uses arrival order with bounded backfilling
+(at most one bypass per earlier waiting entry) so a large waiting request does
+not block one smaller job and a stream of smaller jobs cannot starve the large
+request. Zero-delta nested children covered by an active ancestor reservation
+can proceed without deadlocking behind unrelated queued requests. Cancelling a
+queued workload or letting its deadline expire removes it from the queue and
+writes a final receipt so freeing capacity later never starts it. Separate
+users, different state directories and children that outlive Cede can consume
+memory outside this check.
 
 ## Record the decision before starting the command
 
@@ -64,10 +81,12 @@ leaves outside. Cede still reads schemas 1 and 2.
 ## What the checks establish
 
 The Rust policy has no OS dependencies. The external test compares its decisions
-with an independent sum in wider integers. Z3 checks the arithmetic model for
-all nonnegative byte counts and positive requests. That proof covers the model
-only. It says nothing about the accuracy of a kernel reading or a race between
-processes. Linux tests exercise those boundaries with real commands.
+with an independent sum in wider integers and tests the bounded-wait and queue
+fairness rules. Z3 checks both `formal/admission.smt2` and `formal/queue.smt2`
+for all nonnegative byte counts, positive requests and bypass counters. Those
+proofs cover the models only. They say nothing about the accuracy of a kernel
+reading or a race between processes. Linux tests exercise those boundaries with
+real commands.
 
 ## Who collects the exit
 
@@ -77,17 +96,21 @@ check the peer's user ID and cgroup membership. A sibling scope can have a
 different memory budget, so this version refuses it. There is no fallback.
 
 The service accepts up to eight socket connections at once, with at most four
-active run handlers. When four workloads are active, four connection slots
-remain available for control queries and cancellation. Eight idle connections
-still reach the socket cap. Launch requests require the same user ID and cgroup
-as the service. Each launch request sends the working directory, arguments and
-three file descriptors in one packet of at most 64 KiB. Read-only `status` and
-`inspect` queries require the same user ID so a user can reconnect from another terminal. Cancellation requires the same
-user ID and the service's private `owner.token` verified in constant time.
-The service opens a Linux `pidfd` and records `/proc/<pid>/stat` start time
-when starting each workload so stale cancellation requests cannot signal a
-reused process ID. Cancellation reports `cancel_pending` until the host
-confirms exit.
+active run handlers (including queued waiters). When four run handlers are
+active, four connection slots remain available for control queries and
+cancellation. Eight idle connections still reach the socket cap. Launch
+requests require the same user ID and cgroup as the service. Each launch
+request sends the working directory, arguments and three file descriptors in
+one packet of at most 64 KiB. Read-only `status` and `inspect` queries require
+the same user ID so a user can reconnect from another terminal. Cancellation
+requires the same user ID and the service's private `owner.token` verified in
+constant time. For running workloads, the service opens a Linux `pidfd` and
+records `/proc/<pid>/stat` start time when starting each workload so stale
+cancellation requests cannot signal a reused process ID, and cancellation
+reports `cancel_pending` until the host confirms exit. For queued workloads,
+cancellation removes the waiting entry immediately before launch, rejects any
+`--expect-pid` or `--expect-start-ticks` filter, writes a final `cancelled`
+receipt, and reports state `cancelled`.
 
 On restart the service checks stored receipts before it accepts requests.
 It refuses to start with an unresolved attempt and never replays a command.

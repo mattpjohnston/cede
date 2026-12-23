@@ -1,14 +1,15 @@
 //! Create and verify a transient Linux systemd scope before executing a command.
-use super::{LaunchSpec, memory_with_cgroup, read_cgroup_limits};
+use super::{LaunchSpec, PinnedDir, memory_with_cgroup, read_cgroup_limits};
 use crate::receipt::{Boundary, Memory};
 use anyhow::{Context, Result, ensure};
-use cede::{is_same_or_descendant, preserves_all_limits};
+use cede::{Decision, is_same_or_descendant, preserves_all_limits};
 use rustix::{
+    fs::{Mode, OFlags, fstat, open},
     net::{
         self, AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
         sockopt::{Timeout, set_socket_timeout, socket_peercred},
     },
-    process::getuid,
+    process::{fchdir, getuid},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,8 +35,11 @@ const SCOPE_SOCK_ENV: &str = "CEDE_SCOPE_SOCK";
 struct ScopeRequest {
     expected_cgroup: String,
     limit_bytes: NonZeroU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_bytes: Option<NonZeroU64>,
     caller_limits: Vec<(String, u64)>,
     dir: Option<Vec<u8>>,
+    dir_identity: Option<(u64, u64)>,
     program: Vec<u8>,
     args: Vec<Vec<u8>>,
 }
@@ -51,6 +55,7 @@ pub struct PreparedScope {
     // before ChildGuard reaps the helper process.
     sock: OwnedFd,
     child: ChildGuard,
+    dir_pin: Option<PinnedDir>,
     pub memory: Memory,
     pub boundary: Boundary,
 }
@@ -210,9 +215,90 @@ fn accept_helper(
     Ok((conn, reply))
 }
 
+pub fn check_can_create_scope(
+    requested_bytes: NonZeroU64,
+    limit_bytes: NonZeroU64,
+    spec: &LaunchSpec,
+) -> Result<()> {
+    let uid = getuid().as_raw();
+    let (caller_cgroup, caller_limits) = read_cgroup_limits()?;
+    let unit = format!("cede-{}.scope", Uuid::nil());
+    let (_, expected_cgroup) = target_slice_and_expected_cgroup(&caller_cgroup, uid, &unit);
+    let caller_limit_pairs: Vec<(String, u64)> = caller_limits
+        .into_iter()
+        .map(|g| (g.path, g.max_bytes))
+        .collect();
+    let caller_refs: Vec<&str> = caller_limit_pairs.iter().map(|(p, _)| p.as_str()).collect();
+    if !preserves_all_limits(&expected_cgroup, &caller_refs) {
+        let lost = caller_refs
+            .iter()
+            .find(|limit| !is_same_or_descendant(&expected_cgroup, limit))
+            .copied()
+            .unwrap_or(&caller_cgroup);
+        anyhow::bail!(
+            "Cannot create a new scope without leaving the bounded cgroup {lost}. Nothing started."
+        );
+    }
+    // Reject feasible scoped requests whose encoded handshake exceeds 128 KiB
+    // upfront before queueing, while letting impossible requests (> limit_bytes)
+    // proceed to verify_refused_scope without encoding user command arguments.
+    if requested_bytes <= limit_bytes {
+        let request = ScopeRequest {
+            expected_cgroup,
+            limit_bytes,
+            requested_bytes: Some(requested_bytes),
+            caller_limits: caller_limit_pairs,
+            dir: spec.dir.as_ref().map(|d| d.as_os_str().as_bytes().to_vec()),
+            dir_identity: spec.dir_pin.as_ref().map(|p| (p.dev, p.ino)),
+            program: spec.program.as_bytes().to_vec(),
+            args: spec.args.iter().map(|a| a.as_bytes().to_vec()).collect(),
+        };
+        let encoded = serde_json::to_vec(&request)?;
+        ensure!(
+            encoded.len() <= MAX_SCOPE_PACKET,
+            "The scoped launch request exceeds 128 KiB. Nothing started."
+        );
+    }
+    Ok(())
+}
+
+pub fn verify_refused_scope(
+    state: &Path,
+    id: Uuid,
+    limit_bytes: NonZeroU64,
+) -> Result<(Memory, Boundary)> {
+    // Never encode user command arguments or pass stdio when verifying a scope
+    // only to record an already-determined memory refusal.
+    let dummy = LaunchSpec {
+        dir: None,
+        dir_pin: None,
+        program: OsString::new(),
+        args: Vec::new(),
+        stdio: None,
+        limit_bytes: Some(limit_bytes),
+        wait_ms: 0,
+    };
+    let prepared = prepare_with_request(state, id, None, limit_bytes, dummy)?;
+    let memory = prepared.memory.clone();
+    let boundary = prepared.boundary.clone();
+    prepared.abort();
+    Ok((memory, boundary))
+}
+
 pub fn prepare(
     state: &Path,
     id: Uuid,
+    requested_bytes: NonZeroU64,
+    limit_bytes: NonZeroU64,
+    spec: LaunchSpec,
+) -> Result<PreparedScope> {
+    prepare_with_request(state, id, Some(requested_bytes), limit_bytes, spec)
+}
+
+fn prepare_with_request(
+    state: &Path,
+    id: Uuid,
+    requested_bytes: Option<NonZeroU64>,
     limit_bytes: NonZeroU64,
     spec: LaunchSpec,
 ) -> Result<PreparedScope> {
@@ -238,11 +324,17 @@ pub fn prepare(
         );
     }
 
+    if let (Some(dir), Some(pin)) = (&spec.dir, &spec.dir_pin) {
+        pin.verify_path(dir)?;
+    }
+
     let request = ScopeRequest {
         expected_cgroup,
         limit_bytes,
+        requested_bytes,
         caller_limits: caller_limit_pairs,
         dir: spec.dir.as_ref().map(|d| d.as_os_str().as_bytes().to_vec()),
+        dir_identity: spec.dir_pin.as_ref().map(|p| (p.dev, p.ino)),
         program: spec.program.as_bytes().to_vec(),
         args: spec.args.iter().map(|a| a.as_bytes().to_vec()).collect(),
     };
@@ -308,6 +400,7 @@ pub fn prepare(
         ScopeReply::Verified { memory, cgroup } => Ok(PreparedScope {
             sock: conn,
             child,
+            dir_pin: spec.dir_pin,
             memory,
             boundary: Boundary::created_scope(cgroup, limit_bytes),
         }),
@@ -326,16 +419,21 @@ impl PreparedScope {
             SendFlags::NOSIGNAL | SendFlags::DONTWAIT,
         );
         drop(self.sock);
+        drop(self.dir_pin);
         self.child.finish_bounded(Duration::from_millis(500));
     }
 
-    pub fn launch_and_wait(self) -> Result<ScopeOutcome> {
+    pub fn launch_and_wait(self, competing_reserved: u64) -> Result<ScopeOutcome> {
         let child = self.child;
         let sock = self.sock;
+        let dir_pin = self.dir_pin;
         // Clear any handshake timeout before GO so a slow exec cannot release
         // the admission slot while the command is starting.
         set_socket_timeout(&sock, Timeout::Recv, None)?;
-        net::send(&sock, &[GO], SendFlags::NOSIGNAL)
+        let mut go_packet = [0u8; 9];
+        go_packet[0] = GO;
+        go_packet[1..].copy_from_slice(&competing_reserved.to_be_bytes());
+        net::send(&sock, &go_packet, SendFlags::NOSIGNAL)
             .context("Cede lost contact with the scope launcher before starting the command.")?;
         let mut buf = vec![0u8; MAX_SCOPE_PACKET];
         match rustix::io::read(&sock, &mut buf[..]) {
@@ -343,6 +441,7 @@ impl PreparedScope {
                 // The CLOEXEC socket closed without an error packet: either exec
                 // replaced the helper or an external signal ended it before exec.
                 drop(sock);
+                drop(dir_pin);
                 let status = child
                     .into_inner()
                     .wait()
@@ -352,11 +451,13 @@ impl PreparedScope {
             Ok(count) => {
                 let message = String::from_utf8_lossy(&buf[..count]).into_owned();
                 drop(sock);
+                drop(dir_pin);
                 let _ = child.into_inner().wait();
                 Ok(ScopeOutcome::LaunchFailed(message))
             }
             Err(error) => {
                 drop(sock);
+                drop(dir_pin);
                 let _ = child.into_inner().wait();
                 Err(error).context(
                     "Cede lost contact with the scope launcher. Check the command before you retry.",
@@ -380,7 +481,8 @@ pub(super) fn host_has_swap() -> Result<bool> {
 }
 
 fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
-    let (memory, leaf) = memory_with_cgroup()?;
+    let sample = memory_with_cgroup()?;
+    let (memory, leaf) = (sample.memory, sample.cgroup);
     ensure!(
         leaf == req.expected_cgroup,
         "Cede did not enter the requested scope {}. Nothing started.",
@@ -428,6 +530,23 @@ fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
     Ok((memory, leaf))
 }
 
+fn enter_working_dir(dir: &Path, expected_identity: Option<(u64, u64)>) -> Result<()> {
+    let dir_fd = open(
+        dir,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let stat = fstat(&dir_fd)?;
+    if let Some((expected_dev, expected_ino)) = expected_identity {
+        ensure!(
+            stat.st_dev == expected_dev && stat.st_ino == expected_ino,
+            "The working directory changed while waiting to start."
+        );
+    }
+    fchdir(&dir_fd)?;
+    Ok(())
+}
+
 pub fn enter_scope() -> Result<u8> {
     let sock_path = std::env::var_os(SCOPE_SOCK_ENV)
         .map(PathBuf::from)
@@ -470,25 +589,48 @@ pub fn enter_scope() -> Result<u8> {
     // make the helper exit early after the supervisor writes uncollected.
     set_socket_timeout(&sock, Timeout::Recv, None)?;
 
-    let mut decision = [0u8; 1];
-    match rustix::io::read(&sock, &mut decision) {
-        Ok(1) if decision[0] == GO => {}
+    let mut decision = [0u8; 9];
+    let competing_reserved = match rustix::io::read(&sock, &mut decision) {
+        Ok(9) if decision[0] == GO => {
+            u64::from_be_bytes(decision[1..9].try_into().expect("8-byte reserved count"))
+        }
         _ => return Ok(0),
-    }
+    };
 
-    // Reverify the boundary right before exec so a limit loosened while the
-    // receipt was being saved cannot slip past enforcement.
-    if let Err(error) = verify_in_scope(&req) {
-        let _ = net::send(&sock, format!("{error:#}").as_bytes(), SendFlags::NOSIGNAL);
-        return Ok(1);
+    // Reverify the boundary and shared capacity with competing reservations
+    // right before exec so a limit loosened or tightened while saving cannot
+    // slip past enforcement or overcommit shared reservations.
+    match verify_in_scope(&req) {
+        Ok((mut verified_memory, leaf)) => {
+            if let Some(requested) = req.requested_bytes {
+                let boundary = Boundary::created_scope(leaf, req.limit_bytes);
+                verified_memory.reserved_bytes = competing_reserved;
+                if verified_memory
+                    .budget(Some(&boundary))
+                    .decide(requested, true)
+                    != Decision::Admit
+                {
+                    let _ = net::send(
+                        &sock,
+                        b"The memory budget could no longer fit the request before launch. Nothing started.",
+                        SendFlags::NOSIGNAL,
+                    );
+                    return Ok(1);
+                }
+            }
+        }
+        Err(error) => {
+            let _ = net::send(&sock, format!("{error:#}").as_bytes(), SendFlags::NOSIGNAL);
+            return Ok(1);
+        }
     }
 
     if let Some(dir_bytes) = &req.dir {
         let dir = PathBuf::from(OsStr::from_bytes(dir_bytes));
-        if let Err(error) = std::env::set_current_dir(&dir) {
+        if let Err(error) = enter_working_dir(&dir, req.dir_identity) {
             let _ = net::send(
                 &sock,
-                format!("Cede could not enter the working directory. {error}").as_bytes(),
+                format!("Cede could not enter the working directory. {error:#}").as_bytes(),
                 SendFlags::NOSIGNAL,
             );
             return Ok(1);
