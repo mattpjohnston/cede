@@ -39,18 +39,23 @@ Build these parts in order:
    other terminals and jobs. It runs each command where every memory limit on
    the caller's ancestors still applies, or refuses it. The command gets the
    caller's environment, which Cede never saves.
-3. **Separate agents from their builds** ([#25](https://github.com/mattpjohnston/cede/issues/25)). Give agent sessions and the commands
+3. **Count memory once** ([#40](https://github.com/mattpjohnston/cede/issues/40), [#41](https://github.com/mattpjohnston/cede/issues/41)). Cede counts file cache that Linux
+   could reclaim as used memory. It also counts a running job's memory twice.
+   Both make it defer work that fits.
+4. **Accept more requests** ([#42](https://github.com/mattpjohnston/cede/issues/42)). Four running or waiting requests are too few
+   for a person with 10 to 20 agent sessions.
+5. **Separate agents from their builds** ([#25](https://github.com/mattpjohnston/cede/issues/25)). Give agent sessions and the commands
    they start different limits. A build should stop before an unrelated agent
    session does.
-4. **Wait for capacity** ([#8](https://github.com/mattpjohnston/cede/issues/8)). The queue is done. The pressure holds and
+6. **Wait for capacity** ([#8](https://github.com/mattpjohnston/cede/issues/8)). The queue is done. The pressure holds and
    pause control below are in [#36](https://github.com/mattpjohnston/cede/issues/36).
-5. **Name a pressure kill** ([#26](https://github.com/mattpjohnston/cede/issues/26)). Record it only when the host reports it, so an
+7. **Name a pressure kill** ([#26](https://github.com/mattpjohnston/cede/issues/26)). Record it only when the host reports it, so an
    agent does not repeat the same command without a change.
-6. **Keep the service available** ([#27](https://github.com/mattpjohnston/cede/issues/27)). Start it at login. After a crash, find any
+8. **Keep the service available** ([#27](https://github.com/mattpjohnston/cede/issues/27)). Start it at login. After a crash, find any
    workload that survived and count what it uses before accepting new work.
    Refuse work when that is unknown, and show the owner how to resolve it.
    Never replay a command.
-7. **Move the scripts** ([#28](https://github.com/mattpjohnston/cede/issues/28)). Keep low CPU and disk priority, private scratch space
+9. **Move the scripts** ([#28](https://github.com/mattpjohnston/cede/issues/28)). Keep low CPU and disk priority, private scratch space
    on disk, thread caps, shared compiler slots and the refusal to run without
    limits. Delete the old capacity checks once their callers have moved.
 
