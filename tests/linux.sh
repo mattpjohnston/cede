@@ -539,8 +539,8 @@ systemctl --user set-property --runtime "$parent_slice" MemoryMax=64M MemorySwap
 # with a memory limit, while staying inside the temporary 64 MiB parent slice.
 systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
   --unit="$unit-parent-shell" -p RuntimeMaxSec=30s -- \
-  bash -euo pipefail -s -- "$bin" "$state" "$parent_slice" <<'SCRIPT'
-bin=$1 state=$2 parent_slice=$3
+  bash -euo pipefail -s -- "$bin" "$state" "$parent_slice" "$base_slice" <<'SCRIPT'
+bin=$1 state=$2 parent_slice=$3 base_slice=$4
 export XDG_STATE_HOME=$state
 
 # A 128 MiB requested limit must still obey the 64 MiB parent slice.
@@ -617,6 +617,27 @@ svc_cg=$(cat "$svc_state/out")
   and .boundary.cgroup == $cg
   and .memory.ceiling_bytes <= 33554432
 ' >/dev/null
+
+# A caller outside the pool gets a new scope inside it, with the caller's exact
+# environment. A caller with its own limit is refused, not moved out of it.
+outside=(systemd-run --user --quiet --collect --scope --slice="$base_slice" -p RuntimeMaxSec=10s)
+caller_env=("XDG_STATE_HOME=$svc_state" "PATH=$PATH" "CALLER_ONLY=$$" $'MULTI=a\nb=c' EMPTY=)
+env -i "${caller_env[@]}" env -0 | sort -z >"$svc_state/env-expected"
+"${outside[@]}" -- env -i "${caller_env[@]}" "$bin" run --service --need-mib 1 --limit-mib 32 -- \
+  env -0 2>"$svc_state/outside-env.err" | sort -z >"$svc_state/env-actual"
+cmp "$svc_state/env-expected" "$svc_state/env-actual"
+"${outside[@]}" -- "$bin" run --service --need-mib 1 --limit-mib 32 -- \
+  sed -n 's/^0:://p' /proc/self/cgroup >"$svc_state/outside.out" 2>"$svc_state/outside.err"
+outside_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/outside.err")
+grep -E "/$parent_slice/cede-$outside_id\.scope\$" "$svc_state/outside.out" >/dev/null
+rc=0
+"${outside[@]}" -p MemoryMax=48M -p MemorySwapMax=0 -- \
+  "$bin" run --service --need-mib 1 --limit-mib 32 -- touch "$state/unexpected" 2>"$svc_state/outside-bounded.err" || rc=$?
+test "$rc" = 1
+grep -F 'without leaving the bounded cgroup' "$svc_state/outside-bounded.err" >/dev/null
+# Refused before it could queue or leave a receipt.
+if grep '^cede: receipt ' "$svc_state/outside-bounded.err"; then exit 1; fi
+test ! -e "$state/unexpected"
 
 # Partial scoped launch failures must release their reservations so a later
 # 40 MiB request out of the 64 MiB parent slice succeeds.
@@ -844,6 +865,30 @@ scoped_wtq_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-wtq.err")
   .outcome == {kind:"launch_failed"} and .wait.resolution == "admitted"
 ' >/dev/null
 "$bin" run --service --need-mib 40 --limit-mib 48 -- true 2>"$svc_state/scoped-after-wt.err"
+
+# A caller outside the pool that gains a limit while its scoped request waits
+# must refuse before launch and release the reservation.
+rm -f "$svc_state/holder-ready" "$svc_state/holder-release"
+gain_unit="cede-test-gain-$$.scope"
+"$bin" run --service --need-mib 40 --limit-mib 48 -- sh "$svc_state/holder.sh" "$svc_state" 2>"$svc_state/gain-h.err" &
+holder_pid=$!
+for _ in {1..400}; do test -e "$svc_state/holder-ready" && break; sleep .01; done
+"${outside[@]}" --unit="$gain_unit" -- "$bin" run --service --need-mib 40 --limit-mib 48 --wait 10s -- \
+  touch "$state/unexpected" 2>"$svc_state/gain-q.err" &
+q_pid=$!
+for _ in {1..400}; do grep -q '^cede: queued ' "$svc_state/gain-q.err" && break; sleep .01; done
+systemctl --user set-property --runtime "$gain_unit" MemoryMax=56M
+touch "$svc_state/holder-release"
+wait "$holder_pid"
+rc=0; wait "$q_pid" || rc=$?
+test "$rc" = 1
+test ! -e "$state/unexpected"
+grep -F 'without leaving the bounded cgroup' "$svc_state/gain-q.err" >/dev/null
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$svc_state/gain-q.err")" --json | jq -e '
+  .outcome == {kind:"launch_failed"} and .wait.resolution == "admitted"
+' >/dev/null
+"$bin" run --service --need-mib 40 --limit-mib 48 -- true 2>"$svc_state/after-gain.err"
+
 # Scoped service launch must also succeed from a search-only (0111) directory.
 rm -rf "$svc_state/exec-only"
 mkdir -m 0700 "$svc_state/exec-only"

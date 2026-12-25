@@ -1,9 +1,11 @@
-//! Each local connection carries one request. A run packet holds the request
-//! and all three streams together, so a partial request can never start a command.
+//! Each local connection carries one request. A run packet holds the request,
+//! all three streams and the caller's environment, so a partial request can
+//! never start a command.
 use super::{
-    LaunchSpec, Outcome, PinnedDir, Receipt, RunNotice, ServiceContext, hostname, memory,
-    observe_live_service_binding, prepare, read_cgroup_limits,
-    reservations::{InspectReply, Reservations, process_identity_for_raw_pid},
+    LaunchSpec, Outcome, PinnedDir, Receipt, RunNotice, ServiceContext,
+    caller::{Caller, CallerEnv},
+    hostname, memory, observe_live_service_binding, prepare, read_cgroup_limits,
+    reservations::{InspectReply, Reservations},
     supervise,
 };
 use crate::{
@@ -21,7 +23,7 @@ use rustix::{
         SocketFlags, SocketType,
         sockopt::{Timeout, set_socket_timeout, socket_peercred},
     },
-    process::getuid,
+    process::{Uid, getuid},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -50,13 +52,12 @@ use uuid::Uuid;
 const SOCKET: &str = "owner.sock";
 const TOKEN_FILE: &str = "owner.token";
 const MAX_PACKET: usize = 64 * 1024;
-const STREAMS: usize = 3;
-const VERSION_RUN: u8 = 2;
+const RUN_FDS: usize = 4;
 const VERSION_CONTROL: u8 = 3;
-const VERSION_RUN_WAIT: u8 = 4;
 const VERSION_CONTROL_WAIT: u8 = 5;
 const VERSION_CONTROL_THROTTLE: u8 = 6;
-const VERSION_RUN_THROTTLE: u8 = 7;
+// Versions 2, 4 and 7 did not say who was calling or send an environment.
+const VERSION_RUN: u8 = 8;
 const UNSUPPORTED_VERSION_MSG: &[u8] = b"cede: The service request version is unsupported.";
 const MAX_RUNS: usize = 4;
 const MAX_HANDLERS: usize = 8;
@@ -110,23 +111,14 @@ fn socket() -> Result<OwnedFd> {
 
 fn peer_uid(connection: &OwnedFd) -> Result<i32> {
     let credentials = socket_peercred(connection)?;
-    ensure!(
-        credentials.uid == getuid(),
-        "The other endpoint belongs to a different user."
-    );
+    ensure_same_user(credentials.uid)?;
     Ok(credentials.pid.as_raw_pid())
 }
 
-fn ensure_same_cgroup(pid: i32) -> Result<()> {
-    // Do not move a launch request out of any caller boundary, including a
-    // sibling scope with a stricter limit than the service's own scope.
-    let peer_cgroup = fs::read(format!("/proc/{pid}/cgroup"))
-        .context("Cannot verify the peer cgroup. Nothing started.")?;
-    let self_cgroup = fs::read("/proc/self/cgroup")
-        .context("Cannot verify the local cgroup. Nothing started.")?;
+fn ensure_same_user(peer: Uid) -> Result<()> {
     ensure!(
-        peer_cgroup == self_cgroup,
-        "The client and service must share a cgroup. Nothing started."
+        peer == getuid(),
+        "The other endpoint belongs to a different user."
     );
     Ok(())
 }
@@ -170,16 +162,18 @@ pub fn submit(
     let client = socket()?;
     net::connect(&client, &SocketAddrUnix::new(state.join(SOCKET))?)
         .context("Cannot reach the Cede service. Nothing started.")?;
-    let peer_pid = peer_uid(&client)?;
-    ensure_same_cgroup(peer_pid)?;
+    peer_uid(&client)?;
+    let (cgroup, start_ticks) = Caller::current()?;
+    let env = CallerEnv::capture()?;
     // Unix paths and arguments can contain non-UTF-8 bytes, but never NUL.
-    // Always use wire version 7 so an older pre-throttle service refuses the
-    // launch instead of admitting work above memory.high.
-    let mut packet = vec![VERSION_RUN_THROTTLE];
+    let mut packet = vec![VERSION_RUN];
     packet.extend_from_slice(&bytes.get().to_be_bytes());
     packet.extend_from_slice(&limit_bytes.map_or(0, NonZeroU64::get).to_be_bytes());
     packet.extend_from_slice(&wait_ms.to_be_bytes());
+    packet.extend_from_slice(&start_ticks.to_be_bytes());
     packet.extend_from_slice(std::env::current_dir()?.as_os_str().as_bytes());
+    packet.push(0);
+    packet.extend_from_slice(cgroup.as_bytes());
     for arg in args {
         packet.push(0);
         packet.extend_from_slice(arg.as_bytes());
@@ -194,12 +188,12 @@ pub fn submit(
         .open("/dev/null")
         .context("Cannot open /dev/null. Nothing started.")?;
     let (input, output, error) = (io::stdin(), io::stdout(), io::stderr());
-    let streams = [input.as_fd(), output.as_fd(), error.as_fd()];
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(STREAMS))];
+    let fds = [input.as_fd(), output.as_fd(), error.as_fd(), env.as_fd()];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(RUN_FDS))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     ensure!(
-        control.push(SendAncillaryMessage::ScmRights(&streams)),
-        "Cannot pass the command streams."
+        control.push(SendAncillaryMessage::ScmRights(&fds)),
+        "Cannot pass the command streams and environment."
     );
     if let Err(error) = net::sendmsg(
         &client,
@@ -225,6 +219,7 @@ pub fn submit(
         eprintln!("cede: Cannot redirect client stdout to /dev/null: {error}");
     }
     drop(null);
+    drop(env);
     // Diagnostics arrive before the one-byte exit status. Never resubmit if
     // the connection is lost after the request crossed the socket.
     read_replies(&client, false)
@@ -717,15 +712,12 @@ fn handle_run(
     connection: &OwnedFd,
     service: &ServiceState,
     peer_pid: i32,
-    size: &[u8],
-    has_wait: bool,
+    payload: &[u8],
     control: &mut RecvAncillaryBuffer<'_>,
 ) -> Result<u8> {
     let _run_slot = RunSlotGuard::try_acquire(&service.active_runs)
         .context("The service cannot accept another run request. Nothing started.")?;
-    let peer = process_identity_for_raw_pid(peer_pid);
-    ensure_same_cgroup(peer_pid)?;
-    let (size, rest) = size
+    let (size, rest) = payload
         .split_at_checked(8)
         .context("The service request is missing a memory estimate.")?;
     let bytes = NonZeroU64::new(u64::from_be_bytes(size.try_into()?))
@@ -734,19 +726,18 @@ fn handle_run(
         .split_at_checked(8)
         .context("The service request is missing a memory limit field.")?;
     let limit_bytes = NonZeroU64::new(u64::from_be_bytes(limit.try_into()?));
-    let (wait_ms, fields) = if has_wait {
-        let (wait, fields) = rest
-            .split_at_checked(8)
-            .context("The service request is missing a wait deadline field.")?;
-        let wait_ms = u64::from_be_bytes(wait.try_into()?);
-        ensure!(
-            wait_ms <= MAX_WAIT_MS,
-            "The service wait duration exceeds 24h. Nothing started."
-        );
-        (wait_ms, fields)
-    } else {
-        (0, rest)
-    };
+    let (wait, rest) = rest
+        .split_at_checked(8)
+        .context("The service request is missing a wait deadline field.")?;
+    let wait_ms = u64::from_be_bytes(wait.try_into()?);
+    ensure!(
+        wait_ms <= MAX_WAIT_MS,
+        "The service wait duration exceeds 24h. Nothing started."
+    );
+    let (start_ticks, fields) = rest
+        .split_at_checked(8)
+        .context("The service request is missing the caller start time.")?;
+    let start_ticks = u64::from_be_bytes(start_ticks.try_into()?);
     let mut fields = fields.split(|&b| b == 0).map(OsStr::from_bytes);
     let dir = Path::new(
         fields
@@ -755,6 +746,11 @@ fn handle_run(
     );
     ensure!(dir.is_absolute(), "The working directory must be absolute.");
     let dir_pin = PinnedDir::open(dir)?;
+    let stated_cgroup = fields
+        .next()
+        .and_then(OsStr::to_str)
+        .context("The service request is missing the caller cgroup.")?;
+    let caller = Caller::verify(peer_pid, stated_cgroup, start_ticks)?;
     let program = fields
         .next()
         .context("The service request is missing a command.")?;
@@ -762,23 +758,26 @@ fn handle_run(
     let Some(RecvAncillaryMessage::ScmRights(mut fds)) = messages.next() else {
         anyhow::bail!("The service request is missing command streams.");
     };
-    let (Some(input), Some(output), Some(error), None) =
+    let (Some(input), Some(output), Some(error), Some(env)) =
         (fds.next(), fds.next(), fds.next(), fds.next())
     else {
-        anyhow::bail!("The service request must include three command streams.");
+        anyhow::bail!(
+            "The service request must include three command streams and the caller environment. Nothing started."
+        );
     };
     let spec = LaunchSpec {
         dir: Some(dir.to_path_buf()),
         dir_pin: Some(dir_pin),
         program: program.to_os_string(),
         args: fields.map(OsStr::to_os_string).collect(),
+        env: Some(CallerEnv::from_fd(env)?),
         stdio: Some((input, output, error)),
         limit_bytes,
         wait_ms,
     };
     let ctx = ServiceContext {
         reservations: &service.reservations,
-        peer,
+        caller,
     };
     supervise(
         &service.dir,
@@ -830,7 +829,7 @@ fn handle(connection: &OwnedFd, service: &ServiceState) {
         return;
     }
     let mut packet = vec![0; MAX_PACKET];
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(STREAMS))];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(RUN_FDS))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let msg = match net::recvmsg(
         connection,
@@ -853,13 +852,7 @@ fn handle(connection: &OwnedFd, service: &ServiceState) {
     }
     match &packet[..msg.bytes] {
         [VERSION_RUN, payload @ ..] => {
-            match handle_run(connection, service, peer_pid, payload, false, &mut control) {
-                Ok(code) => reply(connection, &[code]),
-                Err(error) => reject(connection, format!("cede: {error:#}").as_bytes()),
-            }
-        }
-        [VERSION_RUN_WAIT | VERSION_RUN_THROTTLE, payload @ ..] => {
-            match handle_run(connection, service, peer_pid, payload, true, &mut control) {
+            match handle_run(connection, service, peer_pid, payload, &mut control) {
                 Ok(code) => reply(connection, &[code]),
                 Err(error) => reject(connection, format!("cede: {error:#}").as_bytes()),
             }
@@ -1015,5 +1008,18 @@ pub fn serve(state: &Path) -> Result<u8> {
                 b"cede: The service cannot start a request handler. Nothing started.",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A real second user needs privileges the test suite must not have.
+    #[test]
+    fn refuses_a_peer_from_another_user() {
+        let own = getuid();
+        assert!(ensure_same_user(own).is_ok());
+        assert!(ensure_same_user(Uid::from_raw(own.as_raw() ^ 1)).is_err());
     }
 }

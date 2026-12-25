@@ -11,7 +11,7 @@ test. A plan does not imply platform support.
 | --- | --- | --- |
 | [M0. Foundations](https://github.com/mattpjohnston/cede/milestone/1) | Implemented on Linux | Tell which command ran when both attempts returned 75. |
 | [M1. Trust one workload](https://github.com/mattpjohnston/cede/milestone/2) | Implemented on Linux; quiet-machine sample pending in [#7](https://github.com/mattpjohnston/cede/issues/7) | Reconnect while the command runs. Inspect its limits and cancel the right workload. |
-| [M2. Share one machine](https://github.com/mattpjohnston/cede/milestone/3) | Memory reservations, throttle checks and a bounded wait queue implemented on Linux; requests from other cgroups, pressure holds and script migration pending | Queue work when the host is busy. Let every session progress without counting the same memory twice. |
+| [M2. Share one machine](https://github.com/mattpjohnston/cede/milestone/3) | Memory reservations, throttle checks, a bounded wait queue and requests from any session implemented on Linux; separate session limits, pressure holds and script migration pending | Queue work when the host is busy. Let every session progress without counting the same memory twice. |
 | [M3. Protect the desktop](https://github.com/mattpjohnston/cede/milestone/4) | Measurement script implemented; policy comparison pending | Compare completed work and interactive delay before and after a policy change. |
 | [M4. Retire agentjob](https://github.com/mattpjohnston/cede/milestone/8) | Planned in [#29](https://github.com/mattpjohnston/cede/issues/29) | Run the same jobs without `agentjob` and lose no function that someone still uses. |
 | [M5. Check native controls](https://github.com/mattpjohnston/cede/milestone/5) | Offline receipt scanning implemented; native enforcement pending | Test the limits Windows and macOS can enforce. |
@@ -35,14 +35,15 @@ Build these parts in order:
 
 1. **Count the throttle** ([#23](https://github.com/mattpjohnston/cede/issues/23)). Done. Cede checks `memory.high` as well as
    `memory.max` before admitting work.
-2. **Accept work from any session** ([#24](https://github.com/mattpjohnston/cede/issues/24)). Let one service take requests from other
-   terminals and jobs. Place each command in a verified pool that keeps every
-   limit on the caller's ancestors, or refuse it. Use the caller's environment
-   and never save it.
+2. **Accept work from any session** ([#24](https://github.com/mattpjohnston/cede/issues/24)). Done. One service takes requests from
+   other terminals and jobs. It runs each command where every memory limit on
+   the caller's ancestors still applies, or refuses it. The command gets the
+   caller's environment, which Cede never saves.
 3. **Separate agents from their builds** ([#25](https://github.com/mattpjohnston/cede/issues/25)). Give agent sessions and the commands
    they start different limits. A build should stop before an unrelated agent
    session does.
-4. **Wait for capacity** ([#8](https://github.com/mattpjohnston/cede/issues/8)). The queue is done. The pressure holds and pause control below are not.
+4. **Wait for capacity** ([#8](https://github.com/mattpjohnston/cede/issues/8)). The queue is done. The pressure holds and
+   pause control below are in [#36](https://github.com/mattpjohnston/cede/issues/36).
 5. **Name a pressure kill** ([#26](https://github.com/mattpjohnston/cede/issues/26)). Record it only when the host reports it, so an
    agent does not repeat the same command without a change.
 6. **Keep the service available** ([#27](https://github.com/mattpjohnston/cede/issues/27)). Start it at login. After a crash, find any

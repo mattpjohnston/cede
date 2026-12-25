@@ -29,7 +29,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Own commands for clients in the same bounded Linux cgroup.
+    /// Run commands for clients in any of your sessions, inside this service's memory budget.
     Serve,
     /// Check host cgroup controllers, state directory and service health.
     Doctor {

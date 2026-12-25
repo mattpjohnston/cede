@@ -2471,7 +2471,7 @@ fn inspect_and_explain_report_final_recheck_memory_failure() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn run_service_requires_throttle_aware_protocol_version() {
+fn run_service_refuses_a_service_that_ignores_the_caller() {
     use rustix::net::{
         self, AddressFamily, RecvAncillaryBuffer, RecvFlags, SendFlags, SocketAddrUnix,
         SocketFlags, SocketType,
@@ -2494,13 +2494,13 @@ fn run_service_requires_throttle_aware_protocol_version() {
     net::bind(&listener, &SocketAddrUnix::new(&sock_path).unwrap()).unwrap();
     net::listen(&listener, 4).unwrap();
 
-    // Simulate an older pre-#23 service that only knows run versions 2 and 4
-    // and rejects version 7 with UNSUPPORTED_VERSION_MSG + exit 1.
+    // Simulate an older service that would use its own environment and rejects
+    // version 8 with UNSUPPORTED_VERSION_MSG + exit 1.
     let server = thread::spawn(move || {
         for _ in 0..2 {
             let conn = net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
             let mut buf = [0u8; 4096];
-            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
             let mut control = RecvAncillaryBuffer::new(&mut space);
             let msg = net::recvmsg(
                 &conn,
@@ -2510,7 +2510,7 @@ fn run_service_requires_throttle_aware_protocol_version() {
             )
             .unwrap();
             assert!(msg.bytes > 0);
-            assert_eq!(buf[0], 7, "client must send throttle-aware run version 7");
+            assert_eq!(buf[0], 8, "client must send caller-aware run version 8");
             net::send(
                 &conn,
                 b"cede: The service request version is unsupported.",

@@ -1,14 +1,17 @@
 //! Create and verify a transient Linux systemd scope before executing a command.
 use super::{
-    LaunchSpec, PinnedDir, format_recheck_refusal, memory_with_cgroup, read_cgroup_limits,
+    LaunchSpec, PinnedDir, caller::CallerEnv, ensure_limits_preserved, format_recheck_refusal,
+    memory_with_cgroup, read_cgroup_limits,
 };
 use crate::receipt::{Boundary, Memory};
 use anyhow::{Context, Result, ensure};
-use cede::{Decision, is_same_or_descendant_limit, preserves_all_limits};
+use cede::{Decision, preserves_all_limits};
 use rustix::{
     fs::{Mode, OFlags, fstat, open},
     net::{
-        self, AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
+        self, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags,
+        SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags,
+        SocketType,
         sockopt::{Timeout, set_socket_timeout, socket_peercred},
     },
     process::{fchdir, getuid},
@@ -17,9 +20,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
     fs,
+    io::{IoSlice, IoSliceMut},
+    mem::MaybeUninit,
     num::NonZeroU64,
     os::{
-        fd::OwnedFd,
+        fd::{AsFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
     },
     path::{Path, PathBuf},
@@ -30,6 +35,7 @@ use uuid::Uuid;
 
 const MAX_SCOPE_PACKET: usize = 128 * 1024;
 const GO: u8 = 1;
+const GO_WITH_ENV: u8 = 2;
 const ABORT: u8 = 0;
 const SCOPE_SOCK_ENV: &str = "CEDE_SCOPE_SOCK";
 
@@ -67,6 +73,7 @@ pub struct PreparedScope {
     sock: OwnedFd,
     child: ChildGuard,
     dir_pin: Option<PinnedDir>,
+    env: Option<CallerEnv>,
     pub memory: Memory,
     pub boundary: Boundary,
 }
@@ -239,30 +246,18 @@ fn accept_helper(
 }
 
 fn verify_caller_limits(
-    caller_cgroup: &str,
     expected_cgroup: &str,
     caller_limits: Vec<crate::receipt::GroupLimit>,
 ) -> Result<Vec<CallerLimit>> {
-    let entries: Vec<CallerLimit> = caller_limits
+    ensure_limits_preserved(expected_cgroup, &caller_limits)?;
+    Ok(caller_limits
         .into_iter()
         .map(|g| CallerLimit {
             path: g.path,
             max_bytes: g.max_bytes,
             high_bytes: g.high_bytes,
         })
-        .collect();
-    let caller_refs: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
-    if !preserves_all_limits(expected_cgroup, &caller_refs) {
-        let lost = caller_refs
-            .iter()
-            .find(|limit| !is_same_or_descendant_limit(expected_cgroup, limit))
-            .copied()
-            .unwrap_or(caller_cgroup);
-        anyhow::bail!(
-            "Cannot create a new scope without leaving the bounded cgroup {lost}. Nothing started."
-        );
-    }
-    Ok(entries)
+        .collect())
 }
 
 pub fn can_preserve_limits_for_new_scope(
@@ -280,19 +275,18 @@ pub fn check_can_create_scope(
     requested_bytes: NonZeroU64,
     limit_bytes: NonZeroU64,
     spec: &LaunchSpec,
-) -> Result<()> {
+) -> Result<String> {
     let uid = getuid().as_raw();
     let (caller_cgroup, caller_limits) = read_cgroup_limits()?;
     let unit = format!("cede-{}.scope", Uuid::nil());
     let (_, expected_cgroup) = target_slice_and_expected_cgroup(&caller_cgroup, uid, &unit);
-    let caller_limit_entries =
-        verify_caller_limits(&caller_cgroup, &expected_cgroup, caller_limits)?;
+    let caller_limit_entries = verify_caller_limits(&expected_cgroup, caller_limits)?;
     // Reject feasible scoped requests whose encoded handshake exceeds 128 KiB
     // upfront before queueing, while letting impossible requests (> limit_bytes)
     // proceed to verify_refused_scope without encoding user command arguments.
     if requested_bytes <= limit_bytes {
         let request = ScopeRequest {
-            expected_cgroup,
+            expected_cgroup: expected_cgroup.clone(),
             limit_bytes,
             requested_bytes: Some(requested_bytes),
             caller_limits: caller_limit_entries,
@@ -307,7 +301,7 @@ pub fn check_can_create_scope(
             "The scoped launch request exceeds 128 KiB. Nothing started."
         );
     }
-    Ok(())
+    Ok(expected_cgroup)
 }
 
 pub fn verify_refused_scope(
@@ -322,6 +316,7 @@ pub fn verify_refused_scope(
         dir_pin: None,
         program: OsString::new(),
         args: Vec::new(),
+        env: None,
         stdio: None,
         limit_bytes: Some(limit_bytes),
         wait_ms: 0,
@@ -356,8 +351,7 @@ fn prepare_with_request(
     let (slice_name, expected_cgroup) =
         target_slice_and_expected_cgroup(&caller_cgroup, uid, &unit);
 
-    let caller_limit_entries =
-        verify_caller_limits(&caller_cgroup, &expected_cgroup, caller_limits)?;
+    let caller_limit_entries = verify_caller_limits(&expected_cgroup, caller_limits)?;
 
     if let (Some(dir), Some(pin)) = (&spec.dir, &spec.dir_pin) {
         pin.verify_path(dir)?;
@@ -436,6 +430,7 @@ fn prepare_with_request(
             sock: conn,
             child,
             dir_pin: spec.dir_pin,
+            env: spec.env,
             memory,
             boundary: Boundary::created_scope(cgroup, limit_bytes),
         }),
@@ -468,8 +463,27 @@ impl PreparedScope {
         let mut go_packet = [0u8; 9];
         go_packet[0] = GO;
         go_packet[1..].copy_from_slice(&competing_reserved.to_be_bytes());
-        net::send(&sock, &go_packet, SendFlags::NOSIGNAL)
-            .context("Cede lost contact with the scope launcher before starting the command.")?;
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        // Hand the environment to the helper rather than to systemd-run, which
+        // needs the service's own to reach the user manager.
+        let env = self.env;
+        let env_fd = env.as_ref().map(|env| [env.as_fd()]);
+        if let Some(fds) = &env_fd {
+            go_packet[0] = GO_WITH_ENV;
+            ensure!(
+                control.push(SendAncillaryMessage::ScmRights(fds)),
+                "Cannot pass the caller environment. Nothing started."
+            );
+        }
+        net::sendmsg(
+            &sock,
+            &[IoSlice::new(&go_packet)],
+            &mut control,
+            SendFlags::NOSIGNAL,
+        )
+        .context("Cede lost contact with the scope launcher before starting the command.")?;
+        drop(env);
         let mut buf = vec![0u8; MAX_SCOPE_PACKET];
         match rustix::io::read(&sock, &mut buf[..]) {
             Ok(0) => {
@@ -603,6 +617,51 @@ fn enter_working_dir(dir: &Path, expected_identity: Option<(u64, u64)>) -> Resul
     Ok(())
 }
 
+/// Wait for permission to start. Returns nothing when the supervisor aborts.
+fn receive_go(sock: &OwnedFd) -> Result<Option<(u64, Option<CallerEnv>)>> {
+    let mut decision = [0u8; 9];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let received = net::recvmsg(
+        sock,
+        &mut [IoSliceMut::new(&mut decision)],
+        &mut control,
+        RecvFlags::CMSG_CLOEXEC,
+    );
+    if !received.is_ok_and(|msg| msg.bytes == decision.len()) {
+        return Ok(None);
+    }
+    let [kind, reserved @ ..] = decision;
+    let env = match kind {
+        GO => None,
+        GO_WITH_ENV => {
+            let fd = match control.drain().next() {
+                Some(RecvAncillaryMessage::ScmRights(mut fds)) => fds.next(),
+                _ => None,
+            };
+            let fd = fd.context("The scope launcher did not receive the caller environment.")?;
+            Some(CallerEnv::from_fd(fd)?)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((u64::from_be_bytes(reserved), env)))
+}
+
+/// Replace this process with the command. Returns only if that fails.
+fn exec_command(program: &OsStr, args: &[OsString], env: Option<&CallerEnv>) -> anyhow::Error {
+    let mut command = Command::new(program);
+    // Unpack the environment only now, so the copy does not count against the
+    // memory check before it.
+    match env.map(CallerEnv::vars).transpose() {
+        Ok(Some(vars)) => {
+            command.env_clear().envs(vars);
+        }
+        Ok(None) => {}
+        Err(error) => return error,
+    }
+    command.env_remove(SCOPE_SOCK_ENV).args(args).exec().into()
+}
+
 pub fn enter_scope() -> Result<u8> {
     let sock_path = std::env::var_os(SCOPE_SOCK_ENV)
         .map(PathBuf::from)
@@ -645,12 +704,13 @@ pub fn enter_scope() -> Result<u8> {
     // make the helper exit early after the supervisor writes uncollected.
     set_socket_timeout(&sock, Timeout::Recv, None)?;
 
-    let mut decision = [0u8; 9];
-    let competing_reserved = match rustix::io::read(&sock, &mut decision) {
-        Ok(9) if decision[0] == GO => {
-            u64::from_be_bytes(decision[1..9].try_into().expect("8-byte reserved count"))
+    let (competing_reserved, env) = match receive_go(&sock) {
+        Ok(Some(go)) => go,
+        Ok(None) => return Ok(0),
+        Err(error) => {
+            let _ = net::send(&sock, format!("{error:#}").as_bytes(), SendFlags::NOSIGNAL);
+            return Ok(1);
         }
-        _ => return Ok(0),
     };
 
     // Reverify the boundary and shared capacity with competing reservations
@@ -700,11 +760,8 @@ pub fn enter_scope() -> Result<u8> {
         .iter()
         .map(|a| OsString::from(OsStr::from_bytes(a)))
         .collect();
-    let error = Command::new(program)
-        .env_remove(SCOPE_SOCK_ENV)
-        .args(args)
-        .exec();
-    let _ = net::send(&sock, error.to_string().as_bytes(), SendFlags::NOSIGNAL);
+    let error = exec_command(&program, &args, env.as_ref());
+    let _ = net::send(&sock, format!("{error:#}").as_bytes(), SendFlags::NOSIGNAL);
     Ok(1)
 }
 
