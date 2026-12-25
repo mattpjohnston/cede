@@ -1,0 +1,62 @@
+# Security, trust, and recovery
+
+Use Cede as an ordinary user on a trusted machine. It does not isolate untrusted
+code. Keep the state directory on a private local filesystem. Anyone with your
+account can alter receipts or bypass the launcher. A receipt ID grants no access.
+
+## In-scope threats and boundaries
+
+- Receipt integrity and redaction. Receipts contain the host, numeric user ID,
+  times, memory readings, cgroup paths, and outcome. Cgroup paths can reveal
+  account names and systemd unit names. Do not put sensitive information in those
+  names. Cede does not copy command arguments, output, or environment variables
+  into the receipt. When `--limit-mib` creates a new systemd scope, command
+  arguments pass to the launch helper over a private Unix socket instead of the
+  `systemd-run` command line. Shell history, process listings, and other
+  supervisors may still record arguments, so keep secrets out of commands and
+  review receipts before sharing them.
+- Service access and authorization. Use `cede serve` only with trusted clients
+  in the same account and cgroup. Launch requests require a matching peer user
+  ID and cgroup membership over the private Unix socket. Read-only `status` and
+  `inspect` queries require a matching peer user ID. `cede serve` writes a mode
+  `0600` authorization token to `owner.token` inside the mode `0700` state
+  directory. `cede cancel` requires both a matching peer user ID and that token,
+  verified in constant time. A receipt ID alone grants no control access.
+- Safe failure and PID reuse. On Linux, the service opens a `pidfd` and records
+  `/proc/<pid>/stat` start time at launch so stale cancellation requests cannot
+  signal a reused process ID. Cancellation reports `cancel_pending` until the
+  host confirms exit. The child inherits the service environment, including its
+  search path. Do not give the service credentials the command should not have.
+- Memory-limit enforcement. Cede refuses to start a command when it cannot
+  verify a finite `memory.max` hard limit or preserved ancestor ceilings. With
+  `--limit-mib`, Cede also verifies zero `memory.swap.max` when swap is present.
+  Without `--limit-mib`, Cede requires a finite `memory.max` hard limit and does
+  not check `memory.swap.max`. Cede never falls back to an unrestricted launch.
+- Supply chain and code safety. `Cargo.toml` forbids `unsafe` code, CI runs
+  `gitleaks`, `cargo deny`, and `cargo machete`, and `scripts/check` runs copy
+  and policy checks plus Z3 model checks.
+
+## Out of scope
+
+- Untrusted code isolation or sandboxing. Cede is a local memory governor, not a
+  container runtime or VM boundary.
+- A compromised local OS user account with direct access to the state directory,
+  `owner.token`, or receipts.
+- Separate users, different state directories, or child processes that outlive
+  Cede consuming memory outside the checked cgroup tree.
+- Memory enforcement on macOS and Windows. Only offline receipt reading and
+  scanning work on those systems.
+
+## Recovery
+
+If Cede stops before it collects an exit status, check whether the command is
+still running. If unresolved attempts fill the store, stop new launches.
+Investigate each attempt before moving its receipt out of the state directory.
+
+Close `cede serve` only after checking for unfinished work. If the service
+stops unexpectedly, check what the command changed before starting another one.
+
+## Reporting
+
+Report sensitive issues privately to the repository owner. Omit tokens,
+command lines, and details about other processes.

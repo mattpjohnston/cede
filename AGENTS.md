@@ -37,3 +37,5 @@ ignored brief.md and progress.md, out of commits.
   chosen web or app sans fonts with their licence files rather than relying on
   local font installation or external CDNs. Never name external visual
   inspirations in Cede docs or copy.
+
+Read [docs/PRODUCT.md](docs/PRODUCT.md), [docs/DESIGN.md](docs/DESIGN.md), and [docs/SECURITY.md](docs/SECURITY.md) for scope, terminal and UI rules, and the threat model.
