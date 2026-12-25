@@ -16,20 +16,26 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
   supervisors may still record arguments, so keep secrets out of commands and
   review receipts before sharing them.
 - Service access and authorization. Use `cede serve` only with trusted clients
-  in the same account and cgroup. Launch requests require a matching peer user
-  ID and cgroup membership over the private Unix socket. Read-only `status` and
-  `inspect` queries require a matching peer user ID. `cede serve` writes a mode
-  `0600` authorization token to `owner.token` inside the mode `0700` state
-  directory. `cede cancel` requires both a matching peer user ID and that token,
-  verified in constant time. A receipt ID alone grants no control access.
+  in the same account. Launch requests over the private Unix socket require a
+  matching peer user ID, and the client's cgroup and start time must match what
+  the kernel reports. Read-only `status` and `inspect` queries require a
+  matching peer user ID. `cede serve` writes a mode `0600` authorization token
+  to `owner.token` inside the mode `0700` state directory. `cede cancel`
+  requires both a matching peer user ID and that token, verified in constant
+  time. A receipt ID alone grants no control access.
 - Safe failure and PID reuse. On Linux, the service opens a `pidfd` and records
   `/proc/<pid>/stat` start time at launch so stale cancellation requests cannot
   signal a reused process ID. Cancellation reports `cancel_pending` until the
-  host confirms exit. The child inherits the service environment, including its
-  search path. Do not give the service credentials the command should not have.
+  host confirms exit.
+- Command environment. With `--service`, the command gets the client's
+  environment, including its search path and any credentials in it. Cede passes
+  that environment in memory and does not save it. Like any process environment,
+  other processes in your account can read it while the request waits or runs.
 - Memory-limit enforcement. Cede refuses to start a command when it cannot
-  verify a finite `memory.max` hard limit or preserved ancestor ceilings. With
-  `--limit-mib`, Cede also verifies zero `memory.swap.max` when swap is present.
+  verify a finite `memory.max` hard limit or preserved ancestor ceilings. That
+  covers the finite memory limits on the client's own cgroups, not its CPU, I/O,
+  process count or swap limits. With `--limit-mib`, Cede also verifies zero
+  `memory.swap.max` when swap is present.
   Without `--limit-mib`, Cede requires a finite `memory.max` hard limit and does
   not check `memory.swap.max`. Cede never falls back to an unrestricted launch.
 - Supply chain and code safety. `Cargo.toml` forbids `unsafe` code, CI runs

@@ -21,7 +21,7 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" 2>/dev/null || true
   if [[ -s "$state/trap-pid" ]]; then
     kill -KILL "$(<"$state/trap-pid")" 2>/dev/null || true
   fi
@@ -46,6 +46,10 @@ cleanup() {
       wait "$p" 2>/dev/null || true
     done
   fi
+  if [[ -n ${gone_slice:-} ]]; then
+    systemctl --user stop "$gone_slice" 2>/dev/null || true
+    systemctl --user revert "$gone_slice" 2>/dev/null || true
+  fi
   rm -rf "$state"
 }
 trap cleanup EXIT
@@ -63,7 +67,7 @@ wait_for() {
 }
 start() {
   : >owner.log
-  (cd / && exec "$bin" serve) >owner.log 2>&1 &
+  (cd / && CEDE_OWNER_ONLY=owner exec "$bin" serve) >owner.log 2>&1 &
   owner=$!
   wait_for grep -q 'ready' owner.log
 }
@@ -244,52 +248,242 @@ test "$rc" = 75
 printf 'ran\n' | cmp - starts
 echo 'PASS: the service collected the exit after disconnect and did not replay the command'
 
-# A new user scope can be a sibling of the service, not a descendant.
-if systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.slice}" \
-    -p MemoryMax=64M -p MemorySwapMax=0 -p RuntimeMaxSec=10s -- \
-    "${run[@]}" touch unexpected 2>sibling; then exit 1; fi
-grep -F 'must share a cgroup' sibling
+# Rex panes and background jobs each run in their own cgroup. Callers in
+# unbounded sibling scopes share this service and its memory budget.
+caller_scope() {
+  systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.slice}" \
+    -p RuntimeMaxSec=20s "$@"
+}
+service_cg=$(sed -n 's/^0:://p' "/proc/$owner/cgroup")
+for i in 1 2; do
+  # shellcheck disable=SC2016 # The caller and command shells expand these.
+  caller_scope -- sh -c 'sed -n "s/^0:://p" /proc/self/cgroup >"sib-caller.$1"; exec "$2" run --service --need-mib 40 -- sh -c "$3" _ "$1"' _ "$i" "$bin" '
+    sed -n "s/^0:://p" /proc/self/cgroup >"sib-command.$1"
+    touch "sib-ready.$1"
+    while ! test -f sib-release; do sleep .01; done
+  ' 2>"sib.$i.err" &
+  if [[ $i == 1 ]]; then r1=$!; else r2=$!; fi
+done
+wait_for test -e sib-ready.1
+wait_for test -e sib-ready.2
+if cmp -s sib-caller.1 sib-caller.2; then exit 1; fi
+test "$(<sib-caller.1)" != "$service_cg"
+test "$(<sib-command.1)" = "$service_cg"
+test "$(<sib-command.2)" = "$service_cg"
+"$bin" status --json | jq -e '
+  .total_reserved_bytes == 83886080 and (.workloads | length) == 2
+' >/dev/null
+rc=0
+caller_scope -- "$bin" run --service --need-mib 60 -- touch unexpected 2>sib.3.err || rc=$?
+test "$rc" = 75
+test ! -e unexpected
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' sib.3.err)" --json |
+  jq -e '.outcome == {kind:"deferred", reason:"memory"} and .memory.reserved_bytes == 83886080' >/dev/null
+touch sib-release
+wait "$r1"; r1=''
+wait "$r2"; r2=''
+echo 'PASS: two sibling cgroups shared one service and counted each reservation once'
+
+# The command gets the caller's exact environment, search path, directory and
+# streams. The service's own environment does not leak in, and no caller value
+# reaches a receipt, log or error.
+secret="caller-secret-$$-$RANDOM"
+mkdir caller-bin caller-dir
+printf '#!/bin/sh\ncat\npwd\necho tool-error >&2\n' >caller-bin/cede-caller-tool
+chmod +x caller-bin/cede-caller-tool
+caller_env=(
+  "XDG_STATE_HOME=$state" "PATH=$state/caller-bin:$PATH" "CEDE_CALLER_SECRET=$secret"
+  EMPTY= $'MULTI=line one\nline=two' $'RAW=\xff' "BIG=$(head -c 100000 /dev/zero | tr '\0' x)"
+)
+env -i "${caller_env[@]}" env -0 | sort -z >env-expected
+caller_scope -- env -i "${caller_env[@]}" "$bin" run --service --need-mib 1 -- env -0 2>env-err | sort -z >env-actual
+cmp env-expected env-actual
+(cd caller-dir && caller_scope -- env -i "${caller_env[@]}" \
+  "$bin" run --service --need-mib 1 -- cede-caller-tool) <input >tool-out 2>tool-err
+printf 'input\n%s/caller-dir\n' "$state" | cmp - tool-out
+grep -Fx 'tool-error' tool-err >/dev/null
+rc=0
+caller_scope -- env -i "${caller_env[@]}" "$bin" run --service --need-mib 1 -- ./missing-command 2>env-fail-err || rc=$?
+test "$rc" = 1
+if grep -rF "$secret" cede owner.log env-err tool-err env-fail-err; then exit 1; fi
+echo 'PASS: the command used the caller environment, directory and streams without recording them'
+
+# A caller with a tighter limit of its own must not escape it.
+rc=0
+caller_scope -p MemoryMax=64M -p MemorySwapMax=0 -- "${run[@]}" touch unexpected 2>sibling || rc=$?
+test "$rc" = 1
+grep -F 'without leaving the bounded cgroup' sibling
 test ! -e unexpected
 
-# Verify that the service itself rejects a raw request from a sibling scope.
-systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.slice}" \
-    -p MemoryMax=64M -p MemorySwapMax=0 -p RuntimeMaxSec=10s -- \
-    python3 - "$state/cede/owner.sock" "$state" >raw-sibling <<'PYEOF'
-import array, socket, struct, sys
+# Speak the protocol directly to submit a caller that exits, moves or lies.
+caller_scope -p Delegate=yes -- python3 - "$state/cede/owner.sock" "$state" <<'PYEOF'
+import array, os, pathlib, socket, struct, sys
 
 sock_path, workdir = sys.argv[1], sys.argv[2]
-packet = (
-    b"\x02"
-    + struct.pack(">QQ", 1024 * 1024, 0)
-    + workdir.encode()
-    + b"\x00touch\x00unexpected"
-)
-with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
+CHANGED = "exited or changed cgroup"
+
+def own_cgroup():
+    return pathlib.Path("/proc/self/cgroup").read_text().strip().split("0::", 1)[1]
+
+def own_start():
+    return int(pathlib.Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
+
+def connect():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     s.settimeout(5.0)
     s.connect(sock_path)
-    try:
-        s.sendmsg(
-            [packet],
-            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [0, 1, 2]))],
-        )
-    except (BrokenPipeError, ConnectionResetError):
-        pass
-    messages = []
-    code = None
-    while True:
+    return s
+
+def sealed_env():
+    import fcntl
+    fd = os.memfd_create("env", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    os.write(fd, b"PATH=/usr/bin:/bin\0")
+    # F_ADD_SEALS with F_SEAL_SHRINK, F_SEAL_GROW and F_SEAL_WRITE. Not every
+    # Python build names these.
+    fcntl.fcntl(fd, 1033, 0x2 | 0x4 | 0x8)
+    return fd
+
+def unsealed_env():
+    fd = os.memfd_create("env", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    os.write(fd, b"PATH=/usr/bin:/bin\0")
+    return fd
+
+def submit(s, cgroup, start, fds, expected, version=8):
+    packet = bytes([version]) + struct.pack(">QQQQ", 1024 * 1024, 0, 0, start) + b"\0".join(
+        [workdir.encode(), cgroup.encode(), b"touch", b"unexpected"]
+    )
+    s.sendmsg([packet], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+    messages, code = [], None
+    while code is None:
         data = s.recv(65536)
         if not data:
             break
         if len(data) == 1:
             code = data[0]
-            break
-        messages.append(data.decode("utf-8", "replace"))
-    print("\n".join(messages))
-    assert code == 1, f"expected exit 1, got {code!r}"
+        else:
+            messages.append(data.decode("utf-8", "replace"))
+    s.close()
+    text = "\n".join(messages)
+    assert code == 1 and expected in text, (expected, code, text)
+    assert not os.path.exists(os.path.join(workdir, "unexpected"))
+
+null = os.open("/dev/null", os.O_RDWR)
+streams = [null, null, null]
+env = sealed_env()
+
+# The process that connected exits before anyone sends the request, whether or
+# not its parent has collected it.
+for reaped in (True, False):
+    here, there = socket.socketpair()
+    child = os.fork()
+    if child == 0:
+        s = connect()
+        socket.send_fds(there, [f"{own_start()} {own_cgroup()}".encode()], [s.fileno()])
+        os._exit(0)
+    claim, fds, _, _ = socket.recv_fds(here, 4096, 1)
+    if reaped:
+        os.waitpid(child, 0)
+    else:
+        os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+    start, cgroup = claim.decode().split(" ", 1)
+    orphan = socket.socket(fileno=fds[0])
+    orphan.settimeout(5.0)
+    submit(orphan, cgroup, int(start), streams + [env], CHANGED)
+
+# A start time that does not match means the process ID now names something else.
+submit(connect(), own_cgroup(), own_start() + 1, streams + [env], CHANGED)
+
+# The caller moves to another cgroup after it states where it is.
+before = own_cgroup()
+home = pathlib.Path("/sys/fs/cgroup" + before)
+moved = home / "moved"
+moved.mkdir()
+try:
+    (moved / "cgroup.procs").write_text(str(os.getpid()))
+    submit(connect(), before, own_start(), streams + [env], CHANGED)
+finally:
+    (home / "cgroup.procs").write_text(str(os.getpid()))
+    moved.rmdir()
+
+# Without a sealed environment the command must not start with someone else's.
+submit(connect(), own_cgroup(), own_start(), streams, "environment")
+read_end, write_end = os.pipe()
+submit(connect(), own_cgroup(), own_start(), streams + [read_end], "sealed")
+submit(connect(), own_cgroup(), own_start(), streams + [unsealed_env()], "sealed")
+# An older client did not send its environment or position.
+submit(connect(), own_cgroup(), own_start(), streams, "version is unsupported", version=7)
 PYEOF
-grep -F 'must share a cgroup' raw-sibling
 test ! -e unexpected
-echo 'PASS: service rejected a raw sibling request'
+echo 'PASS: refused callers that were bounded elsewhere, exited, moved or sent no environment'
+
+# A queued request outlives its caller and the caller's cgroup. If that cgroup,
+# or an ancestor that remains after it closes, gains a limit the command would
+# escape, refuse before launch.
+rm -f cq-ready cq-release cq-starts
+"$bin" run --service --need-mib 80 -- sh -c '
+  touch cq-ready
+  while ! test -f cq-release; do sleep .01; done
+' 2>cq-hold.err &
+client=$!
+wait_for test -e cq-ready
+gone_unit="cede-caller-gone-$$.scope"
+tight_unit="cede-caller-tight-$$.scope"
+orphan_unit="cede-caller-orphan-$$.scope"
+gone_base="${CEDE_TEST_SLICE:-app.slice}"
+gone_slice="${gone_base%.slice}-cedegone_$$.slice"
+caller_scope --unit="$gone_unit" -- "$bin" run --service --need-mib 80 --wait 10s -- sh -c 'echo gone >>cq-starts; exit 9' 2>cq-gone.err &
+r1=$!
+wait_for grep -q '^cede: queued ' cq-gone.err
+caller_scope --unit="$tight_unit" -- "$bin" run --service --need-mib 80 --wait 10s -- touch unexpected 2>cq-tight.err &
+r2=$!
+wait_for grep -q '^cede: queued ' cq-tight.err
+caller_scope --slice="$gone_slice" -- sleep 20 &
+bystander=$!
+caller_scope --slice="$gone_slice" --unit="$orphan_unit" -- "$bin" run --service --need-mib 80 --wait 10s -- touch unexpected 2>cq-orphan.err &
+r3=$!
+wait_for grep -q '^cede: queued ' cq-orphan.err
+gone_cgs=()
+for u in "$gone_unit" "$orphan_unit"; do
+  gone_cgs+=("/sys/fs/cgroup$(systemctl --user show "$u" -p ControlGroup --value)")
+  test -d "${gone_cgs[-1]}"
+  systemctl --user kill --signal=KILL "$u"
+done
+wait "$r1" 2>/dev/null || true
+r1=''
+wait "$r3" 2>/dev/null || true
+r3=''
+cgroups_gone() { test ! -e "${gone_cgs[0]}" && test ! -e "${gone_cgs[1]}"; }
+wait_for cgroups_gone
+systemctl --user set-property --runtime "$gone_slice" MemoryMax=64M
+systemctl --user set-property --runtime "$tight_unit" MemoryMax=64M
+touch cq-release
+wait "$client"
+client=
+rc=0; wait "$r2" || rc=$?
+r2=''
+test "$rc" = 1
+grep -F 'without leaving the bounded cgroup' cq-tight.err >/dev/null
+test ! -e unexpected
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' cq-tight.err)" --json |
+  jq -e '.outcome == {kind:"launch_failed"} and .wait.resolution == "admitted"' >/dev/null
+orphan_done() {
+  "$bin" inspect "$(awk '/^cede: receipt / {print $3}' cq-orphan.err)" --json |
+    jq -e '.outcome == {kind:"launch_failed"} and .wait.resolution == "admitted"' >/dev/null
+}
+wait_for orphan_done
+test ! -e unexpected
+gone_done() {
+  "$bin" inspect "$(awk '/^cede: receipt / {print $3}' cq-gone.err)" --json |
+    jq -e '.outcome == {kind:"exited", code:9}' >/dev/null
+}
+wait_for gone_done
+kill "$bystander"
+wait "$bystander" 2>/dev/null || true
+bystander=''
+systemctl --user stop "$gone_slice"
+systemctl --user revert "$gone_slice"
+printf 'gone\n' | cmp - cq-starts
+echo 'PASS: a queued request survived its caller and respected a limit added while waiting'
 
 # Closing child stdout must deliver EOF while both client and child are alive.
 rm release

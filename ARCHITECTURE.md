@@ -103,16 +103,32 @@ real commands.
 
 On Linux, `cede serve` holds an exclusive owner lock. A client that selects
 `--service` sends one request over a private Unix socket. Both processes
-check the peer's user ID and cgroup membership. A sibling scope can have a
-different memory budget, so this version refuses it. There is no fallback.
+check the peer's user ID. There is no fallback.
+
+The client can be in any cgroup. It states its cgroup and process start time,
+and the service compares both with `/proc`. If they differ, the client exited,
+moved or lost its process ID to another process, and Cede refuses the request.
+The command runs in the service's own cgroup, or with `--limit-mib` in a new
+scope under the service's nearest slice. Every cgroup above the client with a
+finite `memory.max` or `memory.high` must also be above the command.
+Otherwise the command would escape a limit, so Cede refuses it. Cede checks
+again just before launch, because a limit can change while a request waits.
+If the client's cgroup has gone, Cede checks the ancestors that remain. Cede
+does not carry over the client's CPU, I/O, process count or swap limits.
+
+The client sends its environment in a sealed memory file, which nothing can
+change afterwards. The command gets exactly that environment and none of the
+service's own. For a new scope, Cede passes the file to the helper inside the
+scope, not to `systemd-run`. Cede never puts the environment in a receipt, a
+log or an error.
 
 The service accepts up to eight socket connections at once, with at most four
 active run handlers (including queued waiters). When four run handlers are
 active, four connection slots remain available for control queries and
-cancellation. Eight idle connections still reach the socket cap. Launch
-requests require the same user ID and cgroup as the service. Each launch
-request sends the working directory, arguments and three file descriptors in
-one packet of at most 64 KiB. Read-only `status` and `inspect` queries require
+cancellation. Eight idle connections still reach the socket cap. Each launch
+request sends the working directory, the client's cgroup and start time, the
+arguments and four file descriptors in one packet of at most 64 KiB. The
+environment can be up to 4 MiB. Read-only `status` and `inspect` queries require
 the same user ID so a user can reconnect from another terminal. Cancellation
 requires the same user ID and the service's private `owner.token` verified in
 constant time. For running workloads, the service opens a Linux `pidfd` and

@@ -1,3 +1,4 @@
+pub mod caller;
 pub mod reservations;
 pub mod scope;
 pub mod service;
@@ -10,7 +11,8 @@ use crate::{
     view::{ActionPermission, DoctorReport, ServiceHealth, StatusReport},
 };
 use anyhow::{Context, Result, ensure};
-use cede::{Decision, StaticLimits};
+use caller::{Caller, CallerEnv};
+use cede::{Decision, StaticLimits, is_same_or_descendant_limit, preserves_all_limits};
 use reservations::{AdmitOutcome, QueueAnnouncement, Reservations};
 use rustix::{
     fs::{Mode, OFlags, fstat, open},
@@ -77,6 +79,8 @@ pub struct LaunchSpec {
     pub dir_pin: Option<PinnedDir>,
     pub program: OsString,
     pub args: Vec<OsString>,
+    // Without a value the command inherits this process's environment.
+    pub env: Option<CallerEnv>,
     pub stdio: Option<(OwnedFd, OwnedFd, OwnedFd)>,
     pub limit_bytes: Option<NonZeroU64>,
     pub wait_ms: u64,
@@ -178,12 +182,30 @@ pub(super) fn read_limits_for_cgroup_path(cgroup_path: &str) -> Result<Vec<Group
 }
 
 fn current_cgroup_path() -> Result<String> {
-    let membership = fs::read_to_string("/proc/self/cgroup")?;
+    process_cgroup_path("self")
+}
+
+fn process_cgroup_path(process: &str) -> Result<String> {
+    let membership = fs::read_to_string(format!("/proc/{process}/cgroup"))?;
     let relative = membership
         .lines()
         .find_map(|s| s.strip_prefix("0::/"))
         .context("no unified cgroup v2 membership")?;
     Ok(format!("/{relative}"))
+}
+
+fn ensure_limits_preserved(target_cgroup: &str, limits: &[GroupLimit]) -> Result<()> {
+    let paths: Vec<&str> = limits.iter().map(|g| g.path.as_str()).collect();
+    if !preserves_all_limits(target_cgroup, &paths) {
+        let lost = paths
+            .into_iter()
+            .find(|limit| !is_same_or_descendant_limit(target_cgroup, limit))
+            .unwrap_or(target_cgroup);
+        anyhow::bail!(
+            "Cannot place the command without leaving the bounded cgroup {lost}. Nothing started."
+        );
+    }
+    Ok(())
 }
 
 enum RecheckError {
@@ -441,6 +463,7 @@ pub fn run(
         dir_pin: None,
         program: program.clone(),
         args: rest.to_vec(),
+        env: None,
         stdio: None,
         limit_bytes,
         wait_ms: 0,
@@ -469,7 +492,7 @@ pub fn run(
 
 pub struct ServiceContext<'a> {
     pub reservations: &'a Reservations,
-    pub peer: Option<(u32, u64)>,
+    pub caller: Caller,
 }
 
 fn outcome_from_status(status: ExitStatus) -> Result<(Outcome, u8)> {
@@ -632,7 +655,10 @@ fn supervise_scoped(
     service: Option<&ServiceContext<'_>>,
     mut announce: impl FnMut(RunNotice<'_>),
 ) -> Result<u8> {
-    scope::check_can_create_scope(requested_bytes, limit_bytes, &spec)?;
+    let target_cgroup = scope::check_can_create_scope(requested_bytes, limit_bytes, &spec)?;
+    if let Some(ctx) = service {
+        ctx.caller.check_placement(&target_cgroup)?;
+    }
     let id = Uuid::new_v4();
     let mut announced_id = false;
     let (slot, guard, mut wait_record, admitted_parent) = if let Some(ctx) = service {
@@ -640,7 +666,7 @@ fn supervise_scoped(
         match ctx.reservations.admit_or_wait(
             state,
             id,
-            ctx.peer,
+            Some(ctx.caller.identity),
             requested_bytes,
             Some(limit_bytes),
             initial_slot,
@@ -704,7 +730,7 @@ fn supervise_scoped(
             AdmitOutcome::RefusedScopedExceedsLimit => {
                 let (mut memory, boundary) = scope::verify_refused_scope(state, id, limit_bytes)?;
                 ctx.reservations.refresh_scoped_unreserved(
-                    ctx.peer,
+                    Some(ctx.caller.identity),
                     requested_bytes,
                     &mut memory,
                     &boundary,
@@ -884,6 +910,11 @@ fn supervise_scoped(
         already_announced_id: announced_id,
     });
     if let Some(ctx) = service {
+        if let Err(error) = ctx.caller.recheck_placement(&prepared.boundary.cgroup) {
+            prepared.abort();
+            finish_launch_failed(state, &mut receipt, None, guard)?;
+            return Err(error);
+        }
         ctx.reservations.register_pid(id, prepared.child_pid())?;
     }
     let launch_reserved = match service {
@@ -953,6 +984,9 @@ fn supervise(
         );
     }
 
+    if let Some(ctx) = service {
+        ctx.caller.check_placement(&current_cgroup_path()?)?;
+    }
     let id = Uuid::new_v4();
     let mut announced_id = false;
     let (memory, cgroup, sampled_at_unix_ms, slot, guard, wait_record) = if let Some(ctx) = service
@@ -961,7 +995,7 @@ fn supervise(
         match ctx.reservations.admit_or_wait(
             state,
             id,
-            ctx.peer,
+            Some(ctx.caller.identity),
             requested_bytes,
             None,
             initial_slot,
@@ -1103,6 +1137,9 @@ fn supervise(
         None => Ok(0),
     };
     let recheck = competing.and_then(|competing| {
+        if let Some(ctx) = service {
+            ctx.caller.recheck_placement(&expected_cgroup)?;
+        }
         verify_inherited_boundary(
             &expected_cgroup,
             &receipt.memory.limits,
@@ -1125,9 +1162,19 @@ fn supervise(
         finish_launch_failed(state, &mut receipt, None, guard)?;
         return Err(error);
     }
+    let env = match spec.env.map(|env| env.vars()).transpose() {
+        Ok(env) => env,
+        Err(error) => {
+            finish_launch_failed(state, &mut receipt, None, guard)?;
+            return Err(error);
+        }
+    };
 
     let mut command = Command::new(&spec.program);
     command.args(&spec.args);
+    if let Some(env) = env {
+        command.env_clear().envs(env);
+    }
     if let Some(pin) = &spec.dir_pin {
         // Resolve the child working directory through the pinned O_PATH fd so
         // a concurrent directory swap after verify_path cannot redirect spawn.

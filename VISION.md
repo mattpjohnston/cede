@@ -24,10 +24,11 @@ scopes, supervises workloads across client disconnects with atomic in-service
 reservations, authorises live cancellation, scans saved receipts offline on
 Linux, macOS, and Windows, and provides a Linux script to measure
 responsiveness under bounded loads. It queues bounded waits, with up to four
-requests running or waiting at once. Its service accepts launches only from its
-own cgroup.
+requests running or waiting at once. Any of your terminals or jobs can use the
+same queue.
 
-Next, let any terminal or job use one queue. Replace `bg-compute` and the
+Next, give agent sessions and the builds they start separate limits. Replace
+`bg-compute` and the
 separate capacity checks in the website test runner and review scripts. Then
 compare measured interactive delay against a fixed policy before tuning desktop
 protection. Test each operating
