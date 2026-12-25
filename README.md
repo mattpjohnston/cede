@@ -115,7 +115,7 @@ leave a bounded caller cgroup behind.
 
 Cede keeps up to 256 receipts in `$XDG_STATE_HOME/cede` or `~/.local/state/cede`.
 It keeps unresolved attempts even when newer receipts arrive.
-See [Security and recovery](SECURITY.md).
+See [Security and recovery](docs/SECURITY.md).
 
 ## Try the Linux service
 
@@ -179,5 +179,5 @@ Use the second command on Linux. It adds real scopes and interrupts one test
 launcher to check that a missing result stays unknown. Set `CEDE_TEST_SLICE`
 to an existing bounded user slice to test its parent limit.
 
-[Vision](VISION.md) · [Design](DESIGN.md) · [Architecture](ARCHITECTURE.md) ·
+[Vision](VISION.md) · [Design](docs/DESIGN.md) · [Architecture](ARCHITECTURE.md) ·
 [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Apache-2.0](LICENSE)

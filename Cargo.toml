@@ -8,6 +8,7 @@ description = "Local workload governor for shared workstations"
 
 [lints.rust]
 unsafe_code = "forbid"
+dead_code = "deny"
 
 [dependencies]
 anyhow = "1"

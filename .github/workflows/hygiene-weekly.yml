@@ -1,0 +1,56 @@
+name: Hygiene Weekly
+
+on:
+  schedule:
+    - cron: "55 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  weekly:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          env-vars: CARGO_INCREMENTAL CARGO_PROFILE_DEV_DEBUG
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-deny,cargo-machete
+      - name: Weekly Rust supply-chain audit
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          cargo deny --all-features check 2>&1 | tee -a hygiene-report/summary.txt
+      - name: Weekly unused Rust dependency check
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          cargo machete 2>&1 | tee -a hygiene-report/summary.txt
+      - name: Repeat Rust tests
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p hygiene-report
+          for run in 1 2 3; do
+            echo "=== cargo test ${run} ===" | tee -a hygiene-report/summary.txt
+            cargo test --locked 2>&1 | tee -a hygiene-report/summary.txt
+          done
+      - name: Upload hygiene summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cede-hygiene-weekly
+          path: hygiene-report/
+          retention-days: 7
