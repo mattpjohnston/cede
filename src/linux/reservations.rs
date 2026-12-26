@@ -1,12 +1,12 @@
 //! Atomic in-service memory reservations, bounded wait queue with fair
 //! admission, arbitrary-depth nested accounting and pidfd-backed cancellation.
 use super::{
-    MemorySample, hostname, read_limits_for_cgroup_path, save_with_on_persisted,
-    try_acquire_shared_slot,
+    MemorySample, hostname, read_cgroup_limits, read_limits_for_cgroup_path,
+    save_with_on_persisted, try_acquire_shared_slot, usage::job_bytes,
 };
 use crate::{
     receipt::{
-        BindingLimit, Boundary, GroupLimit, Memory, Outcome, Reason, Receipt, WaitReason,
+        BindingLimit, Boundary, GroupLimit, Memory, Outcome, Reason, Receipt, Reserved, WaitReason,
         WaitRecord, WaitResolution, now_unix_ms,
     },
     view::{ActionPermission, CancelReport, QueueWaitView, WorkloadState, WorkloadView},
@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use cede::{
     AdmissionAction, Decision, MAX_QUEUE_BYPASSES, QueueAction, QueueCandidate, WaitBlockReason,
     arrival_can_bypass_queue, competing_reserved_bytes, decide_with_wait, is_deadline_reached,
-    select_queued_to_admit, subtree_reserved_bytes, target_identity_matches,
+    select_queued_to_admit, subtree_reserved_bytes, subtree_used_bytes, target_identity_matches,
 };
 use rustix::{
     process::{Pid, PidfdFlags, Signal, getuid, pidfd_open, pidfd_send_signal},
@@ -23,7 +23,7 @@ use rustix::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io,
     num::NonZeroU64,
@@ -36,6 +36,13 @@ use std::{
 use uuid::Uuid;
 
 const QUEUE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+// Measuring what running jobs use can take tens of milliseconds, so waiting
+// requests share one measurement for this long.
+const USAGE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Bytes each running job uses, by reservation ID. A missing job is unknown and
+/// counts as using nothing, which holds back its full reservation.
+type JobUsage = HashMap<Uuid, u64>;
 
 fn boottime_now() -> Duration {
     let ts = clock_gettime(ClockId::Boottime);
@@ -130,6 +137,12 @@ pub struct Reservations {
 #[derive(Default)]
 struct ReservationState {
     nodes: Vec<ReservationNode>,
+    // When a waiting request last measured running jobs and checked the queue.
+    // Cleared when a job or a waiting request leaves so the next check does not
+    // wait.
+    queue_checked_at: Option<Duration>,
+    // The latest measurement. Refresh it before using it.
+    usage: JobUsage,
     queue: Vec<QueuedEntry>,
     queue_results: HashMap<Uuid, QueueResolution>,
     // Terminal receipts for removed queued entries kept visible until durable
@@ -323,12 +336,71 @@ impl ReservationState {
         Ok(total)
     }
 
+    /// Measure running jobs. Call this before reading free memory, so that
+    /// memory a job takes in between is held back rather than counted as used.
+    fn refresh_usage(&mut self) {
+        self.usage = self.measure_usage();
+    }
+
+    fn measure_usage(&self) -> JobUsage {
+        let running: Vec<(Uuid, (u32, u64))> = self
+            .nodes
+            .iter()
+            .filter_map(|n| n.child.map(|child| (n.id, child)))
+            .collect();
+        if running.is_empty() {
+            return JobUsage::new();
+        }
+        // Memory inside the service's innermost limit also counts against every
+        // limit above it. Memory elsewhere may not, so it earns no credit.
+        let Some(limit) = read_cgroup_limits()
+            .ok()
+            .and_then(|(_, limits)| limits.into_iter().next())
+        else {
+            return JobUsage::new();
+        };
+        let mut seen = HashSet::new();
+        running
+            .into_iter()
+            .filter(|&(_, child)| process_identity(child.0) == Some(child))
+            .map(|(id, (pid, _))| (id, job_bytes(pid, &limit.path, &mut seen)))
+            .collect()
+    }
+
+    fn subtree_used(&self, node_id: Uuid) -> Result<u128> {
+        let node = self
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .context("Missing reservation node.")?;
+        let mut children_reserved = 0u128;
+        let mut children_used = 0u128;
+        for child in self.nodes.iter().filter(|n| n.parent_id == Some(node_id)) {
+            children_reserved = children_reserved.saturating_add(self.subtree_bytes(child.id)?);
+            children_used = children_used.saturating_add(self.subtree_used(child.id)?);
+        }
+        Ok(subtree_used_bytes(
+            node.bytes.get(),
+            children_reserved,
+            self.usage.get(&node_id).copied().unwrap_or(0),
+            children_used,
+        ))
+    }
+
+    fn total_used(&self) -> Result<u64> {
+        let mut total = 0u128;
+        for root in self.nodes.iter().filter(|n| n.parent_id.is_none()) {
+            total = total.saturating_add(self.subtree_used(root.id)?);
+        }
+        Ok(u64::try_from(total).unwrap_or(u64::MAX))
+    }
+
     fn compute_competing(
         &mut self,
         id: Uuid,
         parent_id: Option<Uuid>,
         requested_bytes: NonZeroU64,
-    ) -> Result<(u64, u128)> {
+    ) -> Result<(Reserved, u128)> {
         let total_before = self.total_reserved()?;
         self.nodes.push(ReservationNode {
             id,
@@ -345,11 +417,18 @@ impl ReservationState {
             cancel_pending: false,
         });
         let total_after = self.total_reserved();
+        // The new request is in the tree, so what a parent uses never counts
+        // against the share this request needs.
+        let used = self.total_used();
         self.nodes.pop();
         let total_after = total_after?;
         let delta = total_after.saturating_sub(total_before);
         let competing = competing_reserved_bytes(total_before, requested_bytes.get(), delta);
-        Ok((competing, delta))
+        let reserved = Reserved {
+            bytes: competing,
+            used_bytes: used?.min(competing),
+        };
+        Ok((reserved, delta))
     }
 
     fn find_immediate_parent(&self, ancestors: &[(u32, u64)]) -> Option<Uuid> {
@@ -418,6 +497,7 @@ impl ReservationState {
             return;
         };
         let removed = self.nodes.remove(pos);
+        self.queue_checked_at = None;
         // Reparent any still-active or queued descendants to the removed node's
         // parent so their parent-child hierarchy stays intact.
         for node in &mut self.nodes {
@@ -558,6 +638,7 @@ impl ReservationState {
                 sampled_at_unix_ms: entry.last_sampled_at_unix_ms,
                 headroom_bytes: entry.last_memory.headroom_bytes,
                 reserved_bytes: entry.last_memory.reserved_bytes,
+                reserved_used_bytes: entry.last_memory.reserved_used_bytes,
                 binding_limit: entry.last_memory.binding_limit.clone(),
             }),
             wait: None,
@@ -1053,6 +1134,24 @@ impl ReservationState {
         if self.queue.is_empty() {
             return Ok(false);
         }
+        let now = boottime_now();
+        // Check once more just before a deadline, so a request that fits by
+        // then starts instead of expiring.
+        let soon = now.saturating_add(QUEUE_POLL_INTERVAL);
+        let running = self.nodes.iter().any(|n| n.child.is_some());
+        if running
+            && self
+                .queue_checked_at
+                .is_some_and(|at| now.saturating_sub(at) < USAGE_INTERVAL)
+            && !self
+                .queue
+                .iter()
+                .any(|q| is_deadline_reached(soon.as_nanos(), q.deadline_boot.as_nanos()))
+        {
+            return Ok(false);
+        }
+        self.refresh_usage();
+        self.queue_checked_at = Some(boottime_now());
         let sampled = sample()?;
         self.evaluate_queue_with_sample(&sampled, acquire_slot)
     }
@@ -1218,6 +1317,7 @@ impl Reservations {
             .lock()
             .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
 
+        state.refresh_usage();
         let sampled = sample()?;
         let sampled_at_unix_ms = now_unix_ms()?;
         // Drain any already-eligible queued entries using the same memory
@@ -1474,17 +1574,22 @@ impl Reservations {
             .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
         let ancestors = ancestor_identities(peer);
         let parent_id = state.find_immediate_parent(&ancestors);
+        state.refresh_usage();
         let (competing_reserved, _) =
             state.compute_competing(Uuid::nil(), parent_id, requested_bytes)?;
         memory.apply_reservation(competing_reserved, Some(boundary));
         Ok(())
     }
 
-    pub fn competing_reserved(&self, id: Uuid, requested_bytes: NonZeroU64) -> Result<u64> {
+    pub fn competing_reserved(&self, id: Uuid, requested_bytes: NonZeroU64) -> Result<Reserved> {
         let mut state = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
+        state.refresh_usage();
+        // This request has not started, so its launcher is not part of its use.
+        state.usage.remove(&id);
+        let used = state.total_used()?;
         let total_with_self = state.total_reserved()?;
         let Some(pos) = state.nodes.iter().position(|n| n.id == id) else {
             anyhow::bail!("The active memory reservation is missing.");
@@ -1494,23 +1599,11 @@ impl Reservations {
         state.nodes.insert(pos, node);
         let total_without_self = total_without_self?;
         let delta = total_with_self.saturating_sub(total_without_self);
-        Ok(competing_reserved_bytes(
-            total_without_self,
-            requested_bytes.get(),
-            delta,
-        ))
-    }
-
-    pub fn refresh_scoped(
-        &self,
-        id: Uuid,
-        requested_bytes: NonZeroU64,
-        memory: &mut Memory,
-        boundary: &Boundary,
-    ) -> Result<()> {
-        let competing = self.competing_reserved(id, requested_bytes)?;
-        memory.apply_reservation(competing, Some(boundary));
-        Ok(())
+        let bytes = competing_reserved_bytes(total_without_self, requested_bytes.get(), delta);
+        Ok(Reserved {
+            bytes,
+            used_bytes: used.min(bytes),
+        })
     }
 
     pub fn set_boundary(
@@ -1556,12 +1649,15 @@ impl Reservations {
         actor: u32,
         now_ms: u64,
         include_queued: bool,
-    ) -> Result<(u64, Vec<WorkloadView>)> {
-        let state = self
+    ) -> Result<(Reserved, Vec<WorkloadView>)> {
+        let mut state = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
-        let total = u64::try_from(state.total_reserved()?).unwrap_or(u64::MAX);
+        state.refresh_usage();
+        let bytes = u64::try_from(state.total_reserved()?).unwrap_or(u64::MAX);
+        let used_bytes = state.total_used()?.min(bytes);
+        let total = Reserved { bytes, used_bytes };
         let mut views: Vec<WorkloadView> = state
             .nodes
             .iter()
@@ -1754,6 +1850,7 @@ impl Reservations {
                     "Workload {id} is waiting in the queue and has no process ID yet. Cede did not cancel the request."
                 );
                 let entry = state.queue.remove(pos);
+                state.queue_checked_at = None;
                 let receipt = Self::build_cancelled_wait_receipt(&entry, host, now_ms);
                 state.finalizing_queued.insert(id, receipt.clone());
                 state.queue_results.insert(id, QueueResolution::Cancelling);
@@ -1958,6 +2055,7 @@ impl Reservations {
     fn cleanup_queued(&self, id: Uuid) {
         if let Ok(mut state) = self.inner.lock() {
             state.queue.retain(|e| e.id != id);
+            state.queue_checked_at = None;
             state.finalizing_queued.remove(&id);
             if let Some(QueueResolution::Admitted { .. }) = state.queue_results.remove(&id) {
                 state.release(id);
@@ -1988,6 +2086,7 @@ mod tests {
             inherited_limit: limit,
             cgroup_free_bytes: free,
             reserved_bytes: 0,
+            reserved_used_bytes: 0,
             headroom_bytes: 0,
             binding_limit: None,
             static_limit: None,
@@ -1996,9 +2095,10 @@ mod tests {
                 max_bytes: Some(limit),
                 high_bytes: None,
                 current_bytes: limit.saturating_sub(free),
+                reclaimable_bytes: None,
             }],
         };
-        mem.apply_reservation(0, None);
+        mem.apply_reservation(Reserved::default(), None);
         MemorySample {
             memory: mem,
             cgroup: path.to_owned(),
@@ -2078,7 +2178,7 @@ mod tests {
         let (total_reserved, active) = reservations
             .snapshot("test-host", 1000, now_unix_ms().expect("now"), true)
             .expect("snapshot");
-        assert_eq!(total_reserved, 0, "no reservation should leak");
+        assert_eq!(total_reserved.bytes, 0, "no reservation should leak");
         assert!(
             active.is_empty(),
             "no active or queued workloads should remain"
@@ -2096,6 +2196,109 @@ mod tests {
             receipt.wait.expect("wait record").resolution,
             WaitResolution::Aborted
         );
+    }
+
+    #[test]
+    fn running_jobs_hold_back_only_what_they_have_not_used() {
+        let mut state = ReservationState::default();
+        let mut add = |parent_id, mib: u64| {
+            let id = Uuid::new_v4();
+            state.nodes.push(ReservationNode {
+                id,
+                parent_id,
+                bytes: NonZeroU64::new(mib * MIB).unwrap(),
+                child: None,
+                pidfd: None,
+                boundary: None,
+                enforced_limits: Vec::new(),
+                sampled_at_unix_ms: 0,
+                memory: None,
+                wait: None,
+                lifecycle: NodeLifecycle::Running,
+                cancel_pending: false,
+            });
+            id
+        };
+        let first = add(None, 50);
+        let second = add(None, 20);
+        let request = NonZeroU64::new(20 * MIB).unwrap();
+        let mut competing = |parent, usage: JobUsage| {
+            state.usage = usage;
+            let (reserved, _) = state
+                .compute_competing(Uuid::new_v4(), parent, request)
+                .unwrap();
+            (reserved.bytes / MIB, reserved.used_bytes / MIB)
+        };
+        // Unknown use holds back the full reservation.
+        assert_eq!(competing(None, JobUsage::new()), (70, 0));
+        // The second job uses more than it reserved. The excess adds nothing.
+        let usage = JobUsage::from([(first, 45 * MIB), (second, 60 * MIB)]);
+        assert_eq!(competing(None, usage.clone()), (70, 65));
+        // A child request takes its share from the parent's reservation. What
+        // the parent uses counts only against the other 30 MiB.
+        assert_eq!(competing(Some(first), usage), (50, 50));
+    }
+
+    #[test]
+    fn waiting_requests_share_a_check_but_get_one_before_their_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let own_pid = std::process::id();
+        let sample = || Ok(sample_with_free(200));
+        let slot = || Ok(Some(File::create(dir.path().join("slot"))?));
+        let state_with_wait = |left: Duration| {
+            let sampled = sample_with_free(200);
+            let mut state = ReservationState::default();
+            let id = Uuid::new_v4();
+            state.nodes.push(ReservationNode {
+                id,
+                parent_id: None,
+                bytes: NonZeroU64::new(MIB).unwrap(),
+                child: process_identity(own_pid),
+                pidfd: None,
+                boundary: None,
+                enforced_limits: Vec::new(),
+                sampled_at_unix_ms: 0,
+                memory: None,
+                wait: None,
+                lifecycle: NodeLifecycle::Running,
+                cancel_pending: false,
+            });
+            state.queue.push(QueuedEntry {
+                id: Uuid::new_v4(),
+                parent_id: None,
+                bytes: NonZeroU64::new(MIB).unwrap(),
+                limit_bytes: None,
+                queued_at_unix_ms: 1,
+                deadline_unix_ms: 1_001,
+                wait_ms: 1_000,
+                deadline_boot: boottime_now() + left,
+                bypasses: 0,
+                reason: WaitReason::Memory,
+                last_sampled_at_unix_ms: 1,
+                last_boundary: Boundary::inherited_with_requested_limit(
+                    sampled.cgroup.clone(),
+                    true,
+                    None,
+                ),
+                last_memory: sampled.memory,
+            });
+            state.queue_checked_at = Some(boottime_now());
+            state
+        };
+
+        let mut distant = state_with_wait(Duration::from_mins(1));
+        assert!(!distant.evaluate_queue(&sample, &slot).unwrap());
+        assert_eq!(distant.queue.len(), 1);
+        distant.queue_checked_at = None;
+        assert!(distant.evaluate_queue(&sample, &slot).unwrap());
+        assert!(distant.queue.is_empty());
+
+        let mut near = state_with_wait(Duration::from_millis(45));
+        assert!(near.evaluate_queue(&sample, &slot).unwrap());
+        assert!(matches!(
+            near.queue_results.values().next(),
+            Some(QueueResolution::Admitted { .. })
+        ));
     }
 
     #[test]
@@ -2276,6 +2479,7 @@ mod tests {
             inherited_limit: high.min(max),
             cgroup_free_bytes: high.min(max).saturating_sub(used),
             reserved_bytes: 0,
+            reserved_used_bytes: 0,
             headroom_bytes: 0,
             binding_limit: None,
             static_limit: None,
@@ -2284,9 +2488,10 @@ mod tests {
                 max_bytes: Some(max),
                 high_bytes: Some(high),
                 current_bytes: used,
+                reclaimable_bytes: None,
             }],
         };
-        mem.apply_reservation(0, None);
+        mem.apply_reservation(Reserved::default(), None);
         MemorySample {
             memory: mem,
             cgroup: "/pool/job.scope".to_owned(),

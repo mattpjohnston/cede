@@ -28,7 +28,7 @@ cleanup() {
   systemctl --user revert "$high_slice" 2>/dev/null || true
   systemctl --user stop "$high_only_slice" 2>/dev/null || true
   systemctl --user revert "$high_only_slice" 2>/dev/null || true
-  rm -rf "$state"
+  rm -rf "$state" "${disk:-$state}"
 }
 trap cleanup EXIT
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 143; fi' TERM
@@ -70,6 +70,63 @@ jq -e --arg leaf "/$unit-child.scope" '
   .memory.limits[0] | (.path | endswith($leaf)) and .max_bytes == 134217728
   and .current_bytes >= 0' "$state/child" >/dev/null
 first=$id
+
+# Clean file cache does not block a request, because Linux can drop it. Cache
+# that a running program has mapped does, and so does a memory-backed file.
+disk=$(mktemp -d "$(dirname "$bin")/cede-cache-test.XXXXXX")
+cat >"$state/cache.sh" <<'SH'
+set -eu
+bin=$1 disk=$2 kind=$3
+# Linux charges cache to the group that first reads or writes the file.
+write_blob() { rm -f "$disk/blob"; head -c 80M /dev/zero >"$disk/blob"; sync "$disk/blob"; }
+case $kind in
+  clean) write_blob ;;
+  mapped)
+    write_blob
+    python3 -c '
+import mmap, pathlib, sys, time
+disk = pathlib.Path(sys.argv[1])
+with open(disk / "blob", "rb") as f:
+    view = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
+    for at in range(0, len(view), 4096):
+        view[at]
+    (disk / "mapped").touch()
+    while not (disk / "release").exists():
+        time.sleep(0.01)
+' "$disk" &
+    while ! test -e "$disk/mapped"; do sleep .01; done ;;
+  shared) head -c 80M /dev/zero >"/dev/shm/cede-cache-test-$PPID"
+    trap 'rm -f "/dev/shm/cede-cache-test-$PPID"' EXIT ;;
+esac
+rc=0
+"$bin" run --need-mib 60 -- true || rc=$?
+touch "$disk/release"
+wait
+exit "$rc"
+SH
+for kind in clean mapped shared; do
+  want=75
+  if [[ $kind == clean ]]; then want=0; fi
+  rm -f "$disk/mapped" "$disk/release"
+  rc=0
+  "${scope[@]}" --unit="$unit-cache-$kind" -- sh "$state/cache.sh" "$bin" "$disk" "$kind" 2>"$state/err" || rc=$?
+  if [[ $rc != "$want" ]]; then
+    head -10 "$state/err" >&2
+    echo "The $kind cache case exited $rc, expected $want." >&2
+    exit 1
+  fi
+  cache_id=$(awk '/^cede: receipt / {print $3}' "$state/err")
+  "$bin" inspect "$cache_id" --json | jq -e --arg kind "$kind" '
+    .memory.limits[0] | .current_bytes >= 75497472
+    and if $kind == "clean" then .reclaimable_bytes >= 73400320 else .reclaimable_bytes < 10485760 end
+  ' >/dev/null
+  if [[ $kind == clean ]]; then
+    "$bin" inspect "$cache_id" | grep -F ' of file cache that Linux can reclaim' >/dev/null
+    "$bin" explain "$cache_id" | grep -F ' of file cache that Linux can reclaim' >/dev/null
+  fi
+done
+rm -rf "$disk"
+echo 'PASS: only clean, unmapped file cache counted as reclaimable'
 run75 refused 129
 test ! -s "$state/out"
 jq -e '.outcome.kind == "deferred" and .outcome.reason == "memory"
@@ -668,6 +725,28 @@ for _ in {1..400}; do test -e "$svc_state/holder-ready" && break; sleep .01; don
 "$bin" run --service --need-mib 20 --limit-mib 28 -- true 2>"$svc_state/private-ok.err"
 "$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$svc_state/private-ok.err")" --json |
   jq -e '.outcome == {kind:"exited", code:0} and .memory.reserved_bytes == 20971520' >/dev/null
+touch "$svc_state/holder-release"
+wait "$holder_pid"
+
+# A job in its own scope also counts once against the shared 64 MiB slice.
+rm -f "$svc_state/holder-ready" "$svc_state/holder-release"
+"$bin" run --service --need-mib 24 --limit-mib 40 -- python3 -c '
+import pathlib, sys, time
+block = bytearray(18 << 20)
+state = pathlib.Path(sys.argv[1])
+(state / "holder-ready").touch()
+while not (state / "holder-release").exists():
+    time.sleep(0.01)
+' "$svc_state" 2>"$svc_state/scoped-use.err" &
+holder_pid=$!
+for _ in {1..400}; do test -e "$svc_state/holder-ready" && break; sleep .01; done
+# The old arithmetic left at most 64 - 18 - 24 = 22 MiB less overhead, so ask
+# for enough to need the credit with room for library pages.
+"$bin" run --service --need-mib 20 --limit-mib 28 -- true 2>"$svc_state/scoped-fits.err"
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-fits.err")" --json | jq -e '
+  .outcome == {kind:"exited", code:0} and .memory.reserved_bytes == 25165824
+  and .memory.reserved_used_bytes >= 18874368 and .memory.reserved_used_bytes <= 25165824
+' >/dev/null
 touch "$svc_state/holder-release"
 wait "$holder_pid"
 

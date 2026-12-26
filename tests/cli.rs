@@ -278,6 +278,31 @@ fn inspect_validates_reserved_bytes() {
         "accepted headroom ignoring reserved_bytes"
     );
 
+    // The 1 byte a running job already used is not subtracted again, and file
+    // cache does not count as used. Each reading must agree with the totals.
+    let mut shared = reserved.clone();
+    shared["memory"]["reserved_used_bytes"] = serde_json::json!(1);
+    shared["memory"]["headroom_bytes"] = serde_json::json!(2);
+    std::fs::write(&file, shared.to_string()).unwrap();
+    assert!(inspect().status.success());
+    shared["memory"]["limits"][1]["reclaimable_bytes"] = serde_json::json!(5);
+    shared["memory"]["headroom_bytes"] = serde_json::json!(3);
+    std::fs::write(&file, shared.to_string()).unwrap();
+    assert!(inspect().status.success());
+    let mut excess = shared.clone();
+    excess["memory"]["reserved_used_bytes"] = serde_json::json!(3);
+    std::fs::write(&file, excess.to_string()).unwrap();
+    assert!(
+        !inspect().status.success(),
+        "accepted more used than reserved"
+    );
+    shared["memory"]["limits"][1]["reclaimable_bytes"] = serde_json::json!(8);
+    std::fs::write(&file, shared.to_string()).unwrap();
+    assert!(
+        !inspect().status.success(),
+        "accepted more file cache than memory in use"
+    );
+
     // Created scope keeps its private free budget when shared ancestor has room.
     let private_ok = serde_json::json!({
         "schema": 3, "id": ID, "host": "test-host", "uid": 1000, "sampled_at_unix_ms": 1,
@@ -497,7 +522,7 @@ fn inspect_and_explain_distinguish_deferred_and_launch_failed_states() {
         let explain_str = String::from_utf8(explain_text.stdout).unwrap();
         assert!(explain_str.contains(&format!("has state {expected_state}.")));
         assert!(explain_str.contains(
-            "Check-time limit on /pool/job.scope was 2 GiB (2147483648 bytes) with 64 MiB (67108864 bytes) in use."
+            "Check-time limit on /pool/job.scope was 2 GiB (2147483648 bytes) with 64 MiB (67108864 bytes) in use, with no reading of reclaimable file cache."
         ));
         assert!(!explain_str.contains("Live enforced limit on "));
         assert!(explain_str.contains("Check-time headroom was 128 MiB (134217728 bytes)."));
