@@ -698,7 +698,7 @@ fn finish_job(
     }
 }
 
-enum WatchError {
+pub(super) enum WatchError {
     SchedulerStopped(anyhow::Error),
     JobLost(anyhow::Error),
 }
@@ -728,7 +728,7 @@ fn report_child_exit(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn watch_running_job(
+pub(super) fn watch_running_job(
     job_id: JobId,
     mut child: Child,
     child_pidfd: &OwnedFd,

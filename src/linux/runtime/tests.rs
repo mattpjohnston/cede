@@ -3,7 +3,7 @@ use super::{
     ControlAction, JobCommand, OwnerMessage, Runtime, RuntimeHealth, SamplerMessage,
     boottime_nanos,
     cleanup::set_detached_cleanup_hook,
-    connection::{PreparingScopeGuard, WorkerDropGuard},
+    connection::{PreparingScopeGuard, WorkerDropGuard, watch_running_job},
     owner::owner_loop,
     sampler::to_scheduler_sample,
 };
@@ -15,13 +15,17 @@ use crate::{
     },
 };
 use cede::scheduler::{ClientNotice, ConnId, JobId, QueryKind, ReplyId, SavePhase, ScopeInfo};
-use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
+use rustix::{
+    event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll},
+    process::{Pid, PidfdFlags, pidfd_open},
+};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs,
     num::NonZeroU64,
     os::fd::OwnedFd,
     path::{Path, PathBuf},
+    process::Command,
     sync::{Arc, Mutex, atomic::AtomicU64, mpsc},
     thread::{self, ThreadId},
     time::{Duration, Instant},
@@ -215,6 +219,32 @@ fn wait_for_fd_readable(fd: &OwnedFd, timeout: Duration) -> bool {
     matches!(poll(&mut fds, Some(&wait)), Ok(n) if n > 0 && fds[0].revents().intersects(PollFlags::IN))
 }
 
+fn submit_job(
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    conn_id: u64,
+    uuid: Uuid,
+    requested_mib: u64,
+    wait_ms: u64,
+    caller_cgroup: &str,
+) -> (JobId, mpsc::Receiver<JobCommand>) {
+    let id = JobId(uuid.as_u128());
+    let (job_tx, job_rx) = mpsc::channel();
+    owner_tx
+        .send(OwnerMessage::Submit {
+            connection_id: ConnId(conn_id),
+            id,
+            uuid,
+            requested_bytes: NonZeroU64::new(requested_mib * MIB).expect("nonzero"),
+            limit_bytes: None,
+            wait_ms,
+            caller_cgroup: caller_cgroup.to_owned(),
+            ancestors: Vec::new(),
+            job_tx,
+        })
+        .expect("submit");
+    (id, job_rx)
+}
+
 fn drive_job_to_running(
     mock: &MockRuntime,
     fake_root: &Path,
@@ -223,23 +253,15 @@ fn drive_job_to_running(
     requested_mib: u64,
     scope_path: &str,
 ) -> (mpsc::Receiver<JobCommand>, Arc<OwnedFd>) {
-    let id = JobId(uuid.as_u128());
-    let (job_tx, job_rx) = mpsc::channel();
     let sample_cgroup = "/user.slice/test-slice.slice";
-    mock.runtime
-        .owner_tx
-        .send(OwnerMessage::Submit {
-            connection_id: ConnId(conn_id),
-            id,
-            uuid,
-            requested_bytes: NonZeroU64::new(requested_mib * MIB).expect("nonzero"),
-            limit_bytes: None,
-            wait_ms: 0,
-            caller_cgroup: sample_cgroup.to_owned(),
-            ancestors: Vec::new(),
-            job_tx,
-        })
-        .expect("submit");
+    let (id, job_rx) = submit_job(
+        &mock.runtime.owner_tx,
+        conn_id,
+        uuid,
+        requested_mib,
+        0,
+        sample_cgroup,
+    );
     let gen0 = recv_sample_gen(&mock.sampler_rx);
     send_sample(
         &mock.runtime.owner_tx,
@@ -450,23 +472,14 @@ fn preparing_scope_guard_cleans_scope_before_worker_died_reaches_owner() {
 #[test]
 fn owner_never_blocks_on_slow_client_or_control_receiver() {
     let mock = start_mock_runtime();
-    let uuid = Uuid::new_v4();
-    let id = JobId(uuid.as_u128());
-    let (job_tx, _stalled_job_rx) = mpsc::channel();
-    mock.runtime
-        .owner_tx
-        .send(OwnerMessage::Submit {
-            connection_id: ConnId(1),
-            id,
-            uuid,
-            requested_bytes: NonZeroU64::new(32 * MIB).expect("nonzero"),
-            limit_bytes: None,
-            wait_ms: 0,
-            caller_cgroup: "/user.slice/test.slice".to_owned(),
-            ancestors: Vec::new(),
-            job_tx,
-        })
-        .expect("submit");
+    let (_, _stalled_job_rx) = submit_job(
+        &mock.runtime.owner_tx,
+        1,
+        Uuid::new_v4(),
+        32,
+        0,
+        "/user.slice/test.slice",
+    );
     let gen0 = recv_sample_gen(&mock.sampler_rx);
     let mut stalled_controls = Vec::new();
     for reply_id in 1..=50u64 {
@@ -499,22 +512,7 @@ fn views_stay_stale_on_owner_and_refresh_on_caller_thread() {
     let mock = start_mock_runtime();
     let real_cgroup = current_cgroup_path().expect("current cgroup");
     let uuid = Uuid::new_v4();
-    let id = JobId(uuid.as_u128());
-    let (job_tx, job_rx) = mpsc::channel();
-    mock.runtime
-        .owner_tx
-        .send(OwnerMessage::Submit {
-            connection_id: ConnId(1),
-            id,
-            uuid,
-            requested_bytes: NonZeroU64::new(80 * MIB).expect("nonzero"),
-            limit_bytes: None,
-            wait_ms: 60_000,
-            caller_cgroup: real_cgroup.clone(),
-            ancestors: Vec::new(),
-            job_tx,
-        })
-        .expect("submit");
+    let (id, job_rx) = submit_job(&mock.runtime.owner_tx, 1, uuid, 80, 60_000, &real_cgroup);
     let gen0 = recv_sample_gen(&mock.sampler_rx);
     // Queue the job because 80 MiB does not fit in 128 MiB with 90 MiB already used.
     let sample = make_memory_sample(&real_cgroup, 128, None, 90);
@@ -556,22 +554,7 @@ fn owner_thread_death_wakes_shutdown_fd_fails_clients_and_refuses_new_work() {
     let dir = tempfile::tempdir().expect("tempdir");
     let runtime = Runtime::start(dir.path().to_path_buf()).expect("start runtime");
     let uuid = Uuid::new_v4();
-    let id = JobId(uuid.as_u128());
-    let (job_tx, job_rx) = mpsc::channel();
-    runtime
-        .owner_tx
-        .send(OwnerMessage::Submit {
-            connection_id: ConnId(1),
-            id,
-            uuid,
-            requested_bytes: NonZeroU64::new(16 * MIB).expect("nonzero"),
-            limit_bytes: None,
-            wait_ms: 0,
-            caller_cgroup: "/user.slice/test.slice".to_owned(),
-            ancestors: Vec::new(),
-            job_tx,
-        })
-        .expect("submit");
+    let (_, job_rx) = submit_job(&runtime.owner_tx, 1, uuid, 16, 0, "/user.slice/test.slice");
 
     runtime
         .owner_tx
@@ -607,22 +590,7 @@ fn sampler_thread_death_wakes_shutdown_fd_stops_owner_and_refuses_new_work() {
     let dir = tempfile::tempdir().expect("tempdir");
     let runtime = Runtime::start(dir.path().to_path_buf()).expect("start runtime");
     let uuid = Uuid::new_v4();
-    let id = JobId(uuid.as_u128());
-    let (job_tx, job_rx) = mpsc::channel();
-    runtime
-        .owner_tx
-        .send(OwnerMessage::Submit {
-            connection_id: ConnId(1),
-            id,
-            uuid,
-            requested_bytes: NonZeroU64::new(16 * MIB).expect("nonzero"),
-            limit_bytes: None,
-            wait_ms: 0,
-            caller_cgroup: "/user.slice/test.slice".to_owned(),
-            ancestors: Vec::new(),
-            job_tx,
-        })
-        .expect("submit");
+    let (_, job_rx) = submit_job(&runtime.owner_tx, 1, uuid, 16, 0, "/user.slice/test.slice");
 
     runtime
         .sampler_tx
@@ -687,23 +655,14 @@ fn sampler_thread_death_wakes_shutdown_fd_stops_owner_and_refuses_new_work() {
 #[test]
 fn migrated_cgroup_abort_receipt_keeps_original_cgroup_and_error() {
     let mock = start_mock_runtime();
-    let uuid = Uuid::new_v4();
-    let id = JobId(uuid.as_u128());
-    let (job_tx, job_rx) = mpsc::channel();
-    mock.runtime
-        .owner_tx
-        .send(OwnerMessage::Submit {
-            connection_id: ConnId(1),
-            id,
-            uuid,
-            requested_bytes: NonZeroU64::new(80 * MIB).expect("nonzero"),
-            limit_bytes: None,
-            wait_ms: 5_000,
-            caller_cgroup: "/slice/tight".to_owned(),
-            ancestors: Vec::new(),
-            job_tx,
-        })
-        .expect("submit");
+    let (id, job_rx) = submit_job(
+        &mock.runtime.owner_tx,
+        1,
+        Uuid::new_v4(),
+        80,
+        5_000,
+        "/slice/tight",
+    );
     let gen0 = recv_sample_gen(&mock.sampler_rx);
     let tight = make_memory_sample("/slice/tight", 128, None, 88);
     send_sample(&mock.runtime.owner_tx, gen0, tight, true, boottime_nanos());
@@ -764,23 +723,14 @@ fn migrated_cgroup_abort_receipt_keeps_original_cgroup_and_error() {
 #[test]
 fn tightened_memory_high_deferral_receipt_preserves_busy_wait_reason() {
     let mock = start_mock_runtime();
-    let uuid = Uuid::new_v4();
-    let id = JobId(uuid.as_u128());
-    let (job_tx, job_rx) = mpsc::channel();
-    mock.runtime
-        .owner_tx
-        .send(OwnerMessage::Submit {
-            connection_id: ConnId(1),
-            id,
-            uuid,
-            requested_bytes: NonZeroU64::new(80 * MIB).expect("nonzero"),
-            limit_bytes: None,
-            wait_ms: 60_000,
-            caller_cgroup: "/slice/app".to_owned(),
-            ancestors: Vec::new(),
-            job_tx,
-        })
-        .expect("submit");
+    let (_, job_rx) = submit_job(
+        &mock.runtime.owner_tx,
+        1,
+        Uuid::new_v4(),
+        80,
+        60_000,
+        "/slice/app",
+    );
     let gen0 = recv_sample_gen(&mock.sampler_rx);
     let sample_128 = make_memory_sample("/slice/app", 256, Some(128), 0);
     send_sample(
@@ -821,4 +771,105 @@ fn tightened_memory_high_deferral_receipt_preserves_busy_wait_reason() {
     let wait = receipt.wait.as_ref().expect("wait record present");
     assert_eq!(wait.reason, WaitReason::Busy);
     assert_eq!(wait.resolution, WaitResolution::Deferred);
+}
+
+#[test]
+fn watch_running_job_honors_teardown_sigterm_flag() {
+    let real_cgroup = current_cgroup_path().expect("current cgroup");
+    for sigterm in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ready = dir.path().join("ready");
+        let release = dir.path().join("release");
+        let got_term = dir.path().join("got-term");
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "trap 'touch \"$1\"; exit 0' TERM; touch \"$2\"; while [ ! -f \"$3\" ]; do sleep 0.01; done; exit 0",
+                "_",
+            ])
+            .arg(&got_term)
+            .arg(&ready)
+            .arg(&release)
+            .spawn()
+            .expect("spawn child");
+        let child_pid = child.id();
+        let wait_ready = Instant::now() + TIMEOUT;
+        while !ready.exists() {
+            assert!(
+                Instant::now() < wait_ready,
+                "child did not reach ready state"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let fake_root = tempfile::tempdir().expect("fake root");
+        let cg_dir = fake_root.path().join(real_cgroup.trim_start_matches('/'));
+        fs::create_dir_all(&cg_dir).expect("create fake cgroup dir");
+        fs::write(cg_dir.join("cgroup.events"), "populated 1\nfrozen 0\n").expect("events");
+        fs::write(cg_dir.join("cgroup.kill"), "").expect("kill");
+        fs::write(cg_dir.join("cgroup.procs"), format!("{child_pid}\n")).expect("procs");
+        let cgroup = JobCgroup::open_at(fake_root.path(), &real_cgroup).expect("open fake cgroup");
+        let pidfd = pidfd_open(
+            Pid::from_raw(i32::try_from(child_pid).expect("pid")).expect("nonzero pid"),
+            PidfdFlags::empty(),
+        )
+        .expect("pidfd_open");
+        let stop_fd =
+            Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("eventfd"));
+        let (job_tx, job_rx) = mpsc::channel();
+        let (owner_tx, owner_rx) = mpsc::channel();
+        let health = RuntimeHealth::new().expect("health");
+        let events_file = cg_dir.join("cgroup.events");
+        let stop_fd_driver = Arc::clone(&stop_fd);
+        let release_driver = release.clone();
+        let got_term_driver = got_term.clone();
+
+        let driver = thread::spawn(move || {
+            job_tx
+                .send(JobCommand::Teardown { sigterm })
+                .expect("send teardown");
+            let _ = rustix::io::write(&stop_fd_driver, &1u64.to_ne_bytes());
+            if sigterm {
+                let deadline = Instant::now() + TIMEOUT;
+                while !got_term_driver.exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "expected SIGTERM when sigterm=true"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+            } else {
+                thread::sleep(Duration::from_millis(120));
+                fs::write(&release_driver, "done\n").expect("write release");
+            }
+            let exited = owner_rx.recv_timeout(TIMEOUT).expect("JobExited");
+            assert!(matches!(exited, OwnerMessage::JobExited { .. }));
+            fs::write(&events_file, "populated 0\nfrozen 0\n").expect("mark empty");
+            let _ = rustix::io::write(&stop_fd_driver, &1u64.to_ne_bytes());
+            let torn_down = owner_rx.recv_timeout(TIMEOUT).expect("ScopeTornDown");
+            assert!(matches!(torn_down, OwnerMessage::ScopeTornDown(_)));
+        });
+
+        let mut pending = VecDeque::new();
+        let mut announce = |_: crate::linux::RunNotice<'_>| {};
+        let result = watch_running_job(
+            JobId(1),
+            child,
+            &pidfd,
+            &cgroup,
+            &stop_fd,
+            &job_rx,
+            &owner_tx,
+            &health,
+            &mut pending,
+            &mut announce,
+        );
+        assert!(result.is_ok(), "watch_running_job failed");
+        driver.join().expect("driver finished");
+        assert_eq!(
+            got_term.exists(),
+            sigterm,
+            "sigterm={sigterm} must match whether child received SIGTERM"
+        );
+    }
 }
