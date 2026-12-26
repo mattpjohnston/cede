@@ -97,11 +97,9 @@ pub(super) enum ControlAction {
     Inspect(Option<(Box<InspectReply>, bool)>),
     SignalScope {
         job_id: JobId,
-        uuid: Uuid,
         live: ScopeInfo,
         cgroup: Arc<JobCgroup>,
         pidfd: Arc<OwnedFd>,
-        already_draining: bool,
     },
     CancelDone(Result<Option<(CancelReport, Option<Boundary>)>>),
 }
@@ -175,7 +173,6 @@ pub(super) enum OwnerMessage {
     CancelSignaled {
         reply: ReplyId,
         id: JobId,
-        result: std::result::Result<(), String>,
     },
     ControlQuery {
         reply: ReplyId,
@@ -284,6 +281,8 @@ impl Runtime {
                     owner_self_tx,
                     sampler_tx,
                     owner_health,
+                    #[cfg(test)]
+                    cleanup::CleanupTestConfig::default(),
                 );
             })
             .context("Cannot start the scheduler owner thread.")?;
@@ -399,7 +398,6 @@ impl Runtime {
         }
         let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
         let (control_tx, control_rx) = mpsc::channel();
-        let no_filter = expected_pid.is_none() && expected_start_ticks.is_none();
         self.owner_tx
             .send(OwnerMessage::CancelRequested {
                 reply,
@@ -417,27 +415,13 @@ impl Runtime {
             match control_rx.recv().map_err(|_| self.stopped_error())? {
                 ControlAction::SignalScope {
                     job_id,
-                    uuid,
                     live,
                     cgroup,
                     pidfd,
-                    already_draining,
                 } => {
-                    let result = cleanup::signal_scope_once(
-                        uuid,
-                        &live,
-                        &cgroup,
-                        &pidfd,
-                        no_filter,
-                        already_draining,
-                    )
-                    .map_err(|error| format!("{error:#}"));
+                    cleanup::signal_scope_once(&live, &cgroup, &pidfd);
                     self.owner_tx
-                        .send(OwnerMessage::CancelSignaled {
-                            reply,
-                            id: job_id,
-                            result,
-                        })
+                        .send(OwnerMessage::CancelSignaled { reply, id: job_id })
                         .map_err(|_| self.stopped_error())?;
                 }
                 ControlAction::CancelDone(result) => {

@@ -166,7 +166,7 @@ impl Driver {
         self.step(ev_cancel(r, JobId(id), None, None, boot))
     }
     fn sig_ok(&mut self, r: u64, id: u128) -> bool {
-        let fx = self.step(Event::CancelSignaled(ReplyId(r), JobId(id), Ok(())));
+        let fx = self.step(Event::CancelSignaled(ReplyId(r), JobId(id)));
         let snap = ControlSnapshot::CancelAccepted(JobId(id), JobView::CancelPending);
         fx.contains(&Effect::ReplyControl(ReplyId(r), snap))
     }
@@ -270,14 +270,9 @@ impl TraceGen {
     }
     fn next_event(&mut self, d: &mut Driver) -> Event {
         self.2 = self.2.saturating_add(self.range(300) * 1_000_000);
-        if !d.sigs.is_empty() && self.range(2) == 0 {
+        if !d.sigs.is_empty() && self.range(3) == 0 {
             let (r, id) = d.sigs.remove(0);
-            let out = if self.range(5) == 0 {
-                Err(String::from("exited"))
-            } else {
-                Ok(())
-            };
-            return Event::CancelSignaled(r, id, out);
+            return Event::CancelSignaled(r, id);
         }
         let ids: Vec<JobId> = d.st.jobs().keys().copied().collect();
         match self.range(13) {
@@ -396,6 +391,8 @@ struct RefModel {
     never_start: BTreeSet<JobId>,
     announced: BTreeSet<JobId>,
     done: BTreeSet<JobId>,
+    accepted_cancels: BTreeMap<ReplyId, JobId>,
+    sigterm_sent: BTreeSet<JobId>,
     stopped: bool,
     exited: bool,
 }
@@ -502,16 +499,16 @@ impl RefModel {
                 }
                 _ => {}
             },
-            Event::CancelRequested {
-                id,
-                pid: None,
-                start_ticks: None,
-                ..
-            } if has_sig(ctx.fx, *id) => {
+            Event::CancelRequested { reply, id, .. } if has_sig(ctx.fx, *id) => {
+                self.accepted_cancels.insert(*reply, *id);
                 self.check_desc(st, ctx, *id, true);
             }
-            Event::CancelSignaled(_, id, Ok(())) if cancel_accepted(ctx.fx, *id) => {
-                self.check_desc(st, ctx, *id, true);
+            Event::CancelSignaled(reply, id) => {
+                let matched = self.accepted_cancels.remove(reply) == Some(*id);
+                ctx.ok(
+                    matched && cancel_accepted(ctx.fx, *id),
+                    "accepted cancel turned into refusal",
+                );
             }
             Event::JobExited(id, _) => {
                 if matches!(ph(id), Some(JobPhase::Running { cancel: false, .. })) {
@@ -644,6 +641,12 @@ impl RefModel {
                     self.announced.insert(*id);
                     live_q.push((*id, 0));
                 }
+                Effect::SignalScope(_, id, _) => {
+                    self.sigterm_sent.insert(*id);
+                }
+                Effect::TeardownScope { id, sigterm, .. } if *sigterm => {
+                    ctx.ok(self.sigterm_sent.insert(*id), "duplicate SIGTERM round");
+                }
                 Effect::ExitService => {
                     ctx.ok(self.stopped && !self.exited, "invalid ExitService");
                     self.exited = true;
@@ -762,6 +765,8 @@ fn random_traces_match_reference_model() {
                 };
                 if let Some(ev) = TraceGen::progress(&drv.st, id, roomy.clone(), None) {
                     ev
+                } else if let Some((r, jid)) = drv.sigs.pop() {
+                    Event::CancelSignaled(r, jid)
                 } else if let Some(g) = drv.samples.pop() {
                     tg.2 = tg.2.saturating_add(1_000_000);
                     ev_sample(g, roomy.clone(), tg.2)
@@ -888,7 +893,7 @@ fn cancel_requested_marks_descendants_before_signal_result() {
         )
     };
     assert!(f1.iter().any(rej));
-    let fx = d.step(ev_cancel(2, JobId(1), None, None, 5_000));
+    let fx = d.step(ev_cancel(2, JobId(1), Some(10), Some(100), 5_000));
     assert!(has_sig(&fx, JobId(1)) && teardown(&fx, 1) && teardown(&fx, 2) && teardown(&fx, 3));
     assert!(saved(&fx, 4, Outcome::Cancelled));
     d.exited(1);
@@ -1334,60 +1339,118 @@ fn parent_cancel_of_starting_child_emits_watch_pidfd_before_teardown() {
     );
 }
 
+#[derive(Clone, Copy)]
+enum ParentRaceBeforeSignalReply {
+    Exits,
+    FinishesTeardown,
+    WorkerDies,
+}
+
 #[test]
-fn filtered_cancel_refusal_changes_nothing_and_ok_marks_new_children() {
-    let (mut d, s) = (Driver::default(), pool(200 * MIB, 0));
-    d.start(1, None, 40 * MIB, 10, &s, 1_000);
-    d.start(2, Some(1), 40 * MIB, 11, &s, 2_000);
-    d.submit(3, req(3, Some(1), 150 * MIB, 5_000));
-    d.reply(pool(200 * MIB, 120 * MIB), 3_000);
-    assert!(matches!(d.phase(3), JobPhase::Queued(_)));
+fn accepted_cancel_stays_accepted_and_stops_children_if_parent_ends_before_signal_reply() {
+    let sigterm_rounds = |fx: &[Effect], id: u128| {
+        fx.iter()
+            .filter(|e| match e {
+                Effect::SignalScope(_, j, _) => j.0 == id,
+                Effect::TeardownScope { id: j, sigterm, .. } => j.0 == id && *sigterm,
+                _ => false,
+            })
+            .count()
+    };
 
-    let fx1 = d.step(ev_cancel(1, JobId(1), Some(10), Some(100), 4_000));
-    assert!(has_sig(&fx1, JobId(1)));
-    assert!(no_teardown(&fx1, 1) && no_teardown(&fx1, 2));
-    assert!(!saved(&fx1, 3, Outcome::Cancelled));
-    assert!(matches!(
-        d.phase(1),
-        JobPhase::Running { cancel: false, .. }
-    ));
-    assert!(matches!(
-        d.phase(2),
-        JobPhase::Running { cancel: false, .. }
-    ));
-    assert!(matches!(d.phase(3), JobPhase::Queued(_)));
+    for filtered in [false, true] {
+        for race in [
+            ParentRaceBeforeSignalReply::Exits,
+            ParentRaceBeforeSignalReply::FinishesTeardown,
+            ParentRaceBeforeSignalReply::WorkerDies,
+        ] {
+            let (mut d, s) = (Driver::default(), pool(200 * MIB, 0));
+            d.start(1, None, 40 * MIB, 10, &s, 1_000);
+            d.start(2, Some(1), 40 * MIB, 11, &s, 2_000);
+            d.submit(3, req(3, Some(1), 150 * MIB, 5_000));
+            d.reply(pool(200 * MIB, 120 * MIB), 3_000);
+            assert!(matches!(d.phase(3), JobPhase::Queued(_)));
 
-    let fail_fx = d.step(Event::CancelSignaled(
-        ReplyId(1),
-        JobId(1),
-        Err(String::from("target process exited")),
-    ));
-    assert_eq!(rej_msg(&fail_fx, 1), Some("target process exited"));
-    assert!(matches!(
-        d.phase(1),
-        JobPhase::Running { cancel: false, .. }
-    ));
-    assert!(matches!(
-        d.phase(2),
-        JobPhase::Running { cancel: false, .. }
-    ));
-    assert!(matches!(d.phase(3), JobPhase::Queued(_)));
+            // A refused filtered cancel changes nothing: no mark, signal, or teardown.
+            let bad = d.step(ev_cancel(99, JobId(1), Some(999), Some(100), 3_500));
+            assert_eq!(rej_msg(&bad, 99), Some("identity mismatch"));
+            assert!(!has_sig(&bad, JobId(1)) && no_teardown(&bad, 1) && no_teardown(&bad, 2));
+            assert!(!saved(&bad, 3, Outcome::Cancelled));
+            assert!(matches!(
+                d.phase(1),
+                JobPhase::Running { cancel: false, .. }
+            ));
 
-    let fx2 = d.step(ev_cancel(2, JobId(1), Some(10), Some(100), 5_000));
-    assert!(has_sig(&fx2, JobId(1)) && no_teardown(&fx2, 1));
-    // While filtered cancel awaits SignalScope, a new nested child may be submitted.
-    let sub4 = d.submit(4, req(4, Some(1), 20 * MIB, 0));
-    assert!(!rejected(&sub4, 4, 4) && matches!(d.phase(4), JobPhase::Pending(_)));
+            let (pid, ticks) = if filtered {
+                (Some(10), Some(100))
+            } else {
+                (None, None)
+            };
+            let mut parent_sigterms = 0usize;
+            let mut child_sigterms = 0usize;
 
-    let ok_fx = d.step(Event::CancelSignaled(ReplyId(2), JobId(1), Ok(())));
-    assert!(ok_fx.contains(&Effect::ReplyControl(
-        ReplyId(2),
-        ControlSnapshot::CancelAccepted(JobId(1), JobView::CancelPending)
-    )));
-    assert!(teardown(&ok_fx, 1) && teardown(&ok_fx, 2));
-    assert!(saved(&ok_fx, 3, Outcome::Cancelled));
-    assert!(rejected(&ok_fx, 4, 4));
-    assert!(matches!(d.phase(1), JobPhase::Running { cancel: true, .. }));
+            let cfx = d.step(ev_cancel(1, JobId(1), pid, ticks, 4_000));
+            parent_sigterms += sigterm_rounds(&cfx, 1);
+            child_sigterms += sigterm_rounds(&cfx, 2);
+            assert!(has_sig(&cfx, JobId(1)) && teardown(&cfx, 1) && teardown(&cfx, 2));
+            assert!(saved(&cfx, 3, Outcome::Cancelled));
+
+            // A newly submitted child right after the accepted cancel is refused.
+            let sub4 = d.submit(4, req(4, Some(1), 20 * MIB, 0));
+            assert!(rejected(&sub4, 4, 4) && !d.st.jobs().contains_key(&JobId(4)));
+
+            // Parent ends before CancelSignaled arrives.
+            match race {
+                ParentRaceBeforeSignalReply::Exits => {
+                    let fx = d.exited(1);
+                    parent_sigterms += sigterm_rounds(&fx, 1);
+                }
+                ParentRaceBeforeSignalReply::FinishesTeardown => {
+                    let fx1 = d.exited(1);
+                    let fx2 = d.torn_down(1);
+                    let fx3 = d.save_ok(1, SavePhase::Final);
+                    parent_sigterms +=
+                        sigterm_rounds(&fx1, 1) + sigterm_rounds(&fx2, 1) + sigterm_rounds(&fx3, 1);
+                    assert!(!d.st.jobs().contains_key(&JobId(1)));
+                }
+                ParentRaceBeforeSignalReply::WorkerDies => {
+                    let fx = d.step(Event::WorkerDied(JobId(1)));
+                    assert!(detached(&fx, 1, false));
+                    parent_sigterms += sigterm_rounds(&fx, 1);
+                }
+            }
+
+            // Another newly submitted child is still refused.
+            let sub5 = d.submit(5, req(5, Some(1), 20 * MIB, 0));
+            assert!(rejected(&sub5, 5, 5) && !d.st.jobs().contains_key(&JobId(5)));
+
+            // Accepted cancel stays accepted even though the parent already ended.
+            assert!(d.sig_ok(1, 1));
+
+            // Finish draining remaining work and verify one SIGTERM round per scope.
+            let fx_c2_exit = d.exited(2);
+            child_sigterms += sigterm_rounds(&fx_c2_exit, 2);
+            d.torn_down(2);
+            d.save_ok(2, SavePhase::Final);
+            d.save_ok(3, SavePhase::Final);
+            match race {
+                ParentRaceBeforeSignalReply::Exits => {
+                    d.torn_down(1);
+                    d.save_ok(1, SavePhase::Final);
+                }
+                ParentRaceBeforeSignalReply::FinishesTeardown => {}
+                ParentRaceBeforeSignalReply::WorkerDies => {
+                    d.torn_down(1);
+                }
+            }
+            assert_eq!(
+                parent_sigterms, 1,
+                "parent scope must get one SIGTERM round"
+            );
+            assert_eq!(child_sigterms, 1, "child scope must get one SIGTERM round");
+            assert!(d.st.jobs().is_empty() && d.st.total_reserved_bytes() == 0);
+        }
+    }
 }
 
 #[test]

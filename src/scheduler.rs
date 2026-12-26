@@ -201,7 +201,7 @@ pub enum Event {
         start_ticks: Option<u64>,
         boot_ns: u64,
     },
-    CancelSignaled(ReplyId, JobId, Result<(), String>),
+    CancelSignaled(ReplyId, JobId),
     ControlQuery(ReplyId, QueryKind),
     TimerFired(u64),
     WorkerDied(JobId),
@@ -318,7 +318,6 @@ pub struct SchedulerState {
     sample_in_flight: Option<u64>,
     last_sample_ns: Option<u64>,
     last_usage: BTreeMap<JobId, u64>,
-    pending_filtered_cancels: BTreeMap<ReplyId, JobId>,
     armed_timer: Option<u64>,
     stopping: bool,
     exited: bool,
@@ -412,7 +411,10 @@ impl SchedulerState {
                 start_ticks,
                 boot_ns,
             } => self.on_cancel(reply, id, (pid, start_ticks), boot_ns, &mut fx),
-            Event::CancelSignaled(r, id, res) => self.on_cancel_signaled(r, id, res, &mut fx),
+            Event::CancelSignaled(r, id) => {
+                let snap = ControlSnapshot::CancelAccepted(id, JobView::CancelPending);
+                fx.push(Effect::ReplyControl(r, snap));
+            }
             Event::ControlQuery(r, q) => self.on_query(r, q, &mut fx),
             Event::TimerFired(b) => {
                 self.armed_timer = None;
@@ -784,11 +786,6 @@ impl SchedulerState {
         if !target_identity_matches(live.pid, live.start_ticks, pid, ticks) {
             return rej(r, id, "identity mismatch", fx);
         }
-        if flt {
-            self.pending_filtered_cancels.insert(r, id);
-            fx.push(Effect::SignalScope(r, id, live));
-            return;
-        }
         if td {
             let j = self.jobs.get_mut(&id).expect("r");
             if let JobPhase::Running { cancel, .. } = &mut j.phase {
@@ -801,55 +798,6 @@ impl SchedulerState {
             fx.push(teardown(id, &scope, false));
         }
         self.abort_descendants(id, false, fx);
-    }
-    fn on_cancel_signaled(
-        &mut self,
-        r: ReplyId,
-        id: JobId,
-        res: Result<(), String>,
-        fx: &mut Vec<Effect>,
-    ) {
-        let filtered = self.pending_filtered_cancels.remove(&r).is_some();
-        let Err(message) = res else {
-            if filtered {
-                match self.phase_of(id) {
-                    Some(JobPhase::Running { live, cancel }) => {
-                        if !cancel {
-                            if let Some(JobPhase::Running { cancel: flag, .. }) =
-                                self.jobs.get_mut(&id).map(|j| &mut j.phase)
-                            {
-                                *flag = true;
-                            }
-                            fx.push(teardown(id, &live.scope, false));
-                        }
-                        self.abort_descendants(id, false, fx);
-                        let snap = ControlSnapshot::CancelAccepted(id, JobView::CancelPending);
-                        fx.push(Effect::ReplyControl(r, snap));
-                    }
-                    Some(JobPhase::Draining(d)) if d.live.is_some() => {
-                        self.abort_descendants(id, false, fx);
-                        let snap = ControlSnapshot::CancelAccepted(id, JobView::CancelPending);
-                        fx.push(Effect::ReplyControl(r, snap));
-                    }
-                    _ => rej(r, id, "already finished", fx),
-                }
-                return;
-            }
-            let ok = self.jobs.get(&id).is_some_and(|j| {
-                matches!(j.phase.view(), JobView::Running | JobView::CancelPending)
-            });
-            let snap = if ok {
-                ControlSnapshot::CancelAccepted(id, JobView::CancelPending)
-            } else {
-                ControlSnapshot::CancelRejected(id, String::from("already finished"))
-            };
-            fx.push(Effect::ReplyControl(r, snap));
-            return;
-        };
-        fx.push(Effect::ReplyControl(
-            r,
-            ControlSnapshot::CancelRejected(id, message),
-        ));
     }
     fn on_query(&self, r: ReplyId, query: QueryKind, fx: &mut Vec<Effect>) {
         let vis = |j: &&Job| !matches!(j.phase, JobPhase::Pending(_));
@@ -1112,7 +1060,6 @@ impl SchedulerState {
         let parent = self.jobs.get(&id).and_then(|j| j.req.parent);
         if remove {
             self.jobs.remove(&id);
-            self.pending_filtered_cancels.retain(|_, jid| *jid != id);
         }
         self.last_usage.remove(&id);
         for j in self.jobs.values_mut() {

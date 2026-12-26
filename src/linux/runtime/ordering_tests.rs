@@ -1,9 +1,9 @@
 //! Regression tests forcing thread-ordering races across owner, sampler, and connection threads.
 use super::{
     JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth, SamplerMessage, boottime_nanos,
-    cleanup::{set_fail_cleanup_spawn, signal_scope_once},
+    cleanup::signal_scope_once,
     connection::{JobDriverState, WorkerDropGuard, drive_job_commands},
-    sampler::{sampler_loop, to_scheduler_sample},
+    sampler::{sampler_loop_with, to_scheduler_sample},
     tests::{
         MIB, TIMEOUT, drive_job_to_running, make_fake_empty_cgroup, make_memory_sample,
         recv_sample_gen, send_sample, send_sample_with_hold, start_mock_runtime, submit_job,
@@ -30,14 +30,6 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-
-struct FailCleanupReset;
-
-impl Drop for FailCleanupReset {
-    fn drop(&mut self) {
-        set_fail_cleanup_spawn(false);
-    }
-}
 
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -281,7 +273,14 @@ fn sampler_ignores_stale_release_slot_hold_id() {
     let sampler_dir = dir.path().to_path_buf();
     let sampler_health = Arc::clone(&health);
     let handle = thread::spawn(move || {
-        sampler_loop(&sampler_dir, &sampler_rx, &owner_tx, sampler_health);
+        sampler_loop_with(&sampler_dir, &sampler_rx, &owner_tx, sampler_health, || {
+            Ok(make_memory_sample(
+                "/user.slice/test-slice.slice",
+                128,
+                None,
+                8,
+            ))
+        });
     });
 
     // Hold 1 acquired on first read.
@@ -353,31 +352,56 @@ fn sampler_ignores_stale_release_slot_hold_id() {
 }
 
 #[test]
-fn unfiltered_cancel_on_already_exited_running_job_matches_main_message() {
+fn signal_scope_once_signals_remaining_processes_when_target_already_exited() {
+    let real_cgroup = current_cgroup_path().expect("current cgroup");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ready = dir.path().join("ready");
+    let got_term = dir.path().join("got-term");
+    let mut survivor = Command::new("sh")
+        .args([
+            "-c",
+            "trap 'touch \"$1\"; exit 0' TERM; touch \"$2\"; while :; do sleep 0.05; done",
+            "_",
+        ])
+        .arg(&got_term)
+        .arg(&ready)
+        .spawn()
+        .expect("spawn survivor");
+    let survivor_pid = survivor.id();
+    let wait_ready = Instant::now() + TIMEOUT;
+    while !ready.exists() {
+        assert!(
+            Instant::now() < wait_ready,
+            "survivor did not reach ready state"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
     let fake_root = tempfile::tempdir().expect("tempdir");
-    let cgroup = make_fake_empty_cgroup(fake_root.path(), "/user.slice/cede-exited-cancel.scope");
+    let cg_dir = fake_root.path().join(real_cgroup.trim_start_matches('/'));
+    fs::create_dir_all(&cg_dir).expect("create fake cgroup dir");
+    fs::write(cg_dir.join("cgroup.events"), "populated 1\nfrozen 0\n").expect("events");
+    fs::write(cg_dir.join("cgroup.kill"), "").expect("kill");
+    fs::write(cg_dir.join("cgroup.procs"), format!("{survivor_pid}\n")).expect("procs");
+    let cgroup = JobCgroup::open_at(fake_root.path(), &real_cgroup).expect("open fake cgroup");
     let pidfd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("fd");
-    let uuid = Uuid::new_v4();
+    // The main process already exited (PID does not exist), while survivor remains.
     let live = ScopeInfo {
-        scope: "/user.slice/cede-exited-cancel.scope".to_owned(),
+        scope: real_cgroup,
         pid: u32::MAX,
         start_ticks: 1,
     };
-    // On main, an unfiltered cancel on a non-draining Running job whose process
-    // already exited with an empty cgroup reports "is no longer running", while
-    // an already-draining job reports "already exited".
-    let err = signal_scope_once(uuid, &live, &cgroup, &pidfd, true, false)
-        .expect_err("already exited process must fail signal_scope_once");
-    assert!(
-        err.to_string().contains("is no longer running"),
-        "expected main's 'is no longer running' message, got: {err:#}"
-    );
-    let err_draining = signal_scope_once(uuid, &live, &cgroup, &pidfd, true, true)
-        .expect_err("already exited draining process must fail signal_scope_once");
-    assert!(
-        err_draining.to_string().contains("already exited"),
-        "expected main's 'already exited' message when already draining, got: {err_draining:#}"
-    );
+    signal_scope_once(&live, &cgroup, &pidfd);
+
+    let deadline = Instant::now() + TIMEOUT;
+    while !got_term.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "remaining process in cgroup did not receive SIGTERM after main target exited"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = survivor.wait();
 }
 
 #[test]
@@ -586,7 +610,6 @@ fn buffered_release_go_after_owner_death_aborts_without_launching() {
 fn cleanup_thread_spawn_failure_records_fatal_and_stops_service() {
     let mock = start_mock_runtime();
     let fake_root = tempfile::tempdir().expect("tempdir");
-    let _reset = FailCleanupReset;
 
     let uuid = Uuid::new_v4();
     let id = JobId(uuid.as_u128());
@@ -594,7 +617,9 @@ fn cleanup_thread_spawn_failure_records_fatal_and_stops_service() {
     let (_job_rx, _stop_fd) =
         drive_job_to_running(&mock, fake_root.path(), 1, uuid, 80, scope_path);
 
-    set_fail_cleanup_spawn(true);
+    mock.cleanup_test
+        .fail_spawn
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     mock.runtime
         .owner_tx
         .send(OwnerMessage::WorkerDied(id))

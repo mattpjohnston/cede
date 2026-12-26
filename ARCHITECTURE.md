@@ -173,6 +173,8 @@ constant time. For running workloads, the service opens a Linux `pidfd`, records
 cgroup directory, `cgroup.events`, and `cgroup.kill` before launch.
 Cancellation checks the target identity, reports `cancel_pending`, and sends one
 `SIGTERM` round to every process in the job's cgroup through verified `pidfd`s.
+If the first process exits just as a matching cancel arrives, Cede still accepts
+the cancel and stops any processes that remain in the job's cgroup.
 The job thread then waits a fixed 2 second grace period without sending another
 `SIGTERM` round, and writes to `cgroup.kill` if processes remain. Cancelling a
 job also stops running jobs it submitted in sibling scopes and cancels any

@@ -1,4 +1,6 @@
 //! Single-owner scheduler thread: owns `SchedulerState` and dispatches effects without I/O.
+#[cfg(test)]
+use super::cleanup::CleanupTestConfig;
 use super::{
     ControlAction, JobCommand, OwnerMessage, RuntimeHealth, SamplerMessage, ScopeTarget,
     boottime_nanos,
@@ -84,7 +86,6 @@ pub(super) enum PendingControl {
         last_boundary: Option<Boundary>,
         enforced_limits: Vec<GroupLimit>,
         live: Option<ScopeInfo>,
-        already_draining: bool,
     },
 }
 
@@ -104,6 +105,8 @@ struct Owner {
     released_slot_hold: u64,
     fatal_stop: bool,
     clean_exit: bool,
+    #[cfg(test)]
+    cleanup_test: CleanupTestConfig,
 }
 
 impl Drop for Owner {
@@ -286,12 +289,10 @@ impl Owner {
                     if let Some(waiter) = self.controls.get_mut(&reply_id)
                         && let Some(meta) = self.jobs.get(&id)
                     {
-                        let mut already_draining = false;
                         if let PendingControl::Cancel {
                             last_boundary,
                             enforced_limits,
                             live: saved_live,
-                            already_draining: draining,
                             ..
                         } = &mut waiter.kind
                         {
@@ -301,16 +302,13 @@ impl Owner {
                                 .as_ref()
                                 .map_or_else(Vec::new, |r| r.memory.limits.clone());
                             *saved_live = Some(live.clone());
-                            already_draining = *draining;
                         }
                         if let (Some(cgroup), Some(pidfd)) = (&meta.cgroup, &meta.pidfd) {
                             let _ = waiter.control_tx.send(ControlAction::SignalScope {
                                 job_id: id,
-                                uuid: meta.uuid,
                                 live,
                                 cgroup: Arc::clone(cgroup),
                                 pidfd: Arc::clone(pidfd),
-                                already_draining,
                             });
                         } else {
                             let _ = waiter.control_tx.send(ControlAction::CancelDone(Err(
@@ -347,6 +345,8 @@ impl Owner {
                             pidfd,
                             stop_fd,
                             sigterm,
+                            #[cfg(test)]
+                            &self.cleanup_test,
                         ) {
                             self.health.record_fatal(message);
                             self.fatal_stop = true;
@@ -593,10 +593,6 @@ impl Owner {
                 now_ms,
                 control_tx,
             } => {
-                let already_draining = matches!(
-                    self.state.jobs().get(&id).map(|job| &job.phase),
-                    Some(JobPhase::Running { cancel: true, .. } | JobPhase::Draining(_))
-                );
                 let (last_boundary, enforced_limits, live) =
                     self.jobs.get(&id).map_or_default(|meta| {
                         (
@@ -619,7 +615,6 @@ impl Owner {
                             last_boundary,
                             enforced_limits,
                             live,
-                            already_draining,
                         },
                     },
                 );
@@ -631,8 +626,8 @@ impl Owner {
                     boot_ns,
                 })
             }
-            OwnerMessage::CancelSignaled { reply, id, result } => {
-                self.state.step(Event::CancelSignaled(reply, id, result))
+            OwnerMessage::CancelSignaled { reply, id } => {
+                self.state.step(Event::CancelSignaled(reply, id))
             }
             OwnerMessage::ControlQuery {
                 reply,
@@ -681,6 +676,7 @@ pub(super) fn owner_loop(
     self_tx: mpsc::Sender<OwnerMessage>,
     sampler_tx: mpsc::Sender<SamplerMessage>,
     health: Arc<RuntimeHealth>,
+    #[cfg(test)] cleanup_test: CleanupTestConfig,
 ) {
     let mut owner = Owner {
         state: SchedulerState::new(SchedulerConfig::default()),
@@ -698,6 +694,8 @@ pub(super) fn owner_loop(
         released_slot_hold: 0,
         fatal_stop: false,
         clean_exit: false,
+        #[cfg(test)]
+        cleanup_test,
     };
     loop {
         if owner.fatal_stop {

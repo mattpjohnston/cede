@@ -84,6 +84,22 @@ pub(super) fn sampler_loop(
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: Arc<RuntimeHealth>,
 ) {
+    sampler_loop_with(
+        state_dir,
+        sampler_rx,
+        owner_tx,
+        health,
+        memory_with_cgroup_for_service,
+    );
+}
+
+pub(super) fn sampler_loop_with(
+    state_dir: &Path,
+    sampler_rx: &mpsc::Receiver<SamplerMessage>,
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    health: Arc<RuntimeHealth>,
+    mut sample_memory: impl FnMut() -> anyhow::Result<MemorySample>,
+) {
     let mut death_guard = SamplerDeathGuard {
         owner_tx: owner_tx.clone(),
         health,
@@ -126,7 +142,7 @@ pub(super) fn sampler_loop(
         // Measure running jobs before reading free memory so memory allocated
         // between the two readings cannot count as free twice.
         let scope_usage = measure_targets(&targets);
-        let sampled = memory_with_cgroup_for_service().and_then(|memory_sample| {
+        let sampled = sample_memory().and_then(|memory_sample| {
             let slot_hold = if let Some((hold_id, _)) = &held_slot {
                 Some(*hold_id)
             } else if let Some(file) = try_acquire_shared_slot(state_dir)? {

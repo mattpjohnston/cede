@@ -4,7 +4,7 @@ use crate::linux::{
     cgroup::{JobCgroup, TEARDOWN_GRACE, poll_timeout},
     process::process_identity,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use cede::scheduler::{JobId, ScopeInfo};
 use rustix::{
     event::{PollFd, PollFlags, poll},
@@ -18,7 +18,17 @@ use std::{
     thread,
     time::Instant,
 };
-use uuid::Uuid;
+
+#[cfg(test)]
+pub(super) type CleanupHook =
+    Arc<dyn Fn(JobId, &str, thread::ThreadId, Option<&str>) + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(super) struct CleanupTestConfig {
+    pub(super) hook: Arc<std::sync::Mutex<Option<CleanupHook>>>,
+    pub(super) fail_spawn: Arc<std::sync::atomic::AtomicBool>,
+}
 
 pub(super) fn teardown_cgroup(
     cgroup: &JobCgroup,
@@ -52,28 +62,7 @@ pub(super) fn teardown_cgroup(
     cgroup.kill_and_wait_empty(&mut on_slow)
 }
 
-#[cfg(test)]
-type CleanupHook = Arc<dyn Fn(JobId, &str, thread::ThreadId, Option<&str>) + Send + Sync>;
-
-#[cfg(test)]
-static DETACHED_CLEANUP_HOOK: std::sync::Mutex<Option<CleanupHook>> = std::sync::Mutex::new(None);
-
-#[cfg(test)]
-pub(super) fn set_detached_cleanup_hook(hook: Option<CleanupHook>) {
-    *DETACHED_CLEANUP_HOOK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
-}
-
-#[cfg(test)]
-static FAIL_CLEANUP_SPAWN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
-pub(super) fn set_fail_cleanup_spawn(fail: bool) {
-    FAIL_CLEANUP_SPAWN.store(fail, std::sync::atomic::Ordering::SeqCst);
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_detached_cleanup(
     owner_tx: mpsc::Sender<OwnerMessage>,
     id: JobId,
@@ -82,15 +71,23 @@ pub(super) fn spawn_detached_cleanup(
     pidfd: Option<Arc<OwnedFd>>,
     stop_fd: Option<Arc<OwnedFd>>,
     sigterm: bool,
+    #[cfg(test)] test_config: &CleanupTestConfig,
 ) -> std::result::Result<(), String> {
     let cleanup_path = scope_path.to_owned();
     let spawn_result = {
         #[cfg(test)]
-        let forced_error = FAIL_CLEANUP_SPAWN
+        let forced_error = test_config
+            .fail_spawn
             .load(std::sync::atomic::Ordering::SeqCst)
             .then(|| std::io::Error::other("simulated thread limit"));
         #[cfg(not(test))]
         let forced_error: Option<std::io::Error> = None;
+        #[cfg(test)]
+        let hook = test_config
+            .hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if let Some(error) = forced_error {
             Err(error)
         } else {
@@ -98,15 +95,9 @@ pub(super) fn spawn_detached_cleanup(
                 .name("cede-cleanup".to_owned())
                 .spawn(move || {
                     #[cfg(test)]
-                    {
-                        let hook = DETACHED_CLEANUP_HOOK
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clone();
-                        if let Some(hook) = hook {
-                            let current = thread::current();
-                            hook(id, &cleanup_path, current.id(), current.name());
-                        }
+                    if let Some(hook) = hook {
+                        let current = thread::current();
+                        hook(id, &cleanup_path, current.id(), current.name());
                     }
                     run_detached_cleanup(&owner_tx, id, &cleanup_path, cgroup.as_deref(), sigterm);
                     drop(pidfd);
@@ -172,38 +163,18 @@ fn run_detached_cleanup(
     }
 }
 
-pub(super) fn signal_scope_once(
-    uuid: Uuid,
-    live: &ScopeInfo,
-    cgroup: &JobCgroup,
-    pidfd: &OwnedFd,
-    no_filter: bool,
-    already_draining: bool,
-) -> Result<()> {
-    let has_remaining = || no_filter && !cgroup.is_empty().unwrap_or(true);
+/// Send the single SIGTERM round for an accepted cancel. If the main process
+/// has already exited or processes cannot be listed, still signal whatever
+/// remains; teardown finishes draining the cgroup either way.
+pub(super) fn signal_scope_once(live: &ScopeInfo, cgroup: &JobCgroup, pidfd: &OwnedFd) {
     let others: Vec<u32> = cgroup
         .processes()
-        .context("Cede could not list the workload's processes. Nothing cancelled.")?
+        .unwrap_or_default()
         .into_iter()
         .filter(|&other| other != live.pid)
         .collect();
     if process_identity(live.pid) == Some((live.pid, live.start_ticks)) {
-        match pidfd_send_signal(pidfd, Signal::TERM) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::SRCH) if has_remaining() => {}
-            Err(rustix::io::Errno::SRCH) => {
-                anyhow::bail!("Workload {uuid} already exited. Nothing cancelled.");
-            }
-            Err(error) => return Err(error).context("Cede could not signal the workload."),
-        }
-    } else if has_remaining() {
-    } else if no_filter && already_draining {
-        anyhow::bail!("Workload {uuid} already exited. Nothing cancelled.");
-    } else {
-        anyhow::bail!(
-            "The target process for workload {uuid} is no longer running. Nothing cancelled."
-        );
+        let _ = pidfd_send_signal(pidfd, Signal::TERM);
     }
     cgroup.send_sigterm(&others);
-    Ok(())
 }

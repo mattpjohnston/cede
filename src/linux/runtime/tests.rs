@@ -2,7 +2,7 @@
 use super::{
     ControlAction, JobCommand, OwnerMessage, PreparedScopePayload, Runtime, RuntimeHealth,
     SamplerMessage, boottime_nanos,
-    cleanup::set_detached_cleanup_hook,
+    cleanup::CleanupTestConfig,
     connection::{PreparingScopeGuard, WorkerDropGuard, watch_running_job},
     owner::owner_loop,
     sampler::to_scheduler_sample,
@@ -35,28 +35,23 @@ use uuid::Uuid;
 pub(super) const MIB: u64 = 1024 * 1024;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(2);
 
-struct CleanupHookReset;
-
-impl Drop for CleanupHookReset {
-    fn drop(&mut self) {
-        set_detached_cleanup_hook(None);
-    }
-}
-
 pub(super) struct MockRuntime {
     pub(super) runtime: Runtime,
     pub(super) sampler_rx: mpsc::Receiver<SamplerMessage>,
     pub(super) owner_thread_id: ThreadId,
+    pub(super) cleanup_test: CleanupTestConfig,
 }
 
 pub(super) fn start_mock_runtime() -> MockRuntime {
     let health = Arc::new(RuntimeHealth::new().expect("health"));
+    let cleanup_test = CleanupTestConfig::default();
     let (owner_tx, owner_rx) = mpsc::channel();
     let (sampler_tx, sampler_rx) = mpsc::channel();
     let (tid_tx, tid_rx) = mpsc::channel();
     let owner_self_tx = owner_tx.clone();
     let owner_sampler_tx = sampler_tx.clone();
     let owner_health = Arc::clone(&health);
+    let owner_cleanup_test = cleanup_test.clone();
     thread::Builder::new()
         .name("cede-owner-test".to_owned())
         .spawn(move || {
@@ -68,6 +63,7 @@ pub(super) fn start_mock_runtime() -> MockRuntime {
                 owner_self_tx,
                 owner_sampler_tx,
                 owner_health,
+                owner_cleanup_test,
             );
         })
         .expect("spawn owner");
@@ -84,6 +80,7 @@ pub(super) fn start_mock_runtime() -> MockRuntime {
         runtime,
         sampler_rx,
         owner_thread_id,
+        cleanup_test,
     }
 }
 
@@ -360,19 +357,19 @@ pub(super) fn drive_job_to_running(
 fn worker_died_on_panic_and_early_return_runs_detached_cleanup_on_third_thread() {
     let mock = start_mock_runtime();
     let fake_root = tempfile::tempdir().expect("tempdir");
-    let _reset = CleanupHookReset;
 
     for (round, should_panic) in [(1u64, true), (2u64, false)] {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let release_rx = Mutex::new(release_rx);
-        set_detached_cleanup_hook(Some(Arc::new(move |job_id, scope, tid, name| {
-            let _ = entered_tx.send((job_id, scope.to_owned(), tid, name.map(str::to_owned)));
-            let _ = release_rx
-                .lock()
-                .expect("release lock")
-                .recv_timeout(TIMEOUT);
-        })));
+        *mock.cleanup_test.hook.lock().expect("hook lock") =
+            Some(Arc::new(move |job_id, scope, tid, name| {
+                let _ = entered_tx.send((job_id, scope.to_owned(), tid, name.map(str::to_owned)));
+                let _ = release_rx
+                    .lock()
+                    .expect("release lock")
+                    .recv_timeout(TIMEOUT);
+            }));
 
         let uuid = Uuid::new_v4();
         let id = JobId(uuid.as_u128());

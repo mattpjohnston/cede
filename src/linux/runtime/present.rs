@@ -394,7 +394,6 @@ pub(super) fn send_control_reply(
                 last_boundary,
                 enforced_limits,
                 live,
-                ..
             },
             ControlSnapshot::CancelAccepted(_, view),
         ) => {
