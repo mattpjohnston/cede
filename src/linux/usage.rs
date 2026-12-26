@@ -47,14 +47,19 @@ fn private_bytes(pid: u32) -> Option<u64> {
 }
 
 fn parse_private_bytes(rollup: &str) -> Option<u64> {
-    rollup
-        .lines()
-        .find_map(|line| line.strip_prefix("Pss_Anon:"))?
-        .trim()
-        .strip_suffix(" kB")?
-        .parse::<u64>()
-        .ok()?
-        .checked_mul(1024)
+    let field = |name: &str| {
+        rollup
+            .lines()
+            .find_map(|line| line.strip_prefix(name))?
+            .trim()
+            .strip_suffix(" kB")?
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1024)
+    };
+    // Pages freed with MADV_FREE stay in Pss_Anon until Linux takes them, but
+    // the free memory readings already count them as free.
+    Some(field("Pss_Anon:")?.saturating_sub(field("LazyFree:")?))
 }
 
 #[cfg(test)]
@@ -64,8 +69,9 @@ mod tests {
 
     #[test]
     fn reads_private_memory_or_reports_nothing() {
-        let rollup = "55c3-7ffd ---p 00000000 00:00 0  [rollup]\nRss:    2584 kB\nPss_Anon:    168 kB\nPss_Shmem:   900 kB\n";
-        assert_eq!(parse_private_bytes(rollup), Some(168 * 1024));
+        let rollup = "55c3-7ffd ---p 00000000 00:00 0  [rollup]\nRss:    2584 kB\nPss_Anon:    168 kB\nPss_Shmem:   900 kB\nLazyFree:     40 kB\n";
+        assert_eq!(parse_private_bytes(rollup), Some(128 * 1024));
+        assert_eq!(parse_private_bytes("Pss_Anon: 168 kB\n"), None);
         assert_eq!(parse_private_bytes("Rss: 2584 kB\n"), None);
         assert_eq!(parse_private_bytes("Pss_Anon: 168\n"), None);
     }

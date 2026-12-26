@@ -462,10 +462,6 @@ fn build_live_status(
     include_queued: bool,
     supports_optional_max: bool,
 ) -> ControlReply {
-    let (cgroup, mut enforced_limits) = match read_cgroup_limits() {
-        Ok(v) => v,
-        Err(error) => return ControlReply::Error(format!("{error:#}")),
-    };
     let scan = scan_receipts(&service.dir);
     let (total_reserved, mut workloads) =
         match service
@@ -475,6 +471,10 @@ fn build_live_status(
             Ok(v) => v,
             Err(error) => return ControlReply::Error(format!("{error:#}")),
         };
+    let (cgroup, mut enforced_limits) = match read_cgroup_limits() {
+        Ok(v) => v,
+        Err(error) => return ControlReply::Error(format!("{error:#}")),
+    };
     let binding_limit = observe_live_service_binding(&enforced_limits, total_reserved);
     if !cancel_authorized {
         for w in &mut workloads {

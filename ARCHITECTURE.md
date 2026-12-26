@@ -55,12 +55,13 @@ holds back only the part of each reservation that the job has not used. It adds
 up the private memory of the job's processes from `/proc` before it reads free
 memory. It counts only processes inside the service's innermost limit. Use
 above the reservation adds nothing. A parent's use never counts against the
-share its children reserved. Shared memory, swap, detached processes and
-anything Cede cannot read do not count as used, so their share stays held back.
-Cede measures again before launch. Waiting requests share one measurement for
-half a second, because reading many processes takes time. A job that frees
-memory and then takes it back between two checks can still push the group to
-its limit.
+share its children reserved. Shared memory, swap, pages the job marked as free,
+detached processes and anything Cede cannot read do not count as used, so their
+share stays held back. Cede measures again before launch. Each measurement is a
+sample, and processes can start or exit while Cede takes it. Waiting requests
+share one for up to half a second, because reading many processes takes time. A
+job that frees memory and then takes it back between two checks can still push
+the group to its limit.
 
 Without `--wait` (or with `--wait 0`), competing requests that do not fit
 return immediately. With `--service --wait <duration>`, Cede first checks

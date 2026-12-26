@@ -177,7 +177,7 @@ scripts/check --linux
 ```
 
 The first command checks formatting, Clippy, the locked build, public CLI
-behaviour, copy and the memory and queue policy. It changes 26 decisions in
+behaviour, copy and the memory and queue policy. It changes 30 decisions in
 temporary copies and checks that the tests catch each mistake. Z3 checks the
 arithmetic and queue fairness models, not the Rust binary.
 

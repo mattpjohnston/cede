@@ -50,8 +50,13 @@
      (min2 parent_job_use (sat-sub parent_reserved nested_after))
      (min2 nested_job_use nested_sum)))
 (define-fun held_back () Int (sat-sub competing_reserved credit))
-; Independent statement of what every admitted job may still ask for.
-(define-fun demand () Int (- (+ total_reserved delta) credit))
+; What this request and every admitted job may still ask for. This does not use
+; credit, so a wrong credit rule makes the comparison below fail.
+(define-fun demand () Int
+  (+ request
+     (sat-sub other_reserved other_job_use)
+     (sat-sub nested_sum nested_job_use)
+     (sat-sub (sat-sub parent_reserved nested_after) parent_job_use)))
 (define-fun spare () Int (sat-sub available reserve))
 (define-fun parent_limited () Bool (or parent_has_max parent_has_high))
 (define-fun leaf_limited () Bool (or leaf_has_max leaf_has_high))
@@ -91,10 +96,5 @@
            (ite private_leaf
                 (<= (+ request leaf_used) leaf_high)
                 (<= (+ demand leaf_used) leaf_high)))))
-(assert (or
-  (distinct admit allowed)
-  ; Credit never releases memory this request or another job still needs.
-  (< demand (+ request
-               (sat-sub other_reserved other_job_use)
-               (sat-sub nested_sum nested_job_use)))))
+(assert (distinct admit allowed))
 (check-sat)

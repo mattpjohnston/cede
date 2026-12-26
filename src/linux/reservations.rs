@@ -138,7 +138,8 @@ pub struct Reservations {
 struct ReservationState {
     nodes: Vec<ReservationNode>,
     // When a waiting request last measured running jobs and checked the queue.
-    // Cleared when a job releases memory so the next check does not wait.
+    // Cleared when a job or a waiting request leaves so the next check does not
+    // wait.
     queue_checked_at: Option<Duration>,
     // The latest measurement. Refresh it before using it.
     usage: JobUsage,
@@ -342,10 +343,10 @@ impl ReservationState {
     }
 
     fn measure_usage(&self) -> JobUsage {
-        let running: Vec<(Uuid, u32)> = self
+        let running: Vec<(Uuid, (u32, u64))> = self
             .nodes
             .iter()
-            .filter_map(|n| n.child.map(|(pid, _)| (n.id, pid)))
+            .filter_map(|n| n.child.map(|child| (n.id, child)))
             .collect();
         if running.is_empty() {
             return JobUsage::new();
@@ -361,7 +362,8 @@ impl ReservationState {
         let mut seen = HashSet::new();
         running
             .into_iter()
-            .map(|(id, pid)| (id, job_bytes(pid, &limit.path, &mut seen)))
+            .filter(|&(_, child)| process_identity(child.0) == Some(child))
+            .map(|(id, (pid, _))| (id, job_bytes(pid, &limit.path, &mut seen)))
             .collect()
     }
 
@@ -1133,6 +1135,9 @@ impl ReservationState {
             return Ok(false);
         }
         let now = boottime_now();
+        // Check once more just before a deadline, so a request that fits by
+        // then starts instead of expiring.
+        let soon = now.saturating_add(QUEUE_POLL_INTERVAL);
         let running = self.nodes.iter().any(|n| n.child.is_some());
         if running
             && self
@@ -1141,7 +1146,7 @@ impl ReservationState {
             && !self
                 .queue
                 .iter()
-                .any(|q| is_deadline_reached(now.as_nanos(), q.deadline_boot.as_nanos()))
+                .any(|q| is_deadline_reached(soon.as_nanos(), q.deadline_boot.as_nanos()))
         {
             return Ok(false);
         }
@@ -1601,18 +1606,6 @@ impl Reservations {
         })
     }
 
-    pub fn refresh_scoped(
-        &self,
-        id: Uuid,
-        requested_bytes: NonZeroU64,
-        memory: &mut Memory,
-        boundary: &Boundary,
-    ) -> Result<()> {
-        let competing = self.competing_reserved(id, requested_bytes)?;
-        memory.apply_reservation(competing, Some(boundary));
-        Ok(())
-    }
-
     pub fn set_boundary(
         &self,
         id: Uuid,
@@ -1857,6 +1850,7 @@ impl Reservations {
                     "Workload {id} is waiting in the queue and has no process ID yet. Cede did not cancel the request."
                 );
                 let entry = state.queue.remove(pos);
+                state.queue_checked_at = None;
                 let receipt = Self::build_cancelled_wait_receipt(&entry, host, now_ms);
                 state.finalizing_queued.insert(id, receipt.clone());
                 state.queue_results.insert(id, QueueResolution::Cancelling);
@@ -2061,6 +2055,7 @@ impl Reservations {
     fn cleanup_queued(&self, id: Uuid) {
         if let Ok(mut state) = self.inner.lock() {
             state.queue.retain(|e| e.id != id);
+            state.queue_checked_at = None;
             state.finalizing_queued.remove(&id);
             if let Some(QueueResolution::Admitted { .. }) = state.queue_results.remove(&id) {
                 state.release(id);
@@ -2242,6 +2237,68 @@ mod tests {
         // A child request takes its share from the parent's reservation. What
         // the parent uses counts only against the other 30 MiB.
         assert_eq!(competing(Some(first), usage), (50, 50));
+    }
+
+    #[test]
+    fn waiting_requests_share_a_check_but_get_one_before_their_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let own_pid = std::process::id();
+        let sample = || Ok(sample_with_free(200));
+        let slot = || Ok(Some(File::create(dir.path().join("slot"))?));
+        let state_with_wait = |left: Duration| {
+            let sampled = sample_with_free(200);
+            let mut state = ReservationState::default();
+            let id = Uuid::new_v4();
+            state.nodes.push(ReservationNode {
+                id,
+                parent_id: None,
+                bytes: NonZeroU64::new(MIB).unwrap(),
+                child: process_identity(own_pid),
+                pidfd: None,
+                boundary: None,
+                enforced_limits: Vec::new(),
+                sampled_at_unix_ms: 0,
+                memory: None,
+                wait: None,
+                lifecycle: NodeLifecycle::Running,
+                cancel_pending: false,
+            });
+            state.queue.push(QueuedEntry {
+                id: Uuid::new_v4(),
+                parent_id: None,
+                bytes: NonZeroU64::new(MIB).unwrap(),
+                limit_bytes: None,
+                queued_at_unix_ms: 1,
+                deadline_unix_ms: 1_001,
+                wait_ms: 1_000,
+                deadline_boot: boottime_now() + left,
+                bypasses: 0,
+                reason: WaitReason::Memory,
+                last_sampled_at_unix_ms: 1,
+                last_boundary: Boundary::inherited_with_requested_limit(
+                    sampled.cgroup.clone(),
+                    true,
+                    None,
+                ),
+                last_memory: sampled.memory,
+            });
+            state.queue_checked_at = Some(boottime_now());
+            state
+        };
+
+        let mut distant = state_with_wait(Duration::from_mins(1));
+        assert!(!distant.evaluate_queue(&sample, &slot).unwrap());
+        assert_eq!(distant.queue.len(), 1);
+        distant.queue_checked_at = None;
+        assert!(distant.evaluate_queue(&sample, &slot).unwrap());
+        assert!(distant.queue.is_empty());
+
+        let mut near = state_with_wait(Duration::from_millis(45));
+        assert!(near.evaluate_queue(&sample, &slot).unwrap());
+        assert!(matches!(
+            near.queue_results.values().next(),
+            Some(QueueResolution::Admitted { .. })
+        ));
     }
 
     #[test]

@@ -137,11 +137,10 @@ fn read_dir_limit(dir: &Path, path: String) -> Result<Option<GroupLimit>> {
     if max_bytes.is_none() && high_bytes.is_none() {
         return Ok(None);
     }
-    // Read the breakdown first. Cache that arrives between the two reads then
-    // counts as used memory.
-    let reclaimable_bytes = fs::read_to_string(dir.join("memory.stat"))
-        .ok()
-        .and_then(|stat| reclaimable_file_bytes(&stat));
+    // Read the breakdown on both sides of the total and keep the smaller one,
+    // so cache that comes or goes in between never counts as free twice.
+    let reclaimable = || reclaimable_file_bytes(&fs::read_to_string(dir.join("memory.stat")).ok()?);
+    let before = reclaimable();
     let current_bytes = fs::read_to_string(dir.join("memory.current"))
         .context("cannot verify memory controller")?
         .trim()
@@ -151,7 +150,9 @@ fn read_dir_limit(dir: &Path, path: String) -> Result<Option<GroupLimit>> {
         max_bytes,
         high_bytes,
         current_bytes,
-        reclaimable_bytes: reclaimable_bytes.map(|cache| cache.min(current_bytes)),
+        reclaimable_bytes: before
+            .zip(reclaimable())
+            .map(|(before, after)| before.min(after).min(current_bytes)),
     }))
 }
 
@@ -819,11 +820,13 @@ fn supervise_scoped(
         (slot, None, None, None)
     };
 
+    // Measured before the scope reads free memory. See refresh_usage.
+    let mut competing = Reserved::default();
     let mut prepared = match admitted_parent
         .as_ref()
         .zip(service)
         .map_or(Ok(()), |((parent_memory, parent_cgroup, _), ctx)| {
-            let competing = ctx
+            competing = ctx
                 .reservations
                 .competing_reserved(id, requested_bytes)
                 .map_err(RecheckError::Other)?;
@@ -880,18 +883,9 @@ fn supervise_scoped(
             return Err(error);
         }
     };
-    if let Some(ctx) = service {
-        ctx.reservations.refresh_scoped(
-            id,
-            requested_bytes,
-            &mut prepared.memory,
-            &prepared.boundary,
-        )?;
-    } else {
-        prepared
-            .memory
-            .apply_reservation(Reserved::default(), Some(&prepared.boundary));
-    }
+    prepared
+        .memory
+        .apply_reservation(competing, Some(&prepared.boundary));
     let final_decision = prepared
         .memory
         .budget(Some(&prepared.boundary))
