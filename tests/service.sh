@@ -884,6 +884,39 @@ assert_dead "$td_pid" "submitted sibling-scope child"
 "$bin" inspect "$td_sub_id" --json | jq -e '.outcome == {kind:"signaled", signal:15}' >/dev/null
 echo 'PASS: cancelling a job also stopped a child job it submitted in a sibling scope'
 
+# A nested submission from a parent that is being cancelled must be refused,
+# and cancelling a parent also cancels a queued child it submitted.
+rm -f td-nest.pid td-nest.err td-nest-c.rc td-nest-c.err td-nest-escaped
+start_td td-nest.pid td-nest.err --need-mib 40 -- \
+  sh -c 'trap '\''rc=0; "$1" run --service --need-mib 10 -- touch "$2" 2>"$3" || rc=$?; echo "$rc" >"$4"; exit 0'\'' TERM; echo "$$" >"$5"; while :; do sleep .05; done' \
+  _ "$bin" "$state/td-nest-escaped" "$state/td-nest-c.err" "$state/td-nest-c.rc" "$state/td-nest.pid"
+"$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+rc=0; wait "$client" || rc=$?; client=''
+wait_for service_idle
+test "$(<td-nest-c.rc)" = 1
+grep -F 'parent workload is stopping' td-nest-c.err >/dev/null
+test ! -e td-nest-escaped
+
+rm -f td-qhold.ready td-qhold.rel td-qhold.err td-qp.pid td-qp.err td-qc.err td-qchild-escaped
+"$bin" run --service --need-mib 60 -- \
+  sh -c 'touch "$1"; while ! test -f "$2"; do sleep .01; done' _ "$state/td-qhold.ready" "$state/td-qhold.rel" 2>td-qhold.err &
+r1=$!
+wait_for test -e td-qhold.ready
+start_td td-qp.pid td-qp.err --need-mib 20 -- \
+  sh -c 'echo "$$" >"$1"; "$2" run --service --need-mib 70 --wait 10s -- touch "$3" 2>"$4" & wait' \
+  _ "$state/td-qp.pid" "$bin" "$state/td-qchild-escaped" "$state/td-qc.err"
+wait_for grep -q '^cede: queued ' td-qc.err
+td_qc_id=$(awk '/^cede: receipt / {print $3}' td-qc.err)
+"$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+rc=0; wait "$client" || rc=$?; client=''
+test "$rc" = 143
+"$bin" inspect "$td_qc_id" --json | jq -e '.outcome.kind == "cancelled"' >/dev/null
+touch td-qhold.rel
+wait "$r1"; r1=''
+wait_for service_idle
+test ! -e td-qchild-escaped
+echo 'PASS: nested requests from a stopping parent were refused and queued children were cancelled'
+
 # Four active run handlers must still leave control slots open for status and
 # cancel while rejecting a fifth run request.
 rm -f four-release four-ready.*

@@ -5,7 +5,10 @@
 For a direct `cede run` without `--limit-mib`, Cede runs the command in its
 current Linux cgroup and refuses to start if it cannot verify a finite limit in
 the visible cgroup v2 tree. Through `cede serve`, every job runs in its own
-transient systemd scope under the service's nearest slice. With `--limit-mib`,
+transient systemd scope under the service's nearest slice. The memory limit
+belongs on that slice, not on the service's own scope, and `cede serve` checks
+this at startup and refuses to start if sibling job scopes would leave a
+bounded service cgroup behind. With `--limit-mib`,
 the scope sets `MemoryMax` and `MemorySwapMax=0`. Without `--limit-mib`, the
 scope sets no memory limit of its own and inherits the slice's limits. If Cede
 cannot create the scope or open its cgroup control files, it refuses to start
@@ -54,8 +57,9 @@ active workload, the service counts the larger of the parent reservation and
 the sum of its child reservations. Any nested demand above the parent
 reservation adds only the excess. Reservations release only after
 `cgroup.events` confirms `populated 0`, or after a deferral or failed launch
-with an empty cgroup. If Cede cannot confirm that the job's cgroup is empty, it
-keeps the reservation and reports that it did so.
+with an empty cgroup. After `cgroup.kill`, Cede keeps waiting on
+`cgroup.events` until the cgroup is empty, printing one diagnostic after five
+seconds while leaving the receipt unresolved and holding the reservation.
 
 A running job's memory has already lowered the free memory, so the service
 holds back only the part of each reservation that the job has not used. It adds
@@ -136,6 +140,8 @@ check the peer's user ID. There is no fallback.
 The client can be in any cgroup. It states its cgroup and process start time,
 and the service compares both with `/proc`. If they differ, the client exited,
 moved or lost its process ID to another process, and Cede refuses the request.
+Once verified, the service resolves any active parent job once and refuses
+admission if that parent exits or is stopping before the child is admitted.
 Every service job runs in its own transient scope under the service's nearest
 slice, with `MemoryMax` and `MemorySwapMax=0` when `--limit-mib` is set or
 without its own memory limit otherwise. Every cgroup above the client with a
@@ -171,9 +177,10 @@ submitted in sibling scopes and cancels any queued jobs it submitted. The same
 cgroup teardown runs when a job's first process exits while other processes
 remain in its cgroup. A client disconnect does not stop a running job, and
 stopping the service leaves running scopes intact. The receipt records the first
-process's exit result, and the reservation releases only once `cgroup.events`
-confirms `populated 0`. If Cede cannot confirm an empty cgroup, it keeps the
-reservation and says so. For queued workloads, cancellation removes the waiting
+process's exit result, and Cede saves the final receipt and releases the
+reservation only once `cgroup.events` confirms `populated 0`. After
+`cgroup.kill`, Cede waits with no deadline, prints one diagnostic after five
+seconds, and leaves the receipt unresolved until empty so a restart refuses. For queued workloads, cancellation removes the waiting
 entry immediately before launch, rejects any `--expect-pid` or
 `--expect-start-ticks` filter, writes a final `cancelled` receipt, and reports
 state `cancelled`.

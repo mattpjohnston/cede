@@ -9,6 +9,7 @@ service_slice="${base_slice%.slice}-cedesvc_$$.slice"
 high_slice="${base_slice%.slice}-cedehigh_$$.slice"
 high_svc_slice="${base_slice%.slice}-cedehighsvc_$$.slice"
 high_only_slice="${base_slice%.slice}-cedehighonly_$$.slice"
+high_only_child_slice="${high_only_slice%.slice}-max.slice"
 unit="cede-test-$$"
 service_pid=''
 cleaning=0
@@ -32,6 +33,8 @@ cleanup() {
   systemctl --user revert "$high_slice" 2>/dev/null || true
   systemctl --user stop "$high_svc_slice" 2>/dev/null || true
   systemctl --user revert "$high_svc_slice" 2>/dev/null || true
+  systemctl --user stop "$high_only_child_slice" 2>/dev/null || true
+  systemctl --user revert "$high_only_child_slice" 2>/dev/null || true
   systemctl --user stop "$high_only_slice" 2>/dev/null || true
   systemctl --user revert "$high_only_slice" 2>/dev/null || true
   rm -rf "$state" "${disk:-$state}"
@@ -348,12 +351,13 @@ HIGHSCRIPT
 
 # Ancestor slice with ONLY MemoryHigh=48M (no MemoryMax on the slice) still
 # constrains a child scope created with --limit-mib 96, and a service inside a
-# MemoryMax=128M scope under that slice exposes the high-only ancestor on v6
-# control replies while rejecting older v5 control requests.
+# MemoryMax=128M child slice under that slice exposes the high-only ancestor on
+# v6 control replies while rejecting older v5 control requests.
 systemctl --user set-property --runtime "$high_only_slice" MemoryHigh=48M MemorySwapMax=0
-systemd-run --user --quiet --collect --scope --slice="$high_only_slice" \
-  --unit="$unit-high-only-parent" -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=20s -- \
-  bash -euo pipefail -s -- "$bin" "$state" "$high_only_slice" "$unit-high-only-parent.scope" "$base_has_hard_limit" <<'HIGHONLY'
+systemctl --user set-property --runtime "$high_only_child_slice" MemoryMax=128M MemorySwapMax=0
+systemd-run --user --quiet --collect --scope --slice="$high_only_child_slice" \
+  --unit="$unit-high-only-parent" -p RuntimeMaxSec=20s -- \
+  bash -euo pipefail -s -- "$bin" "$state" "$high_only_slice" "$high_only_child_slice" "$base_has_hard_limit" <<'HIGHONLY'
 bin=$1 state=$2 high_only_slice=$3 scope_unit=$4 base_has_hard_limit=$5
 export XDG_STATE_HOME=$state
 
@@ -986,6 +990,19 @@ test "$scoped_exec_pwd" = "$svc_state/exec-only"
 SCRIPT
 echo 'PASS: verified scope obeyed tighter parent slice, covered ordinary children and excluded siblings'
 
+# A service started inside a scope with its own memory limit must refuse at
+# startup and instruct the user to place the limit on a slice instead.
+bounded_svc="$state/bounded-svc"
+mkdir -p "$bounded_svc"
+if XDG_STATE_HOME="$bounded_svc" "${scope[@]}" --unit="$unit-bounded-serve" -- \
+    "$bin" serve 2>"$state/bounded-serve.err"; then
+  exit 1
+fi
+grep -F 'has its own memory limit' "$state/bounded-serve.err" >/dev/null
+grep -F 'systemctl --user set-property' "$state/bounded-serve.err" >/dev/null
+test ! -e "$bounded_svc/cede/owner.sock"
+echo 'PASS: cede serve refused to start inside a scope with its own memory limit'
+
 # Creating a new scope from inside a bounded caller scope would make it a
 # sibling and drop the caller limit. Cede must refuse before launching or queueing.
 if "${scope[@]}" --unit="$unit-caller-scope" -- \
@@ -994,8 +1011,10 @@ if "${scope[@]}" --unit="$unit-caller-scope" -- \
 fi
 grep -F 'without leaving the bounded cgroup' "$state/sibling-escape" >/dev/null
 test ! -e "$state/unexpected"
-"${scope[@]}" --unit="$unit-caller-scope-svc" -- bash -euo pipefail -s -- "$bin" "$state" <<'ESCAPESVC'
-bin=$1 state=$2
+systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
+  --unit="$unit-caller-scope-svc" -p RuntimeMaxSec=20s -- \
+  bash -euo pipefail -s -- "$bin" "$state" "$base_slice" "$unit" <<'ESCAPESVC'
+bin=$1 state=$2 base_slice=$3 unit=$4
 esc_state="$state/esc-svc"
 mkdir -p "$esc_state"
 export XDG_STATE_HOME=$esc_state
@@ -1008,7 +1027,9 @@ cleanup_esc() {
 trap cleanup_esc EXIT
 for _ in {1..400}; do grep -q ready "$esc_state/owner.log" && break; sleep .01; done
 rc=0
-timeout 2 "$bin" run --service --need-mib 1 --limit-mib 32 --wait 10s -- touch "$state/unexpected" 2>"$esc_state/escape.err" || rc=$?
+timeout 4 systemd-run --user --scope --quiet --collect --slice="$base_slice" \
+  --unit="$unit-caller-scope-client" -p MemoryMax=64M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- \
+  "$bin" run --service --need-mib 1 --limit-mib 32 --wait 10s -- touch "$state/unexpected" 2>"$esc_state/escape.err" || rc=$?
 test "$rc" = 1
 grep -F 'without leaving the bounded cgroup' "$esc_state/escape.err" >/dev/null
 test ! -e "$state/unexpected"
