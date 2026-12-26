@@ -9,6 +9,11 @@ using. Many agents can ask at once. Cede decides what can start and what must wa
 and checks the limits each workload runs under. It works the same way whichever agent or model
 is asking.
 
+The agents can be on the computer or somewhere else. A remote agent should be able
+to send work to your PC, check on it, cancel it, and get a clear answer when the PC
+is busy. Here, safe means that the PC stays usable. It does not mean that Cede
+hides your files. Work runs with your account's access.
+
 Cede should let background work use idle capacity while you can still type,
 open a terminal, and use the desktop. When Cede defers a command, it should
 show who requested it, what the machine could spare, and what you can do next.
@@ -27,7 +32,8 @@ responsiveness under bounded loads. It queues bounded waits, with up to four
 requests running or waiting at once. Any of your terminals or jobs can use the
 same queue.
 
-Next, give agent sessions and the builds they start separate limits. Replace
+Next, count memory correctly. Then give agent sessions, the builds they start and
+virtual machines separate limits inside one budget for the computer. Replace
 `bg-compute` and the
 separate capacity checks in the website test runner and review scripts. Then
 compare measured interactive delay against a fixed policy before tuning desktop
