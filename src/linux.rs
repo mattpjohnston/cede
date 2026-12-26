@@ -7,8 +7,8 @@ mod usage;
 use crate::{
     receipt::{
         BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, MAX_RECEIPTS, Memory, Outcome, Reason,
-        Receipt, Reserved, WaitRecord, WaitResolution, effective_limits, now_unix_ms,
-        read_receipt_file, receipt_files, scan_receipts,
+        Receipt, Reserved, UnsupportedSchema, WaitRecord, WaitResolution, effective_limits,
+        now_unix_ms, read_receipt_file, receipt_files, scan_receipts,
     },
     view::{ActionPermission, DoctorReport, ServiceHealth, StatusReport},
 };
@@ -436,21 +436,46 @@ pub(super) fn save_with_on_persisted(
     if !target.try_exists()? {
         let entries = receipt_files(state)?;
         let mut remaining = entries.len();
+        let mut unsupported_error: Option<anyhow::Error> = None;
+        let mut unreadable_error: Option<String> = None;
         for (_, path, id) in entries {
             if remaining < MAX_RECEIPTS {
                 break;
             }
-            if let Ok(old) = read_receipt_file(&path, id)
-                && !matches!(old.outcome, Outcome::Uncollected)
-            {
-                fs::remove_file(path)?;
-                remaining -= 1;
+            match read_receipt_file(&path, id) {
+                Ok(old) if !matches!(old.outcome, Outcome::Uncollected) => {
+                    fs::remove_file(path)?;
+                    remaining -= 1;
+                }
+                Ok(_) => {}
+                Err(error) if error.is::<UnsupportedSchema>() => {
+                    if unsupported_error.is_none() {
+                        unsupported_error = Some(error);
+                    }
+                }
+                Err(error) => {
+                    if unreadable_error.is_none() {
+                        unreadable_error = Some(format!(
+                            "Receipt file {} could not be validated. {error:#}",
+                            path.display()
+                        ));
+                    }
+                }
             }
         }
-        ensure!(
-            remaining < MAX_RECEIPTS,
-            "Unresolved attempts fill the receipt store. Inspect them before you retry."
-        );
+        if remaining >= MAX_RECEIPTS {
+            if let Some(error) = unsupported_error {
+                anyhow::bail!(
+                    "The receipt store is full. {error} Move unsupported receipt files out of the state directory before you retry."
+                );
+            }
+            if let Some(detail) = unreadable_error {
+                anyhow::bail!("The receipt store is full. {detail}");
+            }
+            anyhow::bail!(
+                "Unresolved attempts fill the receipt store. Inspect them before you retry."
+            );
+        }
     }
     let mut tmp = tempfile::NamedTempFile::new_in(state)?;
     serde_json::to_writer(&mut tmp, receipt)?;

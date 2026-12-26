@@ -1161,6 +1161,49 @@ test "$rc" = 1
 FAILSVC
 echo 'PASS: long state paths and fast launcher failures handled cleanly'
 
+# A full receipt store of 256 finished schema 2 receipts must refuse launch
+# with an unsupported schema message naming a file, not claim unresolved attempts.
+full_old="$state/full-old-schema2"
+mkdir -p "$full_old"
+mkdir -m 0700 "$full_old/cede"
+python3 - "$full_old/cede" <<'PYEOF'
+import json, pathlib, sys
+
+out_dir = pathlib.Path(sys.argv[1])
+for i in range(1, 257):
+    key = f"00000000-0000-4000-8000-{i:012d}"
+    record = {
+        "schema": 2,
+        "id": key,
+        "host": "old-host",
+        "uid": 1000,
+        "sampled_at_unix_ms": 1,
+        "recorded_at_unix_ms": 2,
+        "requested_bytes": 1,
+        "memory": {
+            "available_bytes": 10,
+            "reserve_bytes": 1,
+            "ceiling_bytes": 4,
+            "cgroup_free_bytes": 3,
+            "headroom_bytes": 3,
+            "limits": [{"path": "/pool/job.scope", "max_bytes": 4, "current_bytes": 1}],
+        },
+        "outcome": {"kind": "exited", "code": 0},
+    }
+    (out_dir / f"{key}.json").write_text(json.dumps(record, separators=(",", ":")) + "\n", encoding="utf-8")
+PYEOF
+rc=0
+"${scope[@]}" --unit="$unit-full-old" -- env XDG_STATE_HOME="$full_old" \
+  "$bin" run --need-mib 1 -- touch "$state/unexpected" 2>"$state/full-old.err" || rc=$?
+test "$rc" = 1
+test ! -e "$state/unexpected"
+grep -F 'schema 2' "$state/full-old.err" >/dev/null
+grep -F "$full_old/cede/00000000-0000-4000-8000-" "$state/full-old.err" >/dev/null
+if grep -F 'Unresolved attempts fill the receipt store' "$state/full-old.err"; then exit 1; fi
+full_old_files=("$full_old/cede"/*.json)
+test "${#full_old_files[@]}" = 256
+echo 'PASS: full store of finished schema 2 receipts named schema and file without deleting them'
+
 if [[ -n $service_pid ]]; then
   svc_rc=0
   wait "$service_pid" || svc_rc=$?

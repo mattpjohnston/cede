@@ -917,6 +917,7 @@ jq -e --arg id "$qb_id" '
 grep -F 'This queued state is live in the service and not saved to disk yet.' "$state/q-inspect.txt" >/dev/null
 if grep -F 'Cede saved this result at' "$state/q-inspect.txt"; then exit 1; fi
 
+# Control version 6 inspect without a token omits cancel from permissions.
 # Older control protocol versions 3 and 5 are rejected with a clear version
 # mismatch error without cancelling queued work.
 qa_id=$(awk '/^cede: receipt / {print $3}' "$state/qa.err")
@@ -932,6 +933,14 @@ def send_control(version, payload):
         s.connect(sock_path)
         s.send(bytes([version]) + json.dumps(payload).encode())
         return json.loads(s.recv(65536).decode())
+
+insp_run = send_control(6, {"Inspect": {"id": run_id, "token": None}})
+assert (
+    "Inspect" in insp_run
+    and insp_run["Inspect"]["id"] == run_id
+    and insp_run["Inspect"]["state"] == "running"
+), insp_run
+assert "cancel" not in insp_run["Inspect"]["permissions"], insp_run
 
 for old_version in (3, 5):
     for req in (
