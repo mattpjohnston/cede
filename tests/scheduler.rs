@@ -114,6 +114,23 @@ fn has_sig(fx: &[Effect], id: JobId) -> bool {
     fx.iter()
         .any(|e| matches!(e, Effect::SignalScope(_, j, _) if *j == id))
 }
+fn sig_n(fx: &[Effect], id: u128) -> usize {
+    let f = |e: &&Effect| {
+        matches!(e, Effect::SignalScope(_, j, _) if j.0 == id)
+            || matches!(e, Effect::TeardownScope { id: j, sigterm: true, .. } if j.0 == id)
+    };
+    fx.iter().filter(f).count()
+}
+fn repeat_ok(fx: &[Effect], r: u64, id: u128) -> bool {
+    let rep = Effect::ReplyControl(
+        ReplyId(r),
+        ControlSnapshot::CancelAccepted(JobId(id), JobView::CancelPending),
+    );
+    sig_n(fx, id) == 0 && no_teardown(fx, id) && fx.contains(&rep)
+}
+fn rej_ok(fx: &[Effect], r: u64, id: u128, msg: &str) -> bool {
+    sig_n(fx, id) == 0 && no_teardown(fx, id) && rej_msg(fx, r) == Some(msg)
+}
 fn cancel_accepted(fx: &[Effect], id: JobId) -> bool {
     fx.iter().any(|e| {
         matches!(
@@ -164,6 +181,9 @@ impl Driver {
     }
     fn cancel(&mut self, r: u64, id: u128, boot: u64) -> Vec<Effect> {
         self.step(ev_cancel(r, JobId(id), None, None, boot))
+    }
+    fn cf(&mut self, r: u64, id: u128, p: Option<u32>, k: Option<u64>) -> Vec<Effect> {
+        self.step(ev_cancel(r, JobId(id), p, k, 2_000))
     }
     fn sig_ok(&mut self, r: u64, id: u128) -> bool {
         let fx = self.step(Event::CancelSignaled(ReplyId(r), JobId(id)));
@@ -301,7 +321,11 @@ impl TraceGen {
                 let id = self.pick(&ids);
                 let (pid, ticks) = match &d.st.jobs()[&id].phase {
                     JobPhase::Running { live, .. } if self.range(2) == 0 => {
-                        (Some(live.pid), Some(live.start_ticks))
+                        let wrong = u32::from(self.range(3) == 0);
+                        (Some(live.pid + wrong), Some(live.start_ticks))
+                    }
+                    JobPhase::Draining(dr) if self.range(3) == 0 => {
+                        (dr.live.as_ref().map(|l| l.pid), None)
                     }
                     JobPhase::Adopted { .. } if self.range(3) == 0 => (Some(77), None),
                     JobPhase::Adopted { .. } if self.range(3) == 0 => (None, Some(88)),
@@ -505,25 +529,58 @@ impl RefModel {
                 };
                 let has_filter = pid.is_some() || start_ticks.is_some();
                 let signaled = has_sig(ctx.fx, *id);
-                let teardown_ok = if *cancel {
-                    no_teardown(ctx.fx, id.0)
-                } else {
-                    detached(ctx.fx, id.0, false)
-                };
                 let ok = if has_filter {
-                    !signaled && rej_msg(ctx.fx, reply.0) == Some("no verified pid")
+                    rej_ok(ctx.fx, reply.0, id.0, "no verified pid")
+                } else if *cancel {
+                    repeat_ok(ctx.fx, reply.0, id.0)
                 } else {
-                    signaled && teardown_ok
+                    signaled && detached(ctx.fx, id.0, false)
                 };
                 ctx.ok(ok, "adopted cancel");
                 if !has_filter {
-                    self.accepted_cancels.insert(*reply, *id);
+                    if !*cancel {
+                        self.accepted_cancels.insert(*reply, *id);
+                    }
                     self.check_desc(st, ctx, *id, true);
                 }
             }
             _ => return false,
         }
         true
+    }
+    fn check_cancel(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>, r: ReplyId, id: JobId) {
+        let &Event::CancelRequested {
+            pid, start_ticks, ..
+        } = ctx.trace.last().expect("ev")
+        else {
+            return;
+        };
+        let hit = |live: &ScopeInfo| {
+            pid.is_none_or(|p| p == live.pid) && start_ticks.is_none_or(|t| t == live.start_ticks)
+        };
+        let (fx, rid, jid) = (ctx.fx, r.0, id.0);
+        match ctx.pre.jobs().get(&id).map(|job| &job.phase) {
+            Some(JobPhase::Running { live, .. }) if !hit(live) => {
+                ctx.ok(rej_ok(fx, rid, jid, "identity mismatch"), "mismatch");
+            }
+            Some(JobPhase::Running { cancel: false, .. }) => {
+                ctx.ok(has_sig(fx, id) && teardown(fx, jid), "first cancel");
+                self.accepted_cancels.insert(r, id);
+                self.check_desc(st, ctx, id, true);
+            }
+            Some(JobPhase::Draining(dr))
+                if dr.live.is_some() && (pid.is_some() || start_ticks.is_some()) =>
+            {
+                let want = ["identity mismatch", "target process exited"]
+                    [usize::from(hit(dr.live.as_ref().expect("l")))];
+                ctx.ok(rej_ok(fx, rid, jid, want), "draining filter");
+            }
+            Some(phase) if phase.view() == JobView::CancelPending => {
+                ctx.ok(repeat_ok(fx, rid, jid), "repeat cancel");
+                self.check_desc(st, ctx, id, true);
+            }
+            _ => {}
+        }
     }
     fn on_event(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>) {
         let pre = ctx.pre.jobs();
@@ -564,10 +621,7 @@ impl RefModel {
                 }
                 _ => {}
             },
-            Event::CancelRequested { reply, id, .. } if has_sig(ctx.fx, *id) => {
-                self.accepted_cancels.insert(*reply, *id);
-                self.check_desc(st, ctx, *id, true);
-            }
+            Event::CancelRequested { reply, id, .. } => self.check_cancel(st, ctx, *reply, *id),
             Event::CancelSignaled(reply, id) => {
                 let matched = self.accepted_cancels.remove(reply) == Some(*id);
                 ctx.ok(
@@ -600,12 +654,7 @@ impl RefModel {
                     }
                     _ => {
                         self.check_desc(st, ctx, *id, false);
-                        let asked = self.sigterm_sent.contains(id)
-                            || matches!(
-                                p,
-                                JobPhase::Running { cancel: true, .. } | JobPhase::Draining(_)
-                            );
-                        let sig = !asked;
+                        let sig = !self.sigterm_sent.contains(id);
                         ctx.ok(detached(ctx.fx, id.0, sig), "missing detached teardown");
                         let pre = matches!(p, JobPhase::Persisting(..) | JobPhase::Releasing(_));
                         let _ = pre.then(|| self.never_start.insert(*id));
@@ -715,7 +764,7 @@ impl RefModel {
                     live_q.push((*id, 0));
                 }
                 Effect::SignalScope(_, id, _) => {
-                    self.sigterm_sent.insert(*id);
+                    ctx.ok(self.sigterm_sent.insert(*id), "duplicate SIGTERM round");
                 }
                 Effect::TeardownScope { id, sigterm, .. } if *sigterm => {
                     ctx.ok(self.sigterm_sent.insert(*id), "duplicate SIGTERM round");
@@ -963,7 +1012,7 @@ fn cancelled_job_after_first_exit_stays_cancel_pending_until_empty() {
     let want = ControlSnapshot::Inspect(Some(JobView::CancelPending));
     assert!(JobView::CancelPending.can_cancel() && !JobView::CancelPending.is_stale());
     assert!(d.step(q).contains(&Effect::ReplyControl(ReplyId(2), want)));
-    assert!(has_sig(&d.cancel(3, 1, 3_000), JobId(1)) && d.sig_ok(3, 1));
+    assert!(repeat_ok(&d.cancel(3, 1, 3_000), 3, 1));
 }
 
 #[test]
@@ -1009,7 +1058,7 @@ fn explicit_cancel_sends_each_scope_one_sigterm_round() {
     let down = at(|e| matches!(e, Effect::TeardownScope { id: JobId(1), .. }));
     assert!(sig < down);
     assert_eq!(rounds(&d.exited(1), 1), 0);
-    assert!(no_teardown(&d.cancel(2, 1, 4_000), 1));
+    assert!(repeat_ok(&d.cancel(2, 1, 4_000), 2, 1));
 }
 
 #[test]
@@ -1606,9 +1655,15 @@ fn adopted_jobs_rules() {
     assert!(has_sig(&cancel_fx, JobId(1)));
     assert!(detached(&cancel_fx, 1, false));
     assert!(teardown(&cancel_fx, 3));
-    assert!(driver.sig_ok(11, 1));
-    assert!(no_teardown(&driver.cancel(12, 1, 3_500), 1));
-    assert!(driver.sig_ok(12, 1));
+    let (bp, bt) = (
+        driver.cf(13, 1, Some(30), None),
+        driver.cf(14, 1, None, Some(300)),
+    );
+    assert!(rej_ok(&bp, 13, 1, "no verified pid") && rej_ok(&bt, 14, 1, "no verified pid"));
+    let r15 = driver.cancel(15, 1, 3_200);
+    assert!(repeat_ok(&r15, 15, 1) && sig_n(&r15, 3) == 0);
+    assert!(driver.sig_ok(11, 1) && repeat_ok(&driver.cancel(12, 1, 3_500), 12, 1));
+    assert!(repeat_ok(&driver.cancel(16, 3, 3_600), 16, 3));
     assert!(no_out(&driver.torn_down(1), 1));
     assert_eq!(driver.st.total_reserved_bytes(), u128::from(50 * MIB));
 
@@ -1630,4 +1685,66 @@ fn adopted_jobs_rules() {
     driver.torn_down(11);
     assert!(prepared(&driver.q(22, 10 * MIB, 0, base, 4_000), 22));
     assert!(no_teardown(&driver.step(Event::ServiceStopRequested), 12));
+}
+
+#[test]
+fn repeat_cancel_running_reports_cancel_pending_without_second_signal() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    let f1 = d.cf(1, 1, Some(10), Some(100));
+    assert!(sig_n(&f1, 1) == 1 && teardown(&f1, 1));
+    let (f2, f3) = (d.cf(2, 1, Some(99), None), d.cf(3, 1, Some(10), Some(101)));
+    assert!(rej_ok(&f2, 2, 1, "identity mismatch") && rej_ok(&f3, 3, 1, "identity mismatch"));
+    assert!(repeat_ok(&d.cf(4, 1, Some(10), Some(100)), 4, 1));
+    assert!(d.sig_ok(1, 1) && repeat_ok(&d.cancel(5, 1, 2_400), 5, 1));
+}
+
+#[test]
+fn cancel_draining_job_never_adds_second_sigterm_round() {
+    let (mut d, s) = (Driver::default(), pool(200 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, Some(1), 40 * MIB, 11, &s, 2_000);
+    let ex = d.exited(1);
+    assert_eq!((sig_n(&ex, 1), sig_n(&ex, 2)), (1, 0));
+    let bad = d.cf(1, 1, Some(10), Some(100));
+    assert!(rej_ok(&bad, 1, 1, "target process exited") && sig_n(&bad, 2) == 0);
+    let (c1, c2) = (d.cancel(2, 1, 3_000), d.cancel(3, 1, 3_500));
+    assert!(repeat_ok(&c1, 2, 1) && sig_n(&c1, 2) == 1 && teardown(&c1, 2));
+    assert!(repeat_ok(&c2, 3, 1) && sig_n(&c2, 2) == 0 && no_teardown(&c2, 2));
+    d.start(3, None, 40 * MIB, 12, &s, 4_000);
+    assert!(sig_n(&d.cancel(4, 3, 4_500), 3) == 1 && d.sig_ok(4, 3));
+    assert!(sig_n(&d.exited(3), 3) == 0 && repeat_ok(&d.cancel(5, 3, 5_000), 5, 3));
+}
+
+#[test]
+fn nested_cancel_gives_each_job_at_most_one_sigterm_round() {
+    let (mut d, s) = (Driver::default(), pool(300 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, Some(1), 40 * MIB, 11, &s, 2_000);
+    d.start(3, Some(2), 40 * MIB, 12, &s, 3_000);
+    let (c1, c2) = (d.cancel(1, 1, 4_000), d.cancel(2, 1, 4_100));
+    assert_eq!((sig_n(&c1, 1), sig_n(&c1, 2), sig_n(&c1, 3)), (1, 1, 1));
+    assert!(d.sig_ok(1, 1) && repeat_ok(&c2, 2, 1) && sig_n(&c2, 2) + sig_n(&c2, 3) == 0);
+    let (bad, c3) = (d.cf(3, 2, Some(99), None), d.cf(4, 2, Some(11), Some(110)));
+    assert!(rej_ok(&bad, 3, 2, "identity mismatch") && repeat_ok(&c3, 4, 2) && sig_n(&c3, 3) == 0);
+    assert!(repeat_ok(&d.cancel(5, 3, 4_400), 5, 3));
+
+    // Child cancelled first, then parent; Starting child marked before LaunchStarted.
+    let (mut d, s) = (Driver::default(), pool(300 * MIB, 0));
+    d.start(4, None, 40 * MIB, 14, &s, 1_000);
+    d.start(5, Some(4), 40 * MIB, 15, &s, 2_000);
+    d.submit(6, req(6, Some(4), 40 * MIB, 0));
+    d.reply(s.clone(), 2_500);
+    d.step(ev_prep(JobId(6), 16, s.clone()));
+    d.save_ok(6, SavePhase::Uncollected);
+    d.reply(s, 3_000);
+    assert_eq!(sig_n(&d.cancel(6, 5, 3_100), 5), 1);
+    let p_fx = d.cancel(7, 4, 3_200);
+    assert!(
+        sig_n(&p_fx, 4) == 1 && sig_n(&p_fx, 5) + sig_n(&p_fx, 6) == 0 && no_teardown(&p_fx, 5)
+    );
+    assert_eq!(sig_n(&d.step(Event::LaunchStarted(JobId(6))), 6), 1);
+    assert!(repeat_ok(&d.cancel(8, 6, 3_300), 8, 6));
+    d.step(Event::JobExited(JobId(6), ExitOutcome::Lost));
+    assert!(detached(&d.step(Event::WorkerDied(JobId(6))), 6, false));
 }

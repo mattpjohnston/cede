@@ -413,6 +413,7 @@ impl SchedulerState {
                     self.set_phase(id, JobPhase::Running { live, cancel });
                     fx.push(Effect::WatchPidfd(id));
                     if cancel {
+                        self.mark_signaled(id);
                         fx.push(teardown(id, &scope, true));
                     }
                 }
@@ -428,10 +429,7 @@ impl SchedulerState {
                 start_ticks,
                 boot_ns,
             } => self.on_cancel(reply, id, (pid, start_ticks), boot_ns, &mut fx),
-            Event::CancelSignaled(r, id) => {
-                let snap = ControlSnapshot::CancelAccepted(id, JobView::CancelPending);
-                fx.push(Effect::ReplyControl(r, snap));
-            }
+            Event::CancelSignaled(r, id) => accept_pending(r, id, &mut fx),
             Event::ControlQuery(r, q) => self.on_query(r, q, &mut fx),
             Event::TimerFired(b) => {
                 self.armed_timer = None;
@@ -468,6 +466,11 @@ impl SchedulerState {
     fn set_phase(&mut self, id: JobId, phase: JobPhase) {
         if let Some(j) = self.jobs.get_mut(&id) {
             j.phase = phase;
+        }
+    }
+    fn mark_signaled(&mut self, id: JobId) {
+        if let Some(j) = self.jobs.get_mut(&id) {
+            j.signaled = true;
         }
     }
     fn reject_pending(&mut self, id: JobId, msg: &'static str, fx: &mut Vec<Effect>) {
@@ -709,6 +712,7 @@ impl SchedulerState {
                 };
                 let scope = live.scope.clone();
                 if !cancel {
+                    self.mark_signaled(id);
                     fx.push(teardown(id, &scope, true));
                 }
                 let (next, live) = (Some(o), Some(live));
@@ -790,7 +794,10 @@ impl SchedulerState {
             Some(JobPhase::Uncollected(Some(s))) => (s, !self.jobs[&id].signaled),
         };
         self.abort_descendants(id, true, fx);
-        let _ = self.jobs.get_mut(&id).map(|j| j.conn = None);
+        if let Some(j) = self.jobs.get_mut(&id) {
+            j.conn = None;
+            j.signaled |= sigterm;
+        }
         let run = TeardownRunner::DetachedCleanup;
         fx.push(teardown_by(id, &scope, sigterm, run));
         let (next, live) = (None, None);
@@ -825,10 +832,10 @@ impl SchedulerState {
             JobPhase::Running { live, cancel } => (live, !cancel),
             JobPhase::Adopted { .. } if flt => return rej(r, id, "no verified pid", fx),
             JobPhase::Adopted { scope, cancel } => {
-                fx.push(Effect::SignalScope(r, id, None));
-                if !cancel {
+                if !cancel && !self.jobs[&id].signaled {
                     let teardown_effect =
                         teardown_by(id, &scope, false, TeardownRunner::DetachedCleanup);
+                    self.mark_signaled(id);
                     self.set_phase(
                         id,
                         JobPhase::Adopted {
@@ -836,7 +843,10 @@ impl SchedulerState {
                             cancel: true,
                         },
                     );
+                    fx.push(Effect::SignalScope(r, id, None));
                     fx.push(teardown_effect);
+                } else {
+                    accept_pending(r, id, fx);
                 }
                 return self.abort_descendants(id, false, fx);
             }
@@ -866,17 +876,17 @@ impl SchedulerState {
         if !target_identity_matches(live.pid, live.start_ticks, pid, ticks) {
             return rej(r, id, "identity mismatch", fx);
         }
-        if td {
+        if td && !self.jobs[&id].signaled {
+            let scope = live.scope.clone();
             let j = self.jobs.get_mut(&id).expect("r");
             j.signaled = true;
             if let JobPhase::Running { cancel, .. } = &mut j.phase {
                 *cancel = true;
             }
-        }
-        let scope = live.scope.clone();
-        fx.push(Effect::SignalScope(r, id, Some(live)));
-        if td {
+            fx.push(Effect::SignalScope(r, id, Some(live)));
             fx.push(teardown(id, &scope, false));
+        } else {
+            accept_pending(r, id, fx);
         }
         self.abort_descendants(id, false, fx);
     }
@@ -952,7 +962,9 @@ impl SchedulerState {
             JobPhase::Starting { cancel, .. } if live_ok => *cancel = true,
             JobPhase::Running { live, cancel } if live_ok && !*cancel => {
                 *cancel = true;
-                fx.push(teardown(id, &live.scope, true));
+                let sigterm = !job.signaled;
+                job.signaled = true;
+                fx.push(teardown(id, &live.scope, sigterm));
             }
             _ => {}
         }
@@ -1127,6 +1139,7 @@ impl SchedulerState {
             fx.push(Effect::AbortScope(id));
         }
         self.abort_descendants(id, true, fx);
+        self.mark_signaled(id);
         fx.push(teardown(id, &s, true));
         let (scope, next, live) = (s, o, None);
         self.set_phase(id, JobPhase::Draining(DrainingInfo { scope, next, live }));
@@ -1300,6 +1313,10 @@ fn teardown_by(id: JobId, scope: &str, sigterm: bool, runner: TeardownRunner) ->
         sigterm,
         runner,
     }
+}
+fn accept_pending(r: ReplyId, id: JobId, fx: &mut Vec<Effect>) {
+    let snap = ControlSnapshot::CancelAccepted(id, JobView::CancelPending);
+    fx.push(Effect::ReplyControl(r, snap));
 }
 fn rej(r: ReplyId, id: JobId, msg: &str, fx: &mut Vec<Effect>) {
     let snap = ControlSnapshot::CancelRejected(id, String::from(msg));
