@@ -4,8 +4,9 @@
 use super::{
     LaunchSpec, Outcome, PinnedDir, RunNotice,
     caller::{Caller, CallerEnv},
+    cgroup::probe_scope_in_root,
     hostname, memory, observe_live_service_binding, prepare, read_cgroup_limits,
-    runtime::Runtime,
+    runtime::{AdoptedJob, Runtime},
     scope,
     workload::InspectReply,
 };
@@ -14,7 +15,7 @@ use crate::{
     view::{ActionPermission, CancelReport, ServiceHealth, StatusReport, WorkloadView},
 };
 use anyhow::{Context, Result, ensure};
-use cede::{MAX_WAIT_MS, constant_time_eq};
+use cede::{MAX_WAIT_MS, constant_time_eq, is_same_or_descendant};
 use rustix::{
     event::{PollFd, PollFlags, poll},
     net::{
@@ -986,25 +987,60 @@ fn write_owner_token(state: &Path) -> Result<String> {
     Ok(token)
 }
 
-fn check_recovery(state: &Path) -> Result<()> {
-    let directory = File::open(state)?;
-    directory.lock()?;
+const RECOVERY_HINT: &str = "Check whether an earlier command is still running, then move this file out of the state directory before restarting the service.";
+
+fn check_recovery_in_root(
+    state: &Path,
+    cg_root: &Path,
+    who: (&str, u32, &str),
+) -> Result<Vec<AdoptedJob>> {
+    let (host, uid, svc_cg) = who;
+    File::open(state)?.lock()?;
+    let mut adopted = Vec::new();
     for (_, path, id) in receipt_files(state)? {
+        let fail = |w: &str| anyhow::anyhow!("Receipt file {} {w} {RECOVERY_HINT}", path.display());
         let saved = match read_receipt_file(&path, id) {
             Ok(saved) => saved,
-            Err(error) if error.is::<UnsupportedSchema>() => {
-                anyhow::bail!(
-                    "{error} Check whether an earlier command is still running, then move this file out of the state directory before restarting the service."
-                );
-            }
-            Err(error) => return Err(error),
+            Err(e) if e.is::<UnsupportedSchema>() => anyhow::bail!("{e} {RECOVERY_HINT}"),
+            Err(e) => return Err(fail(&format!("could not be read. {e:#}"))),
         };
-        ensure!(
-            !matches!(saved.outcome, Outcome::Uncollected),
-            "Receipt {id} has no final result. Check the earlier command before restarting the service."
-        );
+        if !matches!(saved.outcome, Outcome::Uncollected) {
+            continue;
+        }
+        let scope = saved.boundary.as_ref().map_or("", |b| b.cgroup.as_str());
+        if saved.host != host || saved.uid != uid {
+            return Err(fail("belongs to another host or user."));
+        }
+        if !scope::is_job_scope_cgroup(scope, uid, id) {
+            return Err(fail(
+                "does not name its Cede job scope and may belong to a direct run.",
+            ));
+        }
+        if is_same_or_descendant(svc_cg, scope) {
+            return Err(fail("names a scope containing this service."));
+        }
+        match probe_scope_in_root(cg_root, scope) {
+            Ok(Some(cg)) => adopted.push((saved, Arc::new(cg))),
+            Ok(None) => {}
+            Err(e) => return Err(fail(&format!("cannot be verified for {scope}. {e:#}"))),
+        }
     }
-    Ok(())
+    Ok(adopted)
+}
+
+fn check_recovery(state: &Path, svc: &str, slot: File) -> Result<(Vec<AdoptedJob>, Option<File>)> {
+    let host = hostname()?;
+    let got = check_recovery_in_root(
+        state,
+        Path::new("/sys/fs/cgroup"),
+        (&host, getuid().as_raw(), svc),
+    )?;
+    if got.is_empty() {
+        return Ok((got, None));
+    }
+    slot.try_lock_shared()
+        .context("Cannot hold the shared slot lock for adopted workloads.")?;
+    Ok((got, Some(slot)))
 }
 
 pub fn serve(state: &Path) -> Result<u8> {
@@ -1028,7 +1064,7 @@ pub fn serve(state: &Path) -> Result<u8> {
         scope::can_preserve_limits_for_new_scope(&service_cgroup, &service_limits),
         "The service cgroup {service_cgroup} has its own memory limit, which sibling job scopes would leave behind. Put MemoryMax and MemorySwapMax=0 on a systemd user slice instead: run 'systemctl --user set-property --runtime app-cede.slice MemoryMax=128M MemorySwapMax=0' and start cede serve inside 'systemd-run --user --scope --collect --slice=app-cede.slice -- cede serve'."
     );
-    check_recovery(state)?;
+    let (adopted, initial_slot) = check_recovery(state, &service_cgroup, slot)?;
     let token = write_owner_token(state)?;
     let path = state.join(SOCKET);
     if let Ok(meta) = path.symlink_metadata() {
@@ -1041,8 +1077,7 @@ pub fn serve(state: &Path) -> Result<u8> {
     let listener = listener_socket()?;
     net::bind(&listener, &SocketAddrUnix::new(path)?)?;
     net::listen(&listener, i32::try_from(MAX_HANDLERS)?)?;
-    drop(slot);
-    let runtime = Runtime::start(state.to_owned())?;
+    let runtime = Runtime::start(state.to_owned(), adopted, initial_slot)?;
     eprintln!("cede: service ready");
     let service = Arc::new(ServiceState {
         dir: state.to_owned(),
@@ -1129,5 +1164,50 @@ mod tests {
         let own = getuid();
         assert!(ensure_same_user(own).is_ok());
         assert!(ensure_same_user(Uid::from_raw(own.as_raw() ^ 1)).is_err());
+    }
+
+    #[test]
+    fn recovery_rules() {
+        let (st, cg) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let b = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+        let svc = format!("{b}/svc.scope");
+        let [id1, id2, id3] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let s1 = format!("{b}/cede-{id1}.scope");
+        let s2 = format!("{b}/cede-{id2}.scope");
+        let wr = |id: Uuid, host: &str, uid: u32, path: &str| {
+            let file = st.path().join(format!("{id}.json"));
+            fs::write(&file, format!(r#"{{"schema":3,"id":"{id}","host":"{host}","uid":{uid},"sampled_at_unix_ms":1,"recorded_at_unix_ms":2,"requested_bytes":1,"memory":{{"available_bytes":10,"reserve_bytes":1,"ceiling_bytes":4,"cgroup_free_bytes":3,"headroom_bytes":3,"limits":[{{"path":"/user.slice","max_bytes":4,"current_bytes":1}}]}},"boundary":{{"kind":"inherited_cgroup","cgroup":"{path}","covers":["command","ordinary_children","same_cgroup_processes","shared_ancestor_cgroups"],"leaves_outside":["other_cgroups"]}},"outcome":{{"kind":"uncollected"}}}}"#)).unwrap();
+            file
+        };
+        let chk = |s| check_recovery_in_root(st.path(), cg.path(), ("h", 1000, s));
+        let p1 = wr(id1, "h", 1000, &s1);
+        assert!(chk(&svc).is_err());
+        fs::write(cg.path().join("cgroup.controllers"), "memory\n").unwrap();
+        let p2 = wr(id2, "h", 1000, &s2);
+        let p3 = wr(id3, "h", 1000, &format!("{b}/cede-{id3}.scope"));
+        for (scope, pop) in [(&s1, "1"), (&s2, "0")] {
+            let dir = cg.path().join(scope.trim_start_matches('/'));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("cgroup.events"), format!("populated {pop}\n")).unwrap();
+            fs::write(dir.join("cgroup.kill"), "").unwrap();
+            fs::write(dir.join("cgroup.procs"), "").unwrap();
+        }
+        assert_eq!(chk(&svc).unwrap()[0].0.id, id1);
+        let dir1 = cg.path().join(s1.trim_start_matches('/'));
+        fs::remove_file(dir1.join("cgroup.events")).unwrap();
+        assert!(chk(&svc).is_err());
+        for f in [p1, p2, p3] {
+            fs::remove_file(f).unwrap();
+        }
+        let bad = |id, host, uid, path: &str, check_svc| {
+            let file = wr(id, host, uid, path);
+            let err = chk(check_svc).err().unwrap().to_string();
+            assert!(err.contains(&file.display().to_string()), "{err}");
+            fs::remove_file(file).unwrap();
+        };
+        bad(id2, "x", 1000, &s2, &svc);
+        bad(id2, "h", 1001, &s2, &svc);
+        bad(id2, "h", 1000, &format!("{b}/d.scope"), &svc);
+        bad(id1, "h", 1000, &s1, &s1);
     }
 }

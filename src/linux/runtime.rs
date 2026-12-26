@@ -30,6 +30,7 @@ use rustix::{
     time::{ClockId, clock_gettime},
 };
 use std::{
+    fs::File,
     num::NonZeroU64,
     os::fd::OwnedFd,
     path::PathBuf,
@@ -42,6 +43,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub type AdoptedJob = (Receipt, Arc<JobCgroup>);
+
 pub(super) struct ScopeTarget {
     pub id: JobId,
     pub pid: u32,
@@ -49,6 +52,7 @@ pub(super) struct ScopeTarget {
 }
 
 pub(super) enum SamplerMessage {
+    AdoptSlot(File),
     Read {
         sample_gen: u64,
         targets: Vec<ScopeTarget>,
@@ -97,9 +101,9 @@ pub(super) enum ControlAction {
     Inspect(Option<(Box<InspectReply>, bool)>),
     SignalScope {
         job_id: JobId,
-        live: ScopeInfo,
+        live: Option<ScopeInfo>,
         cgroup: Arc<JobCgroup>,
-        pidfd: Arc<OwnedFd>,
+        pidfd: Option<Arc<OwnedFd>>,
     },
     CancelDone(Result<Option<(CancelReport, Option<Boundary>)>>),
 }
@@ -252,12 +256,19 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    pub fn start(state_dir: PathBuf) -> Result<Self> {
+    pub fn start(state_dir: PathBuf, adopted: Vec<AdoptedJob>, slot: Option<File>) -> Result<Self> {
         let host = hostname()?;
         let uid = getuid().as_raw();
         let health = Arc::new(RuntimeHealth::new()?);
         let (owner_tx, owner_rx) = mpsc::channel();
         let (sampler_tx, sampler_rx) = mpsc::channel();
+        let watched: Vec<_> = adopted
+            .iter()
+            .map(|(r, cg)| (JobId(r.id.as_u128()), Arc::clone(cg)))
+            .collect();
+        if let Some(file) = slot {
+            let _ = sampler_tx.send(SamplerMessage::AdoptSlot(file));
+        }
         let sampler_owner_tx = owner_tx.clone();
         let sampler_health = Arc::clone(&health);
         let sampler_dir = state_dir.clone();
@@ -269,6 +280,7 @@ impl Runtime {
             .context("Cannot start the sampler thread.")?;
         let owner_health = Arc::clone(&health);
         let owner_self_tx = owner_tx.clone();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(0);
         #[cfg(test)]
         let test_sampler_tx = sampler_tx.clone();
         thread::Builder::new()
@@ -281,11 +293,19 @@ impl Runtime {
                     owner_self_tx,
                     sampler_tx,
                     owner_health,
+                    Some((adopted, ready_tx)),
                     #[cfg(test)]
                     cleanup::CleanupTestConfig::default(),
                 );
             })
             .context("Cannot start the scheduler owner thread.")?;
+        let _ = ready_rx.recv();
+        if let Some(error) = health.fatal_error() {
+            anyhow::bail!("{error}");
+        }
+        if !watched.is_empty() {
+            cleanup::spawn_adopted_watcher(owner_tx.clone(), Arc::clone(&health), watched)?;
+        }
         Ok(Self {
             state_dir,
             owner_tx,
@@ -419,7 +439,7 @@ impl Runtime {
                     cgroup,
                     pidfd,
                 } => {
-                    cleanup::signal_scope_once(&live, &cgroup, &pidfd);
+                    cleanup::signal_scope_once(live.as_ref(), &cgroup, pidfd.as_deref());
                     self.owner_tx
                         .send(OwnerMessage::CancelSignaled { reply, id: job_id })
                         .map_err(|_| self.stopped_error())?;

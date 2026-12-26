@@ -177,7 +177,8 @@ pub fn receipt_files(state: &Path) -> Result<Vec<(SystemTime, PathBuf, Uuid)>> {
         {
             ensure!(
                 entry.file_type()?.is_file(),
-                "Expected a regular receipt file."
+                "Expected a regular receipt file at {}.",
+                path.display()
             );
             entries.push((entry.metadata()?.modified()?, path, id));
         }

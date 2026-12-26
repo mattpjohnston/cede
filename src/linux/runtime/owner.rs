@@ -2,8 +2,8 @@
 #[cfg(test)]
 use super::cleanup::CleanupTestConfig;
 use super::{
-    ControlAction, JobCommand, OwnerMessage, RuntimeHealth, SamplerMessage, ScopeTarget,
-    boottime_nanos,
+    AdoptedJob, ControlAction, JobCommand, OwnerMessage, RuntimeHealth, SamplerMessage,
+    ScopeTarget, boottime_nanos,
     cleanup::spawn_detached_cleanup,
     present::{
         JobReading, build_receipt, sample_reading, send_control_reply, to_receipt_reserved,
@@ -137,6 +137,12 @@ impl Owner {
                 .live
                 .as_ref()
                 .is_some_and(|live| is_same_or_descendant(caller_cgroup, &live.scope))
+            {
+                return Some(id);
+            }
+            if let Some(JobPhase::Adopted { scope, .. }) =
+                self.state.jobs().get(&id).map(|j| &j.phase)
+                && is_same_or_descendant(caller_cgroup, scope)
             {
                 return Some(id);
             }
@@ -303,14 +309,16 @@ impl Owner {
                                 .reading
                                 .as_ref()
                                 .map_or_else(Vec::new, |r| r.memory.limits.clone());
-                            *saved_live = Some(live.clone());
+                            saved_live.clone_from(&live);
                         }
-                        if let (Some(cgroup), Some(pidfd)) = (&meta.cgroup, &meta.pidfd) {
+                        if let Some(cg) = &meta.cgroup
+                            && (live.is_none() || meta.pidfd.is_some())
+                        {
                             let _ = waiter.control_tx.send(ControlAction::SignalScope {
                                 job_id: id,
                                 live,
-                                cgroup: Arc::clone(cgroup),
-                                pidfd: Arc::clone(pidfd),
+                                cgroup: Arc::clone(cg),
+                                pidfd: meta.pidfd.clone(),
                             });
                         } else {
                             let _ = waiter.control_tx.send(ControlAction::CancelDone(Err(
@@ -337,7 +345,7 @@ impl Owner {
                     TeardownRunner::DetachedCleanup => {
                         let (cgroup, pidfd, stop_fd) =
                             self.jobs.get_mut(&id).map_or((None, None, None), |meta| {
-                                (meta.cgroup.take(), meta.pidfd.take(), meta.stop_fd.take())
+                                (meta.cgroup.clone(), meta.pidfd.take(), meta.stop_fd.take())
                             });
                         if let Err(message) = spawn_detached_cleanup(
                             self.self_tx.clone(),
@@ -671,6 +679,7 @@ impl Owner {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn owner_loop(
     host: String,
     uid: u32,
@@ -678,6 +687,7 @@ pub(super) fn owner_loop(
     self_tx: mpsc::Sender<OwnerMessage>,
     sampler_tx: mpsc::Sender<SamplerMessage>,
     health: Arc<RuntimeHealth>,
+    startup: Option<(Vec<AdoptedJob>, mpsc::SyncSender<()>)>,
     #[cfg(test)] cleanup_test: CleanupTestConfig,
 ) {
     let mut owner = Owner {
@@ -699,6 +709,45 @@ pub(super) fn owner_loop(
         #[cfg(test)]
         cleanup_test,
     };
+    if let Some((adopted, ready)) = startup {
+        owner.active_slot_hold = (!adopted.is_empty()).then_some(1);
+        for (r, cgroup) in adopted {
+            let Some(boundary) = r.boundary else { continue };
+            let (id, bytes) = (JobId(r.id.as_u128()), r.requested_bytes);
+            let _ = owner
+                .state
+                .step(Event::JobAdopted(id, bytes, boundary.cgroup.clone()));
+            let reading = Some(JobReading {
+                memory: r.memory,
+                boundary,
+                sampled_at_unix_ms: r.sampled_at_unix_ms,
+            });
+            owner.jobs.insert(
+                id,
+                OwnerJob {
+                    uuid: r.id,
+                    job_tx: mpsc::channel().0,
+                    requested_bytes: bytes,
+                    limit_bytes: None,
+                    wait_ms: 0,
+                    queued_at_unix_ms: None,
+                    deadline_unix_ms: None,
+                    last_wait_reason: None,
+                    reading,
+                    wait_record: r.wait,
+                    recheck_memory: None,
+                    live: None,
+                    cgroup: Some(cgroup),
+                    pidfd: None,
+                    stop_fd: None,
+                    uncollected_receipt: None,
+                    finalizing_receipt: None,
+                    launch_error: None,
+                },
+            );
+        }
+        drop(ready);
+    }
     loop {
         if owner.fatal_stop {
             return;

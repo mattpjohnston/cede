@@ -301,7 +301,9 @@ pub(super) fn build_job_view(
                 JobView::Unknown => WorkloadState::Unknown,
                 _ => WorkloadState::Starting,
             };
-            let can_cancel = view_kind.can_cancel() && meta.pidfd.is_some();
+            let can_cancel = view_kind.can_cancel()
+                && (meta.pidfd.is_some()
+                    || (matches!(phase, JobPhase::Adopted { .. }) && meta.cgroup.is_some()));
             let child = view_kind
                 .can_cancel()
                 .then(|| meta.live.as_ref().map(|live| (live.pid, live.start_ticks)))
@@ -444,6 +446,9 @@ pub(super) fn send_control_reply(
                 )),
                 "no pid yet" => Err(anyhow::anyhow!(
                     "Workload {uuid} is waiting in the queue and has no process ID yet. Cede did not cancel the request."
+                )),
+                "no verified pid" => Err(anyhow::anyhow!(
+                    "Workload {uuid} was adopted after a service restart, so Cede cannot verify its process ID or start time. Retry without --expect-pid or --expect-start-ticks. Nothing cancelled."
                 )),
                 "expired" | "already expired" => Err(anyhow::anyhow!(
                     "Workload {uuid} already expired. Cede did not cancel the request."

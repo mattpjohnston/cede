@@ -169,6 +169,14 @@ With `--limit-mib`, that job scope also sets its own `MemoryMax` and
 `MemorySwapMax=0`. If the client's own cgroup has a memory limit that would no
 longer apply, Cede refuses the request.
 
+If `cede serve` stops unexpectedly and restarts on the same host and user, it
+adopts surviving `cede-<id>.scope` jobs before accepting new requests. It holds
+their full requested memory and run slots until each scope empties and accepts
+unfiltered `cede cancel <id>`. If a job's scope is already empty or gone,
+`cede serve` holds nothing and starts. Those receipts stay uncollected because
+the exit status is lost. If `cede serve` cannot verify an uncollected or
+unreadable receipt, it refuses to start without changing files.
+
 Closing a terminal can still close a pipe or stop the service itself.
 This test does not install a login service or support terminal reattachment.
 Use `scripts/check --linux` for a repeatable test without timing the disconnect.

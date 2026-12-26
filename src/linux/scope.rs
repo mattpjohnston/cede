@@ -150,6 +150,18 @@ impl Drop for ChildGuard {
     }
 }
 
+pub fn is_job_scope_cgroup(cg: &str, uid: u32, id: Uuid) -> bool {
+    let prefix = format!("/user.slice/user-{uid}.slice/user@{uid}.service/");
+    let Some((parent, leaf)) = cg.strip_prefix(&prefix).and_then(|s| s.rsplit_once('/')) else {
+        return false;
+    };
+    cede::is_valid_cgroup_path(cg)
+        && leaf == format!("cede-{id}.scope")
+        && parent
+            .split('/')
+            .all(|s| s.strip_suffix(".slice").is_some_and(|n| !n.is_empty()))
+}
+
 fn target_slice_and_expected_cgroup(caller_cgroup: &str, uid: u32, unit: &str) -> (String, String) {
     let user_service = format!("/user.slice/user-{uid}.slice/user@{uid}.service");
     if let Some(rest) = caller_cgroup

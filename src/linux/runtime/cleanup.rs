@@ -1,10 +1,10 @@
 //! Cgroup teardown, detached cleanup on worker death, and single-round cancel signaling.
-use super::OwnerMessage;
+use super::{OwnerMessage, RuntimeHealth};
 use crate::linux::{
     cgroup::{JobCgroup, TEARDOWN_GRACE, poll_timeout},
     process::process_identity,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use cede::scheduler::{JobId, ScopeInfo};
 use rustix::{
     event::{PollFd, PollFlags, poll},
@@ -16,7 +16,7 @@ use std::{
     path::Path,
     sync::{Arc, mpsc},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -166,15 +166,61 @@ fn run_detached_cleanup(
 /// Send the single SIGTERM round for an accepted cancel. If the main process
 /// has already exited or processes cannot be listed, still signal whatever
 /// remains; teardown finishes draining the cgroup either way.
-pub(super) fn signal_scope_once(live: &ScopeInfo, cgroup: &JobCgroup, pidfd: &OwnedFd) {
+pub(super) fn signal_scope_once(
+    live: Option<&ScopeInfo>,
+    cgroup: &JobCgroup,
+    pidfd: Option<&OwnedFd>,
+) {
     let others: Vec<u32> = cgroup
         .processes()
         .unwrap_or_default()
         .into_iter()
-        .filter(|&other| other != live.pid)
+        .filter(|&other| live.is_none_or(|l| other != l.pid))
         .collect();
-    if process_identity(live.pid) == Some((live.pid, live.start_ticks)) {
+    if let (Some(live), Some(pidfd)) = (live, pidfd)
+        && process_identity(live.pid) == Some((live.pid, live.start_ticks))
+    {
         let _ = pidfd_send_signal(pidfd, Signal::TERM);
     }
     cgroup.send_sigterm(&others);
+}
+
+pub(super) fn spawn_adopted_watcher(
+    tx: mpsc::Sender<OwnerMessage>,
+    health: Arc<RuntimeHealth>,
+    mut watched: Vec<(JobId, Arc<JobCgroup>)>,
+) -> Result<()> {
+    thread::Builder::new()
+        .name("cede-adopted".to_owned())
+        .spawn(move || {
+            let fail = |msg: String| {
+                health.record_fatal(msg.clone());
+                let _ = tx.send(OwnerMessage::SamplerDied(msg));
+            };
+            while !watched.is_empty() && health.fatal_error().is_none() {
+                let mut next = Vec::with_capacity(watched.len());
+                for (id, cg) in watched.drain(..) {
+                    match cg.is_empty() {
+                        Ok(true) if tx.send(OwnerMessage::ScopeTornDown(id)).is_err() => return,
+                        Ok(true) => {}
+                        Ok(false) => next.push((id, cg)),
+                        Err(e) => return fail(format!("Adopted scope check failed. {e:#}")),
+                    }
+                }
+                watched = next;
+                let mut fds = vec![PollFd::new(health.shutdown_fd(), PollFlags::IN)];
+                for (_, cg) in &watched {
+                    fds.push(PollFd::new(cg.events_fd(), PollFlags::PRI | PollFlags::ERR));
+                }
+                let wait = poll_timeout(Duration::from_millis(50));
+                if !watched.is_empty()
+                    && let Err(e) = poll(&mut fds, Some(&wait))
+                    && e != rustix::io::Errno::INTR
+                {
+                    return fail(format!("Adopted scope poll failed. {e}."));
+                }
+            }
+        })
+        .context("Cannot start the adopted workload watcher thread.")?;
+    Ok(())
 }
