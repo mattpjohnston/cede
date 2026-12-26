@@ -1264,7 +1264,8 @@ struct RunningCancelPlan {
     report: CancelReport,
     /// Listed before the first signal, so it holds nothing a shutdown handler
     /// started.
-    others: Vec<OwnedFd>,
+    others: Vec<u32>,
+    target_cgroup: Arc<JobCgroup>,
     descendant_cgroups: Vec<Arc<JobCgroup>>,
     fds_to_wake: Vec<Arc<OwnedFd>>,
     queued_descendants: Vec<(QueuedEntry, Receipt)>,
@@ -1766,7 +1767,7 @@ impl Reservations {
             (deadline, node.cgroup.clone())
         };
         if let Some(cg) = cgroup {
-            let _ = cg.send_sigterm();
+            cg.send_sigterm(&cg.processes().unwrap_or_default());
         }
         deadline
     }
@@ -1902,7 +1903,7 @@ impl Reservations {
             .processes()
             .context("Cede could not list the workload's processes. Nothing cancelled.")?
             .into_iter()
-            .filter_map(|(other, fd)| (other != pid).then_some(fd))
+            .filter(|&other| other != pid)
             .collect();
         if process_identity(pid) == Some((pid, start_ticks)) {
             match pidfd_send_signal(pidfd, Signal::TERM) {
@@ -1977,6 +1978,7 @@ impl Reservations {
         Ok(RunningCancelPlan {
             report,
             others,
+            target_cgroup,
             descendant_cgroups,
             fds_to_wake,
             queued_descendants,
@@ -2088,11 +2090,9 @@ impl Reservations {
         };
 
         if let Some(plan) = running_plan {
-            for fd in &plan.others {
-                let _ = pidfd_send_signal(fd, Signal::TERM);
-            }
+            plan.target_cgroup.send_sigterm(&plan.others);
             for cg in &plan.descendant_cgroups {
-                let _ = cg.send_sigterm();
+                cg.send_sigterm(&cg.processes().unwrap_or_default());
             }
             for fd in &plan.fds_to_wake {
                 let _ = rustix::io::write(fd, &1u64.to_ne_bytes());

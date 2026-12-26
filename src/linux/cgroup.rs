@@ -108,32 +108,34 @@ impl JobCgroup {
         }
     }
 
-    /// Open a pidfd for every process now in this cgroup and its sub-cgroups.
-    pub fn processes(&self) -> Result<Vec<(u32, OwnedFd)>> {
-        let own_pid = std::process::id();
-        Ok(collect_tree_pids(&self.dir)?
-            .into_iter()
-            .filter(|&pid| pid != own_pid)
-            .filter_map(|pid| {
-                let raw = Pid::from_raw(i32::try_from(pid).ok()?)?;
-                let pidfd = pidfd_open(raw, PidfdFlags::empty()).ok()?;
-                // Verify membership after pidfd_open so a delivered signal can
-                // only reach a process that was inside this cgroup.
-                process_cgroup_path(&pid.to_string())
-                    .is_ok_and(|cg| is_same_or_descendant(&cg, &self.path))
-                    .then_some((pid, pidfd))
-            })
-            .collect())
+    /// List every process now in this cgroup and its sub-cgroups.
+    pub fn processes(&self) -> Result<Vec<u32>> {
+        collect_tree_pids(&self.dir)
     }
 
-    /// Send SIGTERM once to each process now in this cgroup. A second pass would
-    /// hit the commands a job's own shutdown handler starts. The kill after the
-    /// grace period stops anything this misses.
-    pub fn send_sigterm(&self) -> Result<()> {
-        for (_, pidfd) in self.processes()? {
-            let _ = pidfd_send_signal(&pidfd, Signal::TERM);
+    /// Send SIGTERM once to each listed process that is still in this cgroup. A
+    /// second pass would hit the commands a job's own shutdown handler starts.
+    /// The kill after the grace period stops anything this misses.
+    pub fn send_sigterm(&self, pids: &[u32]) {
+        let own_pid = std::process::id();
+        for &pid in pids.iter().filter(|&&pid| pid != own_pid) {
+            // One pidfd at a time, so a job with many processes cannot use up
+            // the service's descriptors.
+            let Some(pidfd) = i32::try_from(pid)
+                .ok()
+                .and_then(Pid::from_raw)
+                .and_then(|p| pidfd_open(p, PidfdFlags::empty()).ok())
+            else {
+                continue;
+            };
+            // Verify membership after pidfd_open so a delivered signal can only
+            // reach a process that was inside this cgroup.
+            if process_cgroup_path(&pid.to_string())
+                .is_ok_and(|cg| is_same_or_descendant(&cg, &self.path))
+            {
+                let _ = pidfd_send_signal(&pidfd, Signal::TERM);
+            }
         }
-        Ok(())
     }
 
     /// Confirm emptiness or write cgroup.kill and wait on cgroup.events until

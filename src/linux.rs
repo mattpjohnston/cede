@@ -1124,7 +1124,7 @@ fn supervise_scoped(
         }
         Err(error) => {
             if let Some((_, cgroup, _, _)) = service_run {
-                let _ = cgroup.send_sigterm();
+                cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
                 if cgroup.kill_and_wait_empty(&mut on_slow).is_ok() {
                     finish_launch_failed(state, &mut receipt, None, guard)?;
                     return Err(error);
