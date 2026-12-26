@@ -11,14 +11,15 @@ test. A plan does not imply platform support.
 | --- | --- | --- |
 | [M0. Foundations](https://github.com/mattpjohnston/cede/milestone/1) | Implemented on Linux | Tell which command ran when both attempts returned 75. |
 | [M1. Trust one workload](https://github.com/mattpjohnston/cede/milestone/2) | Implemented on Linux; quiet-machine sample pending in [#7](https://github.com/mattpjohnston/cede/issues/7) | Reconnect while the command runs. Inspect its limits and cancel the right workload. |
-| [M2. Share one machine](https://github.com/mattpjohnston/cede/milestone/3) | Memory reservations, throttle checks, a bounded wait queue and requests from any session implemented on Linux; separate session limits, pressure holds and script migration pending | Queue work when the host is busy. Let every session progress without counting the same memory twice. |
+| [M2. Share one machine](https://github.com/mattpjohnston/cede/milestone/3) | Memory reservations, throttle checks, a bounded wait queue and requests from any session implemented on Linux; separate limits for sessions, builds and virtual machines, pressure holds and script migration pending | Queue work when the host is busy. Let every session progress without counting the same memory twice. |
 | [M3. Protect the desktop](https://github.com/mattpjohnston/cede/milestone/4) | Measurement script implemented; policy comparison pending | Compare completed work and interactive delay before and after a policy change. |
 | [M4. Retire agentjob](https://github.com/mattpjohnston/cede/milestone/8) | Planned in [#29](https://github.com/mattpjohnston/cede/issues/29) | Run the same jobs without `agentjob` and lose no function that someone still uses. |
 | [M5. Check native controls](https://github.com/mattpjohnston/cede/milestone/5) | Offline receipt scanning implemented; native enforcement pending | Test the limits Windows and macOS can enforce. |
 | [M6. Desktop and terminal](https://github.com/mattpjohnston/cede/milestone/6) | CLI views and recent discovery implemented; live TUI and desktop pending | Find the same request and permitted actions in either view. |
 | [M7. Optional integrations](https://github.com/mattpjohnston/cede/milestone/7) | Standalone boundary enforced; integrations pending | Run without OAP or Baro. Connecting either product must not grant new permissions. |
 
-Finish M2, M3 and M4 on Linux before starting M5 or M6.
+Finish M2, M3 and M4 on Linux before starting M5 or M6. Installers, signing and the
+desktop app wait until then.
 
 ## M2. Share one machine
 
@@ -42,24 +43,28 @@ Build these parts in order:
 3. **Count memory once** ([#40](https://github.com/mattpjohnston/cede/issues/40), [#41](https://github.com/mattpjohnston/cede/issues/41)). Done. Clean, inactive file cache no
    longer counts as used memory. Cede holds back only the part of a reservation
    that a running job has not used.
-4. **Separate agents from their builds** ([#25](https://github.com/mattpjohnston/cede/issues/25)). Give agent sessions and the commands
-   they start different limits. A build should stop before an unrelated agent
-   session does. Include virtual machines, which agents use to
-   test on other systems. On 25 December, agent sessions and a virtual machine
-   had no limit when the computer ran out of memory.
-5. **Accept more requests** ([#42](https://github.com/mattpjohnston/cede/issues/42)). Four running or waiting requests are too few
-   for a person with 10 to 20 agent sessions.
-6. **Wait for capacity** ([#8](https://github.com/mattpjohnston/cede/issues/8)). The queue is done. The pressure holds and
-   pause control below are in [#36](https://github.com/mattpjohnston/cede/issues/36).
-7. **Name a pressure kill** ([#26](https://github.com/mattpjohnston/cede/issues/26)). Record it only when the host reports it, so an
-   agent does not repeat the same command without a change.
-8. **Keep the service available** ([#27](https://github.com/mattpjohnston/cede/issues/27)). Start it at login. After a crash, find any
+4. **Stop the whole job** ([#46](https://github.com/mattpjohnston/cede/issues/46)). Cancelling a job stops every process it started. Its
+   memory stays reserved until they have gone.
+5. **Limit everything agents use** ([#25](https://github.com/mattpjohnston/cede/issues/25)). This is the main part of M2. Cede sets
+   separate limits for agent sessions, builds and virtual machines, and keeps
+   memory back for the desktop and SSH. It also limits process counts and disk
+   priority. The owner turns this on with one command and can undo it. A build
+   should stop before an unrelated session does. On 25 December, sessions and a
+   virtual machine had no limit when the computer ran out of memory. Checking
+   only the work sent to Cede would not have prevented that.
+6. **Keep the service available** ([#27](https://github.com/mattpjohnston/cede/issues/27)). Start it at login. After a crash, find any
    workload that survived and count what it uses before accepting new work.
    Refuse work when that is unknown, and show the owner how to resolve it.
    Never replay a command.
-9. **Move the scripts** ([#28](https://github.com/mattpjohnston/cede/issues/28)). Keep low CPU and disk priority, private scratch space
-   on disk, thread caps, shared compiler slots and the refusal to run without
-   limits. Delete the old capacity checks once their callers have moved.
+7. **Accept more requests** ([#42](https://github.com/mattpjohnston/cede/issues/42)). Four running or waiting requests are too few
+   for a person with 10 to 20 agent sessions.
+8. **Wait for capacity** ([#8](https://github.com/mattpjohnston/cede/issues/8)). The queue is done. The pressure holds and
+   pause control below are in [#36](https://github.com/mattpjohnston/cede/issues/36).
+9. **Name a pressure kill** ([#26](https://github.com/mattpjohnston/cede/issues/26)). Record it only when the host reports it, so an
+   agent does not repeat the same command without a change.
+10. **Move the scripts** ([#28](https://github.com/mattpjohnston/cede/issues/28)). Keep low CPU and disk priority, private scratch space
+    on disk, thread caps, shared compiler slots and the refusal to run without
+    limits. Delete the old capacity checks once their callers have moved.
 
 ### Wait for capacity
 
@@ -130,6 +135,13 @@ replacement before moving a caller.
 
 Test work that starts containers. Docker can place them outside the caller's
 cgroup. Cede must verify the container's limit or say that it is not covered.
+
+## M5. Check native controls
+
+Agents need real systems to test on. Use a Windows 11 and a Linux virtual machine
+on the Linux workstation, and a macOS virtual machine on a Mac. Cede limits what
+the first two can use, but it does not create or manage virtual machines. Test Linux on
+Omarchy as well as Fedora before claiming support for it.
 
 ## M7. Optional integrations
 
