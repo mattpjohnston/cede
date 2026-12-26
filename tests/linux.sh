@@ -339,8 +339,8 @@ HIGHSCRIPT
 
 # Ancestor slice with ONLY MemoryHigh=48M (no MemoryMax on the slice) still
 # constrains a child scope created with --limit-mib 96, and a service inside a
-# MemoryMax=128M scope under that slice keeps v5 control replies compatible
-# with pre-throttle clients while v6 clients see the high-only ancestor too.
+# MemoryMax=128M scope under that slice exposes the high-only ancestor on v6
+# control replies while rejecting older v5 control requests.
 systemctl --user set-property --runtime "$high_only_slice" MemoryHigh=48M MemorySwapMax=0
 systemd-run --user --quiet --collect --scope --slice="$high_only_slice" \
   --unit="$unit-high-only-parent" -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=20s -- \
@@ -368,8 +368,7 @@ XDG_STATE_HOME="$hosvc" "$bin" status --json | jq -e --arg slice "/$high_only_sl
   and any(.enforced_limits[]; (.path | endswith($slice)) and .high_bytes == 50331648 and .max_bytes == null)
 ' >/dev/null
 
-# Pre-throttle v5 client (expecting integer max_bytes on every GroupLimit) only
-# receives entries that have max_bytes set, so it deserialises cleanly.
+# Older v5 control clients are rejected with a clear version mismatch error.
 python3 - "$hosvc/cede/owner.sock" "$hosvc/cede/owner.token" <<'PYEOF'
 import json, pathlib, socket, sys
 
@@ -380,9 +379,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
     s.connect(sock_path)
     s.send(b"\x05" + json.dumps({"Status": {"token": token}}).encode())
     reply = json.loads(s.recv(65536).decode())
-limits = reply["Status"]["enforced_limits"]
-assert len(limits) >= 1, reply
-assert all(isinstance(g.get("max_bytes"), int) for g in limits), limits
+err = reply.get("Error", "")
+assert "version is unsupported" in err and "version 5" in err and "control version 6" in err, reply
 PYEOF
 
 # Removing the scope's last finite memory.max while retaining only the parent

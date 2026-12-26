@@ -49,8 +49,10 @@ receipts from a fresh terminal with `cede status --recent`:
 Add `--json` to any of those commands for machine-readable output. `status`,
 `explain`, `cancel`, and `doctor` report the host, actor user ID, observation
 time, staleness flag, enforced limits, and permitted actions. `inspect` includes
-the same live metadata under `view` for schema 3 receipts and active workloads,
-while offline schema 1 and 2 receipts keep their legacy JSON format. `explain`
+the same live metadata under `view` for saved schema 3 receipts and active
+workloads. Cede supports only receipt schema 3. When Cede finds an older
+receipt, it reports the schema and file path without modifying or deleting the
+file, and `status` and `inspect` still show other valid receipts. `explain`
 also reports check-time `headroom_bytes`, `reserved_bytes`,
 `reserved_used_bytes` when running jobs already use part of that, and
 `sampled_at_unix_ms`, and labels historical check-time limits separately from
@@ -78,9 +80,10 @@ IDs.
   controller is not ready).
 - `1`: Cede refused the operation or encountered an error, including a missing
   cgroup limit or controller, a failed command launch, an unreachable service on
-  `run --service` or `cancel`, a queued workload cancelled before launch, a
-  missing or invalid receipt on `inspect` or `explain`, or `doctor` when the
-  Linux memory controller is not ready.
+  `run --service` or `cancel`, a protocol version mismatch with the service, a
+  queued workload cancelled before launch, a missing or invalid receipt on
+  `inspect`, `explain`, or `serve`, or `doctor` when the Linux memory controller
+  is not ready.
 - `2`: Invalid CLI arguments, such as `--need-mib 0`, `--limit-mib 0`,
   `--wait` with a nonzero duration without `--service`, `--recent 0`, or a
   malformed receipt ID.

@@ -96,7 +96,8 @@ enum Action {
 }
 
 fn read_receipt_if_present(state: &Path, id: Uuid) -> Result<Option<Receipt>> {
-    let data = match std::fs::read(state.join(format!("{id}.json"))) {
+    let path = state.join(format!("{id}.json"));
+    let data = match std::fs::read(&path) {
         Ok(data) => data,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -104,9 +105,28 @@ fn read_receipt_if_present(state: &Path, id: Uuid) -> Result<Option<Receipt>> {
                 .context("Cede cannot read this receipt. Check the ID and state directory.");
         }
     };
-    let receipt: Receipt = serde_json::from_slice(&data)?;
-    receipt.validate(id)?;
-    Ok(Some(receipt))
+    Ok(Some(receipt::parse_receipt_file(&path, id, &data)?))
+}
+
+#[cfg(target_os = "linux")]
+fn query_inspect_if_reachable(state: &Path, id: Uuid) -> Result<Option<view::WorkloadView>> {
+    match linux::service::query_inspect(state, id) {
+        Ok(view) => Ok(view),
+        Err(error) if linux::service::is_protocol_version_mismatch(&error) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_inspect_live_if_reachable(
+    state: &Path,
+    id: Uuid,
+) -> Result<Option<linux::reservations::InspectReply>> {
+    match linux::service::query_inspect_live(state, id) {
+        Ok(reply) => Ok(reply),
+        Err(error) if linux::service::is_protocol_version_mismatch(&error) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
@@ -114,7 +134,7 @@ fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
     {
         if let Some(mut receipt) = read_receipt_if_present(state, id)? {
             let live = if matches!(receipt.outcome, receipt::Outcome::Uncollected) {
-                let view = linux::service::query_inspect(state, id).ok().flatten();
+                let view = query_inspect_if_reachable(state, id)?;
                 if view.is_none()
                     && let Ok(Some(refreshed)) = read_receipt_if_present(state, id)
                 {
@@ -126,14 +146,14 @@ fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
             };
             return Ok(InspectOutput::from_receipt(receipt, live));
         }
-        if let Ok(Some(reply)) = linux::service::query_inspect_live(state, id)
+        if let Some(reply) = query_inspect_live_if_reachable(state, id)?
             && let Some(snapshot) = reply.snapshot
         {
             return Ok(InspectOutput::from_live_snapshot(snapshot, reply.view));
         }
         if let Some(refreshed) = read_receipt_if_present(state, id)? {
             let live = if matches!(refreshed.outcome, receipt::Outcome::Uncollected) {
-                linux::service::query_inspect(state, id).ok().flatten()
+                query_inspect_if_reachable(state, id)?
             } else {
                 None
             };

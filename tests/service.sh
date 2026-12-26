@@ -459,8 +459,10 @@ submit(connect(), own_cgroup(), own_start(), streams, "environment")
 read_end, write_end = os.pipe()
 submit(connect(), own_cgroup(), own_start(), streams + [read_end], "sealed")
 submit(connect(), own_cgroup(), own_start(), streams + [unsealed_env()], "sealed")
-# An older client did not send its environment or position.
-submit(connect(), own_cgroup(), own_start(), streams, "version is unsupported", version=7)
+# Older run protocol versions are refused with a clear version mismatch error.
+for old_version in (2, 4, 7):
+    submit(connect(), own_cgroup(), own_start(), streams, f"version {old_version}", version=old_version)
+    submit(connect(), own_cgroup(), own_start(), streams, "run version 8", version=old_version)
 PYEOF
 test ! -e unexpected
 echo 'PASS: refused callers that were bounded elsewhere, exited, moved or sent no environment'
@@ -656,7 +658,7 @@ grep -F "Live enforced limit on " "$state/explain.txt" >/dev/null
 python3 - "$state/cede/owner.sock" "$trap_id" >"$state/unauth.out" <<'PYEOF'
 import json, socket, sys
 sock_path, wid = sys.argv[1], sys.argv[2]
-req = b"\x03" + json.dumps({
+req = b"\x06" + json.dumps({
     "Cancel": {
         "token": "0" * 64,
         "id": wid,
@@ -915,48 +917,33 @@ jq -e --arg id "$qb_id" '
 grep -F 'This queued state is live in the service and not saved to disk yet.' "$state/q-inspect.txt" >/dev/null
 if grep -F 'Cede saved this result at' "$state/q-inspect.txt"; then exit 1; fi
 
-# Legacy version 3 control clients must never receive undecodable queued/cancelled
-# enum variants or silently cancel queued work before failing to decode.
+# Older control protocol versions 3 and 5 are rejected with a clear version
+# mismatch error without cancelling queued work.
 qa_id=$(awk '/^cede: receipt / {print $3}' "$state/qa.err")
 python3 - "$state/cede/owner.sock" "$state/cede/owner.token" "$qa_id" "$qb_id" <<'PYEOF'
 import json, pathlib, socket, sys
 
 sock_path, token_path, run_id, queue_id = sys.argv[1:5]
 token = pathlib.Path(token_path).read_text(encoding="utf-8").strip()
-legacy_states = {"starting", "running", "cancel_pending", "deferred", "launch_failed", "completed", "unknown"}
 
-def send_v3(payload):
+def send_control(version, payload):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
         s.settimeout(5.0)
         s.connect(sock_path)
-        s.send(b"\x03" + json.dumps(payload).encode())
+        s.send(bytes([version]) + json.dumps(payload).encode())
         return json.loads(s.recv(65536).decode())
 
-status = send_v3({"Status": {"token": token}})
-assert "Status" in status, status
-workloads = status["Status"]["workloads"]
-assert all(w["state"] in legacy_states for w in workloads), workloads
-assert all(w["id"] != queue_id for w in workloads), workloads
-assert any(w["id"] == run_id and w["state"] == "running" for w in workloads), workloads
-
-insp_run = send_v3({"Inspect": {"id": run_id, "token": None}})
-assert "Inspect" in insp_run and insp_run["Inspect"]["id"] == run_id and insp_run["Inspect"]["state"] == "running", insp_run
-assert "cancel" not in insp_run["Inspect"]["permissions"], insp_run
-
-insp_q = send_v3({"Inspect": {"id": queue_id, "token": token}})
-assert "Error" in insp_q and "newer cede client" in insp_q["Error"], insp_q
-
-cancel_q = send_v3({
-    "Cancel": {
-        "token": token,
-        "id": queue_id,
-        "expected_pid": None,
-        "expected_start_ticks": None,
-    }
-})
-assert "Error" in cancel_q and "newer cede client" in cancel_q["Error"], cancel_q
+for old_version in (3, 5):
+    for req in (
+        {"Status": {"token": token}},
+        {"Inspect": {"id": run_id, "token": None}},
+        {"Cancel": {"token": token, "id": queue_id, "expected_pid": None, "expected_start_ticks": None}},
+    ):
+        reply = send_control(old_version, req)
+        err = reply.get("Error", "")
+        assert "version is unsupported" in err and f"version {old_version}" in err and "control version 6" in err, reply
 PYEOF
-# Confirm the legacy v3 cancel refusal left qb_id untouched in the queue.
+# Confirm the rejected old-version cancel left qb_id untouched in the queue.
 "$bin" status --json | jq -e --arg id "$qb_id" 'any(.workloads[]; .id == $id and .state == "queued")' >/dev/null
 
 "$bin" explain "$qb_id" --json | jq -e --arg id "$qb_id" '
@@ -977,7 +964,7 @@ grep -F "cede cancel $qb_id" "$state/q-explain.txt" >/dev/null
 python3 - "$state/cede/owner.sock" "$qb_id" <<'PYEOF'
 import json, socket, sys
 sock_path, wid = sys.argv[1], sys.argv[2]
-req = b"\x03" + json.dumps({
+req = b"\x06" + json.dumps({
     "Cancel": {
         "token": "0" * 64,
         "id": wid,
@@ -1454,3 +1441,18 @@ expect_serve_refused restart
 grep -F "Receipt $id has no final result" restart
 printf 'once\n' | cmp - crash-starts
 echo 'PASS: restart refused unresolved work without repeating it'
+
+# Serve must refuse to start when an unresolved old-schema receipt sits in the
+# state directory, naming its schema and file without modifying or deleting it.
+rm "cede/$id.json"
+old_id='22222222-2222-4222-8222-222222222222'
+old_file="$state/cede/$old_id.json"
+printf '{"schema":1,"id":"%s","host":"old","uid":1000,"sampled_at_unix_ms":1,"recorded_at_unix_ms":2,"requested_bytes":1,"memory":{"available_bytes":10,"reserve_bytes":1,"ceiling_bytes":4,"cgroup_free_bytes":3,"headroom_bytes":3},"outcome":{"kind":"uncollected"}}\n' "$old_id" >"$old_file"
+cp "$old_file" old-receipt.orig
+expect_serve_refused old-serve.err
+grep -F "schema 1" old-serve.err >/dev/null
+grep -F "$old_file" old-serve.err >/dev/null
+grep -F "still running" old-serve.err >/dev/null
+cmp old-receipt.orig "$old_file"
+rm "$old_file"
+echo 'PASS: serve refused an unresolved old receipt without modifying or deleting it'

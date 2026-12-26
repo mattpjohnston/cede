@@ -6,9 +6,9 @@ mod usage;
 
 use crate::{
     receipt::{
-        BindingLimit, Boundary, GroupLimit, MAX_RECEIPTS, Memory, Outcome, Reason, Receipt,
-        Reserved, WaitRecord, WaitResolution, effective_limits, now_unix_ms, receipt_files,
-        scan_receipts,
+        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, MAX_RECEIPTS, Memory, Outcome, Reason,
+        Receipt, Reserved, WaitRecord, WaitResolution, effective_limits, now_unix_ms,
+        read_receipt_file, receipt_files, scan_receipts,
     },
     view::{ActionPermission, DoctorReport, ServiceHealth, StatusReport},
 };
@@ -440,8 +440,9 @@ pub(super) fn save_with_on_persisted(
             if remaining < MAX_RECEIPTS {
                 break;
             }
-            let old: Receipt = serde_json::from_slice(&fs::read(&path)?)?;
-            if old.validate(id).is_ok() && !matches!(old.outcome, Outcome::Uncollected) {
+            if let Ok(old) = read_receipt_file(&path, id)
+                && !matches!(old.outcome, Outcome::Uncollected)
+            {
                 fs::remove_file(path)?;
                 remaining -= 1;
             }
@@ -591,7 +592,7 @@ fn build_receipt_at(
 ) -> Result<Receipt> {
     let recorded_at_unix_ms = now_unix_ms()?.max(sampled_at_unix_ms);
     Ok(Receipt {
-        schema: 3,
+        schema: CURRENT_SCHEMA,
         id,
         uid: getuid().as_raw(),
         host: hostname()?,
@@ -655,7 +656,7 @@ fn persist_pre_scope_failure(
     });
     let recorded_at = now_unix_ms()?;
     let failed = Receipt {
-        schema: 3,
+        schema: CURRENT_SCHEMA,
         id,
         uid: getuid().as_raw(),
         host: hostname()?,
@@ -1246,7 +1247,7 @@ fn supervise(
 }
 
 pub fn status(state: &Path, recent_limit: Option<usize>) -> Result<StatusReport> {
-    let service_state = match service::query_status(state) {
+    let service_state = match service::query_status(state)? {
         service::StatusQuery::Live(mut report) => {
             if let Some(limit) = recent_limit {
                 report.attach_recent(scan_receipts(state), limit);
@@ -1297,7 +1298,7 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
             .args(["--user", "show", "--property=Version"])
             .output()
             .is_ok_and(|out| out.status.success());
-    let (service_state, cancel_authorized) = service::ping_service(state);
+    let (service_state, cancel_authorized) = service::ping_service(state)?;
     let scan = scan_receipts(state);
     let mut permissions = vec![
         ActionPermission::Doctor,
