@@ -351,13 +351,22 @@ fn sampler_ignores_stale_release_slot_hold_id() {
     handle.join().expect("sampler joined");
 }
 
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn signal_scope_once_signals_remaining_processes_when_target_already_exited() {
     let real_cgroup = current_cgroup_path().expect("current cgroup");
     let dir = tempfile::tempdir().expect("tempdir");
     let ready = dir.path().join("ready");
     let got_term = dir.path().join("got-term");
-    let mut survivor = Command::new("sh")
+    let survivor = Command::new("sh")
         .args([
             "-c",
             "trap 'touch \"$1\"; exit 0' TERM; touch \"$2\"; while :; do sleep 0.05; done",
@@ -367,7 +376,8 @@ fn signal_scope_once_signals_remaining_processes_when_target_already_exited() {
         .arg(&ready)
         .spawn()
         .expect("spawn survivor");
-    let survivor_pid = survivor.id();
+    let survivor = KillOnDrop(survivor);
+    let survivor_pid = survivor.0.id();
     let wait_ready = Instant::now() + TIMEOUT;
     while !ready.exists() {
         assert!(
@@ -401,7 +411,6 @@ fn signal_scope_once_signals_remaining_processes_when_target_already_exited() {
         );
         thread::sleep(Duration::from_millis(5));
     }
-    let _ = survivor.wait();
 }
 
 #[test]

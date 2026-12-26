@@ -76,10 +76,6 @@ impl JobCgroup {
         Ok(cgroup)
     }
 
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
     pub fn events_fd(&self) -> &OwnedFd {
         &self.events
     }

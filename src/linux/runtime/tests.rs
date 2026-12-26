@@ -407,6 +407,32 @@ fn worker_died_on_panic_and_early_return_runs_detached_cleanup_on_third_thread()
         assert_eq!(workloads.len(), 1);
         assert!(workloads[0].0.outcome.is_none());
 
+        // A survivor in the scope still counts as this job's child, so it cannot
+        // start independent work while the scope is being cleaned up.
+        let late_uuid = Uuid::new_v4();
+        let (late_tx, late_rx) = mpsc::channel();
+        mock.runtime
+            .owner_tx
+            .send(OwnerMessage::Submit {
+                connection_id: ConnId(round + 100),
+                id: JobId(late_uuid.as_u128()),
+                uuid: late_uuid,
+                requested_bytes: NonZeroU64::MIN,
+                limit_bytes: None,
+                wait_ms: 0,
+                caller_cgroup: format!("{scope_path}/late"),
+                ancestors: Vec::new(),
+                job_tx: late_tx,
+            })
+            .expect("submit from survivor");
+        assert!(matches!(
+            late_rx.recv_timeout(TIMEOUT),
+            Ok(JobCommand::Notify(ClientNotice::Rejected(
+                _,
+                "parent stopping"
+            )))
+        ));
+
         release_tx.send(()).expect("release cleanup");
         let deadline = Instant::now() + TIMEOUT;
         loop {

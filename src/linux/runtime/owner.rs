@@ -131,10 +131,12 @@ impl Drop for Owner {
 impl Owner {
     fn resolve_parent(&self, caller_cgroup: &str, ancestors: &[(u32, u64)]) -> Option<JobId> {
         for (&id, meta) in &self.jobs {
+            // Use the recorded path: detached cleanup takes the cgroup handle, but
+            // a survivor in that scope is still this job's child.
             if meta
-                .cgroup
+                .live
                 .as_ref()
-                .is_some_and(|cgroup| is_same_or_descendant(caller_cgroup, cgroup.path()))
+                .is_some_and(|live| is_same_or_descendant(caller_cgroup, &live.scope))
             {
                 return Some(id);
             }
