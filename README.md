@@ -130,7 +130,7 @@ every service job runs in a sibling scope under that slice. Keep this shell
 open while trying the service.
 
 ```sh
-slice="app-cede-try.slice"
+slice="app-cede-try-$$.slice"
 systemctl --user set-property --runtime "$slice" MemoryMax=128M MemorySwapMax=0
 systemd-run --user --scope --collect --slice="$slice" -- bash
 export XDG_STATE_HOME="$(mktemp -d)"
