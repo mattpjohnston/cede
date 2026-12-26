@@ -43,18 +43,32 @@ fn inspect_rejects_missing_mismatched_or_inconsistent_receipts() {
     std::fs::create_dir(&dir).unwrap();
     let file = dir.join(format!("{ID}.json"));
     let mut receipt = serde_json::json!({
-        "schema":1, "id": ID, "host":"test-host", "uid":1000, "sampled_at_unix_ms":1,
-        "recorded_at_unix_ms":2, "requested_bytes":1,
-        "memory":{"available_bytes":10, "reserve_bytes":1, "ceiling_bytes":4,
-            "cgroup_free_bytes":3, "headroom_bytes":3}, "outcome":{"kind":"uncollected"}
+        "schema": 3, "id": ID, "host": "test-host", "uid": 1000, "sampled_at_unix_ms": 1,
+        "recorded_at_unix_ms": 2, "requested_bytes": 1,
+        "memory": {
+            "available_bytes": 10, "reserve_bytes": 1, "ceiling_bytes": 4,
+            "cgroup_free_bytes": 3, "headroom_bytes": 3,
+            "limits": [
+                {"path": "/pool/job", "max_bytes": 4, "current_bytes": 0},
+                {"path": "/pool", "max_bytes": 10, "current_bytes": 7}
+            ]
+        },
+        "boundary": {
+            "kind": "inherited_cgroup",
+            "cgroup": "/pool/job",
+            "covers": ["command", "ordinary_children", "same_cgroup_processes"],
+            "leaves_outside": ["sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "outcome": {"kind": "uncollected"}
     });
     std::fs::write(&file, receipt.to_string()).unwrap();
     let saved = inspect();
     assert!(saved.status.success());
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&saved.stdout).unwrap(),
-        receipt
-    );
+    let saved_json: serde_json::Value = serde_json::from_slice(&saved.stdout).unwrap();
+    assert_eq!(saved_json["schema"], 3);
+    assert_eq!(saved_json["id"], ID);
+    assert_eq!(saved_json["view"]["state"], "unknown");
+    assert_eq!(saved_json["view"]["stale"], true);
     for (outcome, expected) in [
         (
             serde_json::json!({"kind":"uncollected"}),
@@ -84,21 +98,9 @@ fn inspect_rejects_missing_mismatched_or_inconsistent_receipts() {
         assert!(message.contains("test-host"));
     }
 
-    let mut evidence = receipt.clone();
-    evidence["schema"] = serde_json::json!(2);
-    std::fs::write(&file, evidence.to_string()).unwrap();
-    assert!(
-        !inspect().status.success(),
-        "accepted missing cgroup evidence"
-    );
-    evidence["memory"]["limits"] = serde_json::json!([
-        {"path":"/pool/job", "max_bytes":4, "current_bytes":0},
-        {"path":"/pool", "max_bytes":10, "current_bytes":7}
-    ]);
-    std::fs::write(&file, evidence.to_string()).unwrap();
-    assert!(inspect().status.success());
-    evidence["memory"]["limits"][1]["current_bytes"] = serde_json::json!(9);
-    std::fs::write(&file, evidence.to_string()).unwrap();
+    let mut stale_parent = receipt.clone();
+    stale_parent["memory"]["limits"][1]["current_bytes"] = serde_json::json!(9);
+    std::fs::write(&file, stale_parent.to_string()).unwrap();
     assert!(
         !inspect().status.success(),
         "accepted stale parent headroom"
@@ -382,48 +384,6 @@ fn explain_marks_offline_uncollected_receipts_stale() {
     assert!(text.contains("test-host"));
     assert!(text.contains("stale"));
     assert!(text.contains("Permitted actions are inspect, explain."));
-
-    // Legacy schema 1 and schema 2 uncollected receipts keep their legacy
-    // inspect JSON shape while explain still reports stale=true and permissions.
-    for schema in [1u8, 2u8] {
-        let mut legacy = serde_json::json!({
-            "schema": schema, "id": ID, "host": "legacy-host", "uid": 1000,
-            "sampled_at_unix_ms": 1, "recorded_at_unix_ms": 2, "requested_bytes": 1,
-            "memory": {
-                "available_bytes": 10, "reserve_bytes": 1, "ceiling_bytes": 4,
-                "cgroup_free_bytes": 3, "headroom_bytes": 3
-            },
-            "outcome": {"kind": "uncollected"}
-        });
-        if schema == 2 {
-            legacy["memory"]["limits"] = serde_json::json!([
-                {"path": "/pool/job.scope", "max_bytes": 4, "current_bytes": 1}
-            ]);
-        }
-        std::fs::write(&file, legacy.to_string()).unwrap();
-        let legacy_inspect = Command::new(BIN)
-            .env("XDG_STATE_HOME", state.path())
-            .args(["inspect", ID, "--json"])
-            .output()
-            .unwrap();
-        assert!(legacy_inspect.status.success());
-        let inspected: serde_json::Value = serde_json::from_slice(&legacy_inspect.stdout).unwrap();
-        assert!(inspected.get("view").is_none());
-
-        let legacy_explain = Command::new(BIN)
-            .env("XDG_STATE_HOME", state.path())
-            .args(["explain", ID, "--json"])
-            .output()
-            .unwrap();
-        assert!(legacy_explain.status.success());
-        let explained: serde_json::Value = serde_json::from_slice(&legacy_explain.stdout).unwrap();
-        assert_eq!(explained["stale"], true);
-        assert_eq!(explained["state"], "unknown");
-        assert_eq!(
-            explained["permissions"],
-            serde_json::json!(["inspect", "explain"])
-        );
-    }
 }
 
 fn run_cede(state: &std::path::Path, args: &[&str]) -> std::process::Output {
@@ -528,70 +488,6 @@ fn inspect_and_explain_distinguish_deferred_and_launch_failed_states() {
         assert!(explain_str.contains("Check-time headroom was 128 MiB (134217728 bytes)."));
         assert!(explain_str.contains("Unix time 1700000000000 ms ("));
         assert!(explain_str.contains("ago)"));
-    }
-}
-
-#[test]
-fn legacy_deferred_and_launch_failed_preserve_inspect_and_report_explain_state() {
-    let state = tempdir().unwrap();
-    let dir = state.path().join("cede");
-    std::fs::create_dir(&dir).unwrap();
-    let file = dir.join(format!("{ID}.json"));
-
-    for schema in [1u8, 2u8] {
-        for (outcome, requested_bytes, expected_state) in [
-            (
-                serde_json::json!({"kind": "deferred", "reason": "memory"}),
-                5u64,
-                "deferred",
-            ),
-            (
-                serde_json::json!({"kind": "launch_failed"}),
-                1u64,
-                "launch_failed",
-            ),
-        ] {
-            let mut legacy = serde_json::json!({
-                "schema": schema, "id": ID, "host": "legacy-host", "uid": 1000,
-                "sampled_at_unix_ms": 100, "recorded_at_unix_ms": 200,
-                "requested_bytes": requested_bytes,
-                "memory": {
-                    "available_bytes": 10, "reserve_bytes": 1, "ceiling_bytes": 4,
-                    "cgroup_free_bytes": 3, "headroom_bytes": 3
-                },
-                "outcome": outcome
-            });
-            if schema == 2 {
-                legacy["memory"]["limits"] = serde_json::json!([
-                    {"path": "/pool/job.scope", "max_bytes": 4, "current_bytes": 1}
-                ]);
-            }
-            std::fs::write(&file, legacy.to_string()).unwrap();
-
-            let legacy_inspect = Command::new(BIN)
-                .env("XDG_STATE_HOME", state.path())
-                .args(["inspect", ID, "--json"])
-                .output()
-                .unwrap();
-            assert!(legacy_inspect.status.success());
-            let inspected: serde_json::Value =
-                serde_json::from_slice(&legacy_inspect.stdout).unwrap();
-            assert_eq!(inspected, legacy);
-
-            let legacy_explain = Command::new(BIN)
-                .env("XDG_STATE_HOME", state.path())
-                .args(["explain", ID, "--json"])
-                .output()
-                .unwrap();
-            assert!(legacy_explain.status.success());
-            let explained: serde_json::Value =
-                serde_json::from_slice(&legacy_explain.stdout).unwrap();
-            assert_eq!(explained["state"], expected_state);
-            assert_eq!(explained["stale"], false);
-            assert_eq!(explained["sampled_at_unix_ms"], 100);
-            assert_eq!(explained["headroom_bytes"], 3);
-            assert_eq!(explained["reserved_bytes"], 0);
-        }
     }
 }
 
@@ -1601,13 +1497,36 @@ fn inspect_and_explain_format_host_memory_expiry() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn status_falls_back_to_legacy_control_version_3() {
+fn control_commands_report_protocol_version_mismatch_against_old_service() {
     use rustix::net::{self, AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketType};
+    use std::os::unix::fs::PermissionsExt;
     use std::thread;
 
     let state = tempdir().unwrap();
     let dir = state.path().join("cede");
     std::fs::create_dir(&dir).unwrap();
+    let token_path = dir.join("owner.token");
+    std::fs::write(&token_path, "0".repeat(64)).unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mib = 1024u64 * 1024;
+    let uncollected_id = "60000000-0000-4000-8000-000000000001";
+    let completed_id = "60000000-0000-4000-8000-000000000002";
+    write_offline_receipt(
+        &dir,
+        uncollected_id,
+        1_700_000_001_000,
+        16 * mib,
+        &serde_json::json!({"kind": "uncollected"}),
+    );
+    write_offline_receipt(
+        &dir,
+        completed_id,
+        1_700_000_002_000,
+        16 * mib,
+        &serde_json::json!({"kind": "exited", "code": 0}),
+    );
+
     let sock_path = dir.join("owner.sock");
     let listener = net::socket_with(
         AddressFamily::UNIX,
@@ -1619,13 +1538,15 @@ fn status_falls_back_to_legacy_control_version_3() {
     net::bind(&listener, &SocketAddrUnix::new(&sock_path).unwrap()).unwrap();
     net::listen(&listener, 4).unwrap();
 
+    // Simulate an older service that rejects control version 6. Each command
+    // must send version 6 once and report a clear version mismatch error
+    // without falling back to versions 5 or 3.
     let server = thread::spawn(move || {
-        // First two connections: new client sends v6 then v5; old service rejects both.
         let mut buf = [0u8; 4096];
-        for expected_ver in [6u8, 5u8] {
+        for _ in 0..4 {
             let conn = net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
             let n = rustix::io::read(&conn, &mut buf).unwrap();
-            assert_eq!(buf[0], expected_ver);
+            assert_eq!(buf[0], 6, "client must send control version 6 only");
             assert!(n > 1);
             net::send(
                 &conn,
@@ -1636,41 +1557,27 @@ fn status_falls_back_to_legacy_control_version_3() {
             net::send(&conn, &[1u8], SendFlags::NOSIGNAL).unwrap();
             drop(conn);
         }
-
-        // Third connection: client falls back to legacy version 3.
-        let conn2 = net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
-        let n2 = rustix::io::read(&conn2, &mut buf).unwrap();
-        assert_eq!(buf[0], 3);
-        assert!(n2 > 1);
-        let reply = serde_json::json!({
-            "Status": {
-                "host": "legacy-service",
-                "actor": 1000,
-                "observed_at_unix_ms": 1_700_000_000_000u64,
-                "stale": false,
-                "service_state": "running",
-                "service_cgroup": "/pool",
-                "enforced_limits": [],
-                "total_reserved_bytes": 0,
-                "receipt_scan_ok": true,
-                "permissions": ["doctor", "status", "inspect", "explain"],
-                "workloads": []
-            }
-        });
-        net::send(&conn2, reply.to_string().as_bytes(), SendFlags::NOSIGNAL).unwrap();
-        drop(conn2);
     });
 
-    let out = run_cede(state.path(), &["status", "--json"]);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(parsed["service_state"], "running");
-    assert_eq!(parsed["host"], "legacy-service");
-    assert_eq!(parsed["stale"], false);
+    for args in [
+        vec!["status", "--json"],
+        vec!["doctor", "--json"],
+        vec!["cancel", uncollected_id],
+        vec!["inspect", uncollected_id, "--json"],
+    ] {
+        let out = run_cede(state.path(), &args);
+        assert_eq!(out.status.code(), Some(1), "args: {args:?}");
+        assert_eq!(out.stdout, b"", "args: {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("version is unsupported") && stderr.contains("control version 6"),
+            "args {args:?} stderr: {stderr}"
+        );
+    }
+
+    // Completed receipts on disk remain inspectable offline without calling the service.
+    let completed = run_cede(state.path(), &["inspect", completed_id, "--json"]);
+    assert!(completed.status.success());
     server.join().unwrap();
 }
 
@@ -2007,17 +1914,6 @@ fn inspect_rejects_mismatched_memory_high_receipts() {
         .unwrap()
         .remove("high_bytes");
 
-    let schema2_with_high = serde_json::json!({
-        "schema": 2, "id": ID, "host": "legacy-host", "uid": 1000,
-        "sampled_at_unix_ms": 1, "recorded_at_unix_ms": 2, "requested_bytes": 1,
-        "memory": {
-            "available_bytes": 10, "reserve_bytes": 1, "ceiling_bytes": 4,
-            "cgroup_free_bytes": 3, "headroom_bytes": 3,
-            "limits": [{"path": "/pool", "max_bytes": 8, "high_bytes": 4, "current_bytes": 1}]
-        },
-        "outcome": {"kind": "exited", "code": 0}
-    });
-
     let mut wrong_static = throttle_deferred.clone();
     wrong_static["memory"]["static_limit"]["kind"] = serde_json::json!("memory_max");
     wrong_static["memory"]["static_limit"]["limit_bytes"] = serde_json::json!(18_432 * mib);
@@ -2038,7 +1934,6 @@ fn inspect_rejects_mismatched_memory_high_receipts() {
             "group limit with neither max_bytes nor high_bytes",
             empty_group,
         ),
-        ("schema 2 receipt with high_bytes", schema2_with_high),
     ] {
         std::fs::write(&file, bad.to_string()).unwrap();
         assert!(
@@ -2051,43 +1946,13 @@ fn inspect_rejects_mismatched_memory_high_receipts() {
 }
 
 #[test]
-fn legacy_pre_issue_23_receipts_remain_readable_across_all_schemas() {
+fn pre_throttle_schema_3_receipts_remain_readable() {
     let state = tempdir().unwrap();
     let dir = state.path().join("cede");
     std::fs::create_dir(&dir).unwrap();
     let mib = 1024u64 * 1024;
-
-    let id1 = "50000000-0000-4000-8000-000000000001";
-    let id2 = "50000000-0000-4000-8000-000000000002";
     let id3 = "50000000-0000-4000-8000-000000000003";
 
-    let s1 = serde_json::json!({
-        "schema": 1, "id": id1, "host": "old-host", "uid": 1000,
-        "sampled_at_unix_ms": 1_700_000_001_000u64,
-        "recorded_at_unix_ms": 1_700_000_001_100u64,
-        "requested_bytes": 4 * mib,
-        "memory": {
-            "available_bytes": 512 * mib, "reserve_bytes": 64 * mib,
-            "ceiling_bytes": 128 * mib, "cgroup_free_bytes": 100 * mib,
-            "headroom_bytes": 100 * mib
-        },
-        "outcome": {"kind": "exited", "code": 0}
-    });
-    let s2 = serde_json::json!({
-        "schema": 2, "id": id2, "host": "old-host", "uid": 1000,
-        "sampled_at_unix_ms": 1_700_000_002_000u64,
-        "recorded_at_unix_ms": 1_700_000_002_100u64,
-        "requested_bytes": 4 * mib,
-        "memory": {
-            "available_bytes": 512 * mib, "reserve_bytes": 64 * mib,
-            "ceiling_bytes": 128 * mib, "cgroup_free_bytes": 100 * mib,
-            "headroom_bytes": 100 * mib,
-            "limits": [
-                {"path": "/pool/job.scope", "max_bytes": 128 * mib, "current_bytes": 28 * mib}
-            ]
-        },
-        "outcome": {"kind": "exited", "code": 0}
-    });
     let s3_pre23 = serde_json::json!({
         "schema": 3, "id": id3, "host": "old-host", "uid": 1000,
         "sampled_at_unix_ms": 1_700_000_003_000u64,
@@ -2110,38 +1975,136 @@ fn legacy_pre_issue_23_receipts_remain_readable_across_all_schemas() {
         },
         "outcome": {"kind": "deferred", "reason": "memory"}
     });
-
-    for (id, payload) in [(id1, &s1), (id2, &s2), (id3, &s3_pre23)] {
-        std::fs::write(dir.join(format!("{id}.json")), payload.to_string()).unwrap();
-    }
-
-    for (id, expected) in [(id1, &s1), (id2, &s2)] {
-        let out = run_cede(state.path(), &["inspect", id, "--json"]);
-        assert!(out.status.success());
-        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(&parsed, expected);
-    }
+    std::fs::write(dir.join(format!("{id3}.json")), s3_pre23.to_string()).unwrap();
 
     let out3 = run_cede(state.path(), &["inspect", id3, "--json"]);
     assert!(out3.status.success());
     let parsed3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
     assert!(parsed3["memory"].get("binding_limit").is_none());
     assert!(parsed3["memory"]["limits"][0].get("high_bytes").is_none());
+    assert!(run_cede(state.path(), &["inspect", id3]).status.success());
 
-    for id in [id1, id2, id3] {
-        assert!(run_cede(state.path(), &["inspect", id]).status.success());
-        let exp = run_cede(state.path(), &["explain", id, "--json"]);
-        assert!(exp.status.success());
-        let exp_val: serde_json::Value = serde_json::from_slice(&exp.stdout).unwrap();
-        assert!(exp_val.get("binding_limit").is_none());
-        assert!(run_cede(state.path(), &["explain", id]).status.success());
-    }
+    let exp = run_cede(state.path(), &["explain", id3, "--json"]);
+    assert!(exp.status.success());
+    let exp_val: serde_json::Value = serde_json::from_slice(&exp.stdout).unwrap();
+    assert!(exp_val.get("binding_limit").is_none());
+    assert!(run_cede(state.path(), &["explain", id3]).status.success());
 
     let status_out = run_cede(state.path(), &["status", "--recent", "10", "--json"]);
     assert!(status_out.status.success());
     let status_val: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(status_val["receipt_scan_ok"], true);
-    assert_eq!(status_val["recent"].as_array().unwrap().len(), 3);
+    assert_eq!(status_val["recent"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn old_receipt_schemas_are_reported_untouched_without_blocking_other_receipts() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let mib = 1024u64 * 1024;
+    let (id1, id2, id3, id4) = (
+        "50000000-0000-4000-8000-000000000001",
+        "50000000-0000-4000-8000-000000000002",
+        "50000000-0000-4000-8000-000000000003",
+        "50000000-0000-4000-8000-000000000004",
+    );
+    let bytes1 = serde_json::json!({
+        "schema": 1, "id": id1, "host": "old-host", "uid": 1000,
+        "sampled_at_unix_ms": 1_700_000_001_000u64, "recorded_at_unix_ms": 1_700_000_001_100u64,
+        "requested_bytes": 4 * mib,
+        "memory": {
+            "available_bytes": 512 * mib, "reserve_bytes": 64 * mib,
+            "ceiling_bytes": 128 * mib, "cgroup_free_bytes": 100 * mib, "headroom_bytes": 100 * mib
+        },
+        "outcome": {"kind": "exited", "code": 0}
+    })
+    .to_string();
+    let bytes2 = serde_json::json!({
+        "schema": 2, "id": id2, "host": "old-host", "uid": 1000,
+        "sampled_at_unix_ms": 1_700_000_002_000u64, "recorded_at_unix_ms": 1_700_000_002_100u64,
+        "requested_bytes": 4 * mib,
+        "memory": {
+            "available_bytes": 512 * mib, "reserve_bytes": 64 * mib,
+            "ceiling_bytes": 128 * mib, "cgroup_free_bytes": 100 * mib, "headroom_bytes": 100 * mib,
+            "limits": [{"path": "/pool/job.scope", "max_bytes": 128 * mib, "current_bytes": 28 * mib}]
+        },
+        "outcome": {"kind": "uncollected"}
+    })
+    .to_string();
+
+    let (path1, path2) = (
+        dir.join(format!("{id1}.json")),
+        dir.join(format!("{id2}.json")),
+    );
+    std::fs::write(&path1, &bytes1).unwrap();
+    std::fs::write(&path2, &bytes2).unwrap();
+    write_offline_receipt(
+        &dir,
+        id3,
+        1_700_000_003_000,
+        16 * mib,
+        &serde_json::json!({"kind": "exited", "code": 0}),
+    );
+    write_offline_receipt(
+        &dir,
+        id4,
+        1_700_000_004_000,
+        16 * mib,
+        &serde_json::json!({"kind": "uncollected"}),
+    );
+
+    for (id, schema, path) in [(id1, 1u8, &path1), (id2, 2u8, &path2)] {
+        let path_str = path.display().to_string();
+        for args in [
+            vec!["inspect", id],
+            vec!["inspect", id, "--json"],
+            vec!["explain", id],
+            vec!["explain", id, "--json"],
+        ] {
+            let out = run_cede(state.path(), &args);
+            assert_eq!(out.status.code(), Some(1), "args: {args:?}");
+            assert_eq!(out.stdout, b"", "args: {args:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stderr.lines().count(), 1, "expected one line: {stderr}");
+            assert!(
+                stderr.contains(&format!("schema {schema}"))
+                    && stderr.contains(&path_str)
+                    && stderr.contains("schema 3"),
+                "unexpected stderr for schema {schema}: {stderr}"
+            );
+        }
+    }
+
+    for id in [id3, id4] {
+        let out = run_cede(state.path(), &["inspect", id, "--json"]);
+        assert!(out.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["id"], id);
+        assert_eq!(parsed["schema"], 3);
+    }
+
+    let status_out = run_cede(state.path(), &["status", "--recent", "10", "--json"]);
+    assert!(status_out.status.success());
+    let status_val: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_val["receipt_scan_ok"], false);
+    let scan_err = status_val["receipt_scan_error"].as_str().unwrap();
+    assert!(scan_err.contains("schema 1") && scan_err.contains(&path1.display().to_string()));
+    assert!(scan_err.contains("schema 2") && scan_err.contains(&path2.display().to_string()));
+    assert_eq!(status_val["workloads"][0]["id"], id4);
+    assert_eq!(status_val["recent"][0]["id"], id3);
+
+    let doc_out = run_cede(state.path(), &["doctor", "--json"]);
+    let doc_val: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_val["receipt_scan_ok"], false);
+    let doc_err = doc_val["receipt_scan_error"].as_str().unwrap();
+    assert!(doc_err.contains("schema 1") && doc_err.contains(&path1.display().to_string()));
+    assert!(doc_err.contains("schema 2") && doc_err.contains(&path2.display().to_string()));
+    assert_eq!(doc_val["unresolved_receipts"], serde_json::json!([id4]));
+
+    // Old receipt files must not be modified or deleted.
+    assert_eq!(std::fs::read_to_string(&path1).unwrap(), bytes1);
+    assert_eq!(std::fs::read_to_string(&path2).unwrap(), bytes2);
 }
 
 fn recheck_failed_receipt() -> serde_json::Value {

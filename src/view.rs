@@ -151,8 +151,7 @@ pub struct LiveInfo {
 pub struct InspectOutput {
     #[serde(flatten)]
     pub receipt: Receipt,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub view: Option<LiveInfo>,
+    pub view: LiveInfo,
     #[serde(skip)]
     saved_on_disk: bool,
 }
@@ -169,7 +168,7 @@ impl InspectOutput {
 
     fn build(receipt: Receipt, live: Option<WorkloadView>, saved_on_disk: bool) -> Self {
         let view = if let Some(active) = live {
-            Some(LiveInfo {
+            LiveInfo {
                 actor: active.actor,
                 observed_at_unix_ms: active.observed_at_unix_ms,
                 stale: active.stale,
@@ -179,11 +178,11 @@ impl InspectOutput {
                 start_time_ticks: active.start_time_ticks,
                 queue: active.queue,
                 enforced_limits: active.enforced_limits,
-            })
-        } else if receipt.schema >= 3 {
+            }
+        } else {
             let state = WorkloadState::from_outcome(&receipt.outcome);
             let is_stale = state == WorkloadState::Unknown;
-            Some(LiveInfo {
+            LiveInfo {
                 actor: receipt.uid,
                 observed_at_unix_ms: receipt.recorded_at_unix_ms,
                 stale: is_stale,
@@ -193,9 +192,7 @@ impl InspectOutput {
                 start_time_ticks: None,
                 queue: None,
                 enforced_limits: receipt.memory.limits.clone(),
-            })
-        } else {
-            None
+            }
         };
         Self {
             receipt,
@@ -209,78 +206,77 @@ impl fmt::Display for InspectOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let now_ms = now_unix_ms().ok();
         self.receipt.fmt_display(f, self.saved_on_disk)?;
-        if let Some(view) = &self.view {
-            write!(
-                f,
-                "\nThe workload state is {}. The actor user ID is {}. Cede observed this state at {}.",
-                view.state.label(),
-                view.actor,
-                format_timestamp(view.observed_at_unix_ms, now_ms)
-            )?;
-            if view.stale {
-                if !self.saved_on_disk && view.state.is_final() {
-                    write!(
-                        f,
-                        "\nThis reading is stale. Cede is still saving the final receipt to disk."
-                    )?;
-                } else if view.state == WorkloadState::Unknown {
-                    write!(
-                        f,
-                        "\nThis reading is stale. Cede could not confirm live status with the service."
-                    )?;
-                } else {
-                    write!(
-                        f,
-                        "\nThis reading is stale. Cede could not refresh live cgroup limits for this workload."
-                    )?;
-                }
-            } else if view.state.is_final() {
-                write!(f, "\nThis saved outcome is final.")?;
+        let view = &self.view;
+        write!(
+            f,
+            "\nThe workload state is {}. The actor user ID is {}. Cede observed this state at {}.",
+            view.state.label(),
+            view.actor,
+            format_timestamp(view.observed_at_unix_ms, now_ms)
+        )?;
+        if view.stale {
+            if !self.saved_on_disk && view.state.is_final() {
+                write!(
+                    f,
+                    "\nThis reading is stale. Cede is still saving the final receipt to disk."
+                )?;
+            } else if view.state == WorkloadState::Unknown {
+                write!(
+                    f,
+                    "\nThis reading is stale. Cede could not confirm live status with the service."
+                )?;
             } else {
-                write!(f, "\nThis reading is live.")?;
-            }
-            if let (Some(pid), Some(start)) = (view.pid, view.start_time_ticks) {
                 write!(
                     f,
-                    "\nThe live process ID is {pid} with start time {start} ticks."
+                    "\nThis reading is stale. Cede could not refresh live cgroup limits for this workload."
                 )?;
             }
-            if let Some(q) = &view.queue {
-                write!(
-                    f,
-                    "\nThis request is queued at position {} waiting for {}. The wait deadline is {}.",
-                    q.queue_position,
-                    q.reason.phrase(),
-                    format_timestamp(q.deadline_unix_ms, now_ms)
-                )?;
-                if q.reason == WaitReason::Memory
-                    && let Some(binding) = &q.binding_limit
-                    && self.receipt.memory.binding_limit.as_ref() != Some(binding)
-                {
-                    write!(
-                        f,
-                        "\nThe binding limit at the last check was {}.",
-                        binding.phrase()
-                    )?;
-                }
-            }
-            if !view.enforced_limits.is_empty() && !view.stale && view.state.is_live() {
-                for group in &view.enforced_limits {
-                    write!(
-                        f,
-                        "\nLive enforced limit on {} is {} with {}.",
-                        group.path.escape_default(),
-                        format_group_limit_spec(group),
-                        format_group_use(group, "")
-                    )?;
-                }
-            }
+        } else if view.state.is_final() {
+            write!(f, "\nThis saved outcome is final.")?;
+        } else {
+            write!(f, "\nThis reading is live.")?;
+        }
+        if let (Some(pid), Some(start)) = (view.pid, view.start_time_ticks) {
             write!(
                 f,
-                "\nPermitted actions are {}.",
-                format_permissions(&view.permissions)
+                "\nThe live process ID is {pid} with start time {start} ticks."
             )?;
         }
+        if let Some(q) = &view.queue {
+            write!(
+                f,
+                "\nThis request is queued at position {} waiting for {}. The wait deadline is {}.",
+                q.queue_position,
+                q.reason.phrase(),
+                format_timestamp(q.deadline_unix_ms, now_ms)
+            )?;
+            if q.reason == WaitReason::Memory
+                && let Some(binding) = &q.binding_limit
+                && self.receipt.memory.binding_limit.as_ref() != Some(binding)
+            {
+                write!(
+                    f,
+                    "\nThe binding limit at the last check was {}.",
+                    binding.phrase()
+                )?;
+            }
+        }
+        if !view.enforced_limits.is_empty() && !view.stale && view.state.is_live() {
+            for group in &view.enforced_limits {
+                write!(
+                    f,
+                    "\nLive enforced limit on {} is {} with {}.",
+                    group.path.escape_default(),
+                    format_group_limit_spec(group),
+                    format_group_use(group, "")
+                )?;
+            }
+        }
+        write!(
+            f,
+            "\nPermitted actions are {}.",
+            format_permissions(&view.permissions)
+        )?;
         Ok(())
     }
 }
@@ -772,40 +768,22 @@ pub struct ExplainReport {
 impl ExplainReport {
     pub fn from_inspect(output: &InspectOutput) -> Self {
         let receipt = &output.receipt;
-        let (actor, observed_at_unix_ms, is_stale, state, permissions, enforced_limits, queue) =
-            if let Some(view) = &output.view {
-                (
-                    view.actor,
-                    view.observed_at_unix_ms,
-                    view.stale,
-                    view.state,
-                    view.permissions.clone(),
-                    view.enforced_limits.clone(),
-                    view.queue.clone(),
-                )
-            } else {
-                let state = WorkloadState::from_outcome(&receipt.outcome);
-                let is_stale = state == WorkloadState::Unknown;
-                (
-                    receipt.uid,
-                    receipt.recorded_at_unix_ms,
-                    is_stale,
-                    state,
-                    vec![ActionPermission::Inspect, ActionPermission::Explain],
-                    receipt.memory.limits.clone(),
-                    None,
-                )
-            };
-        let can_cancel = permissions.contains(&ActionPermission::Cancel);
-        let (summary, next_step) =
-            explain_text(receipt, state, is_stale, can_cancel, queue.as_ref());
+        let view = &output.view;
+        let can_cancel = view.permissions.contains(&ActionPermission::Cancel);
+        let (summary, next_step) = explain_text(
+            receipt,
+            view.state,
+            view.stale,
+            can_cancel,
+            view.queue.as_ref(),
+        );
         let (
             sampled_at_unix_ms,
             headroom_bytes,
             reserved_bytes,
             reserved_used_bytes,
             binding_limit,
-        ) = if let Some(q) = &queue {
+        ) = if let Some(q) = &view.queue {
             (
                 q.sampled_at_unix_ms,
                 q.headroom_bytes,
@@ -827,12 +805,12 @@ impl ExplainReport {
         Self {
             id: receipt.id,
             host: receipt.host.clone(),
-            actor,
+            actor: view.actor,
             sampled_at_unix_ms,
-            observed_at_unix_ms,
-            stale: is_stale,
-            state,
-            permissions,
+            observed_at_unix_ms: view.observed_at_unix_ms,
+            stale: view.stale,
+            state: view.state,
+            permissions: view.permissions.clone(),
             requested_bytes: receipt.requested_bytes,
             headroom_bytes,
             reserved_bytes,
@@ -849,9 +827,9 @@ impl ExplainReport {
                 .recheck_memory
                 .as_ref()
                 .and_then(|m| m.binding_limit.clone()),
-            enforced_limits,
+            enforced_limits: view.enforced_limits.clone(),
             boundary: receipt.boundary.clone(),
-            queue,
+            queue: view.queue.clone(),
             wait: receipt.wait.clone(),
             outcome: receipt.outcome.clone(),
             summary,
@@ -953,8 +931,7 @@ fn static_refusal_advice(
         .any(|g| g.max_bytes.is_some_and(|m| requested > m))
         || boundary
             .and_then(|b| b.requested_limit_bytes)
-            .is_some_and(|l| requested > l.get())
-        || (memory.limits.is_empty() && requested > memory.inherited_limit);
+            .is_some_and(|l| requested > l.get());
     let exceeds_high = memory
         .limits
         .iter()

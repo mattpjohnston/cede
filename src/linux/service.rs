@@ -2,17 +2,15 @@
 //! all three streams and the caller's environment, so a partial request can
 //! never start a command.
 use super::{
-    LaunchSpec, Outcome, PinnedDir, Receipt, RunNotice, ServiceContext,
+    LaunchSpec, Outcome, PinnedDir, RunNotice, ServiceContext,
     caller::{Caller, CallerEnv},
     hostname, memory, observe_live_service_binding, prepare, read_cgroup_limits,
     reservations::{InspectReply, Reservations},
     supervise,
 };
 use crate::{
-    receipt::{now_unix_ms, receipt_files, scan_receipts},
-    view::{
-        ActionPermission, CancelReport, ServiceHealth, StatusReport, WorkloadState, WorkloadView,
-    },
+    receipt::{UnsupportedSchema, now_unix_ms, read_receipt_file, receipt_files, scan_receipts},
+    view::{ActionPermission, CancelReport, ServiceHealth, StatusReport, WorkloadView},
 };
 use anyhow::{Context, Result, ensure};
 use cede::{MAX_WAIT_MS, constant_time_eq};
@@ -53,14 +51,26 @@ const SOCKET: &str = "owner.sock";
 const TOKEN_FILE: &str = "owner.token";
 const MAX_PACKET: usize = 64 * 1024;
 const RUN_FDS: usize = 4;
-const VERSION_CONTROL: u8 = 3;
-const VERSION_CONTROL_WAIT: u8 = 5;
-const VERSION_CONTROL_THROTTLE: u8 = 6;
-// Versions 2, 4 and 7 did not say who was calling or send an environment.
+const VERSION_CONTROL: u8 = 6;
 const VERSION_RUN: u8 = 8;
-const UNSUPPORTED_VERSION_MSG: &[u8] = b"cede: The service request version is unsupported.";
+const UNSUPPORTED_VERSION_PREFIX: &str = "The service request version is unsupported.";
 const MAX_RUNS: usize = 4;
 const MAX_HANDLERS: usize = 8;
+
+#[derive(Debug)]
+struct ProtocolVersionMismatch(String);
+
+impl std::fmt::Display for ProtocolVersionMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProtocolVersionMismatch {}
+
+pub fn is_protocol_version_mismatch(error: &anyhow::Error) -> bool {
+    error.is::<ProtocolVersionMismatch>()
+}
 
 #[derive(Serialize, Deserialize)]
 enum ControlRequest {
@@ -259,17 +269,13 @@ fn connect_control(state: &Path) -> Result<Option<OwnedFd>> {
 
 const MAX_CONTROL_REPLY: usize = 2 * 1024 * 1024;
 
-fn send_control_version(
-    state: &Path,
-    version: u8,
-    request: &ControlRequest,
-) -> Result<Option<ControlReply>> {
+fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Option<ControlReply>> {
     let Some(client) = connect_control(state)? else {
         return Ok(None);
     };
     let deadline = Instant::now() + CONTROL_TIMEOUT;
     let _ = peer_uid(&client)?;
-    let mut packet = vec![version];
+    let mut packet = vec![VERSION_CONTROL];
     packet.extend_from_slice(&serde_json::to_vec(request)?);
     ensure!(
         packet.len() <= MAX_PACKET,
@@ -301,30 +307,33 @@ fn send_control_version(
         !response.is_empty(),
         "The service disconnected before replying."
     );
-    if matches!(version, VERSION_CONTROL_WAIT | VERSION_CONTROL_THROTTLE)
-        && response.starts_with(UNSUPPORTED_VERSION_MSG)
-    {
-        return Ok(Some(ControlReply::Error(
-            "__unsupported_control_version__".to_owned(),
-        )));
-    }
-    Ok(Some(serde_json::from_slice(&response)?))
-}
-
-fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Option<ControlReply>> {
-    if matches!(request, ControlRequest::Ping { .. }) {
-        return send_control_version(state, VERSION_CONTROL, request);
-    }
-    for version in [VERSION_CONTROL_THROTTLE, VERSION_CONTROL_WAIT] {
-        match send_control_version(state, version, request)? {
-            Some(ControlReply::Error(ref msg)) if msg == "__unsupported_control_version__" => {}
-            other => return Ok(other),
+    if response.starts_with(b"cede:") {
+        let raw = response.strip_suffix(&[1]).unwrap_or(&response);
+        let text = String::from_utf8_lossy(raw);
+        let detail = text
+            .trim()
+            .strip_prefix("cede:")
+            .unwrap_or(text.trim())
+            .trim();
+        if detail.starts_with(UNSUPPORTED_VERSION_PREFIX) {
+            let message = if detail == UNSUPPORTED_VERSION_PREFIX {
+                format!(
+                    "{detail} This client uses control version {VERSION_CONTROL}, and the running service does not support it."
+                )
+            } else {
+                detail.to_owned()
+            };
+            return Err(ProtocolVersionMismatch(message).into());
         }
+        return Ok(Some(ControlReply::Error(detail.to_owned())));
     }
-    if matches!(request, ControlRequest::InspectLive { .. }) {
-        return Ok(None);
+    let reply: ControlReply = serde_json::from_slice(&response)?;
+    if let ControlReply::Error(ref message) = reply
+        && message.starts_with(UNSUPPORTED_VERSION_PREFIX)
+    {
+        return Err(ProtocolVersionMismatch(message.clone()).into());
     }
-    send_control_version(state, VERSION_CONTROL, request)
+    Ok(Some(reply))
 }
 
 fn send_control(state: &Path, request: &ControlRequest) -> Result<ControlReply> {
@@ -344,14 +353,15 @@ fn read_owner_token(state: &Path) -> Result<String> {
     Ok(fs::read_to_string(path)?.trim().to_owned())
 }
 
-pub fn ping_service(state: &Path) -> (ServiceHealth, bool) {
+pub fn ping_service(state: &Path) -> Result<(ServiceHealth, bool)> {
     let token = read_owner_token(state).ok();
     match send_control_optional(state, &ControlRequest::Ping { token }) {
         Ok(Some(ControlReply::Pong { cancel_authorized })) => {
-            (ServiceHealth::Running, cancel_authorized)
+            Ok((ServiceHealth::Running, cancel_authorized))
         }
-        Ok(None) => (ServiceHealth::Stopped, false),
-        Ok(Some(_)) | Err(_) => (ServiceHealth::Unreachable, false),
+        Ok(None) => Ok((ServiceHealth::Stopped, false)),
+        Err(error) if is_protocol_version_mismatch(&error) => Err(error),
+        Ok(Some(_)) | Err(_) => Ok((ServiceHealth::Unreachable, false)),
     }
 }
 
@@ -361,12 +371,13 @@ pub enum StatusQuery {
     Unreachable,
 }
 
-pub fn query_status(state: &Path) -> StatusQuery {
+pub fn query_status(state: &Path) -> Result<StatusQuery> {
     let token = read_owner_token(state).ok();
     match send_control_optional(state, &ControlRequest::Status { token }) {
-        Ok(Some(ControlReply::Status(report))) => StatusQuery::Live(Box::new(report)),
-        Ok(None) => StatusQuery::Stopped,
-        Ok(Some(_)) | Err(_) => StatusQuery::Unreachable,
+        Ok(Some(ControlReply::Status(report))) => Ok(StatusQuery::Live(Box::new(report))),
+        Ok(None) => Ok(StatusQuery::Stopped),
+        Err(error) if is_protocol_version_mismatch(&error) => Err(error),
+        Ok(Some(_)) | Err(_) => Ok(StatusQuery::Unreachable),
     }
 }
 
@@ -459,19 +470,14 @@ fn build_live_status(
     uid: u32,
     now_ms: u64,
     cancel_authorized: bool,
-    include_queued: bool,
-    supports_optional_max: bool,
 ) -> ControlReply {
     let scan = scan_receipts(&service.dir);
     let (total_reserved, mut workloads) =
-        match service
-            .reservations
-            .snapshot(&host, uid, now_ms, include_queued)
-        {
+        match service.reservations.snapshot(&host, uid, now_ms, true) {
             Ok(v) => v,
             Err(error) => return ControlReply::Error(format!("{error:#}")),
         };
-    let (cgroup, mut enforced_limits) = match read_cgroup_limits() {
+    let (cgroup, enforced_limits) = match read_cgroup_limits() {
         Ok(v) => v,
         Err(error) => return ControlReply::Error(format!("{error:#}")),
     };
@@ -490,35 +496,23 @@ fn build_live_status(
         // Re-read the receipt once so a workload that finished between
         // scanning receipts and snapshotting reservations is not reported as
         // unresolved. Treat read or validation failures conservatively.
-        let latest = fs::read(service.dir.join(format!("{}.json", saved.id)))
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| Ok(serde_json::from_slice::<Receipt>(&bytes)?))
-            .and_then(|receipt| {
-                receipt.validate(saved.id)?;
-                Ok(receipt)
-            });
+        let latest = read_receipt_file(&service.dir.join(format!("{}.json", saved.id)), saved.id);
         let still_unresolved = match latest {
             Ok(receipt) => matches!(receipt.outcome, Outcome::Uncollected),
             Err(error) => {
                 receipt_scan_ok = false;
                 if receipt_scan_error.is_none() {
-                    receipt_scan_error = Some(format!(
-                        "Receipt {} could not be validated. {error:#}",
-                        saved.id
-                    ));
+                    receipt_scan_error = Some(if error.is::<UnsupportedSchema>() {
+                        format!("{error:#}")
+                    } else {
+                        format!("Receipt {} could not be validated. {error:#}", saved.id)
+                    });
                 }
                 true
             }
         };
         if still_unresolved {
             workloads.push(WorkloadView::from_receipt(saved));
-        }
-    }
-    if !supports_optional_max {
-        // Pre-throttle v3 and v5 control clients require max_bytes on every GroupLimit.
-        enforced_limits.retain(|g| g.max_bytes.is_some());
-        for w in &mut workloads {
-            w.enforced_limits.retain(|g| g.max_bytes.is_some());
         }
     }
     let mut permissions = vec![
@@ -552,8 +546,6 @@ struct ControlContext<'a> {
     host: &'a str,
     uid: u32,
     now_ms: u64,
-    supports_queue: bool,
-    supports_optional_max: bool,
 }
 
 fn handle_control_inspect(
@@ -563,43 +555,18 @@ fn handle_control_inspect(
     cancel_authorized: bool,
     live_reply: bool,
 ) -> ControlReply {
-    if live_reply && !ctx.supports_queue {
-        return ControlReply::Error(
-            "Live queued inspection requires control protocol version 5 or newer.".to_owned(),
-        );
-    }
     match service
         .reservations
         .find_active(id, ctx.host, ctx.uid, ctx.now_ms)
     {
         Ok(mut reply) => {
-            if let Some(ref mut found) = reply {
-                if !ctx.supports_queue
-                    && (found.view.state == WorkloadState::Queued
-                        || (found.view.wait.is_some() && found.view.state.is_final()))
-                {
-                    return ControlReply::Error(format!(
-                        "Workload {id} is queued and requires a newer cede client to inspect."
-                    ));
-                }
-                if !ctx.supports_optional_max {
-                    if live_reply
-                        && found.snapshot.as_ref().is_some_and(|snap| {
-                            snap.memory.limits.iter().any(|g| g.max_bytes.is_none())
-                        })
-                    {
-                        return ControlReply::Error(format!(
-                            "Workload {id} has a memory.high-only ancestor limit and requires a newer cede client to inspect."
-                        ));
-                    }
-                    found.view.enforced_limits.retain(|g| g.max_bytes.is_some());
-                }
-                if !cancel_authorized {
-                    found
-                        .view
-                        .permissions
-                        .retain(|p| *p != ActionPermission::Cancel);
-                }
+            if let Some(ref mut found) = reply
+                && !cancel_authorized
+            {
+                found
+                    .view
+                    .permissions
+                    .retain(|p| *p != ActionPermission::Cancel);
             }
             if live_reply {
                 ControlReply::InspectLive(reply.map(Box::new))
@@ -611,12 +578,7 @@ fn handle_control_inspect(
     }
 }
 
-fn handle_control(
-    payload: &[u8],
-    service: &ServiceState,
-    supports_queue: bool,
-    supports_optional_max: bool,
-) -> ControlReply {
+fn handle_control(payload: &[u8], service: &ServiceState) -> ControlReply {
     let request: ControlRequest = match serde_json::from_slice(payload) {
         Ok(req) => req,
         Err(error) => return ControlReply::Error(format!("Invalid control request. {error}")),
@@ -634,8 +596,6 @@ fn handle_control(
         host: &host,
         uid,
         now_ms,
-        supports_queue,
-        supports_optional_max,
     };
     let token_matches = |candidate: Option<&str>| {
         candidate.is_some_and(|t| constant_time_eq(t.as_bytes(), service.token.as_bytes()))
@@ -644,15 +604,9 @@ fn handle_control(
         ControlRequest::Ping { token } => ControlReply::Pong {
             cancel_authorized: token_matches(token.as_deref()),
         },
-        ControlRequest::Status { token } => build_live_status(
-            service,
-            host,
-            uid,
-            now_ms,
-            token_matches(token.as_deref()),
-            supports_queue,
-            supports_optional_max,
-        ),
+        ControlRequest::Status { token } => {
+            build_live_status(service, host, uid, now_ms, token_matches(token.as_deref()))
+        }
         ControlRequest::Inspect { id, token } => {
             handle_control_inspect(service, &ctx, id, token_matches(token.as_deref()), false)
         }
@@ -678,28 +632,23 @@ fn handle_control(
                 &host,
                 uid,
                 now_ms,
-                supports_queue,
+                true,
             ) {
-                Ok(Some(mut report)) => {
-                    if !supports_optional_max {
-                        report.enforced_limits.retain(|g| g.max_bytes.is_some());
-                    }
-                    ControlReply::Cancel(report)
-                }
+                Ok(Some(report)) => ControlReply::Cancel(report),
                 Ok(None) => {
                     let receipt_path = service.dir.join(format!("{id}.json"));
-                    if let Ok(bytes) = fs::read(receipt_path)
-                        && let Ok(saved) = serde_json::from_slice::<Receipt>(&bytes)
-                        && saved.validate(id).is_ok()
-                        && !matches!(saved.outcome, Outcome::Uncollected)
-                    {
-                        ControlReply::Error(format!(
-                            "Workload {id} already finished. Nothing cancelled."
-                        ))
-                    } else {
-                        ControlReply::Error(format!(
+                    match read_receipt_file(&receipt_path, id) {
+                        Ok(saved) if !matches!(saved.outcome, Outcome::Uncollected) => {
+                            ControlReply::Error(format!(
+                                "Workload {id} already finished. Nothing cancelled."
+                            ))
+                        }
+                        Err(error) if error.is::<UnsupportedSchema>() => {
+                            ControlReply::Error(format!("{error} Nothing cancelled."))
+                        }
+                        _ => ControlReply::Error(format!(
                             "Workload {id} is not active in this service. Nothing cancelled."
-                        ))
+                        )),
                     }
                 }
                 Err(error) => ControlReply::Error(format!("{error:#}")),
@@ -858,15 +807,33 @@ fn handle(connection: &OwnedFd, service: &ServiceState) {
             }
         }
         [VERSION_CONTROL, payload @ ..] => {
-            send_control_reply(connection, &mut control, payload, service, false, false);
+            send_control_reply(connection, &mut control, payload, service);
         }
-        [VERSION_CONTROL_WAIT, payload @ ..] => {
-            send_control_reply(connection, &mut control, payload, service, true, false);
+        [version, payload @ ..] => {
+            let message = format!(
+                "{UNSUPPORTED_VERSION_PREFIX} The client sent version {version}, and this service supports run version {VERSION_RUN} and control version {VERSION_CONTROL}."
+            );
+            if payload.first() == Some(&b'{') && control.drain().next().is_none() {
+                write_control_reply(connection, &ControlReply::Error(message));
+            } else {
+                reject(connection, format!("cede: {message}").as_bytes());
+            }
         }
-        [VERSION_CONTROL_THROTTLE, payload @ ..] => {
-            send_control_reply(connection, &mut control, payload, service, true, true);
+        [] => reject(
+            connection,
+            b"cede: The service request is missing a protocol version.",
+        ),
+    }
+}
+
+fn write_control_reply(connection: &OwnedFd, response: &ControlReply) {
+    if let Ok(encoded) = serde_json::to_vec(response) {
+        let _ = set_socket_timeout(connection, Timeout::Send, Some(Duration::from_secs(5)));
+        for chunk in encoded.chunks(MAX_PACKET) {
+            if net::send(connection, chunk, SendFlags::NOSIGNAL).is_err() {
+                break;
+            }
         }
-        _ => reject(connection, UNSUPPORTED_VERSION_MSG),
     }
 }
 
@@ -875,22 +842,13 @@ fn send_control_reply(
     control: &mut RecvAncillaryBuffer<'_>,
     payload: &[u8],
     service: &ServiceState,
-    supports_queue: bool,
-    supports_optional_max: bool,
 ) {
     let response = if control.drain().next().is_some() {
         ControlReply::Error("Control requests cannot include file descriptors.".to_owned())
     } else {
-        handle_control(payload, service, supports_queue, supports_optional_max)
+        handle_control(payload, service)
     };
-    if let Ok(encoded) = serde_json::to_vec(&response) {
-        let _ = set_socket_timeout(connection, Timeout::Send, Some(Duration::from_secs(5)));
-        for chunk in encoded.chunks(MAX_PACKET) {
-            if net::send(connection, chunk, SendFlags::NOSIGNAL).is_err() {
-                break;
-            }
-        }
-    }
+    write_control_reply(connection, &response);
 }
 
 fn reply(connection: &OwnedFd, data: &[u8]) {
@@ -928,8 +886,15 @@ fn check_recovery(state: &Path) -> Result<()> {
     let directory = File::open(state)?;
     directory.lock()?;
     for (_, path, id) in receipt_files(state)? {
-        let saved: Receipt = serde_json::from_slice(&fs::read(path)?)?;
-        saved.validate(id)?;
+        let saved = match read_receipt_file(&path, id) {
+            Ok(saved) => saved,
+            Err(error) if error.is::<UnsupportedSchema>() => {
+                anyhow::bail!(
+                    "{error} Check whether an earlier command is still running, then move this file out of the state directory before restarting the service."
+                );
+            }
+            Err(error) => return Err(error),
+        };
         ensure!(
             !matches!(saved.outcome, Outcome::Uncollected),
             "Receipt {id} has no final result. Check the earlier command before restarting the service."

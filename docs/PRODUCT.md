@@ -23,6 +23,6 @@ Cede is a local workload governor for shared workstations. It checks whether a c
 
 - Keep observed facts separate from inferred outcomes. A recorded child exit code proves the command ran; a signal alone does not prove why it died.
 - Keep historical check-time limits separate from live enforced limits in text output and JSON.
-- Keep offline schema 1 and 2 `inspect --json` compatibility without inventing missing group names or byte counts.
+- Support receipt schema 3 only. Report older receipt schemas with their schema number and file path without modifying or deleting those files.
 - Measure completed work alongside interactive delay when evaluating desktop protection policy.
 - Test policy rules through the public executable with private, temporary state. Never run real stress load or privileged setup in tests.

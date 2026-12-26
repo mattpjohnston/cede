@@ -95,22 +95,22 @@ removes the oldest completed records first. If every record is unresolved,
 Cede refuses the new launch.
 
 When reading or saving a receipt, Cede checks the ID, schema, memory arithmetic
-and outcome. A consistent receipt does not prove who wrote it. Schema 1 records
-a busy slot as a refusal reason, not as an independent observation. Schema 2
-adds each visible finite limit and its usage, starting with the innermost
-group. The lowest limit and the least free memory can come from different
-groups. Cede checks both against the saved readings. It can still read schema 1
-without inventing the missing group names. Schema 3 adds the verified boundary
-record with the leaf cgroup and whether Cede created or inherited it. It also
-lists which processes the limit covers and which it leaves outside. Schema 3
-also records optional `high_bytes` on each cgroup limit entry. It records
-`binding_limit` for check-time headroom and `static_limit` for idle
-feasibility. Each limit object names its kind as `memory_high`, `memory_max`,
-or `host_memory`, along with the cgroup path when applicable and the byte
-limit. Newer schema 3 receipts add `reclaimable_bytes` to each group and
-`reserved_used_bytes` to the memory readings. Older schema 1, 2, and
-pre-throttle schema 3 receipts remain readable without inventing missing
-readings.
+and outcome. A consistent receipt does not prove who wrote it. Cede supports
+only schema 3. Schema 3 records each visible finite limit and its usage,
+starting with the innermost group. The lowest limit and the least free memory
+can come from different groups, and Cede checks both against the saved readings.
+Schema 3 includes the verified boundary record with the leaf cgroup and whether
+Cede created or inherited it. It also lists which processes the limit covers
+and which it leaves outside. Each cgroup limit entry records optional
+`high_bytes` and `reclaimable_bytes`. Memory readings record optional
+`reserved_used_bytes`, `binding_limit` for check-time headroom, and
+`static_limit` for idle feasibility. Each limit object names its kind as
+`memory_high`, `memory_max`, or `host_memory`, along with the cgroup path when
+applicable and the byte limit. Earlier schema 3 receipts without optional
+readings remain readable without inventing missing values. If Cede finds a
+receipt with an unsupported schema, it reports the schema number and file path
+without modifying or deleting the file, and `status` and `inspect` still show
+other valid receipts.
 
 ## What the checks establish
 
@@ -160,9 +160,15 @@ cancellation removes the waiting entry immediately before launch, rejects any
 `--expect-pid` or `--expect-start-ticks` filter, writes a final `cancelled`
 receipt, and reports state `cancelled`.
 
+The service accepts only run protocol version 8 and control protocol version 6.
+Any other version receives a version mismatch error from either endpoint.
+
 On restart the service checks stored receipts before it accepts requests.
-It refuses to start with an unresolved attempt and never replays a command.
-The lock does not reserve bytes across users.
+It refuses to start with an unresolved attempt or an unsupported receipt schema
+and never replays a command. Cede cannot verify whether an unsupported schema
+file represents a command that is still running. It leaves the file untouched
+and tells the owner to check it and move it out of the state directory before
+restarting. The lock does not reserve bytes across users.
 
 ## What Cede does not decide
 
