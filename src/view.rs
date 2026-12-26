@@ -2,7 +2,8 @@
 use crate::receipt::{
     BindingLimit, Boundary, BoundaryKind, GroupLimit, LimitKind, Memory, Outcome, Reason, Receipt,
     ReceiptScan, WaitReason, WaitRecord, WaitResolution, format_bytes, format_group_limit_spec,
-    format_timestamp, format_wait_ms, now_unix_ms,
+    format_group_use, format_held_back, format_recheck_reserved, format_timestamp, format_wait_ms,
+    is_zero, now_unix_ms,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
@@ -103,6 +104,8 @@ pub struct QueueWaitView {
     pub sampled_at_unix_ms: u64,
     pub headroom_bytes: u64,
     pub reserved_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reserved_used_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_limit: Option<BindingLimit>,
 }
@@ -265,10 +268,10 @@ impl fmt::Display for InspectOutput {
                 for group in &view.enforced_limits {
                     write!(
                         f,
-                        "\nLive enforced limit on {} is {} with {} in use.",
+                        "\nLive enforced limit on {} is {} with {}.",
                         group.path.escape_default(),
                         format_group_limit_spec(group),
-                        format_bytes(group.current_bytes)
+                        format_group_use(group, "")
                     )?;
                 }
             }
@@ -593,18 +596,18 @@ fn fmt_workload_view(
         if live_limits {
             write!(
                 f,
-                "\nEnforced workload limit on {} is {} with {} in use.",
+                "\nEnforced workload limit on {} is {} with {}.",
                 group.path.escape_default(),
                 format_group_limit_spec(group),
-                format_bytes(group.current_bytes)
+                format_group_use(group, "")
             )?;
         } else {
             write!(
                 f,
-                "\nCheck-time workload limit on {} was {} with {} in use.",
+                "\nCheck-time workload limit on {} was {} with {}.",
                 group.path.escape_default(),
                 format_group_limit_spec(group),
-                format_bytes(group.current_bytes)
+                format_group_use(group, "")
             )?;
         }
     }
@@ -668,10 +671,10 @@ impl StatusReport {
         for group in &self.enforced_limits {
             writeln!(
                 f,
-                "Enforced service limit on {} is {} with {} in use.",
+                "Enforced service limit on {} is {} with {}.",
                 group.path.escape_default(),
                 format_group_limit_spec(group),
-                format_bytes(group.current_bytes)
+                format_group_use(group, "")
             )?;
         }
         Ok(())
@@ -740,6 +743,8 @@ pub struct ExplainReport {
     pub requested_bytes: NonZeroU64,
     pub headroom_bytes: u64,
     pub reserved_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reserved_used_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_limit: Option<BindingLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -748,6 +753,8 @@ pub struct ExplainReport {
     pub recheck_headroom_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recheck_reserved_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck_reserved_used_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recheck_binding_limit: Option<BindingLimit>,
     pub enforced_limits: Vec<GroupLimit>,
@@ -792,24 +799,31 @@ impl ExplainReport {
         let can_cancel = permissions.contains(&ActionPermission::Cancel);
         let (summary, next_step) =
             explain_text(receipt, state, is_stale, can_cancel, queue.as_ref());
-        let (sampled_at_unix_ms, headroom_bytes, reserved_bytes, binding_limit) =
-            if let Some(q) = &queue {
-                (
-                    q.sampled_at_unix_ms,
-                    q.headroom_bytes,
-                    q.reserved_bytes,
-                    q.binding_limit
-                        .clone()
-                        .or_else(|| receipt.memory.binding_limit.clone()),
-                )
-            } else {
-                (
-                    receipt.sampled_at_unix_ms,
-                    receipt.memory.headroom_bytes,
-                    receipt.memory.reserved_bytes,
-                    receipt.memory.binding_limit.clone(),
-                )
-            };
+        let (
+            sampled_at_unix_ms,
+            headroom_bytes,
+            reserved_bytes,
+            reserved_used_bytes,
+            binding_limit,
+        ) = if let Some(q) = &queue {
+            (
+                q.sampled_at_unix_ms,
+                q.headroom_bytes,
+                q.reserved_bytes,
+                q.reserved_used_bytes,
+                q.binding_limit
+                    .clone()
+                    .or_else(|| receipt.memory.binding_limit.clone()),
+            )
+        } else {
+            (
+                receipt.sampled_at_unix_ms,
+                receipt.memory.headroom_bytes,
+                receipt.memory.reserved_bytes,
+                receipt.memory.reserved_used_bytes,
+                receipt.memory.binding_limit.clone(),
+            )
+        };
         Self {
             id: receipt.id,
             host: receipt.host.clone(),
@@ -822,10 +836,15 @@ impl ExplainReport {
             requested_bytes: receipt.requested_bytes,
             headroom_bytes,
             reserved_bytes,
+            reserved_used_bytes,
             binding_limit,
             static_limit: receipt.memory.static_limit.clone(),
             recheck_headroom_bytes: receipt.recheck_memory.as_ref().map(|m| m.headroom_bytes),
             recheck_reserved_bytes: receipt.recheck_memory.as_ref().map(|m| m.reserved_bytes),
+            recheck_reserved_used_bytes: receipt
+                .recheck_memory
+                .as_ref()
+                .map(|m| m.reserved_used_bytes),
             recheck_binding_limit: receipt
                 .recheck_memory
                 .as_ref()
@@ -915,7 +934,7 @@ fn scope_overhead_exceeds_leaf_max(
             leaf.path == *cgroup
                 && leaf
                     .max_bytes
-                    .is_some_and(|max| requested > max.saturating_sub(leaf.current_bytes))
+                    .is_some_and(|max| requested > max.saturating_sub(leaf.used_bytes()))
         })
     )
 }
@@ -993,7 +1012,7 @@ fn memory_refusal_next_step(receipt: &Receipt, deferred_after_wait: bool) -> Str
         let shared_headroom = budget
             .shared_free_bytes
             .map_or(spare, |shared| shared.min(spare))
-            .saturating_sub(receipt.memory.reserved_bytes);
+            .saturating_sub(budget.held_back());
         requested > shared_headroom
     } else {
         false
@@ -1232,12 +1251,7 @@ fn explain_launch_failed(receipt: &Receipt) -> (String, String) {
             )
         };
         if recheck.reserved_bytes > 0 {
-            use std::fmt::Write as _;
-            let _ = write!(
-                summary,
-                " Other active workloads reserved {} at the recheck.",
-                format_bytes(recheck.reserved_bytes)
-            );
+            summary.push_str(&format_recheck_reserved(recheck));
         }
         let next_step = static_refusal_advice(
             recheck,
@@ -1345,18 +1359,18 @@ impl ExplainReport {
             if live_limits {
                 writeln!(
                     f,
-                    "Live enforced limit on {} is {} with {} in use.",
+                    "Live enforced limit on {} is {} with {}.",
                     group.path.escape_default(),
                     format_group_limit_spec(group),
-                    format_bytes(group.current_bytes)
+                    format_group_use(group, "")
                 )?;
             } else {
                 writeln!(
                     f,
-                    "Check-time limit on {} was {} with {} in use.",
+                    "Check-time limit on {} was {} with {}.",
                     group.path.escape_default(),
                     format_group_limit_spec(group),
-                    format_bytes(group.current_bytes)
+                    format_group_use(group, "")
                 )?;
             }
         }
@@ -1406,8 +1420,12 @@ impl fmt::Display for ExplainReport {
         if self.reserved_bytes > 0 {
             writeln!(
                 f,
-                "Cede subtracted {} for competing reservations at the check.",
-                format_bytes(self.reserved_bytes)
+                "{}",
+                format_held_back(
+                    self.reserved_bytes,
+                    self.reserved_used_bytes,
+                    " at the check"
+                )
             )?;
         }
         writeln!(
@@ -1512,18 +1530,18 @@ impl fmt::Display for CancelReport {
             if self.stale {
                 writeln!(
                     f,
-                    "Check-time limit on {} was {} with {} in use.",
+                    "Check-time limit on {} was {} with {}.",
                     group.path.escape_default(),
                     format_group_limit_spec(group),
-                    format_bytes(group.current_bytes)
+                    format_group_use(group, "")
                 )?;
             } else {
                 writeln!(
                     f,
-                    "Live enforced limit on {} is {} with {} in use.",
+                    "Live enforced limit on {} is {} with {}.",
                     group.path.escape_default(),
                     format_group_limit_spec(group),
-                    format_bytes(group.current_bytes)
+                    format_group_use(group, "")
                 )?;
             }
         }
@@ -1612,10 +1630,10 @@ impl fmt::Display for DoctorReport {
         for group in &self.enforced_limits {
             writeln!(
                 f,
-                "Enforced limit on {} is {} with {} in use.",
+                "Enforced limit on {} is {} with {}.",
                 group.path.escape_default(),
                 format_group_limit_spec(group),
-                format_bytes(group.current_bytes)
+                format_group_use(group, "")
             )?;
         }
         Ok(())

@@ -2,11 +2,13 @@ pub mod caller;
 pub mod reservations;
 pub mod scope;
 pub mod service;
+mod usage;
 
 use crate::{
     receipt::{
         BindingLimit, Boundary, GroupLimit, MAX_RECEIPTS, Memory, Outcome, Reason, Receipt,
-        WaitRecord, WaitResolution, effective_limits, now_unix_ms, receipt_files, scan_receipts,
+        Reserved, WaitRecord, WaitResolution, effective_limits, now_unix_ms, receipt_files,
+        scan_receipts,
     },
     view::{ActionPermission, DoctorReport, ServiceHealth, StatusReport},
 };
@@ -135,6 +137,11 @@ fn read_dir_limit(dir: &Path, path: String) -> Result<Option<GroupLimit>> {
     if max_bytes.is_none() && high_bytes.is_none() {
         return Ok(None);
     }
+    // Read the breakdown first. Cache that arrives between the two reads then
+    // counts as used memory.
+    let reclaimable_bytes = fs::read_to_string(dir.join("memory.stat"))
+        .ok()
+        .and_then(|stat| reclaimable_file_bytes(&stat));
     let current_bytes = fs::read_to_string(dir.join("memory.current"))
         .context("cannot verify memory controller")?
         .trim()
@@ -144,7 +151,27 @@ fn read_dir_limit(dir: &Path, path: String) -> Result<Option<GroupLimit>> {
         max_bytes,
         high_bytes,
         current_bytes,
+        reclaimable_bytes: reclaimable_bytes.map(|cache| cache.min(current_bytes)),
     }))
+}
+
+/// Find the file cache that Linux can drop at once without losing data.
+///
+/// Counts only pages on the inactive list. Mapped files, dirty pages and pages
+/// being written count as used. Some of them may be on the active list, so this
+/// can only make the result too small. Memory-backed files are never on the
+/// file lists.
+fn reclaimable_file_bytes(stat: &str) -> Option<u64> {
+    let field = |name: &str| {
+        stat.lines().find_map(|line| {
+            let (key, value) = line.split_once(' ')?;
+            (key == name).then(|| value.parse::<u64>().ok())?
+        })
+    };
+    let busy = field("file_mapped")?
+        .saturating_add(field("file_dirty")?)
+        .saturating_add(field("file_writeback")?);
+    Some(field("inactive_file")?.saturating_sub(busy))
 }
 
 fn read_limits_from_root(root: &Path, cgroup_path: &str) -> Result<Vec<GroupLimit>> {
@@ -241,7 +268,7 @@ fn verify_inherited_boundary(
     expected_cgroup: &str,
     expected_limits: &[GroupLimit],
     requested_bytes: NonZeroU64,
-    competing_reserved: u64,
+    competing_reserved: Reserved,
     for_service: bool,
 ) -> std::result::Result<(), RecheckError> {
     let mut sampled = memory_with_cgroup_impl(!for_service)?;
@@ -306,7 +333,7 @@ fn read_host_meminfo() -> Result<(u64, u64, u64)> {
 
 pub(super) fn observe_live_service_binding(
     limits: &[GroupLimit],
-    active_reserved_bytes: u64,
+    active_reserved: Reserved,
 ) -> Option<BindingLimit> {
     let eff = effective_limits(limits)?;
     let (available_bytes, total_memory_bytes, reserve_bytes) = read_host_meminfo().ok()?;
@@ -317,12 +344,13 @@ pub(super) fn observe_live_service_binding(
         inherited_limit: eff.ceiling_bytes,
         cgroup_free_bytes: eff.free_bytes,
         reserved_bytes: 0,
+        reserved_used_bytes: 0,
         headroom_bytes: 0,
         binding_limit: None,
         static_limit: None,
         limits: limits.to_vec(),
     };
-    mem.apply_reservation(active_reserved_bytes, None);
+    mem.apply_reservation(active_reserved, None);
     mem.binding_limit
 }
 
@@ -357,12 +385,13 @@ fn memory_with_cgroup_impl(allow_limit_mib: bool) -> Result<MemorySample> {
         inherited_limit: eff.ceiling_bytes,
         cgroup_free_bytes: eff.free_bytes,
         reserved_bytes: 0,
+        reserved_used_bytes: 0,
         headroom_bytes: 0,
         binding_limit: None,
         static_limit: None,
         limits,
     };
-    memory.apply_reservation(0, None);
+    memory.apply_reservation(Reserved::default(), None);
     Ok(MemorySample {
         memory,
         cgroup,
@@ -616,10 +645,10 @@ fn persist_pre_scope_failure(
         .is_some_and(|g| g.path == parent_cgroup);
     let boundary =
         Boundary::inherited_with_requested_limit(parent_cgroup, leaf_limited, Some(limit_bytes));
-    let reserved = parent_memory.reserved_bytes;
+    let reserved = parent_memory.reserved();
     parent_memory.apply_reservation(reserved, Some(&boundary));
     let recheck_memory = recheck_memory.map(|mut m| {
-        let r = m.reserved_bytes;
+        let r = m.reserved();
         m.apply_reservation(r, Some(&boundary));
         m
     });
@@ -707,7 +736,7 @@ fn supervise_scoped(
                     leaf_limited,
                     Some(limit_bytes),
                 );
-                let reserved = pre_memory.reserved_bytes;
+                let reserved = pre_memory.reserved();
                 pre_memory.apply_reservation(reserved, Some(&boundary));
                 let receipt = build_receipt_with_outcome(
                     id,
@@ -861,7 +890,7 @@ fn supervise_scoped(
     } else {
         prepared
             .memory
-            .apply_reservation(0, Some(&prepared.boundary));
+            .apply_reservation(Reserved::default(), Some(&prepared.boundary));
     }
     let final_decision = prepared
         .memory
@@ -919,7 +948,7 @@ fn supervise_scoped(
     }
     let launch_reserved = match service {
         Some(ctx) => ctx.reservations.competing_reserved(id, requested_bytes)?,
-        None => 0,
+        None => Reserved::default(),
     };
     let status = match prepared.launch_and_wait(launch_reserved) {
         Ok(scope::ScopeOutcome::Exited(status)) => status,
@@ -1134,7 +1163,7 @@ fn supervise(
             .reservations
             .competing_reserved(id, requested_bytes)
             .map_err(RecheckError::Other),
-        None => Ok(0),
+        None => Ok(Reserved::default()),
     };
     let recheck = competing.and_then(|competing| {
         if let Some(ctx) = service {
@@ -1365,6 +1394,15 @@ mod tests {
         assert_eq!(host_limits[0].path, "/child.scope");
         assert_eq!(host_limits[0].max_bytes, Some(134_217_728));
         assert_eq!(host_limits[0].high_bytes, None);
+        assert_eq!(host_limits[0].reclaimable_bytes, None);
+        fs::write(
+            child.join("memory.stat"),
+            "file_mapped 0\nfile_dirty 0\nfile_writeback 0\ninactive_file 9999999\n",
+        )
+        .unwrap();
+        let stat_limits = read_limits_from_root(root.path(), "/child.scope").expect("stat limits");
+        assert_eq!(stat_limits[0].reclaimable_bytes, Some(1_048_576));
+        assert_eq!(stat_limits[0].used_bytes(), 0);
 
         // Delegated cgroup namespace root exposing memory.high: must be included.
         fs::write(root.path().join("memory.max"), "max\n").unwrap();
@@ -1384,6 +1422,31 @@ mod tests {
     }
 
     #[test]
+    fn only_clean_unmapped_inactive_file_cache_is_reclaimable() {
+        let stat = |inactive: u64, mapped: u64, dirty: u64, writeback: u64| {
+            format!(
+                "anon 500\nfile 900\nshmem 300\nfile_mapped {mapped}\nfile_dirty {dirty}\nfile_writeback {writeback}\ninactive_file {inactive}\nactive_file 400\n"
+            )
+        };
+        // Active cache and memory-backed files stay counted as used.
+        assert_eq!(reclaimable_file_bytes(&stat(100, 0, 0, 0)), Some(100));
+        assert_eq!(reclaimable_file_bytes(&stat(100, 20, 0, 0)), Some(80));
+        assert_eq!(reclaimable_file_bytes(&stat(100, 0, 30, 0)), Some(70));
+        assert_eq!(reclaimable_file_bytes(&stat(100, 0, 0, 40)), Some(60));
+        assert_eq!(reclaimable_file_bytes(&stat(100, 60, 30, 40)), Some(0));
+        // A missing field means Cede does not know.
+        for field in [
+            "file_mapped",
+            "file_dirty",
+            "file_writeback",
+            "inactive_file",
+        ] {
+            let partial = stat(100, 0, 0, 0).replace(&format!("\n{field} "), "\nother ");
+            assert_eq!(reclaimable_file_bytes(&partial), None, "{field}");
+        }
+    }
+
+    #[test]
     fn immediate_scoped_recheck_failure_persists_valid_launch_failed_receipt() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = dir.path();
@@ -1397,6 +1460,7 @@ mod tests {
                 inherited_limit: 64 * mib,
                 cgroup_free_bytes: (64 - used_mib) * mib,
                 reserved_bytes: 0,
+                reserved_used_bytes: 0,
                 headroom_bytes: 0,
                 binding_limit: None,
                 static_limit: None,
@@ -1405,9 +1469,10 @@ mod tests {
                     max_bytes: Some(128 * mib),
                     high_bytes: Some(64 * mib),
                     current_bytes: used_mib * mib,
+                    reclaimable_bytes: None,
                 }],
             };
-            m.apply_reservation(0, None);
+            m.apply_reservation(Reserved::default(), None);
             m
         };
         let failed = persist_pre_scope_failure(

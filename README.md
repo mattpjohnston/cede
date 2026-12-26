@@ -51,7 +51,8 @@ Add `--json` to any of those commands for machine-readable output. `status`,
 time, staleness flag, enforced limits, and permitted actions. `inspect` includes
 the same live metadata under `view` for schema 3 receipts and active workloads,
 while offline schema 1 and 2 receipts keep their legacy JSON format. `explain`
-also reports check-time `headroom_bytes`, `reserved_bytes`, and
+also reports check-time `headroom_bytes`, `reserved_bytes`,
+`reserved_used_bytes` when running jobs already use part of that, and
 `sampled_at_unix_ms`, and labels historical check-time limits separately from
 live enforced limits in text. Non-started workloads report state `deferred`,
 `cancelled`, or `launch_failed`, never `completed`. Queued requests report

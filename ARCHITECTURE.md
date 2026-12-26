@@ -26,11 +26,19 @@ limit and the `memory.high` throttle. Admission requires at least one finite
 every bounded ancestor's finite `memory.max` and `memory.high` values. The
 smallest finite `memory.max` or `memory.high` sets the ceiling. A sibling may
 use part of the parent's budget, so Cede also checks `memory.current` at each
-limit. Cede uses the smallest remaining allowance across both `memory.max` and
-`memory.high` on every visible group, or the host's available memory after a
-15% reserve, whichever is lower. The reserve is a starting estimate, not a
-guarantee. Cede records the binding limit as `memory_high`, `memory_max`, or
-`host_memory` in the receipt and shows it in text and JSON output.
+limit. That reading includes file cache. Cede treats only clean cache on the
+kernel's inactive list as free. It first subtracts all mapped pages, dirty
+pages and pages being written. Active cache and memory-backed files count as
+used. If Cede cannot read the breakdown, it counts all of `memory.current` as
+used and says so in the receipt. Linux may keep a file on the inactive list
+even when builds read it often. Dropping it costs a disk read, not data.
+Holding new work while disk pressure is high is planned in
+[#36](https://github.com/mattpjohnston/cede/issues/36). Cede uses the smallest
+remaining allowance across both `memory.max` and `memory.high` on every visible
+group, or the host's available memory after a 15% reserve, whichever is lower.
+The reserve is a starting estimate, not a guarantee. Cede records the binding
+limit as `memory_high`, `memory_max`, or `host_memory` in the receipt and shows
+it in text and JSON output.
 
 A direct `cede run` holds an exclusive file lock on the state directory so one
 direct command runs at a time. When running through `cede serve`, active
@@ -41,6 +49,18 @@ active workload, the service counts the larger of the parent reservation and
 the sum of its child reservations. Any nested demand above the parent
 reservation adds only the excess. Reservations release after a confirmed exit,
 a confirmed signal or a failed launch.
+
+A running job's memory has already lowered the free memory, so the service
+holds back only the part of each reservation that the job has not used. It adds
+up the private memory of the job's processes from `/proc` before it reads free
+memory. It counts only processes inside the service's innermost limit. Use
+above the reservation adds nothing. A parent's use never counts against the
+share its children reserved. Shared memory, swap, detached processes and
+anything Cede cannot read do not count as used, so their share stays held back.
+Cede measures again before launch. Waiting requests share one measurement for
+half a second, because reading many processes takes time. A job that frees
+memory and then takes it back between two checks can still push the group to
+its limit.
 
 Without `--wait` (or with `--wait 0`), competing requests that do not fit
 return immediately. With `--service --wait <duration>`, Cede first checks
@@ -75,19 +95,21 @@ Cede refuses the new launch.
 
 When reading or saving a receipt, Cede checks the ID, schema, memory arithmetic
 and outcome. A consistent receipt does not prove who wrote it. Schema 1 records
-a busy slot as a refusal reason, not as an independent observation.
-Schema 2 adds each visible finite limit and its usage, starting with the
-innermost group. The lowest limit and the least free memory can come from
-different groups. Cede checks both against the saved readings. It can still
-read schema 1 without inventing the missing group names. Schema 3 adds the
-verified boundary record with the leaf cgroup and whether Cede created or
-inherited it. It also lists which processes the limit covers and which it
-leaves outside. Schema 3 also records optional `high_bytes` on each cgroup
-limit entry. It records `binding_limit` for check-time headroom and
-`static_limit` for idle feasibility. Each limit object names its kind as
-`memory_high`, `memory_max`, or `host_memory`, along with the cgroup path when
-applicable and the byte limit. Older schema 1, 2, and pre-throttle schema 3
-receipts remain readable without inventing missing readings.
+a busy slot as a refusal reason, not as an independent observation. Schema 2
+adds each visible finite limit and its usage, starting with the innermost
+group. The lowest limit and the least free memory can come from different
+groups. Cede checks both against the saved readings. It can still read schema 1
+without inventing the missing group names. Schema 3 adds the verified boundary
+record with the leaf cgroup and whether Cede created or inherited it. It also
+lists which processes the limit covers and which it leaves outside. Schema 3
+also records optional `high_bytes` on each cgroup limit entry. It records
+`binding_limit` for check-time headroom and `static_limit` for idle
+feasibility. Each limit object names its kind as `memory_high`, `memory_max`,
+or `host_memory`, along with the cgroup path when applicable and the byte
+limit. Newer schema 3 receipts add `reclaimable_bytes` to each group and
+`reserved_used_bytes` to the memory readings. Older schema 1, 2, and
+pre-throttle schema 3 receipts remain readable without inventing missing
+readings.
 
 ## What the checks establish
 

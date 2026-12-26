@@ -39,9 +39,9 @@ Build these parts in order:
    other terminals and jobs. It runs each command where every memory limit on
    the caller's ancestors still applies, or refuses it. The command gets the
    caller's environment, which Cede never saves.
-3. **Count memory once** ([#40](https://github.com/mattpjohnston/cede/issues/40), [#41](https://github.com/mattpjohnston/cede/issues/41)). Cede counts file cache that Linux
-   could reclaim as used memory. It also counts a running job's memory twice.
-   Both make it defer work that fits.
+3. **Count memory once** ([#40](https://github.com/mattpjohnston/cede/issues/40), [#41](https://github.com/mattpjohnston/cede/issues/41)). Done. Clean, inactive file cache no
+   longer counts as used memory. Cede holds back only the part of a reservation
+   that a running job has not used.
 4. **Separate agents from their builds** ([#25](https://github.com/mattpjohnston/cede/issues/25)). Give agent sessions and the commands
    they start different limits. A build should stop before an unrelated agent
    session does. Include virtual machines, which agents use to
@@ -71,8 +71,8 @@ without waiting for the deadline.
 
 A caller can reconnect with the request ID to check the wait reason, deadline
 and cancellation permission. The request survives a client disconnect.
-Cancelled and expired requests never start. Cede counts the memory each running
-job asked for, even before the job uses it.
+Cancelled and expired requests never start. Cede holds back the memory each
+running job asked for until the job uses it.
 
 Still to build: hold new work while disk or memory pressure is high, or while
 free disk space is below a set floor. Use CPU priority instead of a CPU
