@@ -29,8 +29,9 @@ ignored brief.md and progress.md, out of commits.
   in tests. New backends must prove enforcement independently.
 - Keep portable receipt reading and scanning independent of Linux so offline
   `doctor`, `status`, `inspect`, and `explain` work on macOS and Windows. Preserve
-  the exit-code contract, offline schema 1 and 2 `inspect --json` compatibility,
-  and the separation between live enforced limits and historical check-time limits.
+  the exit-code contract, schema 3 receipt compatibility, and the separation
+  between live enforced limits and historical check-time limits. Report older
+  receipt schemas clearly without modifying or deleting those files.
 - Respect the user's terminal font and colour scheme in the raw CLI, and never
   rely on colour alone to convey state or permission. For any future GUI, desktop
   app, embedded web UI, or website, bundle and ship self-hosted Paper Mono and any

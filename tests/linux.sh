@@ -339,8 +339,8 @@ HIGHSCRIPT
 
 # Ancestor slice with ONLY MemoryHigh=48M (no MemoryMax on the slice) still
 # constrains a child scope created with --limit-mib 96, and a service inside a
-# MemoryMax=128M scope under that slice keeps v5 control replies compatible
-# with pre-throttle clients while v6 clients see the high-only ancestor too.
+# MemoryMax=128M scope under that slice exposes the high-only ancestor on v6
+# control replies while rejecting older v5 control requests.
 systemctl --user set-property --runtime "$high_only_slice" MemoryHigh=48M MemorySwapMax=0
 systemd-run --user --quiet --collect --scope --slice="$high_only_slice" \
   --unit="$unit-high-only-parent" -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=20s -- \
@@ -368,8 +368,7 @@ XDG_STATE_HOME="$hosvc" "$bin" status --json | jq -e --arg slice "/$high_only_sl
   and any(.enforced_limits[]; (.path | endswith($slice)) and .high_bytes == 50331648 and .max_bytes == null)
 ' >/dev/null
 
-# Pre-throttle v5 client (expecting integer max_bytes on every GroupLimit) only
-# receives entries that have max_bytes set, so it deserialises cleanly.
+# Older v5 control clients are rejected with a clear version mismatch error.
 python3 - "$hosvc/cede/owner.sock" "$hosvc/cede/owner.token" <<'PYEOF'
 import json, pathlib, socket, sys
 
@@ -380,9 +379,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
     s.connect(sock_path)
     s.send(b"\x05" + json.dumps({"Status": {"token": token}}).encode())
     reply = json.loads(s.recv(65536).decode())
-limits = reply["Status"]["enforced_limits"]
-assert len(limits) >= 1, reply
-assert all(isinstance(g.get("max_bytes"), int) for g in limits), limits
+err = reply.get("Error", "")
+assert "version is unsupported" in err and "version 5" in err and "control version 6" in err, reply
 PYEOF
 
 # Removing the scope's last finite memory.max while retaining only the parent
@@ -1162,6 +1160,49 @@ test "$rc" = 1
 ' >/dev/null
 FAILSVC
 echo 'PASS: long state paths and fast launcher failures handled cleanly'
+
+# A full receipt store of 256 finished schema 2 receipts must refuse launch
+# with an unsupported schema message naming a file, not claim unresolved attempts.
+full_old="$state/full-old-schema2"
+mkdir -p "$full_old"
+mkdir -m 0700 "$full_old/cede"
+python3 - "$full_old/cede" <<'PYEOF'
+import json, pathlib, sys
+
+out_dir = pathlib.Path(sys.argv[1])
+for i in range(1, 257):
+    key = f"00000000-0000-4000-8000-{i:012d}"
+    record = {
+        "schema": 2,
+        "id": key,
+        "host": "old-host",
+        "uid": 1000,
+        "sampled_at_unix_ms": 1,
+        "recorded_at_unix_ms": 2,
+        "requested_bytes": 1,
+        "memory": {
+            "available_bytes": 10,
+            "reserve_bytes": 1,
+            "ceiling_bytes": 4,
+            "cgroup_free_bytes": 3,
+            "headroom_bytes": 3,
+            "limits": [{"path": "/pool/job.scope", "max_bytes": 4, "current_bytes": 1}],
+        },
+        "outcome": {"kind": "exited", "code": 0},
+    }
+    (out_dir / f"{key}.json").write_text(json.dumps(record, separators=(",", ":")) + "\n", encoding="utf-8")
+PYEOF
+rc=0
+"${scope[@]}" --unit="$unit-full-old" -- env XDG_STATE_HOME="$full_old" \
+  "$bin" run --need-mib 1 -- touch "$state/unexpected" 2>"$state/full-old.err" || rc=$?
+test "$rc" = 1
+test ! -e "$state/unexpected"
+grep -F 'schema 2' "$state/full-old.err" >/dev/null
+grep -F "$full_old/cede/00000000-0000-4000-8000-" "$state/full-old.err" >/dev/null
+if grep -F 'Unresolved attempts fill the receipt store' "$state/full-old.err"; then exit 1; fi
+full_old_files=("$full_old/cede"/*.json)
+test "${#full_old_files[@]}" = 256
+echo 'PASS: full store of finished schema 2 receipts named schema and file without deleting them'
 
 if [[ -n $service_pid ]]; then
   svc_rc=0

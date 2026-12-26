@@ -6,9 +6,9 @@ mod usage;
 
 use crate::{
     receipt::{
-        BindingLimit, Boundary, GroupLimit, MAX_RECEIPTS, Memory, Outcome, Reason, Receipt,
-        Reserved, WaitRecord, WaitResolution, effective_limits, now_unix_ms, receipt_files,
-        scan_receipts,
+        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, MAX_RECEIPTS, Memory, Outcome, Reason,
+        Receipt, Reserved, UnsupportedSchema, WaitRecord, WaitResolution, effective_limits,
+        now_unix_ms, read_receipt_file, receipt_files, scan_receipts,
     },
     view::{ActionPermission, DoctorReport, ServiceHealth, StatusReport},
 };
@@ -436,20 +436,46 @@ pub(super) fn save_with_on_persisted(
     if !target.try_exists()? {
         let entries = receipt_files(state)?;
         let mut remaining = entries.len();
+        let mut unsupported_error: Option<anyhow::Error> = None;
+        let mut unreadable_error: Option<String> = None;
         for (_, path, id) in entries {
             if remaining < MAX_RECEIPTS {
                 break;
             }
-            let old: Receipt = serde_json::from_slice(&fs::read(&path)?)?;
-            if old.validate(id).is_ok() && !matches!(old.outcome, Outcome::Uncollected) {
-                fs::remove_file(path)?;
-                remaining -= 1;
+            match read_receipt_file(&path, id) {
+                Ok(old) if !matches!(old.outcome, Outcome::Uncollected) => {
+                    fs::remove_file(path)?;
+                    remaining -= 1;
+                }
+                Ok(_) => {}
+                Err(error) if error.is::<UnsupportedSchema>() => {
+                    if unsupported_error.is_none() {
+                        unsupported_error = Some(error);
+                    }
+                }
+                Err(error) => {
+                    if unreadable_error.is_none() {
+                        unreadable_error = Some(format!(
+                            "Receipt file {} could not be validated. {error:#}",
+                            path.display()
+                        ));
+                    }
+                }
             }
         }
-        ensure!(
-            remaining < MAX_RECEIPTS,
-            "Unresolved attempts fill the receipt store. Inspect them before you retry."
-        );
+        if remaining >= MAX_RECEIPTS {
+            if let Some(error) = unsupported_error {
+                anyhow::bail!(
+                    "The receipt store is full. {error} Move unsupported receipt files out of the state directory before you retry."
+                );
+            }
+            if let Some(detail) = unreadable_error {
+                anyhow::bail!("The receipt store is full. {detail}");
+            }
+            anyhow::bail!(
+                "Unresolved attempts fill the receipt store. Inspect them before you retry."
+            );
+        }
     }
     let mut tmp = tempfile::NamedTempFile::new_in(state)?;
     serde_json::to_writer(&mut tmp, receipt)?;
@@ -591,7 +617,7 @@ fn build_receipt_at(
 ) -> Result<Receipt> {
     let recorded_at_unix_ms = now_unix_ms()?.max(sampled_at_unix_ms);
     Ok(Receipt {
-        schema: 3,
+        schema: CURRENT_SCHEMA,
         id,
         uid: getuid().as_raw(),
         host: hostname()?,
@@ -655,7 +681,7 @@ fn persist_pre_scope_failure(
     });
     let recorded_at = now_unix_ms()?;
     let failed = Receipt {
-        schema: 3,
+        schema: CURRENT_SCHEMA,
         id,
         uid: getuid().as_raw(),
         host: hostname()?,
@@ -1246,7 +1272,7 @@ fn supervise(
 }
 
 pub fn status(state: &Path, recent_limit: Option<usize>) -> Result<StatusReport> {
-    let service_state = match service::query_status(state) {
+    let service_state = match service::query_status(state)? {
         service::StatusQuery::Live(mut report) => {
             if let Some(limit) = recent_limit {
                 report.attach_recent(scan_receipts(state), limit);
@@ -1297,7 +1323,7 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
             .args(["--user", "show", "--property=Version"])
             .output()
             .is_ok_and(|out| out.status.success());
-    let (service_state, cancel_authorized) = service::ping_service(state);
+    let (service_state, cancel_authorized) = service::ping_service(state)?;
     let scan = scan_receipts(state);
     let mut permissions = vec![
         ActionPermission::Doctor,

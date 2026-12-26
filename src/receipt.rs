@@ -16,6 +16,51 @@ use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
 pub const MAX_RECEIPTS: usize = 256;
+pub const CURRENT_SCHEMA: u8 = 3;
+
+#[derive(Deserialize)]
+struct SchemaProbe {
+    schema: u64,
+}
+
+#[derive(Debug)]
+pub struct UnsupportedSchema {
+    pub path: PathBuf,
+    pub schema: u64,
+}
+
+impl fmt::Display for UnsupportedSchema {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Receipt file {} uses unsupported schema {}. Cede supports only schema {CURRENT_SCHEMA}.",
+            self.path.display(),
+            self.schema
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedSchema {}
+
+pub fn parse_receipt_file(path: &Path, id: Uuid, bytes: &[u8]) -> Result<Receipt> {
+    if let Ok(probe) = serde_json::from_slice::<SchemaProbe>(bytes)
+        && probe.schema != u64::from(CURRENT_SCHEMA)
+    {
+        return Err(UnsupportedSchema {
+            path: path.to_path_buf(),
+            schema: probe.schema,
+        }
+        .into());
+    }
+    let receipt: Receipt = serde_json::from_slice(bytes)?;
+    receipt.validate(id)?;
+    Ok(receipt)
+}
+
+pub fn read_receipt_file(path: &Path, id: Uuid) -> Result<Receipt> {
+    let bytes = fs::read(path)?;
+    parse_receipt_file(path, id, &bytes)
+}
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -181,16 +226,9 @@ pub fn scan_receipts(state: &Path) -> ReceiptScan {
     };
     let mut unresolved = Vec::new();
     let mut resolved = Vec::new();
-    let mut first_error = None;
+    let mut errors = Vec::new();
     for (_, path, id) in entries {
-        let parsed = fs::read(&path)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| Ok(serde_json::from_slice::<Receipt>(&bytes)?))
-            .and_then(|saved| {
-                saved.validate(id)?;
-                Ok(saved)
-            });
-        match parsed {
+        match read_receipt_file(&path, id) {
             Ok(saved) => {
                 if matches!(saved.outcome, Outcome::Uncollected) {
                     unresolved.push(saved);
@@ -199,8 +237,10 @@ pub fn scan_receipts(state: &Path) -> ReceiptScan {
                 }
             }
             Err(error) => {
-                if first_error.is_none() {
-                    first_error = Some(format!("Receipt {id} could not be validated. {error:#}"));
+                if error.is::<UnsupportedSchema>() {
+                    errors.push(format!("{error:#}"));
+                } else {
+                    errors.push(format!("Receipt {id} could not be validated. {error:#}"));
                 }
             }
         }
@@ -214,11 +254,12 @@ pub fn scan_receipts(state: &Path) -> ReceiptScan {
     };
     unresolved.sort_by_key(newest_first);
     resolved.sort_by_key(newest_first);
+    let error = (!errors.is_empty()).then(|| errors.join(" "));
     ReceiptScan {
         unresolved,
         resolved,
-        ok: first_error.is_none(),
-        error: first_error,
+        ok: error.is_none(),
+        error,
     }
 }
 
@@ -480,7 +521,6 @@ pub struct Memory {
     pub binding_limit: Option<BindingLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub static_limit: Option<BindingLimit>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limits: Vec<GroupLimit>,
 }
 
@@ -492,7 +532,7 @@ pub struct GroupLimit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_bytes: Option<u64>,
     pub current_bytes: u64,
-    // Absent when Cede could not read the breakdown, and in older receipts.
+    // Absent when Cede could not read the breakdown, and in earlier schema 3 receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reclaimable_bytes: Option<u64>,
 }
@@ -815,17 +855,6 @@ impl Receipt {
     }
 
     fn validate_boundary(&self) -> Result<()> {
-        if self.schema < 3 {
-            ensure!(
-                self.boundary.is_none(),
-                "This receipt schema does not include boundary details."
-            );
-            ensure!(
-                self.wait.is_none(),
-                "This receipt schema does not include wait details."
-            );
-            return Ok(());
-        }
         let Some(boundary) = &self.boundary else {
             anyhow::bail!("The receipt is missing boundary details.");
         };
@@ -880,35 +909,13 @@ impl Receipt {
 
     pub fn static_refusal(&self) -> Option<BindingLimit> {
         let requested = self.requested_bytes.get();
-        if let Some(limit) = self.memory.expected_static_limit(self.boundary.as_ref()) {
-            if requested > limit.limit_bytes {
-                return Some(limit);
-            }
-            return None;
-        }
-        if requested > self.memory.inherited_limit {
-            return Some(BindingLimit {
-                kind: LimitKind::MemoryMax,
-                path: None,
-                limit_bytes: self.memory.inherited_limit,
-            });
-        }
-        None
+        self.memory
+            .expected_static_limit(self.boundary.as_ref())
+            .filter(|limit| requested > limit.limit_bytes)
     }
 
-    fn validate_memory_limits(schema: u8, mem: &Memory) -> Result<()> {
+    fn validate_memory_limits(mem: &Memory) -> Result<()> {
         let limits = &mem.limits;
-        if schema == 1 {
-            ensure!(
-                limits.is_empty(),
-                "The cgroup readings do not match the recorded limits."
-            );
-            ensure!(
-                mem.binding_limit.is_none() && mem.static_limit.is_none(),
-                "This receipt schema does not include a binding limit."
-            );
-            return Ok(());
-        }
         ensure!(
             !limits.is_empty()
                 && limits.iter().all(|g| {
@@ -922,22 +929,10 @@ impl Receipt {
                 }),
             "The cgroup readings do not match the recorded limits."
         );
-        if schema < 3 {
-            ensure!(
-                limits
-                    .iter()
-                    .all(|g| g.max_bytes.is_some() && g.high_bytes.is_none()),
-                "This receipt schema does not include memory.high limits."
-            );
-            ensure!(
-                mem.binding_limit.is_none() && mem.static_limit.is_none(),
-                "This receipt schema does not include a binding limit."
-            );
-        }
         ensure!(
             limits.iter().all(|g| g
                 .reclaimable_bytes
-                .is_none_or(|cache| schema >= 3 && cache <= g.current_bytes)),
+                .is_none_or(|cache| cache <= g.current_bytes)),
             "The file cache readings in this receipt disagree with memory use."
         );
         let expected_eff = effective_limits(limits).ok_or_else(|| {
@@ -951,17 +946,7 @@ impl Receipt {
         Ok(())
     }
 
-    fn validate_memory_budget(
-        schema: u8,
-        mem: &Memory,
-        boundary: Option<&Boundary>,
-    ) -> Result<Budget> {
-        if schema < 3 {
-            ensure!(
-                mem.total_memory_bytes.is_none(),
-                "This receipt schema does not include total host memory."
-            );
-        }
+    fn validate_memory_budget(mem: &Memory, boundary: Option<&Boundary>) -> Result<Budget> {
         if let Some(total) = mem.total_memory_bytes {
             ensure!(
                 total > 0 && total >= mem.available_bytes && total >= mem.reserve_bytes,
@@ -969,8 +954,7 @@ impl Receipt {
             );
         }
         ensure!(
-            mem.reserved_used_bytes <= mem.reserved_bytes
-                && (schema >= 3 || mem.reserved_used_bytes == 0),
+            mem.reserved_used_bytes <= mem.reserved_bytes,
             "The reservation readings in this receipt disagree."
         );
         let budget = mem.budget(boundary);
@@ -978,29 +962,27 @@ impl Receipt {
             mem.cgroup_free_bytes <= mem.inherited_limit && mem.headroom_bytes == budget.headroom(),
             "The memory readings in this receipt disagree."
         );
-        if schema >= 3 {
-            let uses_high = mem
-                .limits
-                .iter()
-                .any(|g| g.high_bytes.is_some() || g.max_bytes.is_none());
-            if uses_high {
-                ensure!(
-                    mem.binding_limit.is_some(),
-                    "A receipt with memory.high limits must record the binding limit."
-                );
-            }
-            if let Some(ref binding) = mem.binding_limit {
-                ensure!(
-                    Some(binding) == mem.expected_binding_limit(boundary).as_ref(),
-                    "The binding limit in this receipt disagrees with the memory readings."
-                );
-            }
-            if let Some(ref static_limit) = mem.static_limit {
-                ensure!(
-                    Some(static_limit) == mem.expected_static_limit(boundary).as_ref(),
-                    "The idle limit in this receipt disagrees with the memory readings."
-                );
-            }
+        let uses_high = mem
+            .limits
+            .iter()
+            .any(|g| g.high_bytes.is_some() || g.max_bytes.is_none());
+        if uses_high {
+            ensure!(
+                mem.binding_limit.is_some(),
+                "A receipt with memory.high limits must record the binding limit."
+            );
+        }
+        if let Some(ref binding) = mem.binding_limit {
+            ensure!(
+                Some(binding) == mem.expected_binding_limit(boundary).as_ref(),
+                "The binding limit in this receipt disagrees with the memory readings."
+            );
+        }
+        if let Some(ref static_limit) = mem.static_limit {
+            ensure!(
+                Some(static_limit) == mem.expected_static_limit(boundary).as_ref(),
+                "The idle limit in this receipt disagrees with the memory readings."
+            );
         }
         Ok(budget)
     }
@@ -1010,14 +992,10 @@ impl Receipt {
             return Ok(());
         };
         ensure!(
-            self.schema >= 3,
-            "This receipt schema does not include final recheck readings."
-        );
-        ensure!(
             matches!(self.outcome, Outcome::LaunchFailed),
             "Final recheck readings are only valid for launch_failed outcomes."
         );
-        Self::validate_memory_limits(self.schema, recheck)?;
+        Self::validate_memory_limits(recheck)?;
         let boundary = self
             .boundary
             .as_ref()
@@ -1046,7 +1024,7 @@ impl Receipt {
                 );
             }
         }
-        let recheck_budget = Self::validate_memory_budget(self.schema, recheck, Some(boundary))?;
+        let recheck_budget = Self::validate_memory_budget(recheck, Some(boundary))?;
         ensure!(
             recheck_budget.decide(self.requested_bytes, true) != Decision::Admit,
             "A recorded final recheck failure must not fit the requested memory."
@@ -1056,17 +1034,15 @@ impl Receipt {
 
     pub fn validate(&self, id: Uuid) -> Result<()> {
         ensure!(
-            self.id == id && matches!(self.schema, 1..=3),
+            self.id == id && self.schema == CURRENT_SCHEMA,
             "Unexpected receipt ID or schema."
         );
-        Self::validate_memory_limits(self.schema, &self.memory)?;
+        Self::validate_memory_limits(&self.memory)?;
         self.validate_boundary()?;
-        let budget =
-            Self::validate_memory_budget(self.schema, &self.memory, self.boundary.as_ref())?;
+        let budget = Self::validate_memory_budget(&self.memory, self.boundary.as_ref())?;
         self.validate_wait()?;
         self.validate_recheck_memory()?;
-        // Version 1 records a busy slot only in the reason. We cannot infer
-        // whether a busy request would otherwise have run.
+        // A busy slot takes precedence over headroom.
         let fits = budget.decide(self.requested_bytes, true) == Decision::Admit;
         let consistent = match self.outcome {
             Outcome::Queued { .. } => false,
@@ -1074,39 +1050,33 @@ impl Receipt {
                 reason: Reason::Busy,
             } => true,
             Outcome::Deferred {
-                reason: Reason::Queue,
-            } => self.schema >= 3 && fits,
-            Outcome::Deferred {
                 reason: Reason::Timeout,
             } => {
-                self.schema >= 3
-                    && fits
-                    && self
-                        .wait
-                        .as_ref()
-                        .is_some_and(|w| w.resolution == WaitResolution::Expired)
+                fits && self
+                    .wait
+                    .as_ref()
+                    .is_some_and(|w| w.resolution == WaitResolution::Expired)
             }
             Outcome::Deferred {
                 reason: Reason::Aborted,
-            } => {
-                self.schema >= 3
-                    && self
-                        .wait
-                        .as_ref()
-                        .is_some_and(|w| w.resolution == WaitResolution::Aborted)
-            }
+            } => self
+                .wait
+                .as_ref()
+                .is_some_and(|w| w.resolution == WaitResolution::Aborted),
             Outcome::Deferred {
                 reason: Reason::Memory,
             } => !fits,
-            Outcome::Cancelled => {
-                self.schema >= 3
-                    && self
-                        .wait
-                        .as_ref()
-                        .is_some_and(|w| w.resolution == WaitResolution::Cancelled)
-            }
+            Outcome::Cancelled => self
+                .wait
+                .as_ref()
+                .is_some_and(|w| w.resolution == WaitResolution::Cancelled),
             Outcome::Signaled { signal } => fits && signal > 0,
-            Outcome::Uncollected | Outcome::LaunchFailed | Outcome::Exited { .. } => fits,
+            Outcome::Deferred {
+                reason: Reason::Queue,
+            }
+            | Outcome::Uncollected
+            | Outcome::LaunchFailed
+            | Outcome::Exited { .. } => fits,
         };
         ensure!(
             consistent,
