@@ -10,7 +10,6 @@ use rustix::{
     time::Timespec,
 };
 use std::{
-    collections::HashSet,
     fs::File,
     io::Read,
     mem::MaybeUninit,
@@ -109,36 +108,30 @@ impl JobCgroup {
         }
     }
 
-    /// Send SIGTERM to every process in this cgroup and its sub-cgroups using
-    /// verified pidfds so a reused PID outside the cgroup can never be hit.
-    pub fn send_sigterm(&self, skip_pid: Option<u32>) -> Result<()> {
+    /// Open a pidfd for every process now in this cgroup and its sub-cgroups.
+    pub fn processes(&self) -> Result<Vec<(u32, OwnedFd)>> {
         let own_pid = std::process::id();
-        let mut signalled: HashSet<u32> = skip_pid.into_iter().collect();
-        for _ in 0..2 {
-            let mut sent_any = false;
-            for pid in collect_tree_pids(&self.dir)? {
-                if pid == own_pid || !signalled.insert(pid) {
-                    continue;
-                }
-                let Some(pidfd) = i32::try_from(pid)
-                    .ok()
-                    .and_then(Pid::from_raw)
-                    .and_then(|p| pidfd_open(p, PidfdFlags::empty()).ok())
-                else {
-                    continue;
-                };
+        Ok(collect_tree_pids(&self.dir)?
+            .into_iter()
+            .filter(|&pid| pid != own_pid)
+            .filter_map(|pid| {
+                let raw = Pid::from_raw(i32::try_from(pid).ok()?)?;
+                let pidfd = pidfd_open(raw, PidfdFlags::empty()).ok()?;
                 // Verify membership after pidfd_open so a delivered signal can
                 // only reach a process that was inside this cgroup.
-                if process_cgroup_path(&pid.to_string())
+                process_cgroup_path(&pid.to_string())
                     .is_ok_and(|cg| is_same_or_descendant(&cg, &self.path))
-                {
-                    let _ = pidfd_send_signal(&pidfd, Signal::TERM);
-                    sent_any = true;
-                }
-            }
-            if !sent_any {
-                break;
-            }
+                    .then_some((pid, pidfd))
+            })
+            .collect())
+    }
+
+    /// Send SIGTERM once to each process now in this cgroup. A second pass would
+    /// hit the commands a job's own shutdown handler starts. The kill after the
+    /// grace period stops anything this misses.
+    pub fn send_sigterm(&self) -> Result<()> {
+        for (_, pidfd) in self.processes()? {
+            let _ = pidfd_send_signal(&pidfd, Signal::TERM);
         }
         Ok(())
     }

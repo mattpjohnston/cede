@@ -1262,8 +1262,9 @@ fn ancestor_identities(peer: Option<(u32, u64)>) -> Vec<(u32, u64)> {
 
 struct RunningCancelPlan {
     report: CancelReport,
-    target_cgroup: Arc<JobCgroup>,
-    skip_pid: Option<u32>,
+    /// Listed before the first signal, so it holds nothing a shutdown handler
+    /// started.
+    others: Vec<OwnedFd>,
     descendant_cgroups: Vec<Arc<JobCgroup>>,
     fds_to_wake: Vec<Arc<OwnedFd>>,
     queued_descendants: Vec<(QueuedEntry, Receipt)>,
@@ -1765,7 +1766,7 @@ impl Reservations {
             (deadline, node.cgroup.clone())
         };
         if let Some(cg) = cgroup {
-            let _ = cg.send_sigterm(None);
+            let _ = cg.send_sigterm();
         }
         deadline
     }
@@ -1897,24 +1898,29 @@ impl Reservations {
         );
         let no_filter = expected_pid.is_none() && expected_start_ticks.is_none();
         let has_remaining = || no_filter && !target_cgroup.is_empty().unwrap_or(true);
-        let skip_pid = if process_identity(pid) == Some((pid, start_ticks)) {
+        let others = target_cgroup
+            .processes()
+            .context("Cede could not list the workload's processes. Nothing cancelled.")?
+            .into_iter()
+            .filter_map(|(other, fd)| (other != pid).then_some(fd))
+            .collect();
+        if process_identity(pid) == Some((pid, start_ticks)) {
             match pidfd_send_signal(pidfd, Signal::TERM) {
-                Ok(()) => Some(pid),
-                Err(rustix::io::Errno::SRCH) if has_remaining() => None,
+                Ok(()) => {}
+                Err(rustix::io::Errno::SRCH) if has_remaining() => {}
                 Err(rustix::io::Errno::SRCH) => {
                     anyhow::bail!("Workload {id} already exited. Nothing cancelled.");
                 }
                 Err(error) => return Err(error).context("Cede could not signal the workload."),
             }
         } else if has_remaining() {
-            None
         } else if no_filter && node.grace_deadline.is_some() {
             anyhow::bail!("Workload {id} already exited. Nothing cancelled.");
         } else {
             anyhow::bail!(
                 "The target process for workload {id} is no longer running. Nothing cancelled."
             );
-        };
+        }
 
         let (enforced_limits, limits_live) =
             ReservationState::live_limits(node.boundary.as_ref(), &node.enforced_limits);
@@ -1970,8 +1976,7 @@ impl Reservations {
         }
         Ok(RunningCancelPlan {
             report,
-            target_cgroup,
-            skip_pid,
+            others,
             descendant_cgroups,
             fds_to_wake,
             queued_descendants,
@@ -2083,11 +2088,11 @@ impl Reservations {
         };
 
         if let Some(plan) = running_plan {
-            plan.target_cgroup
-                .send_sigterm(plan.skip_pid)
-                .context("Cede could not signal the workload cgroup.")?;
+            for fd in &plan.others {
+                let _ = pidfd_send_signal(fd, Signal::TERM);
+            }
             for cg in &plan.descendant_cgroups {
-                let _ = cg.send_sigterm(None);
+                let _ = cg.send_sigterm();
             }
             for fd in &plan.fds_to_wake {
                 let _ = rustix::io::write(fd, &1u64.to_ne_bytes());

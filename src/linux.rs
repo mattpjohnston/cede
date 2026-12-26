@@ -26,6 +26,7 @@ use rustix::{
 use std::{
     ffi::OsString,
     fs::{self, File, TryLockError},
+    io::Write,
     num::NonZeroU64,
     os::{
         fd::{AsRawFd, OwnedFd},
@@ -1098,7 +1099,8 @@ fn supervise_scoped(
         None => Reserved::default(),
     };
     let mut on_slow = |note: &str| {
-        eprintln!("{note}");
+        // A closed stderr must not panic here and release a live reservation.
+        let _ = writeln!(std::io::stderr(), "{note}");
         announce(RunNotice::Diagnostic(note));
     };
     let mut child = match prepared.launch(launch_reserved) {
@@ -1122,7 +1124,7 @@ fn supervise_scoped(
         }
         Err(error) => {
             if let Some((_, cgroup, _, _)) = service_run {
-                let _ = cgroup.send_sigterm(None);
+                let _ = cgroup.send_sigterm();
                 if cgroup.kill_and_wait_empty(&mut on_slow).is_ok() {
                     finish_launch_failed(state, &mut receipt, None, guard)?;
                     return Err(error);
