@@ -1,6 +1,8 @@
 //! Single-owner scheduler runtime split into owner loop, connection side, presentation, and sampler.
 mod cleanup;
 mod connection;
+#[cfg(test)]
+mod ordering_tests;
 mod owner;
 mod present;
 mod sampler;
@@ -51,7 +53,9 @@ pub(super) enum SamplerMessage {
         sample_gen: u64,
         targets: Vec<ScopeTarget>,
     },
-    ReleaseSlot,
+    ReleaseSlot {
+        hold_id: u64,
+    },
     #[cfg(test)]
     PanicForTest,
 }
@@ -97,8 +101,22 @@ pub(super) enum ControlAction {
         live: ScopeInfo,
         cgroup: Arc<JobCgroup>,
         pidfd: Arc<OwnedFd>,
+        already_draining: bool,
     },
     CancelDone(Result<Option<(CancelReport, Option<Boundary>)>>),
+}
+
+pub(super) struct PreparedScopePayload {
+    pub id: JobId,
+    pub live: ScopeInfo,
+    pub sample: Sample,
+    pub created_scope: bool,
+    pub memory: Box<Memory>,
+    pub boundary: Boundary,
+    pub sampled_at_unix_ms: u64,
+    pub cgroup: Arc<JobCgroup>,
+    pub pidfd: Arc<OwnedFd>,
+    pub stop_fd: Arc<OwnedFd>,
 }
 
 pub(super) enum OwnerMessage {
@@ -116,6 +134,7 @@ pub(super) enum OwnerMessage {
     SampleReady {
         sample_gen: u64,
         sample: Sample,
+        slot_hold: Option<u64>,
         memory_sample: Box<MemorySample>,
         sampled_at_unix_ms: u64,
         boot_ns: u64,
@@ -124,18 +143,7 @@ pub(super) enum OwnerMessage {
         sample_gen: u64,
         error: String,
     },
-    ScopePrepared {
-        id: JobId,
-        live: ScopeInfo,
-        sample: Sample,
-        created_scope: bool,
-        memory: Box<Memory>,
-        boundary: Boundary,
-        sampled_at_unix_ms: u64,
-        cgroup: Arc<JobCgroup>,
-        pidfd: Arc<OwnedFd>,
-        stop_fd: Arc<OwnedFd>,
-    },
+    ScopePrepared(Box<PreparedScopePayload>),
     LaunchStarted(JobId),
     LaunchFailed {
         id: JobId,
@@ -220,6 +228,13 @@ impl RuntimeHealth {
     pub(super) fn shutdown_fd(&self) -> &OwnedFd {
         &self.shutdown_event
     }
+
+    pub(super) fn stopped_error(&self) -> anyhow::Error {
+        self.fatal_error().map_or_else(
+            || anyhow::anyhow!("The service scheduler stopped."),
+            |message| anyhow::anyhow!("{message}"),
+        )
+    }
 }
 
 pub(super) fn boottime_nanos() -> u64 {
@@ -292,10 +307,7 @@ impl Runtime {
     }
 
     fn stopped_error(&self) -> anyhow::Error {
-        self.fatal_error().map_or_else(
-            || anyhow::anyhow!("The service scheduler stopped."),
-            |message| anyhow::anyhow!("{message}"),
-        )
+        self.health.stopped_error()
     }
 
     pub fn snapshot(
@@ -409,10 +421,17 @@ impl Runtime {
                     live,
                     cgroup,
                     pidfd,
+                    already_draining,
                 } => {
-                    let result =
-                        cleanup::signal_scope_once(uuid, &live, &cgroup, &pidfd, no_filter)
-                            .map_err(|error| format!("{error:#}"));
+                    let result = cleanup::signal_scope_once(
+                        uuid,
+                        &live,
+                        &cgroup,
+                        &pidfd,
+                        no_filter,
+                        already_draining,
+                    )
+                    .map_err(|error| format!("{error:#}"));
                     self.owner_tx
                         .send(OwnerMessage::CancelSignaled {
                             reply,

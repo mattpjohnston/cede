@@ -459,6 +459,18 @@ fn prepare_with_request(
 }
 
 impl PreparedScope {
+    #[cfg(test)]
+    pub fn fake_for_test(sock: OwnedFd, child: Child, boundary: Boundary, memory: Memory) -> Self {
+        Self {
+            sock,
+            child: ChildGuard::new(child),
+            dir_pin: None,
+            env: None,
+            memory,
+            boundary,
+        }
+    }
+
     pub fn child_pid(&self) -> u32 {
         self.child.id()
     }

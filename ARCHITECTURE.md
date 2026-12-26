@@ -230,10 +230,12 @@ thread. When a live scope may still contain processes, a separate cleanup thread
 tears down the cgroup while the owner thread keeps the reservation until empty
 and records no fabricated outcome.
 
-If the owner thread or the sampler thread dies, the service records the fatal
-error, wakes the accept loop through an `eventfd`, closes pending job and
-control channels so active clients fail instead of hanging, refuses new
-requests, and exits with that error.
+If the owner thread or the sampler thread dies, or if the service cannot start a
+detached cleanup thread, the service records the fatal error, wakes the accept
+loop through an `eventfd`, closes pending job and control channels so active
+clients fail instead of hanging, refuses new requests, and exits with that
+error. Connection threads also check service health immediately before releasing
+`GO` so a buffered command from a dead owner never starts a command.
 
 ## What Cede does not decide
 

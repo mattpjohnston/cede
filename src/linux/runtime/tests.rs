@@ -1,7 +1,7 @@
 //! Unit tests for the owner-thread runtime, worker death guards, views, and fatal exits.
 use super::{
-    ControlAction, JobCommand, OwnerMessage, Runtime, RuntimeHealth, SamplerMessage,
-    boottime_nanos,
+    ControlAction, JobCommand, OwnerMessage, PreparedScopePayload, Runtime, RuntimeHealth,
+    SamplerMessage, boottime_nanos,
     cleanup::set_detached_cleanup_hook,
     connection::{PreparingScopeGuard, WorkerDropGuard, watch_running_job},
     owner::owner_loop,
@@ -32,8 +32,8 @@ use std::{
 };
 use uuid::Uuid;
 
-const MIB: u64 = 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const MIB: u64 = 1024 * 1024;
+pub(super) const TIMEOUT: Duration = Duration::from_secs(2);
 
 struct CleanupHookReset;
 
@@ -43,13 +43,13 @@ impl Drop for CleanupHookReset {
     }
 }
 
-struct MockRuntime {
-    runtime: Runtime,
-    sampler_rx: mpsc::Receiver<SamplerMessage>,
-    owner_thread_id: ThreadId,
+pub(super) struct MockRuntime {
+    pub(super) runtime: Runtime,
+    pub(super) sampler_rx: mpsc::Receiver<SamplerMessage>,
+    pub(super) owner_thread_id: ThreadId,
 }
 
-fn start_mock_runtime() -> MockRuntime {
+pub(super) fn start_mock_runtime() -> MockRuntime {
     let health = Arc::new(RuntimeHealth::new().expect("health"));
     let (owner_tx, owner_rx) = mpsc::channel();
     let (sampler_tx, sampler_rx) = mpsc::channel();
@@ -87,7 +87,7 @@ fn start_mock_runtime() -> MockRuntime {
     }
 }
 
-fn make_fake_empty_cgroup(root: &Path, cgroup_path: &str) -> Arc<JobCgroup> {
+pub(super) fn make_fake_empty_cgroup(root: &Path, cgroup_path: &str) -> Arc<JobCgroup> {
     let dir = root.join(cgroup_path.trim_start_matches('/'));
     fs::create_dir_all(&dir).expect("create fake cgroup dir");
     fs::write(dir.join("cgroup.events"), "populated 0\nfrozen 0\n").expect("write cgroup.events");
@@ -96,7 +96,7 @@ fn make_fake_empty_cgroup(root: &Path, cgroup_path: &str) -> Arc<JobCgroup> {
     Arc::new(JobCgroup::open_at(root, cgroup_path).expect("open fake cgroup"))
 }
 
-fn make_memory_sample(
+pub(super) fn make_memory_sample(
     cgroup: &str,
     max_mib: u64,
     high_mib: Option<u64>,
@@ -132,32 +132,45 @@ fn make_memory_sample(
     }
 }
 
-fn recv_sample_gen(sampler_rx: &mpsc::Receiver<SamplerMessage>) -> u64 {
+pub(super) fn recv_sample_gen(sampler_rx: &mpsc::Receiver<SamplerMessage>) -> u64 {
     loop {
         match sampler_rx.recv_timeout(TIMEOUT).expect("sample request") {
             SamplerMessage::Read { sample_gen, .. } => return sample_gen,
-            SamplerMessage::ReleaseSlot | SamplerMessage::PanicForTest => {}
+            SamplerMessage::ReleaseSlot { .. } | SamplerMessage::PanicForTest => {}
         }
     }
 }
 
-fn send_sample(
+pub(super) fn send_sample_with_hold(
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    sample_gen: u64,
+    memory_sample: MemorySample,
+    slot_hold: Option<u64>,
+    boot_ns: u64,
+) {
+    let sample = to_scheduler_sample(&memory_sample, slot_hold.is_some(), BTreeMap::new());
+    owner_tx
+        .send(OwnerMessage::SampleReady {
+            sample_gen,
+            sample,
+            slot_hold,
+            memory_sample: Box::new(memory_sample),
+            sampled_at_unix_ms: 1_000,
+            boot_ns,
+        })
+        .expect("send sample");
+}
+
+pub(super) fn send_sample(
     owner_tx: &mpsc::Sender<OwnerMessage>,
     sample_gen: u64,
     memory_sample: MemorySample,
     slot_free: bool,
     boot_ns: u64,
 ) {
-    let sample = to_scheduler_sample(&memory_sample, slot_free, BTreeMap::new());
-    owner_tx
-        .send(OwnerMessage::SampleReady {
-            sample_gen,
-            sample,
-            memory_sample: Box::new(memory_sample),
-            sampled_at_unix_ms: 1_000,
-            boot_ns,
-        })
-        .expect("send sample");
+    static NEXT_HOLD: AtomicU64 = AtomicU64::new(1);
+    let slot_hold = slot_free.then(|| NEXT_HOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    send_sample_with_hold(owner_tx, sample_gen, memory_sample, slot_hold, boot_ns);
 }
 
 fn raw_status(
@@ -210,7 +223,7 @@ fn raw_inspect(
     reply.map(|(inspect, needs_refresh)| (*inspect, needs_refresh))
 }
 
-fn wait_for_fd_readable(fd: &OwnedFd, timeout: Duration) -> bool {
+pub(super) fn wait_for_fd_readable(fd: &OwnedFd, timeout: Duration) -> bool {
     let wait = Timespec {
         tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(2),
         tv_nsec: i64::from(timeout.subsec_nanos()),
@@ -219,7 +232,7 @@ fn wait_for_fd_readable(fd: &OwnedFd, timeout: Duration) -> bool {
     matches!(poll(&mut fds, Some(&wait)), Ok(n) if n > 0 && fds[0].revents().intersects(PollFlags::IN))
 }
 
-fn submit_job(
+pub(super) fn submit_job(
     owner_tx: &mpsc::Sender<OwnerMessage>,
     conn_id: u64,
     uuid: Uuid,
@@ -245,7 +258,7 @@ fn submit_job(
     (id, job_rx)
 }
 
-fn drive_job_to_running(
+pub(super) fn drive_job_to_running(
     mock: &MockRuntime,
     fake_root: &Path,
     conn_id: u64,
@@ -282,22 +295,24 @@ fn drive_job_to_running(
     let boundary = Boundary::inherited_with_requested_limit(scope_path.to_owned(), false, None);
     mock.runtime
         .owner_tx
-        .send(OwnerMessage::ScopePrepared {
-            id,
-            live: ScopeInfo {
-                scope: scope_path.to_owned(),
-                pid: 4242,
-                start_ticks: 99,
+        .send(OwnerMessage::ScopePrepared(Box::new(
+            PreparedScopePayload {
+                id,
+                live: ScopeInfo {
+                    scope: scope_path.to_owned(),
+                    pid: 4242,
+                    start_ticks: 99,
+                },
+                sample: sched_sample,
+                created_scope: true,
+                memory: Box::new(mem_sample.memory.clone()),
+                boundary,
+                sampled_at_unix_ms: 1_000,
+                cgroup,
+                pidfd,
+                stop_fd: Arc::clone(&stop_fd),
             },
-            sample: sched_sample,
-            created_scope: true,
-            memory: Box::new(mem_sample.memory.clone()),
-            boundary,
-            sampled_at_unix_ms: 1_000,
-            cgroup,
-            pidfd,
-            stop_fd: Arc::clone(&stop_fd),
-        })
+        )))
         .expect("scope prepared");
     assert!(matches!(
         job_rx.recv_timeout(TIMEOUT).expect("save uncollected"),
@@ -861,6 +876,7 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
             &job_rx,
             &owner_tx,
             &health,
+            None,
             &mut pending,
             &mut announce,
         );

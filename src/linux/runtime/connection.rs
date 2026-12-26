@@ -1,6 +1,6 @@
 //! Connection-side job driver and scope preparation guards.
 use super::{
-    JobCommand, OwnerMessage, RuntimeHealth,
+    JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth,
     cleanup::teardown_cgroup,
     sampler::{measure_targets, to_scheduler_sample},
 };
@@ -99,13 +99,6 @@ fn exit_outcome_from_status(status: ExitStatus) -> ExitOutcome {
     }
 }
 
-fn scheduler_stopped_error(health: &RuntimeHealth) -> anyhow::Error {
-    health.fatal_error().map_or_else(
-        || anyhow::anyhow!("The service scheduler stopped."),
-        |message| anyhow::anyhow!("{message}"),
-    )
-}
-
 fn send_launch_failed(
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: &RuntimeHealth,
@@ -125,21 +118,9 @@ fn send_launch_failed(
         .is_err()
     {
         drop_guard.armed = false;
-        return Err(scheduler_stopped_error(health));
+        return Err(health.stopped_error());
     }
     Ok(())
-}
-
-struct PreparedJob {
-    live: ScopeInfo,
-    sample: cede::scheduler::Sample,
-    created_scope: bool,
-    memory: Box<crate::receipt::Memory>,
-    boundary: crate::receipt::Boundary,
-    sampled_at_unix_ms: u64,
-    cgroup: Arc<JobCgroup>,
-    pidfd: Arc<OwnedFd>,
-    stop_fd: Arc<OwnedFd>,
 }
 
 enum PrepareFailure {
@@ -204,6 +185,7 @@ fn open_prepared_handles(
 #[allow(clippy::too_many_arguments)]
 fn prepare_scope_for_job(
     state_dir: &Path,
+    job_id: JobId,
     uuid: Uuid,
     requested_bytes: NonZeroU64,
     reserved: crate::receipt::Reserved,
@@ -212,7 +194,7 @@ fn prepare_scope_for_job(
     running_targets: &[super::ScopeTarget],
     was_queued: bool,
     spec: Option<LaunchSpec>,
-) -> std::result::Result<(PreparingScopeGuard, PreparedJob), PrepareFailure> {
+) -> std::result::Result<(PreparingScopeGuard, PreparedScopePayload), PrepareFailure> {
     let expected_cgroup = scope::expected_scope_cgroup(uuid).map_err(PrepareFailure::Fatal)?;
     let mut prep_guard = PreparingScopeGuard {
         expected_cgroup,
@@ -298,7 +280,8 @@ fn prepare_scope_for_job(
     };
     Ok((
         prep_guard,
-        PreparedJob {
+        PreparedScopePayload {
+            id: job_id,
             live,
             sample,
             created_scope,
@@ -312,7 +295,16 @@ fn prepare_scope_for_job(
     ))
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(super) struct JobDriverState {
+    pub(super) spec: Option<LaunchSpec>,
+    pub(super) prepared: Option<scope::PreparedScope>,
+    pub(super) job_cgroup: Option<Arc<JobCgroup>>,
+    pub(super) child_pidfd: Option<Arc<OwnedFd>>,
+    pub(super) stop_fd: Option<Arc<OwnedFd>>,
+    pub(super) running_child: Option<Child>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_job(
     state_dir: &Path,
     owner_tx: &mpsc::Sender<OwnerMessage>,
@@ -321,7 +313,7 @@ pub(super) fn run_job(
     requested_bytes: NonZeroU64,
     spec: LaunchSpec,
     caller: &Caller,
-    mut announce: impl FnMut(RunNotice<'_>),
+    announce: impl FnMut(RunNotice<'_>),
 ) -> Result<u8> {
     let target_cgroup = scope::check_can_create_scope(requested_bytes, spec.limit_bytes, &spec)?;
     caller.check_placement(&target_cgroup)?;
@@ -349,20 +341,52 @@ pub(super) fn run_job(
             ancestors,
             job_tx,
         })
-        .map_err(|_| scheduler_stopped_error(health))?;
+        .map_err(|_| health.stopped_error())?;
     drop_guard.armed = true;
 
-    let mut spec = Some(spec);
-    let mut prepared: Option<scope::PreparedScope> = None;
-    let mut job_cgroup: Option<Arc<JobCgroup>> = None;
-    let mut child_pidfd: Option<Arc<OwnedFd>> = None;
-    let mut stop_fd: Option<Arc<OwnedFd>> = None;
-    let mut running_child: Option<Child> = None;
+    let driver = JobDriverState {
+        spec: Some(spec),
+        prepared: None,
+        job_cgroup: None,
+        child_pidfd: None,
+        stop_fd: None,
+        running_child: None,
+    };
+    drive_job_commands(
+        state_dir,
+        owner_tx,
+        health,
+        job_id,
+        uuid,
+        requested_bytes,
+        caller,
+        &job_rx,
+        &mut drop_guard,
+        driver,
+        announce,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(super) fn drive_job_commands(
+    state_dir: &Path,
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    health: &RuntimeHealth,
+    job_id: JobId,
+    uuid: Uuid,
+    requested_bytes: NonZeroU64,
+    caller: &Caller,
+    job_rx: &mpsc::Receiver<JobCommand>,
+    drop_guard: &mut WorkerDropGuard<'_>,
+    mut driver: JobDriverState,
+    mut announce: impl FnMut(RunNotice<'_>),
+) -> Result<u8> {
     let mut announced_id = false;
     let mut last_saved_receipt: Option<Receipt> = None;
     let mut last_error: Option<String> = None;
     let mut finished_outcome: Option<SchedOutcome> = None;
     let mut rejected_reason: Option<&'static str> = None;
+    let mut pending_teardown: Option<bool> = None;
     let mut pending_commands: VecDeque<JobCommand> = VecDeque::new();
 
     loop {
@@ -372,10 +396,10 @@ pub(super) fn run_job(
             command
         } else {
             drop_guard.armed = false;
-            if let Some(prep) = prepared.take() {
+            if let Some(prep) = driver.prepared.take() {
                 prep.abort();
             }
-            return Err(scheduler_stopped_error(health));
+            return Err(health.stopped_error());
         };
         match command {
             JobCommand::Queued(info) => {
@@ -388,61 +412,60 @@ pub(super) fn run_job(
                 parent_cgroup,
                 running_targets,
                 was_queued,
-            } => match prepare_scope_for_job(
-                state_dir,
-                uuid,
-                requested_bytes,
-                reserved,
-                parent_memory.as_ref(),
-                parent_cgroup.as_deref(),
-                &running_targets,
-                was_queued,
-                spec.take(),
-            ) {
-                Ok((mut prep_guard, info)) => {
-                    if owner_tx
-                        .send(OwnerMessage::ScopePrepared {
-                            id: job_id,
-                            live: info.live,
-                            sample: info.sample,
-                            created_scope: info.created_scope,
-                            memory: info.memory,
-                            boundary: info.boundary,
-                            sampled_at_unix_ms: info.sampled_at_unix_ms,
-                            cgroup: Arc::clone(&info.cgroup),
-                            pidfd: Arc::clone(&info.pidfd),
-                            stop_fd: Arc::clone(&info.stop_fd),
-                        })
-                        .is_err()
-                    {
-                        drop_guard.armed = false;
-                        return Err(scheduler_stopped_error(health));
+            } => {
+                if health.fatal_error().is_some() {
+                    drop_guard.armed = false;
+                    return Err(health.stopped_error());
+                }
+                match prepare_scope_for_job(
+                    state_dir,
+                    job_id,
+                    uuid,
+                    requested_bytes,
+                    reserved,
+                    parent_memory.as_ref(),
+                    parent_cgroup.as_deref(),
+                    &running_targets,
+                    was_queued,
+                    driver.spec.take(),
+                ) {
+                    Ok((mut prep_guard, payload)) => {
+                        let cgroup = Arc::clone(&payload.cgroup);
+                        let pidfd = Arc::clone(&payload.pidfd);
+                        let stop_fd = Arc::clone(&payload.stop_fd);
+                        if owner_tx
+                            .send(OwnerMessage::ScopePrepared(Box::new(payload)))
+                            .is_err()
+                        {
+                            drop_guard.armed = false;
+                            return Err(health.stopped_error());
+                        }
+                        prep_guard.disarmed = true;
+                        driver.prepared = prep_guard.prepared.take();
+                        driver.job_cgroup = Some(cgroup);
+                        driver.child_pidfd = Some(pidfd);
+                        driver.stop_fd = Some(stop_fd);
                     }
-                    prep_guard.disarmed = true;
-                    prepared = prep_guard.prepared.take();
-                    job_cgroup = Some(info.cgroup);
-                    child_pidfd = Some(info.pidfd);
-                    stop_fd = Some(info.stop_fd);
-                }
-                Err(PrepareFailure::Launch {
-                    message,
-                    recheck_memory,
-                }) => {
-                    last_error = Some(message.clone());
-                    send_launch_failed(
-                        owner_tx,
-                        health,
-                        &mut drop_guard,
-                        job_id,
-                        None,
-                        recheck_memory,
+                    Err(PrepareFailure::Launch {
                         message,
-                    )?;
+                        recheck_memory,
+                    }) => {
+                        last_error = Some(message.clone());
+                        send_launch_failed(
+                            owner_tx,
+                            health,
+                            drop_guard,
+                            job_id,
+                            None,
+                            recheck_memory,
+                            message,
+                        )?;
+                    }
+                    Err(PrepareFailure::Fatal(error)) => return Err(error),
                 }
-                Err(PrepareFailure::Fatal(error)) => return Err(error),
-            },
+            }
             JobCommand::AbortScope => {
-                if let Some(prep) = prepared.take() {
+                if let Some(prep) = driver.prepared.take() {
                     prep.abort();
                 }
             }
@@ -480,13 +503,18 @@ pub(super) fn run_job(
                     .is_err()
                 {
                     drop_guard.armed = false;
-                    return Err(scheduler_stopped_error(health));
+                    return Err(health.stopped_error());
                 }
             }
             JobCommand::ReleaseGo { reserved } => {
-                let Some(prep) = prepared.take() else {
+                let Some(prep) = driver.prepared.take() else {
                     continue;
                 };
+                if health.fatal_error().is_some() {
+                    prep.abort();
+                    drop_guard.armed = false;
+                    return Err(health.stopped_error());
+                }
                 let scope_path = prep.boundary.cgroup.clone();
                 if let Err(error) = caller.recheck_placement(&scope_path) {
                     prep.abort();
@@ -495,7 +523,7 @@ pub(super) fn run_job(
                     send_launch_failed(
                         owner_tx,
                         health,
-                        &mut drop_guard,
+                        drop_guard,
                         job_id,
                         Some(scope_path),
                         None,
@@ -503,12 +531,19 @@ pub(super) fn run_job(
                     )?;
                     continue;
                 }
+                // Check service health immediately before releasing GO so a
+                // buffered ReleaseGo from a dead owner cannot start a command.
+                if health.fatal_error().is_some() {
+                    prep.abort();
+                    drop_guard.armed = false;
+                    return Err(health.stopped_error());
+                }
                 match prep.launch(reserved) {
                     Ok(scope::ScopeOutcome::Running(child)) => {
-                        running_child = Some(child);
+                        driver.running_child = Some(child);
                         if owner_tx.send(OwnerMessage::LaunchStarted(job_id)).is_err() {
                             drop_guard.armed = false;
-                            return Err(scheduler_stopped_error(health));
+                            return Err(health.stopped_error());
                         }
                     }
                     Ok(scope::ScopeOutcome::LaunchFailed {
@@ -521,7 +556,7 @@ pub(super) fn run_job(
                         send_launch_failed(
                             owner_tx,
                             health,
-                            &mut drop_guard,
+                            drop_guard,
                             job_id,
                             Some(scope_path),
                             recheck_memory,
@@ -534,7 +569,7 @@ pub(super) fn run_job(
                         send_launch_failed(
                             owner_tx,
                             health,
-                            &mut drop_guard,
+                            drop_guard,
                             job_id,
                             Some(scope_path),
                             None,
@@ -544,10 +579,11 @@ pub(super) fn run_job(
                 }
             }
             JobCommand::WatchPidfd => {
-                let Some(child) = running_child.take() else {
+                let Some(child) = driver.running_child.take() else {
                     continue;
                 };
-                let (Some(pidfd), Some(cgroup), Some(sfd)) = (&child_pidfd, &job_cgroup, &stop_fd)
+                let (Some(pidfd), Some(cgroup), Some(sfd)) =
+                    (&driver.child_pidfd, &driver.job_cgroup, &driver.stop_fd)
                 else {
                     continue;
                 };
@@ -557,9 +593,10 @@ pub(super) fn run_job(
                     pidfd,
                     cgroup,
                     sfd,
-                    &job_rx,
+                    job_rx,
                     owner_tx,
                     health,
+                    pending_teardown.take(),
                     &mut pending_commands,
                     &mut announce,
                 ) {
@@ -574,7 +611,13 @@ pub(super) fn run_job(
                 }
             }
             JobCommand::Teardown { sigterm } => {
-                if let Some(cgroup) = &job_cgroup {
+                // Once a child is running, only the watcher runs teardown so
+                // Teardown and WatchPidfd can arrive in either order.
+                if driver.running_child.is_some() {
+                    pending_teardown = Some(pending_teardown.unwrap_or(false) || sigterm);
+                    continue;
+                }
+                if let Some(cgroup) = &driver.job_cgroup {
                     let mut on_slow = |note: &str| {
                         let _ = writeln!(std::io::stderr(), "{note}");
                         announce(RunNotice::Diagnostic(note));
@@ -587,7 +630,7 @@ pub(super) fn run_job(
                 }
                 if owner_tx.send(OwnerMessage::ScopeTornDown(job_id)).is_err() {
                     drop_guard.armed = false;
-                    return Err(scheduler_stopped_error(health));
+                    return Err(health.stopped_error());
                 }
             }
             JobCommand::Notify(notice) => match notice {
@@ -644,7 +687,9 @@ fn finish_job(
     if let Some(reason) = rejected_reason {
         let message = match reason {
             "max runs" => "The service cannot accept another run request. Nothing started.",
-            "parent stopping" => "The parent workload is stopping. Nothing started.",
+            "parent stopping" | "parent cancelling" => {
+                "The parent workload is stopping. Nothing started."
+            }
             "parent exited" => "The parent workload is no longer active. Nothing started.",
             "stopping" => "The service is stopping. Nothing started.",
             other => other,
@@ -658,23 +703,18 @@ fn finish_job(
     match outcome {
         SchedOutcome::Exited(code) => Ok(code),
         SchedOutcome::Signaled(signal) => Ok(u8::try_from(128 + signal)?),
-        SchedOutcome::Deferred(_) | SchedOutcome::Expired(_) => {
+        SchedOutcome::Deferred(_) | SchedOutcome::Expired(_) | SchedOutcome::Cancelled => {
             if let Some(receipt) = last_saved_receipt {
                 announce(RunNotice::Receipt {
                     receipt,
                     already_announced_id: announced_id,
                 });
             }
-            Ok(75)
-        }
-        SchedOutcome::Cancelled => {
-            if let Some(receipt) = last_saved_receipt {
-                announce(RunNotice::Receipt {
-                    receipt,
-                    already_announced_id: announced_id,
-                });
-            }
-            Ok(1)
+            Ok(if outcome == SchedOutcome::Cancelled {
+                1
+            } else {
+                75
+            })
         }
         SchedOutcome::LaunchFailed => {
             if let Some(receipt) = last_saved_receipt
@@ -715,7 +755,7 @@ fn report_child_exit(
                 id: job_id,
                 outcome: exit_outcome_from_status(status),
             })
-            .map_err(|_| WatchError::SchedulerStopped(scheduler_stopped_error(health)))
+            .map_err(|_| WatchError::SchedulerStopped(health.stopped_error()))
     } else {
         let _ = owner_tx.send(OwnerMessage::JobExited {
             id: job_id,
@@ -737,6 +777,7 @@ pub(super) fn watch_running_job(
     job_rx: &mpsc::Receiver<JobCommand>,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: &RuntimeHealth,
+    initial_teardown: Option<bool>,
     pending_commands: &mut VecDeque<JobCommand>,
     announce: &mut impl FnMut(RunNotice<'_>),
 ) -> std::result::Result<(), WatchError> {
@@ -747,6 +788,13 @@ pub(super) fn watch_running_job(
         let _ = writeln!(std::io::stderr(), "{note}");
         announce(RunNotice::Diagnostic(note));
     };
+
+    if let Some(sigterm) = initial_teardown {
+        if sigterm && !cgroup.is_empty().unwrap_or(false) {
+            cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
+        }
+        teardown_deadline = Some(Instant::now() + TEARDOWN_GRACE);
+    }
 
     loop {
         loop {
@@ -762,9 +810,7 @@ pub(super) fn watch_running_job(
                 Ok(other) => pending_commands.push_back(other),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    return Err(WatchError::SchedulerStopped(scheduler_stopped_error(
-                        health,
-                    )));
+                    return Err(WatchError::SchedulerStopped(health.stopped_error()));
                 }
             }
         }
@@ -795,7 +841,7 @@ pub(super) fn watch_running_job(
                 torn_down_sent = true;
                 owner_tx
                     .send(OwnerMessage::ScopeTornDown(job_id))
-                    .map_err(|_| WatchError::SchedulerStopped(scheduler_stopped_error(health)))?;
+                    .map_err(|_| WatchError::SchedulerStopped(health.stopped_error()))?;
                 if !exit_sent {
                     report_child_exit(job_id, child.wait().ok(), owner_tx, health)?;
                     exit_sent = true;

@@ -21,6 +21,13 @@ use cede::scheduler::{
 use std::{collections::BTreeMap, num::NonZeroU64};
 use uuid::Uuid;
 
+#[derive(Clone)]
+pub(super) struct JobReading {
+    pub memory: Memory,
+    pub boundary: Boundary,
+    pub sampled_at_unix_ms: u64,
+}
+
 pub(super) fn to_receipt_reserved(reserved: SchedReserved) -> ReceiptReserved {
     ReceiptReserved {
         bytes: reserved.bytes,
@@ -46,36 +53,25 @@ fn receipt_outcome_from_scheduler(outcome: SchedOutcome) -> ReceiptOutcome {
     }
 }
 
-pub(super) fn build_memory_and_boundary(
-    latest_sample: Option<&SampleSnapshot>,
-    meta: &OwnerJob,
+pub(super) fn sample_reading(
+    snapshot: &SampleSnapshot,
+    limit_bytes: Option<NonZeroU64>,
     reserved: SchedReserved,
-) -> (Memory, Boundary, u64) {
-    if let Some(snapshot) = latest_sample {
-        let sample = &snapshot.memory_sample;
-        let leaf_limited = sample
-            .memory
-            .limits
-            .first()
-            .is_some_and(|group| group.path == sample.cgroup);
-        let boundary = Boundary::inherited_with_requested_limit(
-            sample.cgroup.clone(),
-            leaf_limited,
-            meta.limit_bytes,
-        );
-        let mut memory = sample.memory.clone();
-        memory.apply_reservation(to_receipt_reserved(reserved), Some(&boundary));
-        (memory, boundary, snapshot.sampled_at_unix_ms)
-    } else {
-        let memory = meta
-            .last_memory
-            .clone()
-            .expect("job must have prior memory sample");
-        let boundary = meta
-            .last_boundary
-            .clone()
-            .expect("job must have prior boundary");
-        (memory, boundary, meta.last_sampled_at_unix_ms)
+) -> JobReading {
+    let sample = &snapshot.memory_sample;
+    let leaf_limited = sample
+        .memory
+        .limits
+        .first()
+        .is_some_and(|group| group.path == sample.cgroup);
+    let boundary =
+        Boundary::inherited_with_requested_limit(sample.cgroup.clone(), leaf_limited, limit_bytes);
+    let mut memory = sample.memory.clone();
+    memory.apply_reservation(to_receipt_reserved(reserved), Some(&boundary));
+    JobReading {
+        memory,
+        boundary,
+        sampled_at_unix_ms: snapshot.sampled_at_unix_ms,
     }
 }
 
@@ -87,26 +83,11 @@ pub(super) fn update_queued_snapshots(
     let Some(snapshot) = latest_sample else {
         return;
     };
-    let sample = &snapshot.memory_sample;
-    let leaf_limited = sample
-        .memory
-        .limits
-        .first()
-        .is_some_and(|group| group.path == sample.cgroup);
     for (&id, job) in state.jobs() {
         if let JobPhase::Queued(queued) = &job.phase
             && let Some(meta) = jobs.get_mut(&id)
         {
-            let boundary = Boundary::inherited_with_requested_limit(
-                sample.cgroup.clone(),
-                leaf_limited,
-                meta.limit_bytes,
-            );
-            let mut memory = sample.memory.clone();
-            memory.apply_reservation(to_receipt_reserved(job.reserved), Some(&boundary));
-            meta.last_memory = Some(memory);
-            meta.last_boundary = Some(boundary);
-            meta.last_sampled_at_unix_ms = snapshot.sampled_at_unix_ms;
+            meta.reading = Some(sample_reading(snapshot, meta.limit_bytes, job.reserved));
             meta.last_wait_reason = Some(WaitReason::from(queued.reason));
         }
     }
@@ -126,27 +107,6 @@ pub(super) fn build_receipt(
 ) -> Option<(Receipt, Option<NonZeroU64>, bool)> {
     let now_ms = now_unix_ms().unwrap_or(0);
     let latest_cgroup = latest_sample.map(|snapshot| snapshot.memory_sample.cgroup.clone());
-    let (memory_fallback, boundary_fallback, sampled_fallback) = {
-        let meta = jobs.get(&id)?;
-        let use_cached = phase == SavePhase::Uncollected
-            || meta.live.is_some()
-            || matches!(
-                outcome,
-                SchedOutcome::Cancelled | SchedOutcome::Aborted | SchedOutcome::Expired(_)
-            )
-            || meta.uncollected_receipt.is_some();
-        if use_cached
-            && let (Some(memory), Some(boundary)) = (&meta.last_memory, &meta.last_boundary)
-        {
-            (
-                memory.clone(),
-                boundary.clone(),
-                meta.last_sampled_at_unix_ms,
-            )
-        } else {
-            build_memory_and_boundary(latest_sample, meta, reserved)
-        }
-    };
     let sched_wait_reason = state
         .jobs()
         .get(&id)
@@ -157,25 +117,25 @@ pub(super) fn build_receipt(
     let started_job = meta.uncollected_receipt.is_some();
     let receipt = match phase {
         SavePhase::Uncollected => {
-            let mut memory = memory_fallback;
-            let boundary = boundary_fallback;
-            memory.apply_reservation(to_receipt_reserved(reserved), Some(&boundary));
+            let mut reading = meta.reading.clone()?;
+            reading
+                .memory
+                .apply_reservation(to_receipt_reserved(reserved), Some(&reading.boundary));
             let receipt = Receipt {
                 schema: CURRENT_SCHEMA,
                 id: meta.uuid,
                 uid,
                 host: host.to_owned(),
-                sampled_at_unix_ms: sampled_fallback,
-                recorded_at_unix_ms: now_ms.max(sampled_fallback),
+                sampled_at_unix_ms: reading.sampled_at_unix_ms,
+                recorded_at_unix_ms: now_ms.max(reading.sampled_at_unix_ms),
                 requested_bytes: meta.requested_bytes,
-                memory: memory.clone(),
+                memory: reading.memory.clone(),
                 recheck_memory: None,
-                boundary: Some(boundary.clone()),
+                boundary: Some(reading.boundary.clone()),
                 wait: meta.wait_record.clone(),
                 outcome: ReceiptOutcome::Uncollected,
             };
-            meta.last_memory = Some(memory);
-            meta.last_boundary = Some(boundary);
+            meta.reading = Some(reading);
             meta.uncollected_receipt = Some(receipt.clone());
             receipt
         }
@@ -187,9 +147,29 @@ pub(super) fn build_receipt(
                 meta.finalizing_receipt = Some(base.clone());
                 base
             } else {
-                let mut memory = memory_fallback;
-                let boundary = boundary_fallback;
-                memory.apply_reservation(to_receipt_reserved(reserved), Some(&boundary));
+                // Immediate deferrals and early queued deferrals are decided by
+                // the current sample in this dispatch batch; every other receipt
+                // uses the reading saved with the job when it was admitted,
+                // queued, or scope-prepared.
+                let reading = if matches!(outcome, SchedOutcome::Deferred(_))
+                    && meta.live.is_none()
+                    && meta.wait_record.is_none()
+                {
+                    let fresh = sample_reading(latest_sample?, meta.limit_bytes, reserved);
+                    meta.reading = Some(fresh.clone());
+                    fresh
+                } else {
+                    let mut saved = meta.reading.clone()?;
+                    saved
+                        .memory
+                        .apply_reservation(to_receipt_reserved(reserved), Some(&saved.boundary));
+                    saved
+                };
+                let JobReading {
+                    memory,
+                    boundary,
+                    sampled_at_unix_ms,
+                } = reading;
                 if outcome == SchedOutcome::Aborted
                     && meta.launch_error.is_none()
                     && latest_cgroup
@@ -222,7 +202,7 @@ pub(super) fn build_receipt(
                         reason: sched_wait_reason
                             .or(meta.last_wait_reason)
                             .unwrap_or(WaitReason::Memory),
-                        sampled_at_unix_ms: sampled_fallback,
+                        sampled_at_unix_ms,
                         memory: &memory,
                         boundary: &boundary,
                     };
@@ -256,8 +236,8 @@ pub(super) fn build_receipt(
                     id: meta.uuid,
                     uid,
                     host: host.to_owned(),
-                    sampled_at_unix_ms: sampled_fallback,
-                    recorded_at_unix_ms: now_ms.max(sampled_fallback),
+                    sampled_at_unix_ms,
+                    recorded_at_unix_ms: now_ms.max(sampled_at_unix_ms),
                     requested_bytes: meta.requested_bytes,
                     memory,
                     recheck_memory,
@@ -291,8 +271,7 @@ pub(super) fn build_job_view(
                 .iter()
                 .position(|&queued_id| queued_id == id)
                 .map_or(1, |idx| idx + 1);
-            let memory = meta.last_memory.as_ref()?;
-            let boundary = meta.last_boundary.as_ref()?;
+            let reading = meta.reading.as_ref()?;
             let queued_at_unix_ms = meta.queued_at_unix_ms.unwrap_or(now_ms);
             let queued = QueuedWorkload {
                 id: meta.uuid,
@@ -301,9 +280,9 @@ pub(super) fn build_job_view(
                 deadline_unix_ms: meta.deadline_unix_ms.unwrap_or(queued_at_unix_ms),
                 wait_ms: meta.wait_ms,
                 reason: WaitReason::from(queued_info.reason),
-                sampled_at_unix_ms: meta.last_sampled_at_unix_ms,
-                memory,
-                boundary,
+                sampled_at_unix_ms: reading.sampled_at_unix_ms,
+                memory: &reading.memory,
+                boundary: &reading.boundary,
             };
             let view = queued_view(&queued, queue_position, host, actor, now_ms);
             let snapshot = queued_snapshot(&queued, host, actor);
@@ -331,15 +310,19 @@ pub(super) fn build_job_view(
                 id: meta.uuid,
                 state,
                 requested_bytes: meta.requested_bytes,
-                memory: meta.last_memory.as_ref(),
-                boundary: meta.last_boundary.as_ref(),
+                memory: meta.reading.as_ref().map(|reading| &reading.memory),
+                boundary: meta.reading.as_ref().map(|reading| &reading.boundary),
                 wait: meta.wait_record.as_ref(),
                 child,
                 can_cancel,
             };
             let view = active_view(&active, host, actor, now_ms);
+            let sampled_at = meta
+                .reading
+                .as_ref()
+                .map_or(0, |reading| reading.sampled_at_unix_ms);
             let snapshot = (state == WorkloadState::Starting)
-                .then(|| starting_snapshot(&active, host, actor, meta.last_sampled_at_unix_ms))
+                .then(|| starting_snapshot(&active, host, actor, sampled_at))
                 .flatten();
             let needs_refresh = view_kind != JobView::Unknown;
             Some((view, snapshot, needs_refresh))
@@ -411,6 +394,7 @@ pub(super) fn send_control_reply(
                 last_boundary,
                 enforced_limits,
                 live,
+                ..
             },
             ControlSnapshot::CancelAccepted(_, view),
         ) => {

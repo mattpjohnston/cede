@@ -65,6 +65,15 @@ pub(super) fn set_detached_cleanup_hook(hook: Option<CleanupHook>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
 }
 
+#[cfg(test)]
+static FAIL_CLEANUP_SPAWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(super) fn set_fail_cleanup_spawn(fail: bool) {
+    FAIL_CLEANUP_SPAWN.store(fail, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub(super) fn spawn_detached_cleanup(
     owner_tx: mpsc::Sender<OwnerMessage>,
     id: JobId,
@@ -73,33 +82,42 @@ pub(super) fn spawn_detached_cleanup(
     pidfd: Option<Arc<OwnedFd>>,
     stop_fd: Option<Arc<OwnedFd>>,
     sigterm: bool,
-) {
+) -> std::result::Result<(), String> {
     let cleanup_path = scope_path.to_owned();
-    if let Err(error) = thread::Builder::new()
-        .name("cede-cleanup".to_owned())
-        .spawn(move || {
-            #[cfg(test)]
-            {
-                let hook = DETACHED_CLEANUP_HOOK
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                if let Some(hook) = hook {
-                    let current = thread::current();
-                    hook(id, &cleanup_path, current.id(), current.name());
-                }
-            }
-            run_detached_cleanup(&owner_tx, id, &cleanup_path, cgroup.as_deref(), sigterm);
-            drop(pidfd);
-            drop(stop_fd);
-            drop(cgroup);
-        })
-    {
-        let _ = writeln!(
-            std::io::stderr(),
-            "cede: Cannot start detached cleanup for {scope_path}: {error}"
-        );
-    }
+    let spawn_result = {
+        #[cfg(test)]
+        let forced_error = FAIL_CLEANUP_SPAWN
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| std::io::Error::other("simulated thread limit"));
+        #[cfg(not(test))]
+        let forced_error: Option<std::io::Error> = None;
+        if let Some(error) = forced_error {
+            Err(error)
+        } else {
+            thread::Builder::new()
+                .name("cede-cleanup".to_owned())
+                .spawn(move || {
+                    #[cfg(test)]
+                    {
+                        let hook = DETACHED_CLEANUP_HOOK
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(hook) = hook {
+                            let current = thread::current();
+                            hook(id, &cleanup_path, current.id(), current.name());
+                        }
+                    }
+                    run_detached_cleanup(&owner_tx, id, &cleanup_path, cgroup.as_deref(), sigterm);
+                    drop(pidfd);
+                    drop(stop_fd);
+                    drop(cgroup);
+                })
+        }
+    };
+    spawn_result.map(|_| ()).map_err(|error| {
+        format!("Cannot start detached cleanup for {scope_path}: {error}. Stopping the service.")
+    })
 }
 
 fn run_detached_cleanup(
@@ -160,6 +178,7 @@ pub(super) fn signal_scope_once(
     cgroup: &JobCgroup,
     pidfd: &OwnedFd,
     no_filter: bool,
+    already_draining: bool,
 ) -> Result<()> {
     let has_remaining = || no_filter && !cgroup.is_empty().unwrap_or(true);
     let others: Vec<u32> = cgroup
@@ -178,7 +197,7 @@ pub(super) fn signal_scope_once(
             Err(error) => return Err(error).context("Cede could not signal the workload."),
         }
     } else if has_remaining() {
-    } else if no_filter {
+    } else if no_filter && already_draining {
         anyhow::bail!("Workload {uuid} already exited. Nothing cancelled.");
     } else {
         anyhow::bail!(

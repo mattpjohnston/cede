@@ -89,7 +89,8 @@ pub(super) fn sampler_loop(
         health,
         clean_exit: false,
     };
-    let mut held_slot: Option<File> = None;
+    let mut next_hold_id: u64 = 0;
+    let mut held_slot: Option<(u64, File)> = None;
 
     while let Ok(mut message) = sampler_rx.recv() {
         let mut latest_read: Option<(u64, Vec<ScopeTarget>)> = None;
@@ -101,8 +102,13 @@ pub(super) fn sampler_loop(
                 } => {
                     latest_read = Some((sample_gen, targets));
                 }
-                SamplerMessage::ReleaseSlot => {
-                    held_slot = None;
+                SamplerMessage::ReleaseSlot { hold_id } => {
+                    if held_slot
+                        .as_ref()
+                        .is_some_and(|(current_id, _)| *current_id <= hold_id)
+                    {
+                        held_slot = None;
+                    }
                 }
                 #[cfg(test)]
                 SamplerMessage::PanicForTest => {
@@ -121,25 +127,37 @@ pub(super) fn sampler_loop(
         // between the two readings cannot count as free twice.
         let scope_usage = measure_targets(&targets);
         let sampled = memory_with_cgroup_for_service().and_then(|memory_sample| {
-            let slot_free = if held_slot.is_some() {
-                true
+            let slot_hold = if let Some((hold_id, _)) = &held_slot {
+                Some(*hold_id)
+            } else if let Some(file) = try_acquire_shared_slot(state_dir)? {
+                next_hold_id = next_hold_id.saturating_add(1);
+                held_slot = Some((next_hold_id, file));
+                Some(next_hold_id)
             } else {
-                held_slot = try_acquire_shared_slot(state_dir)?;
-                held_slot.is_some()
+                None
             };
             let sampled_at_unix_ms = now_unix_ms()?;
             let boot_ns = boottime_nanos();
-            let sample = to_scheduler_sample(&memory_sample, slot_free, scope_usage);
-            Ok((memory_sample, sample, sampled_at_unix_ms, boot_ns))
-        });
-        let reply = match sampled {
-            Ok((memory_sample, sample, sampled_at_unix_ms, boot_ns)) => OwnerMessage::SampleReady {
-                sample_gen,
+            let sample = to_scheduler_sample(&memory_sample, slot_hold.is_some(), scope_usage);
+            Ok((
+                memory_sample,
                 sample,
-                memory_sample: Box::new(memory_sample),
+                slot_hold,
                 sampled_at_unix_ms,
                 boot_ns,
-            },
+            ))
+        });
+        let reply = match sampled {
+            Ok((memory_sample, sample, slot_hold, sampled_at_unix_ms, boot_ns)) => {
+                OwnerMessage::SampleReady {
+                    sample_gen,
+                    sample,
+                    slot_hold,
+                    memory_sample: Box::new(memory_sample),
+                    sampled_at_unix_ms,
+                    boot_ns,
+                }
+            }
             Err(error) => OwnerMessage::SampleFailed {
                 sample_gen,
                 error: format!("{error:#}"),

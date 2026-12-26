@@ -3,7 +3,10 @@ use super::{
     ControlAction, JobCommand, OwnerMessage, RuntimeHealth, SamplerMessage, ScopeTarget,
     boottime_nanos,
     cleanup::spawn_detached_cleanup,
-    present::{build_receipt, send_control_reply, to_receipt_reserved, update_queued_snapshots},
+    present::{
+        JobReading, build_receipt, sample_reading, send_control_reply, to_receipt_reserved,
+        update_queued_snapshots,
+    },
 };
 use crate::{
     linux::{MemorySample, cgroup::JobCgroup, workload::QueueAnnouncement},
@@ -44,9 +47,7 @@ pub(super) struct OwnerJob {
     pub queued_at_unix_ms: Option<u64>,
     pub deadline_unix_ms: Option<u64>,
     pub last_wait_reason: Option<WaitReason>,
-    pub last_sampled_at_unix_ms: u64,
-    pub last_memory: Option<Memory>,
-    pub last_boundary: Option<Boundary>,
+    pub reading: Option<JobReading>,
     pub wait_record: Option<WaitRecord>,
     pub recheck_memory: Option<Memory>,
     pub live: Option<ScopeInfo>,
@@ -83,6 +84,7 @@ pub(super) enum PendingControl {
         last_boundary: Option<Boundary>,
         enforced_limits: Vec<GroupLimit>,
         live: Option<ScopeInfo>,
+        already_draining: bool,
     },
 }
 
@@ -98,12 +100,21 @@ struct Owner {
     connection_to_job: BTreeMap<ConnId, JobId>,
     controls: BTreeMap<ReplyId, ControlWaiter>,
     latest_sample: Option<SampleSnapshot>,
-    slot_held: bool,
+    active_slot_hold: Option<u64>,
+    released_slot_hold: u64,
     fatal_stop: bool,
+    clean_exit: bool,
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        // Record fatal health before waking stop_fds or dropping job channels so
+        // woken connection threads always see the fatal error immediately.
+        if !self.clean_exit {
+            self.health.record_fatal(
+                "The service scheduler thread died. Stopping the service.".to_owned(),
+            );
+        }
         for job in self.jobs.values() {
             if let Some(fd) = &job.stop_fd {
                 let _ = rustix::io::write(fd, &1u64.to_ne_bytes());
@@ -174,6 +185,18 @@ impl Owner {
         }
     }
 
+    fn step_timer_if_due(&mut self, target_ns: u64) -> Option<Duration> {
+        let now_ns = boottime_nanos();
+        if now_ns >= target_ns {
+            self.armed_timer = None;
+            let effects = self.state.step(Event::TimerFired(now_ns));
+            self.dispatch(effects);
+            None
+        } else {
+            Some(Duration::from_nanos(target_ns - now_ns).min(Duration::from_secs(1)))
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn dispatch(&mut self, effects: Vec<Effect>) {
         update_queued_snapshots(&self.state, self.latest_sample.as_ref(), &mut self.jobs);
@@ -189,26 +212,9 @@ impl Owner {
                 Effect::PrepareScope(id, _, _, reserved) => {
                     let running_targets = self.running_targets(Some(id));
                     let parent_sample = self.latest_sample.as_ref().map(|snapshot| {
-                        let sample = &snapshot.memory_sample;
-                        let leaf = sample
-                            .memory
-                            .limits
-                            .first()
-                            .is_some_and(|group| group.path == sample.cgroup);
                         let limit = self.jobs.get(&id).and_then(|meta| meta.limit_bytes);
-                        let boundary = Boundary::inherited_with_requested_limit(
-                            sample.cgroup.clone(),
-                            leaf,
-                            limit,
-                        );
-                        let mut memory = sample.memory.clone();
-                        memory.apply_reservation(to_receipt_reserved(reserved), Some(&boundary));
-                        (
-                            memory,
-                            sample.cgroup.clone(),
-                            boundary,
-                            snapshot.sampled_at_unix_ms,
-                        )
+                        let reading = sample_reading(snapshot, limit, reserved);
+                        (reading, snapshot.memory_sample.cgroup.clone())
                     });
                     if let Some(meta) = self.jobs.get_mut(&id) {
                         let was_queued = meta.queued_at_unix_ms.is_some();
@@ -224,10 +230,9 @@ impl Owner {
                             });
                         }
                         let (parent_memory, parent_cgroup) =
-                            if let Some((memory, cgroup, boundary, sampled_ms)) = parent_sample {
-                                meta.last_memory = Some(memory.clone());
-                                meta.last_boundary = Some(boundary);
-                                meta.last_sampled_at_unix_ms = sampled_ms;
+                            if let Some((reading, cgroup)) = parent_sample {
+                                let memory = reading.memory.clone();
+                                meta.reading = Some(reading);
                                 (Some(memory), Some(cgroup))
                             } else {
                                 (None, None)
@@ -281,19 +286,22 @@ impl Owner {
                     if let Some(waiter) = self.controls.get_mut(&reply_id)
                         && let Some(meta) = self.jobs.get(&id)
                     {
+                        let mut already_draining = false;
                         if let PendingControl::Cancel {
                             last_boundary,
                             enforced_limits,
                             live: saved_live,
+                            already_draining: draining,
                             ..
                         } = &mut waiter.kind
                         {
-                            last_boundary.clone_from(&meta.last_boundary);
+                            *last_boundary = meta.reading.as_ref().map(|r| r.boundary.clone());
                             *enforced_limits = meta
-                                .last_memory
+                                .reading
                                 .as_ref()
-                                .map_or_else(Vec::new, |memory| memory.limits.clone());
+                                .map_or_else(Vec::new, |r| r.memory.limits.clone());
                             *saved_live = Some(live.clone());
+                            already_draining = *draining;
                         }
                         if let (Some(cgroup), Some(pidfd)) = (&meta.cgroup, &meta.pidfd) {
                             let _ = waiter.control_tx.send(ControlAction::SignalScope {
@@ -302,6 +310,7 @@ impl Owner {
                                 live,
                                 cgroup: Arc::clone(cgroup),
                                 pidfd: Arc::clone(pidfd),
+                                already_draining,
                             });
                         } else {
                             let _ = waiter.control_tx.send(ControlAction::CancelDone(Err(
@@ -330,7 +339,7 @@ impl Owner {
                             self.jobs.get_mut(&id).map_or((None, None, None), |meta| {
                                 (meta.cgroup.take(), meta.pidfd.take(), meta.stop_fd.take())
                             });
-                        spawn_detached_cleanup(
+                        if let Err(message) = spawn_detached_cleanup(
                             self.self_tx.clone(),
                             id,
                             &scope,
@@ -338,7 +347,11 @@ impl Owner {
                             pidfd,
                             stop_fd,
                             sigterm,
-                        );
+                        ) {
+                            self.health.record_fatal(message);
+                            self.fatal_stop = true;
+                            return;
+                        }
                     }
                 },
                 Effect::WatchPidfd(id) => {
@@ -361,9 +374,9 @@ impl Owner {
                                 meta.deadline_unix_ms = Some(deadline_unix_ms);
                                 meta.last_wait_reason = Some(wait_reason);
                                 let binding_limit = if wait_reason == WaitReason::Memory {
-                                    meta.last_memory
+                                    meta.reading
                                         .as_ref()
-                                        .and_then(|memory| memory.binding_limit.clone())
+                                        .and_then(|reading| reading.memory.binding_limit.clone())
                                 } else {
                                     None
                                 };
@@ -417,15 +430,15 @@ impl Owner {
         self.connection_to_job
             .retain(|_, id| self.state.jobs().contains_key(id));
         // Release foreground.lock on the sampler thread whenever no job holds a
-        // reservation, before asking for a fresh sample.
+        // reservation, naming the exact hold ID before requesting a fresh sample.
         let any_reserving = self
             .state
             .jobs()
             .values()
             .any(|job| job.phase.holds_reservation());
-        if !any_reserving && self.slot_held {
-            self.slot_held = false;
-            self.send_sampler(SamplerMessage::ReleaseSlot);
+        if !any_reserving && let Some(hold_id) = self.active_slot_hold.take() {
+            self.released_slot_hold = self.released_slot_hold.max(hold_id);
+            self.send_sampler(SamplerMessage::ReleaseSlot { hold_id });
         }
         if let Some(sample_gen) = pending_sample {
             let targets = self.running_targets(None);
@@ -463,9 +476,7 @@ impl Owner {
                         queued_at_unix_ms: None,
                         deadline_unix_ms: None,
                         last_wait_reason: None,
-                        last_sampled_at_unix_ms: 0,
-                        last_memory: None,
-                        last_boundary: None,
+                        reading: None,
                         wait_record: None,
                         recheck_memory: None,
                         live: None,
@@ -491,13 +502,21 @@ impl Owner {
             }
             OwnerMessage::SampleReady {
                 sample_gen,
-                sample,
+                mut sample,
+                slot_hold,
                 memory_sample,
                 sampled_at_unix_ms,
                 boot_ns,
             } => {
-                if sample.slot_free {
-                    self.slot_held = true;
+                if let Some(hold_id) = slot_hold {
+                    if hold_id > self.released_slot_hold {
+                        self.active_slot_hold = Some(
+                            self.active_slot_hold
+                                .map_or(hold_id, |cur| cur.max(hold_id)),
+                        );
+                    } else {
+                        sample.slot_free = false;
+                    }
                 }
                 self.latest_sample = Some(SampleSnapshot {
                     memory_sample: *memory_sample,
@@ -512,23 +531,26 @@ impl Owner {
             OwnerMessage::SampleFailed { sample_gen, error } => {
                 self.state.step(Event::SampleFailed { sample_gen, error })
             }
-            OwnerMessage::ScopePrepared {
-                id,
-                live,
-                sample,
-                created_scope,
-                memory,
-                boundary,
-                sampled_at_unix_ms,
-                cgroup,
-                pidfd,
-                stop_fd,
-            } => {
+            OwnerMessage::ScopePrepared(payload) => {
+                let super::PreparedScopePayload {
+                    id,
+                    live,
+                    sample,
+                    created_scope,
+                    memory,
+                    boundary,
+                    sampled_at_unix_ms,
+                    cgroup,
+                    pidfd,
+                    stop_fd,
+                } = *payload;
                 if let Some(meta) = self.jobs.get_mut(&id) {
                     meta.live = Some(live.clone());
-                    meta.last_memory = Some(*memory);
-                    meta.last_boundary = Some(boundary);
-                    meta.last_sampled_at_unix_ms = sampled_at_unix_ms;
+                    meta.reading = Some(JobReading {
+                        memory: *memory,
+                        boundary,
+                        sampled_at_unix_ms,
+                    });
                     meta.cgroup = Some(cgroup);
                     meta.pidfd = Some(pidfd);
                     meta.stop_fd = Some(stop_fd);
@@ -571,13 +593,17 @@ impl Owner {
                 now_ms,
                 control_tx,
             } => {
+                let already_draining = matches!(
+                    self.state.jobs().get(&id).map(|job| &job.phase),
+                    Some(JobPhase::Running { cancel: true, .. } | JobPhase::Draining(_))
+                );
                 let (last_boundary, enforced_limits, live) =
                     self.jobs.get(&id).map_or_default(|meta| {
                         (
-                            meta.last_boundary.clone(),
-                            meta.last_memory
+                            meta.reading.as_ref().map(|r| r.boundary.clone()),
+                            meta.reading
                                 .as_ref()
-                                .map_or_else(Vec::new, |memory| memory.limits.clone()),
+                                .map_or_else(Vec::new, |r| r.memory.limits.clone()),
                             meta.live.clone(),
                         )
                     });
@@ -593,6 +619,7 @@ impl Owner {
                             last_boundary,
                             enforced_limits,
                             live,
+                            already_draining,
                         },
                     },
                 );
@@ -647,21 +674,6 @@ impl Owner {
     }
 }
 
-struct OwnerDeathGuard {
-    health: Arc<RuntimeHealth>,
-    clean_exit: bool,
-}
-
-impl Drop for OwnerDeathGuard {
-    fn drop(&mut self) {
-        if !self.clean_exit {
-            self.health.record_fatal(
-                "The service scheduler thread died. Stopping the service.".to_owned(),
-            );
-        }
-    }
-}
-
 pub(super) fn owner_loop(
     host: String,
     uid: u32,
@@ -670,12 +682,6 @@ pub(super) fn owner_loop(
     sampler_tx: mpsc::Sender<SamplerMessage>,
     health: Arc<RuntimeHealth>,
 ) {
-    // Declare death_guard before owner so Owner::drop wakes all connection and
-    // control threads before shutdown_event wakes the service accept loop.
-    let mut death_guard = OwnerDeathGuard {
-        health: Arc::clone(&health),
-        clean_exit: false,
-    };
     let mut owner = Owner {
         state: SchedulerState::new(SchedulerConfig::default()),
         host,
@@ -688,8 +694,10 @@ pub(super) fn owner_loop(
         connection_to_job: BTreeMap::new(),
         controls: BTreeMap::new(),
         latest_sample: None,
-        slot_held: false,
+        active_slot_hold: None,
+        released_slot_hold: 0,
         fatal_stop: false,
+        clean_exit: false,
     };
     loop {
         if owner.fatal_stop {
@@ -698,24 +706,13 @@ pub(super) fn owner_loop(
         let next = match owner.armed_timer {
             None => owner_rx.recv().ok(),
             Some(target_ns) => {
-                let now_ns = boottime_nanos();
-                if now_ns >= target_ns {
-                    owner.armed_timer = None;
-                    let effects = owner.state.step(Event::TimerFired(now_ns));
-                    owner.dispatch(effects);
+                let Some(wait) = owner.step_timer_if_due(target_ns) else {
                     continue;
-                }
-                let remaining = Duration::from_nanos(target_ns - now_ns);
-                let wait = remaining.min(Duration::from_secs(1));
+                };
                 match owner_rx.recv_timeout(wait) {
                     Ok(message) => Some(message),
                     Err(RecvTimeoutError::Timeout) => {
-                        let wake_ns = boottime_nanos();
-                        if wake_ns >= target_ns {
-                            owner.armed_timer = None;
-                            let effects = owner.state.step(Event::TimerFired(wake_ns));
-                            owner.dispatch(effects);
-                        }
+                        let _ = owner.step_timer_if_due(target_ns);
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => None,
@@ -723,7 +720,7 @@ pub(super) fn owner_loop(
             }
         };
         let Some(message) = next else {
-            death_guard.clean_exit = true;
+            owner.clean_exit = true;
             break;
         };
         owner.handle_message(message);

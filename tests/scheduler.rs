@@ -114,6 +114,14 @@ fn has_sig(fx: &[Effect], id: JobId) -> bool {
     fx.iter()
         .any(|e| matches!(e, Effect::SignalScope(_, j, _) if *j == id))
 }
+fn cancel_accepted(fx: &[Effect], id: JobId) -> bool {
+    fx.iter().any(|e| {
+        matches!(
+            e,
+            Effect::ReplyControl(_, ControlSnapshot::CancelAccepted(j, _)) if *j == id
+        )
+    })
+}
 fn sampled(fx: &[Effect]) -> bool {
     fx.iter().any(|e| matches!(e, Effect::RequestSample { .. }))
 }
@@ -290,7 +298,15 @@ impl TraceGen {
             6 => Event::ClientDisconnected(ConnId(self.range(8) + 1)),
             7 if !ids.is_empty() => {
                 self.3 += 1;
-                ev_cancel(self.3, self.pick(&ids), None, None, self.2)
+                let id = self.pick(&ids);
+                let (pid, ticks) = if self.range(2) == 0
+                    && let JobPhase::Running { live, .. } = &d.st.jobs()[&id].phase
+                {
+                    (Some(live.pid), Some(live.start_ticks))
+                } else {
+                    (None, None)
+                };
+                ev_cancel(self.3, id, pid, ticks, self.2)
             }
             8..=9 if !ids.is_empty() => {
                 let (id, s) = (self.pick(&ids), self.sample(&d.st, false));
@@ -486,7 +502,15 @@ impl RefModel {
                 }
                 _ => {}
             },
-            Event::CancelRequested { id, .. } if has_sig(ctx.fx, *id) => {
+            Event::CancelRequested {
+                id,
+                pid: None,
+                start_ticks: None,
+                ..
+            } if has_sig(ctx.fx, *id) => {
+                self.check_desc(st, ctx, *id, true);
+            }
+            Event::CancelSignaled(_, id, Ok(())) if cancel_accepted(ctx.fx, *id) => {
                 self.check_desc(st, ctx, *id, true);
             }
             Event::JobExited(id, _) => {
@@ -864,7 +888,7 @@ fn cancel_requested_marks_descendants_before_signal_result() {
         )
     };
     assert!(f1.iter().any(rej));
-    let fx = d.step(ev_cancel(2, JobId(1), Some(10), Some(100), 5_000));
+    let fx = d.step(ev_cancel(2, JobId(1), None, None, 5_000));
     assert!(has_sig(&fx, JobId(1)) && teardown(&fx, 1) && teardown(&fx, 2) && teardown(&fx, 3));
     assert!(saved(&fx, 4, Outcome::Cancelled));
     d.exited(1);
@@ -1271,4 +1295,118 @@ fn tightened_memory_high_preserves_busy_wait_reason_on_early_deferral() {
     let wr = d.st.jobs()[&JobId(1)].wait_reason;
     assert!(!prepared(&fx, 1) && saved(&fx, 1, Outcome::Deferred(mem)) && wr == Some(busy));
     assert!(d.st.queue(PoolId::DEFAULT).expect("q").is_empty());
+}
+
+#[test]
+fn parent_cancel_of_starting_child_emits_watch_pidfd_before_teardown() {
+    let (mut d, s) = (Driver::default(), pool(200 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.submit(2, req(2, Some(1), 40 * MIB, 0));
+    assert!(prepared(&d.reply(s.clone(), 2_000), 2));
+    d.step(ev_prep(JobId(2), 11, s.clone()));
+    d.save_ok(2, SavePhase::Uncollected);
+    assert!(
+        d.reply(s, 3_000)
+            .iter()
+            .any(|e| matches!(e, Effect::ReleaseGo(JobId(2), _)))
+    );
+    assert!(matches!(
+        d.phase(2),
+        JobPhase::Starting { cancel: false, .. }
+    ));
+    d.cancel(1, 1, 4_000);
+    assert!(matches!(
+        d.phase(2),
+        JobPhase::Starting { cancel: true, .. }
+    ));
+    let fx = d.step(Event::LaunchStarted(JobId(2)));
+    let watch_pos = fx
+        .iter()
+        .position(|e| matches!(e, Effect::WatchPidfd(JobId(2))))
+        .expect("WatchPidfd");
+    let teardown_pos = fx
+        .iter()
+        .position(|e| matches!(e, Effect::TeardownScope { id: JobId(2), .. }))
+        .expect("TeardownScope");
+    assert!(
+        watch_pos < teardown_pos,
+        "WatchPidfd must precede TeardownScope: {fx:#?}"
+    );
+}
+
+#[test]
+fn filtered_cancel_refusal_changes_nothing_and_ok_marks_new_children() {
+    let (mut d, s) = (Driver::default(), pool(200 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, Some(1), 40 * MIB, 11, &s, 2_000);
+    d.submit(3, req(3, Some(1), 150 * MIB, 5_000));
+    d.reply(pool(200 * MIB, 120 * MIB), 3_000);
+    assert!(matches!(d.phase(3), JobPhase::Queued(_)));
+
+    let fx1 = d.step(ev_cancel(1, JobId(1), Some(10), Some(100), 4_000));
+    assert!(has_sig(&fx1, JobId(1)));
+    assert!(no_teardown(&fx1, 1) && no_teardown(&fx1, 2));
+    assert!(!saved(&fx1, 3, Outcome::Cancelled));
+    assert!(matches!(
+        d.phase(1),
+        JobPhase::Running { cancel: false, .. }
+    ));
+    assert!(matches!(
+        d.phase(2),
+        JobPhase::Running { cancel: false, .. }
+    ));
+    assert!(matches!(d.phase(3), JobPhase::Queued(_)));
+
+    let fail_fx = d.step(Event::CancelSignaled(
+        ReplyId(1),
+        JobId(1),
+        Err(String::from("target process exited")),
+    ));
+    assert_eq!(rej_msg(&fail_fx, 1), Some("target process exited"));
+    assert!(matches!(
+        d.phase(1),
+        JobPhase::Running { cancel: false, .. }
+    ));
+    assert!(matches!(
+        d.phase(2),
+        JobPhase::Running { cancel: false, .. }
+    ));
+    assert!(matches!(d.phase(3), JobPhase::Queued(_)));
+
+    let fx2 = d.step(ev_cancel(2, JobId(1), Some(10), Some(100), 5_000));
+    assert!(has_sig(&fx2, JobId(1)) && no_teardown(&fx2, 1));
+    // While filtered cancel awaits SignalScope, a new nested child may be submitted.
+    let sub4 = d.submit(4, req(4, Some(1), 20 * MIB, 0));
+    assert!(!rejected(&sub4, 4, 4) && matches!(d.phase(4), JobPhase::Pending(_)));
+
+    let ok_fx = d.step(Event::CancelSignaled(ReplyId(2), JobId(1), Ok(())));
+    assert!(ok_fx.contains(&Effect::ReplyControl(
+        ReplyId(2),
+        ControlSnapshot::CancelAccepted(JobId(1), JobView::CancelPending)
+    )));
+    assert!(teardown(&ok_fx, 1) && teardown(&ok_fx, 2));
+    assert!(saved(&ok_fx, 3, Outcome::Cancelled));
+    assert!(rejected(&ok_fx, 4, 4));
+    assert!(matches!(d.phase(1), JobPhase::Running { cancel: true, .. }));
+}
+
+#[test]
+fn parent_cancel_before_go_ends_child_as_launch_failed_not_cancelled() {
+    let (mut d, s) = (Driver::default(), pool(200 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    // Child 2 is in Persisting with no wait record.
+    d.submit(2, req(2, Some(1), 40 * MIB, 0));
+    assert!(prepared(&d.reply(s.clone(), 2_000), 2));
+    d.step(ev_prep(JobId(2), 11, s.clone()));
+    // Child 3 is Queued and must still end as Cancelled.
+    d.submit(3, req(3, Some(1), 150 * MIB, 5_000));
+    d.reply(pool(200 * MIB, 120 * MIB), 3_000);
+    assert!(matches!(d.phase(3), JobPhase::Queued(_)));
+
+    let cancel_fx = d.cancel(1, 1, 4_000);
+    assert!(saved(&cancel_fx, 3, Outcome::Cancelled));
+    d.save_ok(2, SavePhase::Uncollected);
+    let final_fx = d.torn_down(2);
+    assert!(saved(&final_fx, 2, Outcome::LaunchFailed));
+    assert!(!saved(&final_fx, 2, Outcome::Cancelled));
 }
