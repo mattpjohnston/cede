@@ -84,7 +84,11 @@ expect_serve_refused() {
   test "$rc" != 124
 }
 run=("$bin" run --service --need-mib 1 --)
-if "${run[@]}" touch unexpected 2>err; then exit 1; fi
+rc=0
+"${run[@]}" touch unexpected 2>err || rc=$?
+test "$rc" = 1
+grep -F 'Cede service' err >/dev/null
+grep -F 'Nothing started.' err >/dev/null
 test ! -e unexpected
 
 # Refuse to start the service while a direct launch holds the slot.
@@ -1632,8 +1636,12 @@ id=$(awk '/^cede: receipt / {print $3}' pending)
 kill -KILL "$owner"
 wait "$owner" 2>/dev/null || true
 owner=
-if wait "$client"; then exit 1; fi
+rc=0; wait "$client" || rc=$?
 client=
+test "$rc" = 1
+grep -F 'unknown' pending >/dev/null
+grep -F "cede inspect $id" pending >/dev/null
+if grep -Fi 'Nothing started' pending; then exit 1; fi
 touch release
 wait_for test -e finished
 "$bin" inspect "$id" --json | jq -e '.outcome.kind == "uncollected" and .view.stale == true and .view.state == "unknown" and (.view.permissions | index("cancel") == null)' >/dev/null
