@@ -5,7 +5,9 @@ bin=$(realpath "${1:-target/debug/cede}")
 state=$(mktemp -d)
 base_slice="${CEDE_TEST_SLICE:-app.slice}"
 parent_slice="${base_slice%.slice}-cedetest_$$.slice"
+service_slice="${base_slice%.slice}-cedesvc_$$.slice"
 high_slice="${base_slice%.slice}-cedehigh_$$.slice"
+high_svc_slice="${base_slice%.slice}-cedehighsvc_$$.slice"
 high_only_slice="${base_slice%.slice}-cedehighonly_$$.slice"
 unit="cede-test-$$"
 service_pid=''
@@ -24,8 +26,12 @@ cleanup() {
   systemctl --user stop "$unit-service.scope" 2>/dev/null || true
   systemctl --user stop "$parent_slice" 2>/dev/null || true
   systemctl --user revert "$parent_slice" 2>/dev/null || true
+  systemctl --user stop "$service_slice" 2>/dev/null || true
+  systemctl --user revert "$service_slice" 2>/dev/null || true
   systemctl --user stop "$high_slice" 2>/dev/null || true
   systemctl --user revert "$high_slice" 2>/dev/null || true
+  systemctl --user stop "$high_svc_slice" 2>/dev/null || true
+  systemctl --user revert "$high_svc_slice" 2>/dev/null || true
   systemctl --user stop "$high_only_slice" 2>/dev/null || true
   systemctl --user revert "$high_only_slice" 2>/dev/null || true
   rm -rf "$state" "${disk:-$state}"
@@ -36,11 +42,14 @@ trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 130; fi' INT
 export XDG_STATE_HOME="$state"
 scope=(systemd-run --user --scope --quiet --collect --slice="$base_slice"
        -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=30s)
+systemctl --user set-property --runtime "$service_slice" MemoryMax=128M MemorySwapMax=0
+service_scope=(systemd-run --user --scope --quiet --collect --slice="$service_slice"
+       -p RuntimeMaxSec=90s)
 
 # Run the isolated service suite alongside direct/scope checks when using the
 # default slice; stay sequential under a caller-supplied tight CEDE_TEST_SLICE.
 if [[ -z ${CEDE_TEST_SLICE:-} ]]; then
-  "${scope[@]}" --unit="$unit-service" -- bash tests/service.sh "$bin" >"$state/service.log" 2>&1 &
+  "${service_scope[@]}" --unit="$unit-service" -- bash tests/service.sh "$bin" >"$state/service.log" 2>&1 &
   service_pid=$!
 fi
 
@@ -429,9 +438,10 @@ HIGHONLY_SCOPE
 # upfront refusal above memory.high, immediate refusal when usage crosses the
 # remaining memory.high budget while memory.max has room, and --wait queueing
 # until external memory drops below memory.high.
-systemd-run --user --quiet --collect --scope --slice="$base_slice" \
-  --unit="$unit-high-svc" -p MemoryHigh=64M -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=40s -- \
-  bash -euo pipefail -s -- "$bin" "$state" "$unit-high-svc.scope" <<'HIGHSVC'
+systemctl --user set-property --runtime "$high_svc_slice" MemoryHigh=64M MemoryMax=128M MemorySwapMax=0
+systemd-run --user --quiet --collect --scope --slice="$high_svc_slice" \
+  --unit="$unit-high-svc" -p RuntimeMaxSec=60s -- \
+  bash -euo pipefail -s -- "$bin" "$state" "$high_svc_slice" <<'HIGHSVC'
 bin=$1 state=$2 scope_unit=$3
 hsvc="$state/high-svc"
 mkdir -p "$hsvc"
@@ -1127,8 +1137,19 @@ test -e "$state/fake-fail-ran"
 grep -F 'could not create a verified Linux memory scope' "$state/fake-fail.err" >/dev/null
 test ! -e "$state/unexpected"
 
+# If a service job cannot create its scope, Cede refuses to start it.
 # If a queued scoped request fails during scope preparation after promotion,
 # Cede must still persist a launch_failed receipt for its announced ID.
+mkdir -p "$state/fake-fail-limit"
+cat >"$state/fake-fail-limit/systemd-run" <<SH
+#!/usr/bin/env bash
+if [[ -e "$state/fail-svc/fail-all" ]]; then exit 1; fi
+for arg in "\$@"; do
+  if [[ \$arg == MemoryMax=* ]]; then exit 1; fi
+done
+exec "$real_systemd_run" "\$@"
+SH
+chmod +x "$state/fake-fail-limit/systemd-run"
 systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
   --unit="$unit-fake-fail-svc" -p RuntimeMaxSec=20s -- \
   bash -euo pipefail -s -- "$bin" "$state" <<'FAILSVC'
@@ -1136,7 +1157,7 @@ bin=$1 state=$2
 fsvc="$state/fail-svc"
 mkdir -p "$fsvc"
 export XDG_STATE_HOME=$fsvc
-(cd / && PATH="$state/fake-fail:$PATH" exec "$bin" serve) >"$fsvc/owner.log" 2>&1 &
+(cd / && PATH="$state/fake-fail-limit:$PATH" exec "$bin" serve) >"$fsvc/owner.log" 2>&1 &
 fpid=$!
 cleanup_fsvc() {
   kill "$fpid" 2>/dev/null || true
@@ -1158,6 +1179,12 @@ test "$rc" = 1
 "$bin" inspect "$qid" --json | jq -e '
   .outcome.kind == "launch_failed" and .view.state == "launch_failed" and .wait.resolution == "admitted"
 ' >/dev/null
+touch "$fsvc/fail-all"
+rc=0
+"$bin" run --service --need-mib 1 -- touch "$state/unexpected" 2>"$fsvc/plain.err" || rc=$?
+test "$rc" = 1
+test ! -e "$state/unexpected"
+grep -F 'could not create a verified Linux memory scope' "$fsvc/plain.err" >/dev/null
 FAILSVC
 echo 'PASS: long state paths and fast launcher failures handled cleanly'
 
@@ -1213,7 +1240,7 @@ if [[ -n $service_pid ]]; then
     exit "$svc_rc"
   fi
 else
-  "${scope[@]}" --unit="$unit-service" -- bash tests/service.sh "$bin"
+  "${service_scope[@]}" --unit="$unit-service" -- bash tests/service.sh "$bin"
 fi
 
 # Interrupt only our own foreground supervisor, from its direct child.

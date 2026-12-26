@@ -22,7 +22,7 @@ use std::{
 pub struct Caller {
     // (pid, starttime ticks) so a reused process ID cannot pass as the caller.
     pub identity: (u32, u64),
-    cgroup: String,
+    pub cgroup: String,
 }
 
 impl Caller {
