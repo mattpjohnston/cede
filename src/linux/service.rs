@@ -462,12 +462,8 @@ fn build_live_status(
     include_queued: bool,
     supports_optional_max: bool,
 ) -> ControlReply {
-    let (cgroup, mut enforced_limits) = match read_cgroup_limits() {
-        Ok(v) => v,
-        Err(error) => return ControlReply::Error(format!("{error:#}")),
-    };
     let scan = scan_receipts(&service.dir);
-    let (total_reserved_bytes, mut workloads) =
+    let (total_reserved, mut workloads) =
         match service
             .reservations
             .snapshot(&host, uid, now_ms, include_queued)
@@ -475,7 +471,11 @@ fn build_live_status(
             Ok(v) => v,
             Err(error) => return ControlReply::Error(format!("{error:#}")),
         };
-    let binding_limit = observe_live_service_binding(&enforced_limits, total_reserved_bytes);
+    let (cgroup, mut enforced_limits) = match read_cgroup_limits() {
+        Ok(v) => v,
+        Err(error) => return ControlReply::Error(format!("{error:#}")),
+    };
+    let binding_limit = observe_live_service_binding(&enforced_limits, total_reserved);
     if !cancel_authorized {
         for w in &mut workloads {
             w.permissions.retain(|p| *p != ActionPermission::Cancel);
@@ -539,7 +539,7 @@ fn build_live_status(
         service_cgroup: Some(cgroup),
         enforced_limits,
         binding_limit,
-        total_reserved_bytes: Some(total_reserved_bytes),
+        total_reserved_bytes: Some(total_reserved.bytes),
         receipt_scan_ok,
         receipt_scan_error,
         permissions,

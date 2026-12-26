@@ -34,6 +34,15 @@ pub struct GroupMemory {
     pub max_bytes: Option<u64>,
     pub high_bytes: Option<u64>,
     pub current_bytes: u64,
+    /// Part of `current_bytes` that Linux can drop without losing data.
+    pub reclaimable_bytes: u64,
+}
+
+impl GroupMemory {
+    #[must_use]
+    pub const fn used_bytes(self) -> u64 {
+        self.current_bytes.saturating_sub(self.reclaimable_bytes)
+    }
 }
 
 /// Tightest ceiling and remaining allowance across visible cgroups.
@@ -72,7 +81,7 @@ pub fn effective_cgroup_limits(groups: &[GroupMemory]) -> Option<EffectiveLimits
     let mut best: Option<EffectiveLimits> = None;
     for (idx, group) in groups.iter().enumerate() {
         let mut consider = |kind: MemoryLimitKind, limit: u64| {
-            let free = limit.saturating_sub(group.current_bytes);
+            let free = limit.saturating_sub(group.used_bytes());
             match &mut best {
                 None => {
                     best = Some(EffectiveLimits {
@@ -131,19 +140,28 @@ pub struct Budget {
     pub cgroup_free_bytes: u64,
     pub shared_free_bytes: Option<u64>,
     pub reserved_bytes: u64,
+    /// Part of `reserved_bytes` that running jobs already use. The free
+    /// readings are lower by this amount, so it must not count again.
+    pub reserved_used_bytes: u64,
 }
 
 impl Budget {
+    /// Memory that running jobs reserved and may still ask for.
+    #[must_use]
+    pub const fn held_back(self) -> u64 {
+        self.reserved_bytes.saturating_sub(self.reserved_used_bytes)
+    }
+
     #[must_use]
     pub fn headroom(self) -> u64 {
         let spare = self.available_bytes.saturating_sub(self.reserve_bytes);
         if let Some(shared_free) = self.shared_free_bytes {
-            let shared_headroom = shared_free.min(spare).saturating_sub(self.reserved_bytes);
+            let shared_headroom = shared_free.min(spare).saturating_sub(self.held_back());
             self.cgroup_free_bytes.min(shared_headroom)
         } else {
             self.cgroup_free_bytes
                 .min(spare)
-                .saturating_sub(self.reserved_bytes)
+                .saturating_sub(self.held_back())
         }
     }
 
@@ -151,7 +169,7 @@ impl Budget {
     pub fn headroom_bound(self) -> HeadroomBound {
         let spare = self.available_bytes.saturating_sub(self.reserve_bytes);
         if let Some(shared_free) = self.shared_free_bytes {
-            let shared_budget = shared_free.min(spare).saturating_sub(self.reserved_bytes);
+            let shared_budget = shared_free.min(spare).saturating_sub(self.held_back());
             if self.cgroup_free_bytes <= shared_budget {
                 HeadroomBound::Cgroup
             } else if shared_free <= spare {
@@ -181,6 +199,23 @@ impl Budget {
 #[must_use]
 pub fn subtree_reserved_bytes(node_bytes: u64, children_sum: u128) -> u128 {
     u128::from(node_bytes).max(children_sum)
+}
+
+/// Part of a subtree's reservation that its processes already use.
+///
+/// A job's own use counts only against the part its children did not reserve,
+/// so a busy parent cannot free memory that a child still needs. Use above the
+/// reservation adds nothing.
+#[must_use]
+pub fn subtree_used_bytes(
+    node_bytes: u64,
+    children_reserved: u128,
+    own_used_bytes: u64,
+    children_used: u128,
+) -> u128 {
+    u128::from(own_used_bytes)
+        .min(u128::from(node_bytes).saturating_sub(children_reserved))
+        .saturating_add(children_used)
 }
 
 #[must_use]

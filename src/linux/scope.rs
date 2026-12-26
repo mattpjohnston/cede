@@ -3,7 +3,7 @@ use super::{
     LaunchSpec, PinnedDir, caller::CallerEnv, ensure_limits_preserved, format_recheck_refusal,
     memory_with_cgroup, read_cgroup_limits,
 };
-use crate::receipt::{Boundary, Memory};
+use crate::receipt::{Boundary, Memory, Reserved};
 use anyhow::{Context, Result, ensure};
 use cede::{Decision, preserves_all_limits};
 use rustix::{
@@ -453,16 +453,17 @@ impl PreparedScope {
         self.child.finish_bounded(Duration::from_millis(500));
     }
 
-    pub fn launch_and_wait(self, competing_reserved: u64) -> Result<ScopeOutcome> {
+    pub fn launch_and_wait(self, competing_reserved: Reserved) -> Result<ScopeOutcome> {
         let child = self.child;
         let sock = self.sock;
         let dir_pin = self.dir_pin;
         // Clear any handshake timeout before GO so a slow exec cannot release
         // the admission slot while the command is starting.
         set_socket_timeout(&sock, Timeout::Recv, None)?;
-        let mut go_packet = [0u8; 9];
+        let mut go_packet = [0u8; 17];
         go_packet[0] = GO;
-        go_packet[1..].copy_from_slice(&competing_reserved.to_be_bytes());
+        go_packet[1..9].copy_from_slice(&competing_reserved.bytes.to_be_bytes());
+        go_packet[9..].copy_from_slice(&competing_reserved.used_bytes.to_be_bytes());
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
         let mut control = SendAncillaryBuffer::new(&mut space);
         // Hand the environment to the helper rather than to systemd-run, which
@@ -618,8 +619,8 @@ fn enter_working_dir(dir: &Path, expected_identity: Option<(u64, u64)>) -> Resul
 }
 
 /// Wait for permission to start. Returns nothing when the supervisor aborts.
-fn receive_go(sock: &OwnedFd) -> Result<Option<(u64, Option<CallerEnv>)>> {
-    let mut decision = [0u8; 9];
+fn receive_go(sock: &OwnedFd) -> Result<Option<(Reserved, Option<CallerEnv>)>> {
+    let mut decision = [0u8; 17];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let received = net::recvmsg(
@@ -631,7 +632,12 @@ fn receive_go(sock: &OwnedFd) -> Result<Option<(u64, Option<CallerEnv>)>> {
     if !received.is_ok_and(|msg| msg.bytes == decision.len()) {
         return Ok(None);
     }
-    let [kind, reserved @ ..] = decision;
+    let kind = decision[0];
+    let bytes_at = |at: usize| decision[at..at + 8].try_into().map(u64::from_be_bytes);
+    let reserved = Reserved {
+        bytes: bytes_at(1)?,
+        used_bytes: bytes_at(9)?,
+    };
     let env = match kind {
         GO => None,
         GO_WITH_ENV => {
@@ -644,7 +650,7 @@ fn receive_go(sock: &OwnedFd) -> Result<Option<(u64, Option<CallerEnv>)>> {
         }
         _ => return Ok(None),
     };
-    Ok(Some((u64::from_be_bytes(reserved), env)))
+    Ok(Some((reserved, env)))
 }
 
 /// Replace this process with the command. Returns only if that fails.
@@ -781,6 +787,7 @@ mod tests {
             max_bytes: None,
             high_bytes: Some(64 * 1024 * 1024),
             current_bytes: 0,
+            reclaimable_bytes: None,
         }];
         assert!(
             !can_preserve_limits_for_new_scope(&child_cgroup, &scope_limit),
@@ -792,6 +799,7 @@ mod tests {
             max_bytes: None,
             high_bytes: Some(64 * 1024 * 1024),
             current_bytes: 0,
+            reclaimable_bytes: None,
         }];
         assert!(
             can_preserve_limits_for_new_scope(&child_cgroup, &slice_limit),

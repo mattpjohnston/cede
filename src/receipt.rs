@@ -381,7 +381,7 @@ impl Boundary {
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_zero(value: &u64) -> bool {
+pub(crate) fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
@@ -473,6 +473,8 @@ pub struct Memory {
     pub cgroup_free_bytes: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reserved_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reserved_used_bytes: u64,
     pub headroom_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_limit: Option<BindingLimit>,
@@ -490,6 +492,73 @@ pub struct GroupLimit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_bytes: Option<u64>,
     pub current_bytes: u64,
+    // Absent when Cede could not read the breakdown, and in older receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaimable_bytes: Option<u64>,
+}
+
+impl GroupLimit {
+    fn reading(&self) -> GroupMemory {
+        GroupMemory {
+            max_bytes: self.max_bytes,
+            high_bytes: self.high_bytes,
+            current_bytes: self.current_bytes,
+            reclaimable_bytes: self.reclaimable_bytes.unwrap_or(0),
+        }
+    }
+
+    pub fn used_bytes(&self) -> u64 {
+        self.reading().used_bytes()
+    }
+}
+
+/// Memory that other active workloads reserved, and how much of it they use.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reserved {
+    pub bytes: u64,
+    pub used_bytes: u64,
+}
+
+/// Say how much memory a group uses. `when` can add " at the check".
+pub fn format_group_use(group: &GroupLimit, when: &str) -> String {
+    let current = format_bytes(group.current_bytes);
+    match group.reclaimable_bytes {
+        Some(0) => format!("{current} in use{when}"),
+        Some(cache) => format!(
+            "{current} in use{when}, including {} of file cache that Linux can reclaim",
+            format_bytes(cache)
+        ),
+        None => format!("{current} in use{when}, with no reading of reclaimable file cache"),
+    }
+}
+
+/// Say what other active workloads reserved when Cede rechecked before launch.
+pub fn format_recheck_reserved(memory: &Memory) -> String {
+    let reserved = format_bytes(memory.reserved_bytes);
+    if memory.reserved_used_bytes == 0 {
+        return format!(" Other active workloads reserved {reserved} at the recheck.");
+    }
+    format!(
+        " Other active workloads reserved {reserved} at the recheck and already used {} of it.",
+        format_bytes(memory.reserved_used_bytes)
+    )
+}
+
+/// Explain what Cede took off free memory for other active workloads.
+pub fn format_held_back(reserved_bytes: u64, used_bytes: u64, when: &str) -> String {
+    if used_bytes == 0 {
+        return format!(
+            "Cede subtracted {} for competing reservations{when}.",
+            format_bytes(reserved_bytes)
+        );
+    }
+    format!(
+        "Competing reservations were {}{when}. Those workloads already used {} of that, so Cede subtracted the other {}.",
+        format_bytes(reserved_bytes),
+        format_bytes(used_bytes),
+        format_bytes(reserved_bytes.saturating_sub(used_bytes))
+    )
 }
 
 pub fn format_group_limit_spec(group: &GroupLimit) -> String {
@@ -506,14 +575,7 @@ pub fn format_group_limit_spec(group: &GroupLimit) -> String {
 }
 
 pub fn effective_limits(limits: &[GroupLimit]) -> Option<EffectiveLimits> {
-    let groups: Vec<GroupMemory> = limits
-        .iter()
-        .map(|g| GroupMemory {
-            max_bytes: g.max_bytes,
-            high_bytes: g.high_bytes,
-            current_bytes: g.current_bytes,
-        })
-        .collect();
+    let groups: Vec<GroupMemory> = limits.iter().map(GroupLimit::reading).collect();
     effective_cgroup_limits(&groups)
 }
 
@@ -574,6 +636,7 @@ impl Memory {
             cgroup_free_bytes: self.cgroup_free_bytes,
             shared_free_bytes,
             reserved_bytes: self.reserved_bytes,
+            reserved_used_bytes: self.reserved_used_bytes,
         }
     }
 
@@ -666,8 +729,17 @@ impl Memory {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn apply_reservation(&mut self, reserved_bytes: u64, boundary: Option<&Boundary>) {
-        self.reserved_bytes = reserved_bytes;
+    pub fn reserved(&self) -> Reserved {
+        Reserved {
+            bytes: self.reserved_bytes,
+            used_bytes: self.reserved_used_bytes,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn apply_reservation(&mut self, reserved: Reserved, boundary: Option<&Boundary>) {
+        self.reserved_bytes = reserved.bytes;
+        self.reserved_used_bytes = reserved.used_bytes;
         self.headroom_bytes = self.budget(boundary).headroom();
         self.binding_limit = self.expected_binding_limit(boundary);
         self.static_limit = self.expected_static_limit(boundary);
@@ -862,6 +934,12 @@ impl Receipt {
                 "This receipt schema does not include a binding limit."
             );
         }
+        ensure!(
+            limits.iter().all(|g| g
+                .reclaimable_bytes
+                .is_none_or(|cache| schema >= 3 && cache <= g.current_bytes)),
+            "The file cache readings in this receipt disagree with memory use."
+        );
         let expected_eff = effective_limits(limits).ok_or_else(|| {
             anyhow::anyhow!("The cgroup readings do not match the recorded limits.")
         })?;
@@ -890,6 +968,11 @@ impl Receipt {
                 "The total host memory in this receipt disagrees with the memory readings."
             );
         }
+        ensure!(
+            mem.reserved_used_bytes <= mem.reserved_bytes
+                && (schema >= 3 || mem.reserved_used_bytes == 0),
+            "The reservation readings in this receipt disagree."
+        );
         let budget = mem.budget(boundary);
         ensure!(
             mem.cgroup_free_bytes <= mem.inherited_limit && mem.headroom_bytes == budget.headroom(),
@@ -1305,24 +1388,24 @@ impl Receipt {
             match (group.max_bytes, group.high_bytes) {
                 (Some(max), Some(high)) => write!(
                     f,
-                    "\n{}: {} in use at the check, memory.max {}, memory.high {}.",
+                    "\n{}: {}, memory.max {}, memory.high {}.",
                     group.path.escape_default(),
-                    format_bytes(group.current_bytes),
+                    format_group_use(group, " at the check"),
                     format_bytes(max),
                     format_bytes(high)
                 )?,
                 (Some(max), None) => write!(
                     f,
-                    "\n{}: {} in use at the check, memory.max {}.",
+                    "\n{}: {}, memory.max {}.",
                     group.path.escape_default(),
-                    format_bytes(group.current_bytes),
+                    format_group_use(group, " at the check"),
                     format_bytes(max)
                 )?,
                 (None, Some(high)) => write!(
                     f,
-                    "\n{}: {} in use at the check, memory.high {}.",
+                    "\n{}: {}, memory.high {}.",
                     group.path.escape_default(),
-                    format_bytes(group.current_bytes),
+                    format_group_use(group, " at the check"),
                     format_bytes(high)
                 )?,
                 (None, None) => {}
@@ -1344,11 +1427,7 @@ impl Receipt {
                 )?;
             }
             if recheck.reserved_bytes > 0 {
-                write!(
-                    f,
-                    " Other active workloads reserved {} at the recheck.",
-                    format_bytes(recheck.reserved_bytes)
-                )?;
+                f.write_str(&format_recheck_reserved(recheck))?;
             }
         }
         Ok(())
@@ -1429,8 +1508,12 @@ impl Receipt {
         if self.memory.reserved_bytes > 0 {
             write!(
                 f,
-                "\nCede subtracted {} for competing reservations.",
-                format_bytes(self.memory.reserved_bytes)
+                "\n{}",
+                format_held_back(
+                    self.memory.reserved_bytes,
+                    self.memory.reserved_used_bytes,
+                    ""
+                )
             )?;
         }
         self.fmt_limits_and_recheck(f)?;

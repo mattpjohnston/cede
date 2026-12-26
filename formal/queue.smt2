@@ -17,6 +17,7 @@
 (declare-const leaf_has_high Bool)
 (declare-const leaf_high Int)
 (declare-const leaf_used Int)
+; The part of competing reservations that running jobs have not used yet.
 (declare-const reserved Int)
 (declare-const request Int)
 (declare-const slot_free Bool)

@@ -21,7 +21,7 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" 2>/dev/null || true
   if [[ -s "$state/trap-pid" ]]; then
     kill -KILL "$(<"$state/trap-pid")" 2>/dev/null || true
   fi
@@ -283,6 +283,55 @@ touch sib-release
 wait "$r1"; r1=''
 wait "$r2"; r2=''
 echo 'PASS: two sibling cgroups shared one service and counted each reservation once'
+
+# A running job's memory counts once. The first job reserves 50 MiB and uses
+# most of it, so a second 50 MiB job fits below the 128 MiB limit.
+cat >hold-memory.py <<'PY'
+import pathlib, sys, time
+block = bytearray(int(sys.argv[1]) << 20)
+pathlib.Path(sys.argv[2]).touch()
+while not pathlib.Path("use-release").exists():
+    time.sleep(0.01)
+PY
+"$bin" run --service --need-mib 50 -- python3 hold-memory.py 42 use-ready 2>use.1.err &
+r1=$!
+wait_for test -e use-ready
+"$bin" run --service --need-mib 50 -- true 2>use.2.err
+use_id=$(awk '/^cede: receipt / {print $3}' use.2.err)
+"$bin" inspect "$use_id" --json | jq -e '
+  .outcome == {kind:"exited", code:0} and .memory.reserved_bytes == 52428800
+  and .memory.reserved_used_bytes >= 44040192 and .memory.reserved_used_bytes <= 52428800
+' >/dev/null
+"$bin" inspect "$use_id" | grep -F 'Those workloads already used ' >/dev/null
+"$bin" explain "$use_id" --json | jq -e '.reserved_used_bytes >= 44040192' >/dev/null
+# A request that needs the memory in use still waits, and starts once it is free.
+"$bin" run --service --need-mib 100 --wait 20s -- touch use-waited 2>use.3.err &
+r2=$!
+wait_for grep -q '^cede: queued ' use.3.err
+sleep .7
+test ! -e use-waited
+touch use-release
+wait "$r1"; r1=''
+wait "$r2"; r2=''
+test -e use-waited
+rm -f use-ready use-release
+
+# A job that uses more than it reserved adds no free memory for other work.
+"$bin" run --service --need-mib 10 -- python3 hold-memory.py 50 use-ready 2>use.4.err &
+r1=$!
+wait_for test -e use-ready
+rc=0
+"$bin" run --service --need-mib 90 -- touch unexpected 2>use.5.err || rc=$?
+test "$rc" = 75
+test ! -e unexpected
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' use.5.err)" --json | jq -e '
+  .outcome == {kind:"deferred", reason:"memory"}
+  and .memory.reserved_bytes == 10485760 and .memory.reserved_used_bytes == 10485760
+' >/dev/null
+touch use-release
+wait "$r1"; r1=''
+rm -f use-ready use-release
+echo 'PASS: running jobs held back only memory they had not used'
 
 # The command gets the caller's exact environment, search path, directory and
 # streams. The service's own environment does not leak in, and no caller value

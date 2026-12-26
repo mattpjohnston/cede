@@ -4,7 +4,8 @@ use cede::{
     arrival_can_bypass_queue, competing_reserved_bytes, constant_time_eq, decide_with_wait,
     effective_cgroup_limits, is_deadline_reached, is_same_or_descendant,
     is_same_or_descendant_limit, is_valid_cgroup_path, is_valid_limit_path, parse_duration_ms,
-    preserves_all_limits, select_queued_to_admit, subtree_reserved_bytes, target_identity_matches,
+    preserves_all_limits, select_queued_to_admit, subtree_reserved_bytes, subtree_used_bytes,
+    target_identity_matches,
 };
 use std::num::NonZeroU64;
 
@@ -16,22 +17,33 @@ fn admission_matches_the_capacity_contract() {
     for available in values.clone() {
         for reserve in values.clone() {
             for free in values.clone() {
-                for reserved in [0, 1, 4, 8, u64::MAX] {
+                for (reserved, used) in [
+                    (0, 0),
+                    (1, 0),
+                    (4, 0),
+                    (4, 3),
+                    (4, 4),
+                    (4, 6),
+                    (8, 0),
+                    (u64::MAX, 0),
+                    (u64::MAX, u64::MAX - 2),
+                ] {
+                    // What running jobs reserved and have not used yet. Use
+                    // above the reservation must not create free memory.
+                    let held = u128::from(reserved).saturating_sub(u128::from(used));
                     let budget = Budget {
                         available_bytes: available,
                         reserve_bytes: reserve,
                         cgroup_free_bytes: free,
                         shared_free_bytes: None,
                         reserved_bytes: reserved,
+                        reserved_used_bytes: used,
                     };
                     for request in values.clone().filter_map(NonZeroU64::new) {
                         for slot_free in [false, true] {
-                            let fits = u128::from(request.get())
-                                + u128::from(reserved)
-                                + u128::from(reserve)
+                            let fits = u128::from(request.get()) + held + u128::from(reserve)
                                 <= u128::from(available)
-                                && u128::from(request.get()) + u128::from(reserved)
-                                    <= u128::from(free);
+                                && u128::from(request.get()) + held <= u128::from(free);
                             let expected = match (slot_free, fits) {
                                 (false, _) => Decision::Busy,
                                 (true, false) => Decision::InsufficientMemory,
@@ -57,6 +69,7 @@ fn admission_matches_the_capacity_contract() {
         cgroup_free_bytes: 47,
         shared_free_bytes: Some(100),
         reserved_bytes: 40,
+        reserved_used_bytes: 0,
     };
     assert_eq!(scoped.headroom(), 47);
     assert_eq!(
@@ -68,6 +81,11 @@ fn admission_matches_the_capacity_contract() {
         ..scoped
     };
     assert_eq!(tight_shared.headroom(), 30);
+    let partly_used = Budget {
+        reserved_used_bytes: 15,
+        ..tight_shared
+    };
+    assert_eq!(partly_used.headroom(), 45);
     assert_eq!(
         tight_shared.decide(NonZeroU64::new(40).unwrap(), true),
         Decision::InsufficientMemory
@@ -255,6 +273,7 @@ fn wait_policy_refuses_impossible_requests_and_matches_immediate() {
                                 cgroup_free_bytes: free,
                                 shared_free_bytes: None,
                                 reserved_bytes: reserved,
+                                reserved_used_bytes: 0,
                             };
                             for req in (1..=8u64).filter_map(NonZeroU64::new) {
                                 for slot_free in [false, true] {
@@ -447,7 +466,8 @@ fn reference_effective(
             if ceiling.is_none_or(|b| c_key < (b.0, b.1, b.2)) {
                 ceiling = Some((limit, rank, idx, kind));
             }
-            let rem = u128::from(limit).saturating_sub(u128::from(g.current_bytes));
+            let used = g.current_bytes - g.reclaimable_bytes.min(g.current_bytes);
+            let rem = u128::from(limit).saturating_sub(u128::from(used));
             let rem_u64 = u64::try_from(rem).unwrap();
             let f_key = (rem_u64, rank, idx);
             if free.is_none_or(|b| f_key < (b.0, b.1, b.2)) {
@@ -462,22 +482,32 @@ fn reference_effective(
 
 fn assert_exhaustive_two_level_cgroup_limits() {
     let opt_vals = [None, Some(0), Some(4), Some(8), Some(u64::MAX)];
-    let currents = [0, 3, 8, u64::MAX];
+    let currents = [
+        (0, 0),
+        (3, 0),
+        (3, 2),
+        (8, 0),
+        (8, 5),
+        (8, 8),
+        (u64::MAX, 0),
+    ];
     for l_max in opt_vals {
         for l_high in opt_vals {
-            for l_cur in currents {
+            for (l_cur, l_cache) in currents {
                 let leaf = GroupMemory {
                     max_bytes: l_max,
                     high_bytes: l_high,
                     current_bytes: l_cur,
+                    reclaimable_bytes: l_cache,
                 };
                 for p_max in [None, Some(4), Some(8)] {
                     for p_high in [None, Some(3), Some(8)] {
-                        for p_cur in [0, 2, 6] {
+                        for (p_cur, p_cache) in [(0, 0), (2, 0), (6, 0), (6, 4)] {
                             let parent = GroupMemory {
                                 max_bytes: p_max,
                                 high_bytes: p_high,
                                 current_bytes: p_cur,
+                                reclaimable_bytes: p_cache,
                             };
                             let groups = [leaf, parent];
                             let got = effective_cgroup_limits(&groups);
@@ -504,6 +534,40 @@ fn assert_exhaustive_two_level_cgroup_limits() {
 }
 
 #[test]
+fn job_use_never_frees_memory_another_job_still_needs() {
+    // A parent that reserved 50 and uses 45 has a child that reserved 20 and
+    // uses nothing yet. The child's 20 must stay held back.
+    assert_eq!(subtree_used_bytes(50, 20, 45, 0), 30);
+    // Use above the reservation adds nothing.
+    assert_eq!(subtree_used_bytes(50, 0, 80, 0), 50);
+    // Children that reserved more than their parent leave it no share.
+    assert_eq!(subtree_used_bytes(40, 50, 40, 5), 5);
+
+    for node in 0..=6u64 {
+        for child in 0..=6u64 {
+            for own_used in 0..=8u64 {
+                for child_used in 0..=8u64 {
+                    let child_credit = subtree_used_bytes(child, 0, child_used, 0);
+                    let reserved = subtree_reserved_bytes(node, u128::from(child));
+                    let credit =
+                        subtree_used_bytes(node, u128::from(child), own_used, child_credit);
+                    let child_unused = u128::from(child.saturating_sub(child_used));
+                    assert!(credit <= reserved);
+                    assert!(
+                        reserved - credit >= child_unused,
+                        "node={node}, child={child}, own_used={own_used}, child_used={child_used}"
+                    );
+                    // Memory in use counts once when each job stays inside its share.
+                    if own_used + child <= node && child_used <= child {
+                        assert_eq!(credit, u128::from(own_used + child_used));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn cgroup_limits_count_memory_high_throttle_and_ancestors() {
     assert_eq!(effective_cgroup_limits(&[]), None);
     assert_eq!(
@@ -511,6 +575,7 @@ fn cgroup_limits_count_memory_high_throttle_and_ancestors() {
             max_bytes: None,
             high_bytes: None,
             current_bytes: 10,
+            reclaimable_bytes: 0,
         }]),
         None
     );
@@ -523,6 +588,7 @@ fn cgroup_limits_count_memory_high_throttle_and_ancestors() {
         max_bytes: Some(18_432 * mib),
         high_bytes: Some(8_192 * mib),
         current_bytes: 5_412 * mib,
+        reclaimable_bytes: 0,
     }])
     .unwrap();
     assert_eq!(incident.ceiling_bytes, 8_192 * mib);
@@ -536,6 +602,7 @@ fn cgroup_limits_count_memory_high_throttle_and_ancestors() {
         cgroup_free_bytes: incident.free_bytes,
         shared_free_bytes: None,
         reserved_bytes: 0,
+        reserved_used_bytes: 0,
     };
     let req_4gib = NonZeroU64::new(4_096 * mib).unwrap();
     assert_eq!(
@@ -567,11 +634,13 @@ fn cgroup_limits_count_memory_high_throttle_and_ancestors() {
             max_bytes: None,
             high_bytes: Some(80),
             current_bytes: 10,
+            reclaimable_bytes: 0,
         },
         GroupMemory {
             max_bytes: Some(80),
             high_bytes: None,
             current_bytes: 10,
+            reclaimable_bytes: 0,
         },
     ])
     .unwrap();
@@ -589,6 +658,7 @@ fn cgroup_limits_count_memory_high_throttle_and_ancestors() {
         cgroup_free_bytes: 63,
         shared_free_bytes: Some(70),
         reserved_bytes: 20,
+        reserved_used_bytes: 0,
     };
     assert_eq!(scoped.headroom(), 50);
     assert_eq!(scoped.headroom_bound(), HeadroomBound::SharedCgroup);
