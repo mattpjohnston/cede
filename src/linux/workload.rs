@@ -1,0 +1,257 @@
+//! Live Linux workload views, announcements and queued wait receipts.
+use super::read_limits_for_cgroup_path;
+use crate::{
+    receipt::{
+        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, Memory, Outcome, Reason, Receipt,
+        WaitReason, WaitRecord, WaitResolution,
+    },
+    view::{ActionPermission, QueueWaitView, WorkloadState, WorkloadView},
+};
+use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct InspectReply {
+    pub view: WorkloadView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Receipt>,
+}
+
+pub struct QueueAnnouncement {
+    pub id: Uuid,
+    pub reason: WaitReason,
+    pub deadline_unix_ms: u64,
+    pub binding_limit: Option<BindingLimit>,
+}
+
+impl QueueAnnouncement {
+    pub fn format_queued_line(&self) -> String {
+        if self.reason == WaitReason::Memory
+            && let Some(binding) = &self.binding_limit
+        {
+            format!(
+                "cede: queued until Unix time {} ms waiting for {}. The binding limit is {}.",
+                self.deadline_unix_ms,
+                self.reason.phrase(),
+                binding.phrase()
+            )
+        } else {
+            format!(
+                "cede: queued until Unix time {} ms waiting for {}.",
+                self.deadline_unix_ms,
+                self.reason.phrase()
+            )
+        }
+    }
+}
+
+pub(super) struct ActiveWorkload<'a> {
+    pub id: Uuid,
+    pub state: WorkloadState,
+    pub requested_bytes: NonZeroU64,
+    pub memory: Option<&'a Memory>,
+    pub boundary: Option<&'a Boundary>,
+    pub wait: Option<&'a WaitRecord>,
+    pub child: Option<(u32, u64)>,
+    pub can_cancel: bool,
+}
+
+pub(super) struct QueuedWorkload<'a> {
+    pub id: Uuid,
+    pub requested_bytes: NonZeroU64,
+    pub queued_at_unix_ms: u64,
+    pub deadline_unix_ms: u64,
+    pub wait_ms: u64,
+    pub reason: WaitReason,
+    pub sampled_at_unix_ms: u64,
+    pub memory: &'a Memory,
+    pub boundary: &'a Boundary,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WaitOutcome {
+    Cancelled,
+    Aborted,
+    Deferred,
+    Expired(Reason),
+}
+
+pub(super) fn live_limits(
+    boundary: Option<&Boundary>,
+    fallback: &[GroupLimit],
+) -> (Vec<GroupLimit>, bool) {
+    boundary
+        .and_then(|b| read_limits_for_cgroup_path(&b.cgroup).ok())
+        .map_or_else(|| (fallback.to_vec(), false), |limits| (limits, true))
+}
+
+pub(super) fn refresh_view_limits(view: &mut WorkloadView) {
+    let (enforced_limits, live) = live_limits(view.boundary.as_ref(), &view.enforced_limits);
+    view.enforced_limits = enforced_limits;
+    view.stale = !live;
+}
+
+pub(super) fn active_view(
+    workload: &ActiveWorkload<'_>,
+    host: &str,
+    actor: u32,
+    now_ms: u64,
+) -> WorkloadView {
+    let mut permissions = vec![ActionPermission::Inspect, ActionPermission::Explain];
+    if workload.can_cancel {
+        permissions.push(ActionPermission::Cancel);
+    }
+    WorkloadView {
+        id: workload.id,
+        host: host.to_owned(),
+        actor,
+        observed_at_unix_ms: now_ms,
+        stale: true,
+        state: workload.state,
+        permissions,
+        requested_bytes: workload.requested_bytes,
+        enforced_limits: workload.memory.map_or_else(Vec::new, |m| m.limits.clone()),
+        binding_limit: workload.memory.and_then(|m| m.binding_limit.clone()),
+        static_limit: workload.memory.and_then(|m| m.static_limit.clone()),
+        boundary: workload.boundary.cloned(),
+        pid: workload.child.map(|(p, _)| p),
+        start_time_ticks: workload.child.map(|(_, s)| s),
+        queue: None,
+        wait: workload.wait.cloned(),
+        outcome: None,
+    }
+}
+
+pub(super) fn starting_snapshot(
+    workload: &ActiveWorkload<'_>,
+    host: &str,
+    actor: u32,
+    sampled_at_unix_ms: u64,
+) -> Option<Receipt> {
+    Some(Receipt {
+        schema: CURRENT_SCHEMA,
+        id: workload.id,
+        host: host.to_owned(),
+        uid: actor,
+        sampled_at_unix_ms,
+        recorded_at_unix_ms: sampled_at_unix_ms,
+        requested_bytes: workload.requested_bytes,
+        memory: workload.memory?.clone(),
+        recheck_memory: None,
+        boundary: Some(workload.boundary?.clone()),
+        wait: workload.wait.cloned(),
+        outcome: Outcome::Uncollected,
+    })
+}
+
+pub(super) fn queued_view(
+    queued: &QueuedWorkload<'_>,
+    queue_position: usize,
+    host: &str,
+    actor: u32,
+    now_ms: u64,
+) -> WorkloadView {
+    let mut view = WorkloadView::from_receipt(queued_snapshot(queued, host, actor));
+    view.observed_at_unix_ms = now_ms;
+    view.stale = true;
+    view.permissions.push(ActionPermission::Cancel);
+    view.queue = Some(QueueWaitView {
+        reason: queued.reason,
+        queued_at_unix_ms: queued.queued_at_unix_ms,
+        deadline_unix_ms: queued.deadline_unix_ms,
+        wait_ms: queued.wait_ms,
+        queue_position,
+        sampled_at_unix_ms: queued.sampled_at_unix_ms,
+        headroom_bytes: queued.memory.headroom_bytes,
+        reserved_bytes: queued.memory.reserved_bytes,
+        reserved_used_bytes: queued.memory.reserved_used_bytes,
+        binding_limit: queued.memory.binding_limit.clone(),
+    });
+    view
+}
+
+pub(super) fn queued_snapshot(queued: &QueuedWorkload<'_>, host: &str, actor: u32) -> Receipt {
+    Receipt {
+        schema: CURRENT_SCHEMA,
+        id: queued.id,
+        host: host.to_owned(),
+        uid: actor,
+        sampled_at_unix_ms: queued.sampled_at_unix_ms,
+        recorded_at_unix_ms: queued.queued_at_unix_ms,
+        requested_bytes: queued.requested_bytes,
+        memory: queued.memory.clone(),
+        recheck_memory: None,
+        boundary: Some(queued.boundary.clone()),
+        wait: None,
+        outcome: Outcome::Queued {
+            reason: queued.reason,
+        },
+    }
+}
+
+pub(super) fn finalizing_view(
+    receipt: &Receipt,
+    host: &str,
+    actor: u32,
+    now_ms: u64,
+) -> WorkloadView {
+    let mut view = WorkloadView::from_receipt(receipt.clone());
+    host.clone_into(&mut view.host);
+    view.actor = actor;
+    view.observed_at_unix_ms = now_ms;
+    view.stale = true;
+    view
+}
+
+pub(super) fn wait_receipt(
+    queued: &QueuedWorkload<'_>,
+    host: String,
+    uid: u32,
+    now_ms: u64,
+    end: WaitOutcome,
+) -> Receipt {
+    let (resolution, outcome) = match end {
+        WaitOutcome::Cancelled => (WaitResolution::Cancelled, Outcome::Cancelled),
+        WaitOutcome::Aborted => (
+            WaitResolution::Aborted,
+            Outcome::Deferred {
+                reason: Reason::Aborted,
+            },
+        ),
+        WaitOutcome::Deferred => (
+            WaitResolution::Deferred,
+            Outcome::Deferred {
+                reason: Reason::Memory,
+            },
+        ),
+        WaitOutcome::Expired(reason) => (WaitResolution::Expired, Outcome::Deferred { reason }),
+    };
+    let min_end = if resolution == WaitResolution::Expired {
+        queued.deadline_unix_ms
+    } else {
+        queued.queued_at_unix_ms
+    };
+    let wait = WaitRecord {
+        queued_at_unix_ms: queued.queued_at_unix_ms,
+        deadline_unix_ms: queued.deadline_unix_ms,
+        wait_ms: queued.wait_ms,
+        ended_at_unix_ms: now_ms.max(min_end),
+        reason: queued.reason,
+        resolution,
+    };
+    Receipt {
+        schema: CURRENT_SCHEMA,
+        id: queued.id,
+        uid,
+        host,
+        sampled_at_unix_ms: queued.sampled_at_unix_ms,
+        recorded_at_unix_ms: now_ms,
+        requested_bytes: queued.requested_bytes,
+        memory: queued.memory.clone(),
+        recheck_memory: None,
+        boundary: Some(queued.boundary.clone()),
+        wait: Some(wait),
+        outcome,
+    }
+}
