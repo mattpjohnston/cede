@@ -1,6 +1,10 @@
 //! Memory policy shared by the launcher and receipt reader. No host I/O.
 #![no_std]
 
+extern crate alloc;
+
+pub mod scheduler;
+
 use core::num::NonZeroU64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
