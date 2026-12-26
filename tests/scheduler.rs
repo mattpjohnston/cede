@@ -85,6 +85,10 @@ fn teardown(fx: &[Effect], id: u128) -> bool {
         |e| matches!(e, Effect::TeardownScope { id: j, runner, .. } if j.0 == id && *runner == r),
     )
 }
+fn no_teardown(fx: &[Effect], id: u128) -> bool {
+    !fx.iter()
+        .any(|e| matches!(e, Effect::TeardownScope { id: j, .. } if j.0 == id))
+}
 fn detached(fx: &[Effect], id: u128, sig: bool) -> bool {
     let r = TeardownRunner::DetachedCleanup;
     fx.iter().any(|e| matches!(e, Effect::TeardownScope { id: j, sigterm, runner, .. } if j.0 == id && *sigterm == sig && *runner == r))
@@ -527,7 +531,7 @@ impl RefModel {
                 self.stopped = true;
                 let ok = pre.iter().all(|(id, j)| {
                     !matches!(j.phase, JobPhase::Running { .. })
-                        || (!teardown(ctx.fx, id.0) && !has_sig(ctx.fx, *id))
+                        || (no_teardown(ctx.fx, id.0) && !has_sig(ctx.fx, *id))
                 });
                 let empty = st.queue(PoolId::DEFAULT).expect("q").is_empty();
                 ctx.ok(ok && empty, "stop touched running or left queued");
@@ -887,7 +891,7 @@ fn explicit_cancel_sends_each_scope_one_sigterm_round() {
     let down = at(|e| matches!(e, Effect::TeardownScope { id: JobId(1), .. }));
     assert!(sig < down);
     assert_eq!(rounds(&d.exited(1), 1), 0);
-    assert!(!teardown(&d.cancel(2, 1, 4_000), 1));
+    assert!(no_teardown(&d.cancel(2, 1, 4_000), 1));
 }
 
 #[test]
@@ -1022,7 +1026,7 @@ fn disconnect_stop_and_boundaries() {
     assert_eq!(d.step(Event::ClientDisconnected(ConnId(1))), vec![]);
     assert_eq!(d.step(Event::ClientDisconnected(ConnId(4))), vec![]);
     let fx = d.step(Event::ServiceStopRequested);
-    assert!(!teardown(&fx, 1) && !has_sig(&fx, JobId(1)));
+    assert!(no_teardown(&fx, 1) && !has_sig(&fx, JobId(1)));
     assert!(saved(&fx, 4, Outcome::Aborted) && !fx.contains(&Effect::ExitService));
     assert!(
         d.save_ok(4, SavePhase::Final)
@@ -1050,7 +1054,7 @@ fn pid_filtered_cancel_during_draining_and_exact_cancel_refusals() {
     let (p10, t10) = (Some(10), Some(100));
     let f2 = chk(&mut d, 1, p10, t10, 3_000, "target process exited");
     let r2 = matches!(d.phase(2), JobPhase::Running { cancel: false, .. });
-    assert!(!has_sig(&f2, JobId(1)) && !teardown(&f2, 2) && r2);
+    assert!(!has_sig(&f2, JobId(1)) && no_teardown(&f2, 2) && r2);
     d.torn_down(1);
     chk(&mut d, 1, None, None, 3_000, "already finished");
     d.save_ok(1, SavePhase::Final);
