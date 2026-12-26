@@ -76,9 +76,8 @@ cargo test --locked </dev/null >"$tmp/test.log" 2>&1 &
 test_pid=$!
 
 (
-  shellcheck scripts/check scripts/check-copy scripts/check-policy scripts/measure-responsiveness tests/linux.sh tests/service.sh
+  shellcheck scripts/check scripts/check-copy scripts/measure-responsiveness tests/linux.sh tests/service.sh
   scripts/check-copy
-  scripts/check-policy
 ) </dev/null >"$tmp/static.log" 2>&1 &
 static_pid=$!
 

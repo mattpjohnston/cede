@@ -6,7 +6,7 @@ Cede is a local workload governor for shared workstations. It checks whether a c
 
 - Answer "did the command run?" first. Separate `deferred`, `cancelled`, and `launch_failed` from `completed`.
 - Keep command output on stdout. Write receipt IDs and diagnostics to stderr.
-- Keep policy decisions independent of the operating system and verified with both property comparisons and Z3 SMT models.
+- Keep policy decisions independent of the operating system and verified with property comparisons.
 - Never fall back to an unrestricted launch when a limit or controller is missing or cannot be verified.
 - Keep offline receipt scanning (`doctor`, `status`, `inspect`, `explain`) working on Linux, macOS, and Windows.
 
