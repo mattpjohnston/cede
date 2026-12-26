@@ -2694,3 +2694,126 @@ fn inspect_and_explain_handle_tightened_memory_high_during_wait() {
         "unexpected next step:\n{both_str}"
     );
 }
+
+#[cfg(target_os = "linux")]
+fn run_service_touch(
+    state: &std::path::Path,
+    marker: &std::path::Path,
+    extra: Option<&str>,
+    expected: i32,
+) -> String {
+    let mut args = vec!["run", "--service", "--need-mib", "1", "--", "touch"];
+    args.push(marker.to_str().unwrap());
+    if let Some(arg) = extra {
+        args.push(arg);
+    }
+    let out = run_cede(state, &args);
+    assert_eq!(out.status.code(), Some(expected));
+    assert!(!marker.exists());
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_mock_service(
+    state: &std::path::Path,
+    replies: Vec<(Option<String>, Option<u8>)>,
+) -> std::thread::JoinHandle<()> {
+    use rustix::net::{self, RecvAncillaryBuffer, RecvFlags, SendFlags, SocketFlags};
+    let dir = state.join("cede");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = net::socket_with(
+        net::AddressFamily::UNIX,
+        net::SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap();
+    let addr = net::SocketAddrUnix::new(dir.join("owner.sock")).unwrap();
+    net::bind(&sock, &addr).unwrap();
+    net::listen(&sock, 4).unwrap();
+    std::thread::spawn(move || {
+        for (msg, code) in replies {
+            let conn = net::accept_with(&sock, SocketFlags::CLOEXEC).unwrap();
+            if msg.is_none() && code == Some(0) {
+                continue;
+            }
+            let mut buf = [0u8; 4096];
+            let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
+            let mut ctrl = RecvAncillaryBuffer::new(&mut space);
+            let mut iov = [std::io::IoSliceMut::new(&mut buf)];
+            let req = net::recvmsg(&conn, &mut iov, &mut ctrl, RecvFlags::CMSG_CLOEXEC).unwrap();
+            assert!(req.bytes > 0);
+            if let Some(text) = msg {
+                net::send(&conn, text.as_bytes(), SendFlags::NOSIGNAL).unwrap();
+            }
+            if let Some(status) = code {
+                net::send(&conn, &[status], SendFlags::NOSIGNAL).unwrap();
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_service_pre_delivery_failures_name_service_and_say_nothing_started() {
+    let state = tempdir().unwrap();
+    let marker = state.path().join("ran");
+    let long_state = state.path().join("a".repeat(110));
+    std::fs::create_dir(&long_state).unwrap();
+    for dir in [state.path(), long_state.as_path()] {
+        let err = run_service_touch(dir, &marker, None, 1);
+        assert!(err.contains("Cede service"), "{err}");
+        assert!(err.contains("Nothing started."), "{err}");
+    }
+    let server = spawn_mock_service(state.path(), vec![(None, Some(0))]);
+    let big = "x".repeat(70 * 1024);
+    let err = run_service_touch(state.path(), &marker, Some(&big), 1);
+    server.join().unwrap();
+    assert!(err.contains("service"), "{err}");
+    assert!(err.contains("Nothing started."), "{err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_service_post_delivery_disconnect_reports_unknown_and_id_state() {
+    let state = tempdir().unwrap();
+    let marker = state.path().join("ran");
+    let single = format!("cede: receipt {ID}");
+    let queued = format!("{single}\ncede: queued {ID} waiting");
+    let replies = vec![(None, None), (Some(single), None), (Some(queued), None)];
+    let server = spawn_mock_service(state.path(), replies);
+    let err = run_service_touch(state.path(), &marker, None, 1);
+    assert!(err.contains("unknown"), "{err}");
+    assert!(err.contains("No receipt ID arrived"), "{err}");
+    assert!(err.contains("Do not retry automatically"), "{err}");
+    assert!(!err.to_lowercase().contains("nothing started"), "{err}");
+
+    let inspect = format!("cede inspect {ID}");
+    for _ in 0..2 {
+        let err = run_service_touch(state.path(), &marker, None, 1);
+        assert!(err.contains("unknown"), "{err}");
+        assert!(err.contains(&inspect), "{err}");
+        assert!(!err.to_lowercase().contains("nothing started"), "{err}");
+    }
+    server.join().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_service_refusals_keep_message_and_exit_code_without_fallback() {
+    let state = tempdir().unwrap();
+    let marker = state.path().join("ran");
+    let refusal = "cede: The service refused the request. Nothing started.";
+    let deferred = format!("cede: receipt {ID}\nCede deferred this request.");
+    let replies = vec![
+        (Some(refusal.to_owned()), Some(1)),
+        (Some(deferred), Some(75)),
+    ];
+    let server = spawn_mock_service(state.path(), replies);
+    let err = run_service_touch(state.path(), &marker, None, 1);
+    assert_eq!(err, format!("{refusal}\n"));
+    let err = run_service_touch(state.path(), &marker, None, 75);
+    assert!(err.contains("Cede deferred this request."), "{err}");
+    assert!(!err.contains("unknown"), "{err}");
+    server.join().unwrap();
+}

@@ -144,33 +144,65 @@ fn ensure_same_user(peer: Uid) -> Result<()> {
     Ok(())
 }
 
-fn read_replies(client: &OwnedFd, pre_send: bool) -> Result<u8> {
+fn pre_delivery<T, E: Into<anyhow::Error>>(result: std::result::Result<T, E>) -> Result<T> {
+    result.map_err(|error| {
+        let error = error.into();
+        let text = format!("{error:#}");
+        if text.contains("Nothing started.") {
+            anyhow::anyhow!("Cannot prepare the Cede service request. {text}")
+        } else {
+            error.context("Cannot prepare the Cede service request. Nothing started.")
+        }
+    })
+}
+
+fn parse_receipt_id(message: &str) -> Option<Uuid> {
+    message.lines().find_map(|line| {
+        line.strip_prefix("cede: receipt ")
+            .and_then(|rest| Uuid::parse_str(rest).ok())
+    })
+}
+
+fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>) -> String {
+    if pre_send {
+        "The Cede service closed the connection before receiving the request. Nothing started."
+            .to_owned()
+    } else if let Some(id) = receipt_id {
+        format!(
+            "Cede lost contact with the service after sending the request. The outcome is unknown. Run cede inspect {id} to check the receipt."
+        )
+    } else {
+        "Cede lost contact with the service after sending the request. No receipt ID arrived, and the outcome is unknown. Check cede status first. Do not retry automatically."
+            .to_owned()
+    }
+}
+
+fn read_replies_to(client: &OwnedFd, pre_send: bool, out: &mut impl Write) -> Result<u8> {
     let mut reply = vec![0; MAX_PACKET];
+    let mut receipt_id = None;
     loop {
         let count = match rustix::io::read(client, &mut reply[..]) {
             Ok(count) => count,
-            Err(_) if pre_send => {
-                anyhow::bail!(
-                    "The service closed the connection before receiving the request. Nothing started."
-                );
-            }
-            Err(error) => {
-                return Err(error).context(
-                    "Cede lost contact with the service. Check the receipt before retrying.",
-                );
-            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) if pre_send => anyhow::bail!("{}", disconnect_message(true, None)),
+            Err(error) => return Err(error).context(disconnect_message(false, receipt_id)),
         };
         match &reply[..count] {
-            [] if pre_send => {
-                anyhow::bail!(
-                    "The service closed the connection before receiving the request. Nothing started."
-                );
-            }
-            [] => anyhow::bail!("The service disconnected. Check the receipt before retrying."),
+            [] => anyhow::bail!("{}", disconnect_message(pre_send, receipt_id)),
             [code] => return Ok(*code),
-            message => eprintln!("{}", String::from_utf8_lossy(message)),
+            message => {
+                let text = String::from_utf8_lossy(message);
+                if !pre_send && receipt_id.is_none() {
+                    receipt_id = parse_receipt_id(&text);
+                }
+                let _ = writeln!(out, "{text}");
+            }
         }
     }
+}
+
+fn read_replies(client: &OwnedFd, pre_send: bool) -> Result<u8> {
+    read_replies_to(client, pre_send, &mut io::stderr())
 }
 
 pub fn submit(
@@ -180,19 +212,21 @@ pub fn submit(
     wait_ms: u64,
     args: &[OsString],
 ) -> Result<u8> {
-    let client = socket()?;
-    net::connect(&client, &SocketAddrUnix::new(state.join(SOCKET))?)
+    let client = pre_delivery(socket())?;
+    let addr = SocketAddrUnix::new(state.join(SOCKET))
         .context("Cannot reach the Cede service. Nothing started.")?;
-    peer_uid(&client)?;
-    let (cgroup, start_ticks) = Caller::current()?;
-    let env = CallerEnv::capture()?;
+    net::connect(&client, &addr).context("Cannot reach the Cede service. Nothing started.")?;
+    pre_delivery(peer_uid(&client))?;
+    let (cgroup, start_ticks) = pre_delivery(Caller::current())?;
+    let env = pre_delivery(CallerEnv::capture())?;
+    let cwd = pre_delivery(std::env::current_dir())?;
     // Unix paths and arguments can contain non-UTF-8 bytes, but never NUL.
     let mut packet = vec![VERSION_RUN];
     packet.extend_from_slice(&bytes.get().to_be_bytes());
     packet.extend_from_slice(&limit_bytes.map_or(0, NonZeroU64::get).to_be_bytes());
     packet.extend_from_slice(&wait_ms.to_be_bytes());
     packet.extend_from_slice(&start_ticks.to_be_bytes());
-    packet.extend_from_slice(std::env::current_dir()?.as_os_str().as_bytes());
+    packet.extend_from_slice(cwd.as_os_str().as_bytes());
     packet.push(0);
     packet.extend_from_slice(cgroup.as_bytes());
     for arg in args {
@@ -207,14 +241,14 @@ pub fn submit(
         .read(true)
         .write(true)
         .open("/dev/null")
-        .context("Cannot open /dev/null. Nothing started.")?;
+        .context("Cannot open /dev/null for the Cede service. Nothing started.")?;
     let (input, output, error) = (io::stdin(), io::stdout(), io::stderr());
     let fds = [input.as_fd(), output.as_fd(), error.as_fd(), env.as_fd()];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(RUN_FDS))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     ensure!(
         control.push(SendAncillaryMessage::ScmRights(&fds)),
-        "Cannot pass the command streams and environment."
+        "Cannot pass the command streams and environment to the Cede service. Nothing started."
     );
     if let Err(error) = net::sendmsg(
         &client,
@@ -244,6 +278,76 @@ pub fn submit(
     // Diagnostics arrive before the one-byte exit status. Never resubmit if
     // the connection is lost after the request crossed the socket.
     read_replies(&client, false)
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+
+    fn socketpair_reply(
+        pre_send: bool,
+        msgs: &[&[u8]],
+        leave_unread: bool,
+    ) -> (Result<u8>, String) {
+        let (client, server) = net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        for msg in msgs {
+            net::send(&server, msg, SendFlags::NOSIGNAL).unwrap();
+        }
+        if leave_unread {
+            net::send(&client, b"x", SendFlags::NOSIGNAL).unwrap();
+        }
+        drop(server);
+        let mut out = Vec::new();
+        let res = read_replies_to(&client, pre_send, &mut out);
+        (res, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn socketpair_disconnects_and_pre_delivery_errors() {
+        let id = "11111111-1111-4111-8111-111111111111";
+
+        let (res, out) = socketpair_reply(true, &[b"cede: busy", &[1]], false);
+        assert_eq!(res.unwrap(), 1);
+        assert_eq!(out, "cede: busy\n");
+
+        for unread in [false, true] {
+            let msg = format!("{:#}", socketpair_reply(true, &[], unread).0.unwrap_err());
+            assert!(msg.contains("Cede service") && msg.contains("Nothing started."));
+        }
+
+        for (msgs, unread) in [
+            (&[][..], true),
+            (&[b"cede: receipt not-a-uuid".as_slice()], false),
+        ] {
+            let err = socketpair_reply(false, msgs, unread).0.unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("unknown") && msg.contains("No receipt ID arrived"));
+            assert!(msg.contains("Do not retry automatically"));
+            assert!(!msg.to_lowercase().contains("nothing started"));
+        }
+
+        let line = format!("cede: receipt {id}");
+        let err = socketpair_reply(false, &[line.as_bytes()], false)
+            .0
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unknown") && msg.contains(&format!("cede inspect {id}")));
+        assert!(!msg.to_lowercase().contains("nothing started"));
+
+        let uid_err = pre_delivery(ensure_same_user(Uid::from_raw(getuid().as_raw() ^ 1)));
+        let msg = format!("{:#}", uid_err.unwrap_err());
+        assert!(msg.contains("Cede service") && msg.contains("Nothing started."));
+
+        let inner = Err(anyhow::anyhow!("Env exceeds 4 MiB. Nothing started."));
+        let msg = format!("{:#}", pre_delivery::<(), _>(inner).unwrap_err());
+        assert!(msg.contains("Cede service") && msg.matches("Nothing started.").count() == 1);
+    }
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
