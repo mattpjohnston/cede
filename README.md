@@ -168,7 +168,7 @@ scripts/measure-responsiveness --window-sec 15 --need-mib 256 --limit-mib 512 --
 
 ## Development
 
-Install Rust with rustup, Bash, ShellCheck and Z3. The Linux checks also
+Install Rust with rustup, Bash and ShellCheck. The Linux checks also
 need jq and a systemd user session.
 
 ```sh
@@ -177,9 +177,7 @@ scripts/check --linux
 ```
 
 The first command checks formatting, Clippy, the locked build, public CLI
-behaviour, copy and the memory and queue policy. It changes 30 decisions in
-temporary copies and checks that the tests catch each mistake. Z3 checks the
-arithmetic and queue fairness models, not the Rust binary.
+behaviour, copy and the memory and queue policy.
 
 Use the second command on Linux. It adds real scopes and interrupts one test
 launcher to check that a missing result stays unknown. Set `CEDE_TEST_SLICE`

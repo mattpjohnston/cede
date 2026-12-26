@@ -23,8 +23,7 @@ ignored brief.md and progress.md, out of commits.
   in receipts. Test JSON via the public executable with private, temporary state.
 - Run `scripts/check`. On Linux with a user manager, run `scripts/check --linux`.
   Keep policy code independent of the OS. Add a failing public example before a fix.
-  For policy changes, compare the implementation with the capacity contract and
-  show which incorrect decision the tests catch.
+  For policy changes, compare the implementation with the capacity contract.
 - Run [verify-cede](.agents/skills/verify-cede/SKILL.md) after changing CLI, service, scope, queue, cancel, or receipt behaviour.
 - No privileged setup, global policy change, real stress load or VM lifecycle changes
   in tests. New backends must prove enforcement independently.

@@ -116,11 +116,9 @@ readings.
 
 The Rust policy has no OS dependencies. The external test compares its decisions
 with an independent sum in wider integers and tests the bounded-wait and queue
-fairness rules. Z3 checks both `formal/admission.smt2` and `formal/queue.smt2`
-for all nonnegative byte counts, positive requests and bypass counters. Those
-proofs cover the models only. They say nothing about the accuracy of a kernel
-reading or a race between processes. Linux tests exercise those boundaries with
-real commands.
+fairness rules. That test says nothing about the accuracy of a kernel reading or
+a race between processes. Linux tests exercise those boundaries with real
+commands.
 
 ## Who collects the exit
 

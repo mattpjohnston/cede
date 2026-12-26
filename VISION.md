@@ -32,9 +32,10 @@ responsiveness under bounded loads. It queues bounded waits, with up to four
 requests running or waiting at once. Any of your terminals or jobs can use the
 same queue.
 
-Next, count memory correctly. Then give agent sessions, the builds they start and
-virtual machines separate limits inside one budget for the computer. Replace
-`bg-compute` and the
+Cede cannot yet limit work that is never sent to it, such as an agent session or
+a virtual machine. That comes next. Cede will set separate limits for agent sessions,
+the builds they start and virtual machines, inside one budget for the computer. The
+owner turns this on and can undo it. Then replace `bg-compute` and the
 separate capacity checks in the website test runner and review scripts. Then
 compare measured interactive delay against a fixed policy before tuning desktop
 protection. Test each operating
