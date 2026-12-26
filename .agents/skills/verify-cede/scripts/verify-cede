@@ -1,0 +1,596 @@
+#!/usr/bin/env python3
+"""Self-contained verification helper for Cede."""
+
+from __future__ import annotations
+
+import argparse, hashlib, json, os, re, shutil, signal, subprocess, sys, time
+from pathlib import Path
+from typing import Any, Callable, NoReturn
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+CEDE_BIN = REPO_ROOT / "target/debug/cede"
+STATE_FILE, VARS_REL = "state.json", Path("scratch/vars.json")
+RECEIPT_RE = re.compile(r"^cede: receipt ([0-9a-f-]{36})$", re.MULTILINE)
+VAR_TOKEN_RE = re.compile(r"@var:([A-Za-z0-9_.-]+)")
+
+
+def emit(payload: dict[str, Any], *, exit_code: int = 0) -> NoReturn:
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    if exit_code != 0 and "error" in payload:
+        print(f"error: {payload['error']}", file=sys.stderr)
+    raise SystemExit(exit_code)
+
+
+def fail(message: str, **extra: Any) -> NoReturn:
+    emit({"ok": False, "error": message, **extra}, exit_code=1)
+
+
+def wait_until(timeout_s: float, pred: Callable[[], bool], interval_s: float = 0.02) -> bool:
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(interval_s)
+    return pred()
+
+
+def check_build_freshness() -> dict[str, Any]:
+    missing = [*(["target/debug/cede"] if not (CEDE_BIN.is_file() and os.access(CEDE_BIN, os.X_OK)) else [])]
+    missing.extend(f"{t} (PATH)" for t in ("systemd-run", "systemctl") if shutil.which(t) is None)
+    if missing:
+        return {"fresh": False, "missing": missing, "stale_inputs": []}
+    bin_mtime = CEDE_BIN.stat().st_mtime
+    inputs = [REPO_ROOT / f for f in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml")] + [p for p in (REPO_ROOT / "src").rglob("*.rs") if p.is_file()]
+    stale = sorted(str(p.relative_to(REPO_ROOT)) for p in inputs if p.is_file() and p.stat().st_mtime > bin_mtime)
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    return {
+        "fresh": not stale, "missing": [], "stale_inputs": stale, "binary": str(CEDE_BIN),
+        "binary_sha256": hashlib.sha256(CEDE_BIN.read_bytes()).hexdigest(),
+        "git_head": head.stdout.strip() if head.returncode == 0 else "unknown",
+    }
+
+
+def proc_stat(pid: int) -> tuple[int, int, int] | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    fields = raw[rparen + 2 :].split() if rparen != -1 else []
+    return (int(fields[2]), int(fields[3]), int(fields[19])) if len(fields) >= 20 else None
+
+
+def is_proc_alive(pid: int, start_ticks: int) -> bool:
+    st = proc_stat(pid)
+    return st is not None and st[2] == start_ticks
+
+
+def exe_matches_cede(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/exe").resolve() == CEDE_BIN.resolve()
+    except OSError:
+        return False
+
+
+def live_managed_pids(rec: dict[str, Any]) -> list[int]:
+    pid, pgid, ticks = int(rec["pid"]), int(rec["pgid"]), int(rec["start_ticks"])
+    sid = int(rec.get("sid", pgid))
+    pids: set[int] = {pid} if is_proc_alive(pid, ticks) else set()
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            st = proc_stat(int(entry.name))
+            if st is not None and st[0] == pgid and st[1] == sid and st[2] >= ticks:
+                pids.add(int(entry.name))
+    return sorted(pids)
+
+
+def proc_cgroup(pid: str | int = "self") -> str | None:
+    try:
+        for line in Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8").splitlines():
+            if line.startswith("0::"):
+                return line[3:]
+    except OSError:
+        pass
+    return None
+
+
+def caller_slice() -> str:
+    prefix, cg = f"/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/", proc_cgroup("self") or ""
+    if cg.startswith(prefix):
+        for seg in reversed(cg[len(prefix) :].split("/")):
+            if seg.endswith(".slice"):
+                return seg
+    return "app.slice"
+
+
+def unix_listening_inodes(sock_path: Path) -> set[str]:
+    target, inodes, proc_unix = str(sock_path), set(), Path("/proc/net/unix")
+    if proc_unix.is_file():
+        for line in proc_unix.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
+            parts = line.split(None, 7)
+            if len(parts) == 8 and parts[3] == "00010000" and parts[5] == "01" and parts[7] == target:
+                inodes.add(parts[6])
+    return inodes
+
+
+def socket_owner_pids(sock_path: Path, rec: dict[str, Any] | None) -> tuple[list[int], list[str]]:
+    inodes = unix_listening_inodes(sock_path) if rec else set()
+    if not rec or not inodes:
+        return [], []
+    owners: list[int] = []
+    for pid in live_managed_pids(rec):
+        try:
+            for fd in Path(f"/proc/{pid}/fd").iterdir():
+                try:
+                    t = os.readlink(fd)
+                except OSError:
+                    continue
+                if t.startswith("socket:[") and t[8:-1] in inodes:
+                    owners.append(pid)
+                    break
+        except OSError:
+            continue
+    return sorted(owners), sorted(inodes)
+
+
+def unit_load_state(unit: str) -> str:
+    res = subprocess.run(["systemctl", "--user", "show", unit, "-p", "LoadState", "--value"], capture_output=True, text=True, check=False)
+    return res.stdout.strip() if res.returncode == 0 else "unknown"
+
+
+def write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_state(run_dir: Path) -> dict[str, Any]:
+    path = run_dir / STATE_FILE
+    if not path.is_file():
+        fail(f"Missing verification state file: {path}. Run launch first.")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_vars(run_dir: Path) -> dict[str, str]:
+    path = run_dir / VARS_REL
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def expand_text(raw: str, run_dir: Path, variables: dict[str, str] | None = None) -> str:
+    vals = load_vars(run_dir) if variables is None else variables
+    return VAR_TOKEN_RE.sub(
+        lambda m: str(vals[m.group(1)]) if m.group(1) in vals else fail(f"Unknown saved variable @var:{m.group(1)}.", known_vars=sorted(vals)),
+        raw.replace("@bin", str(CEDE_BIN)),
+    )
+
+
+def stop_managed_proc(rec: dict[str, Any] | None) -> dict[str, Any]:
+    if not rec or "pid" not in rec or "start_ticks" not in rec:
+        return {"had_process": False, "signaled_pids": [], "remaining_pids": []}
+    if rec.get("release_file"):
+        try:
+            Path(rec["release_file"]).touch()
+        except OSError:
+            pass
+    signaled = live_managed_pids(rec)
+    for sig, wait_s in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 0.5)):
+        for pid in live_managed_pids(rec):
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        wait_until(wait_s, lambda: not live_managed_pids(rec), 0.05)
+    return {"had_process": True, "signaled_pids": signaled, "remaining_pids": live_managed_pids(rec)}
+
+
+def stop_scope_unit(unit: str | None) -> str:
+    if not unit or unit_load_state(unit) == "not-found":
+        return "not-found" if unit else "none"
+    subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True, check=False)
+    wait_until(2.0, lambda: unit_load_state(unit) == "not-found")
+    return unit_load_state(unit)
+
+
+def probe_service_health(state_root: Path, limit_bytes: int) -> tuple[bool, bool, Any, Any]:
+    env, out = {**os.environ, "XDG_STATE_HOME": str(state_root)}, []
+    for subcmd in ("doctor", "status"):
+        res = subprocess.run([str(CEDE_BIN), subcmd, "--json"], env=env, capture_output=True, text=True, check=False)
+        try:
+            parsed = json.loads(res.stdout) if res.stdout.strip() else None
+        except json.JSONDecodeError:
+            parsed = None
+        out.append((res.returncode, parsed, res.stderr.strip()))
+    (doc_rc, doc, doc_err), (st_rc, st, st_err) = out
+    doc_ok = doc_rc == 0 and isinstance(doc, dict) and doc.get("service_state") == "running" and doc.get("memory_controller_ok") is True and doc.get("state_dir_ok") is True and doc.get("systemd_user_ok") is True and "cancel" in doc.get("permissions", [])
+    st_ok = st_rc == 0 and isinstance(st, dict) and st.get("service_state") == "running" and st.get("stale") is False and bool(st.get("enforced_limits")) and st["enforced_limits"][0].get("max_bytes") == limit_bytes
+    return doc_ok, st_ok, (doc if doc is not None else {"exit_code": doc_rc, "stderr": doc_err}), (st if st is not None else {"exit_code": st_rc, "stderr": st_err})
+
+
+def json_path_get(obj: Any, path: str) -> Any:
+    cur = obj
+    for part in path.split("."):
+        cur = len(cur) if part == "#" else (cur[int(part)] if isinstance(cur, list) else cur[part])
+    return cur
+
+
+def check_json_assertions(data: Any, exprs: list[str], absents: list[str]) -> list[str]:
+    failures: list[str] = []
+    for path in absents:
+        try:
+            failures.append(f"expected path {path!r} to be absent, got {json_path_get(data, path)!r}")
+        except (KeyError, IndexError, ValueError, TypeError):
+            pass
+    num_ops: dict[str, Callable[[Any, Any], bool]] = {">": lambda a, b: a > b, "<": lambda a, b: a < b, ">=": lambda a, b: a >= b, "<=": lambda a, b: a <= b}
+    for expr in exprs:
+        for op in ("!=", "~=", ">=", "<=", ">", "<", "="):
+            if op in expr:
+                path, raw_exp = expr.split(op, 1)
+                break
+        else:
+            failures.append(f"invalid assertion syntax: {expr!r}")
+            continue
+        try:
+            actual = json_path_get(data, path)
+        except (KeyError, IndexError, ValueError, TypeError) as exc:
+            failures.append(f"{expr}: path error ({exc})")
+            continue
+        try:
+            expected = json.loads(raw_exp)
+        except json.JSONDecodeError:
+            expected = raw_exp
+        if (op == "=" and actual != expected) or (op == "!=" and actual == expected):
+            failures.append(f"{expr}: got {actual!r}")
+        elif op == "~=" and str(expected) not in str(actual):
+            failures.append(f"{expr}: {str(expected)!r} not in {str(actual)!r}")
+        elif op in num_ops and (not isinstance(actual, (int, float)) or not isinstance(expected, (int, float)) or not num_ops[op](actual, expected)):
+            failures.append(f"{expr}: got {actual!r}")
+    return failures
+
+
+def check_paths(run_dir: Path, exists: list[str] | None, absent: list[str] | None, variables: dict[str, str] | None = None) -> list[str]:
+    out = [f"expected path to exist: {Path(expand_text(p, run_dir, variables))}" for p in (exists or []) if not Path(expand_text(p, run_dir, variables)).exists()]
+    return out + [f"expected path to be absent: {Path(expand_text(p, run_dir, variables))}" for p in (absent or []) if Path(expand_text(p, run_dir, variables)).exists()]
+
+
+def write_evidence(run_dir: Path, relpath: str | None, payload: dict[str, Any], extra: dict[str, Any] | None = None) -> None:
+    if not relpath:
+        return
+    ev_root, dest = (run_dir / "evidence").resolve(), ((run_dir / "evidence").resolve() / relpath).resolve()
+    if not dest.is_relative_to(ev_root):
+        fail(f"Evidence path escapes evidence directory: {relpath}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps({**payload, **(extra or {})}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    payload["evidence_path"] = str(dest)
+
+
+def tail_file(path: Path, lines: int = 25) -> str:
+    return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]) if path.is_file() else ""
+
+
+def cmd_launch(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    if args.limit_mib < 1:
+        fail("--limit-mib must be at least 1.")
+    if run_dir.exists() and (not run_dir.is_dir() or any(run_dir.iterdir())):
+        fail(f"Run directory must be empty or nonexistent: {run_dir}")
+    fresh = check_build_freshness()
+    if not fresh["fresh"]:
+        fail("Build is missing or stale. Run 'bg-compute cargo build --locked' before launch.", build=fresh)
+    sd = subprocess.run(["systemctl", "--user", "show", "--property=Version"], capture_output=True, text=True, check=False)
+    if sd.returncode != 0:
+        fail("The systemd user manager is not reachable.", stderr=sd.stderr.strip())
+    state_root, sock_path = run_dir / "scratch/st", run_dir / "scratch/st/cede/owner.sock"
+    if len(str(sock_path).encode("utf-8")) > 107:
+        fail("Socket path exceeds the 107-byte Unix socket limit. Use a shorter --run-dir.", socket_path=str(sock_path))
+    if sock_path.exists() or sock_path.is_symlink() or unix_listening_inodes(sock_path):
+        fail(f"Socket path is already in use: {sock_path}")
+    scope_unit = f"cede-verify-{hashlib.sha256(str(run_dir).encode()).hexdigest()[:10]}.scope"
+    if unit_load_state(scope_unit) != "not-found":
+        fail(f"Systemd scope unit is already active: {scope_unit}")
+    for sub in (state_root, run_dir / "scratch/logs", run_dir / "scratch/work", run_dir / "evidence"):
+        sub.mkdir(parents=True, exist_ok=True)
+    target_slice, limit_bytes = caller_slice(), int(args.limit_mib) * 1024 * 1024
+    state: dict[str, Any] = {
+        "schema": "cede.verify_state/1", "status": "starting", "repo_root": str(REPO_ROOT), "run_dir": str(run_dir),
+        "evidence_dir": str(run_dir / "evidence"), "state_root": str(state_root), "socket_path": str(sock_path),
+        "scope_unit": scope_unit, "slice": target_slice, "limit_mib": int(args.limit_mib), "limit_bytes": limit_bytes,
+        "build": fresh, "service": None, "jobs": {},
+    }
+    write_json_atomic(run_dir / STATE_FILE, state)
+
+    def stop_launch(status: str) -> None:
+        stop_managed_proc(state.get("service"))
+        stop_scope_unit(scope_unit)
+        state["status"] = status
+        write_json_atomic(run_dir / STATE_FILE, state)
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda s, _: (stop_launch("interrupted"), emit({"ok": False, "error": f"Interrupted by signal {s}.", "state": state}, exit_code=128 + s)))
+
+    service_log = run_dir / "scratch/logs/service.log"
+    cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--slice={target_slice}", f"--unit={scope_unit}", "-p", f"MemoryMax={args.limit_mib}M", "-p", "MemorySwapMax=0", "-p", "RuntimeMaxSec=600s", "--", str(CEDE_BIN), "serve"]
+    with service_log.open("wb") as fh:
+        proc = subprocess.Popen(cmd, cwd="/", env={**os.environ, "XDG_STATE_HOME": str(state_root)}, stdout=fh, stderr=fh, start_new_session=True)
+    st = proc_stat(proc.pid)
+    if st is None:
+        stop_launch("failed")
+        fail("Cede service exited immediately after spawn.", log=tail_file(service_log))
+    state["service"] = {"pid": proc.pid, "pgid": st[0], "sid": st[1], "start_ticks": st[2], "log": str(service_log), "scope_unit": scope_unit}
+    write_json_atomic(run_dir / STATE_FILE, state)
+
+    deadline = time.monotonic() + float(args.timeout_s)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            stop_launch("failed")
+            fail("Cede service exited during startup.", exit_code=proc.returncode, log=tail_file(service_log))
+        owners, inodes = socket_owner_pids(sock_path, state["service"])
+        cg = proc_cgroup(proc.pid) or ""
+        if owners and exe_matches_cede(proc.pid) and "cede: service ready" in tail_file(service_log, 20) and cg.endswith(f"/{scope_unit}"):
+            doc_ok, st_ok, _, _ = probe_service_health(state_root, limit_bytes)
+            if doc_ok and st_ok:
+                state.update({"status": "ready", "service_cgroup": cg, "socket_inodes": inodes})
+                write_json_atomic(run_dir / STATE_FILE, state)
+                emit({"ok": True, **state})
+        time.sleep(0.05)
+    stop_launch("failed")
+    fail(f"Timed out after {args.timeout_s}s waiting for cede serve readiness.", log=tail_file(service_log))
+
+
+def cmd_doctor(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state, fresh = load_state(run_dir), check_build_freshness()
+    svc = state.get("service") or {}
+    pid, ticks = int(svc.get("pid", 0)), int(svc.get("start_ticks", -1))
+    sock_path, state_root, scope_unit = Path(state["socket_path"]), Path(state["state_root"]), str(state["scope_unit"])
+    alive = pid > 0 and is_proc_alive(pid, ticks)
+    cg = proc_cgroup(pid) if alive else None
+    owners, inodes = socket_owner_pids(sock_path, svc) if alive else ([], [])
+    doc_ok, st_ok, doc_out, st_out = probe_service_health(state_root, int(state["limit_bytes"]))
+    checks = {
+        "build_fresh": bool(fresh["fresh"]), "build_sha_matches": fresh.get("binary_sha256") == state["build"].get("binary_sha256"),
+        "service_alive": alive, "service_exe_matches": alive and exe_matches_cede(pid),
+        "service_cgroup_matches": bool(cg and cg.endswith(f"/{scope_unit}")),
+        "socket_owned": bool(owners), "cede_doctor_ok": doc_ok, "cede_status_ok": st_ok,
+    }
+    ok = all(checks.values())
+    emit({"ok": ok, "run_dir": str(run_dir), "socket_path": str(sock_path), "scope_unit": scope_unit, "socket_owners": owners, "socket_inodes": inodes, "checks": checks, "build": fresh, "cede_doctor": doc_out, "cede_status": st_out, **({} if ok else {"error": "One or more doctor checks failed."})}, exit_code=0 if ok else 1)
+
+
+def cmd_cli(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state, variables = load_state(run_dir), load_vars(run_dir)
+    raw_args = args.cli_args[1:] if args.cli_args and args.cli_args[0] == "--" else list(args.cli_args)
+    if not raw_args:
+        fail("The cli subcommand requires cede arguments after --.")
+    ex = lambda s: expand_text(s, run_dir, variables)
+    cede_args = [ex(a) for a in raw_args]
+    asserts, absents = [ex(a) for a in (args.asserts or [])], [ex(a) for a in (args.absents or [])]
+    stdout_subs, not_stdout_subs, stderr_subs = [ex(a) for a in (args.assert_stdout or [])], [ex(a) for a in (args.assert_not_stdout or [])], [ex(a) for a in (args.assert_stderr or [])]
+    state_root = Path(ex(args.state_dir)).resolve() if args.state_dir else Path(state["state_root"])
+    cwd = Path(ex(args.cwd)).resolve() if args.cwd else REPO_ROOT
+    if args.cwd and cwd.is_relative_to((run_dir / "scratch").resolve()):
+        cwd.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "XDG_STATE_HOME": str(state_root), **{k: ex(v) for k, v in (i.split("=", 1) for i in (args.envs or []))}}
+    cmd = [str(CEDE_BIN), *cede_args]
+    if args.scope_max_mib is not None or args.scope_high_mib is not None:
+        prefix = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--slice={state['slice']}", "-p", "MemorySwapMax=0", "-p", "RuntimeMaxSec=30s"]
+        prefix += (["-p", f"MemoryMax={args.scope_max_mib}M"] if args.scope_max_mib is not None else []) + (["-p", f"MemoryHigh={args.scope_high_mib}M"] if args.scope_high_mib is not None else [])
+        cmd = [*prefix, "--", *cmd]
+
+    stdin_bytes = args.stdin_text.replace("\\n", "\n").encode("utf-8") if args.stdin_text is not None else None
+    deadline, attempts = time.monotonic() + float(args.retry_s), 0
+    while True:
+        attempts += 1
+        t0 = time.monotonic()
+        proc = subprocess.run(cmd, cwd=cwd, env=env, input=stdin_bytes, capture_output=True, check=False)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        stdout_s, stderr_s = proc.stdout.decode("utf-8", errors="replace"), proc.stderr.decode("utf-8", errors="replace")
+        failures = [f"expected exit {args.expect_exit}, got {proc.returncode}"] if proc.returncode != args.expect_exit else []
+        if args.max_elapsed_ms is not None and elapsed_ms > args.max_elapsed_ms:
+            failures.append(f"elapsed {elapsed_ms} ms exceeded limit {args.max_elapsed_ms} ms")
+        if args.assert_stdout_exact is not None and stdout_s != (want := ex(args.assert_stdout_exact).replace("\\n", "\n").replace("\\t", "\t")):
+            failures.append(f"stdout exact mismatch: expected {want!r}, got {stdout_s!r}")
+        failures += [f"stdout missing {n!r}" for n in stdout_subs if n not in stdout_s] + [f"stdout unexpectedly contained {n!r}" for n in not_stdout_subs if n in stdout_s] + [f"stderr missing {n!r}" for n in stderr_subs if n not in stderr_s]
+        try:
+            parsed = json.loads(stdout_s) if stdout_s.strip() else None
+        except json.JSONDecodeError:
+            parsed = None
+        if asserts or absents:
+            failures += check_json_assertions(parsed, asserts, absents) if parsed is not None else ["stdout is not valid JSON"]
+        failures += check_paths(run_dir, args.assert_exists, args.assert_not_exists, variables)
+        for secret in args.assert_not_in_state or []:
+            targets = ([p for p in (state_root / "cede").rglob("*") if p.is_file()] if (state_root / "cede").is_dir() else []) + ([Path(state["service"]["log"])] if state.get("service") and Path(state["service"]["log"]).is_file() else [])
+            failures += [f"secret {secret!r} leaked into {f}" for f in targets if secret in f.read_text(encoding="utf-8", errors="replace")]
+        if not failures or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+
+    saved_vars: dict[str, str] = {}
+    if not failures:
+        if args.save_receipt_id:
+            matches = RECEIPT_RE.findall(stderr_s)
+            if matches:
+                saved_vars[args.save_receipt_id] = matches[-1]
+            else:
+                failures.append("stderr did not contain a 'cede: receipt <id>' line")
+        for kpath, vname in (i.split("=", 1) for i in (args.extracts or [])):
+            if parsed is None:
+                failures.append(f"cannot extract {kpath!r}: stdout is not JSON")
+            else:
+                saved_vars[vname] = str(json_path_get(parsed, kpath))
+        if saved_vars and not failures:
+            write_json_atomic(run_dir / VARS_REL, {**variables, **saved_vars})
+
+    rec: dict[str, Any] = {
+        "ok": not failures, "command": ["cede", *cede_args], "state_root": str(state_root),
+        "scoped_limits": {"max_mib": args.scope_max_mib, "high_mib": args.scope_high_mib},
+        "exit_code": proc.returncode, "elapsed_ms": elapsed_ms, "attempts": attempts,
+        "stdout_sha256": hashlib.sha256(proc.stdout).hexdigest(), "saved_vars": saved_vars,
+        "assertions": asserts, "absents": absents, "failures": failures,
+    }
+    write_evidence(run_dir, args.evidence, rec, {"stdout": stdout_s, "stderr": stderr_s})
+    if failures:
+        rec.update({"error": "; ".join(failures), "stdout_preview": stdout_s[:300], "stderr_preview": stderr_s[:300]})
+    emit(rec, exit_code=0 if not failures else 1)
+
+
+def cmd_job(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state, name, work_dir = load_state(run_dir), args.name, run_dir / "scratch/work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    if args.action == "start":
+        if name in state["jobs"]:
+            fail(f"Job name already exists in this run: {name}")
+        ready_f, release_f, caught_f = work_dir / f"{name}.ready", work_dir / f"{name}.release", work_dir / f"{name}.caught"
+        out_f, err_f, rc_f = work_dir / f"{name}.out", work_dir / f"{name}.err", work_dir / f"{name}.rc"
+        touch_f = Path(args.touch_file) if args.touch_file else None
+        cede_cmd = [str(CEDE_BIN), "run", "--service", "--need-mib", str(args.need_mib), *(["--wait", args.wait] if args.wait else [])]
+        if args.mode in ("hold", "hold-trap"):
+            script = work_dir / f"{name}.sh"
+            lines = ["#!/bin/sh", *([f"trap 'touch \"{caught_f}\"' TERM"] if args.mode == "hold-trap" else []), f"touch \"{ready_f}\"", f"while [ ! -f \"{release_f}\" ]; do sleep 0.02; done", *([f"printf '%s\\n' '{args.output_text}'"] if args.output_text else []), f"exit {int(args.exit_code)}"]
+            script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            script.chmod(0o700)
+            spawn_cmd, rc_path = [*cede_cmd, "--", "sh", str(script)], None
+        else:
+            if touch_f is None:
+                fail("Job mode 'queued' requires --touch-file.")
+            spawn_cmd, rc_path = ["sh", "-c", 'rc_f=$1; shift; "$@"; printf "%d\\n" "$?" > "$rc_f"', "_", str(rc_f), *cede_cmd, "--", "touch", str(touch_f)], str(rc_f)
+
+        with out_f.open("wb") as out_fh, err_f.open("wb") as err_fh:
+            proc = subprocess.Popen(spawn_cmd, cwd=REPO_ROOT, env={**os.environ, "XDG_STATE_HOME": state["state_root"]}, stdout=out_fh, stderr=err_fh, start_new_session=True)
+        st = proc_stat(proc.pid)
+        if st is None:
+            fail(f"Job {name} exited immediately after spawn.", stderr=tail_file(err_f))
+        rec: dict[str, Any] = {"name": name, "mode": args.mode, "pid": proc.pid, "pgid": st[0], "sid": st[1], "start_ticks": st[2], "ready_file": str(ready_f), "release_file": str(release_f), "caught_file": str(caught_f), "out_file": str(out_f), "err_file": str(err_f), "rc_file": rc_path, "client_killed": False}
+        state["jobs"][name] = rec
+        write_json_atomic(run_dir / STATE_FILE, state)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda s, _: (stop_managed_proc(rec), emit({"ok": False, "error": f"Job {name} interrupted by signal {s}."}, exit_code=128 + s)))
+
+        deadline, receipt_id = time.monotonic() + float(args.timeout_s), ""
+        while time.monotonic() < deadline:
+            err_text = err_f.read_text(encoding="utf-8", errors="replace") if err_f.is_file() else ""
+            matches = RECEIPT_RE.findall(err_text)
+            receipt_id = matches[-1] if matches else receipt_id
+            if (args.mode in ("hold", "hold-trap") and ready_f.is_file() and receipt_id) or (args.mode == "queued" and receipt_id and "\ncede: queued " in f"\n{err_text}"):
+                break
+            if proc.poll() is not None:
+                fail(f"Job {name} exited early with code {proc.returncode}.", stderr=err_text.strip())
+            time.sleep(0.02)
+        else:
+            stop_managed_proc(rec)
+            fail(f"Timed out waiting for job {name} ({args.mode}).", stderr=tail_file(err_f))
+        if touch_f is not None and touch_f.exists():
+            stop_managed_proc(rec)
+            fail(f"Queued job {name} started before capacity freed: {touch_f}")
+        rec["receipt_id"] = receipt_id
+        write_json_atomic(run_dir / STATE_FILE, state)
+        write_json_atomic(run_dir / VARS_REL, {**load_vars(run_dir), f"{name}_id": receipt_id})
+        payload: dict[str, Any] = {"ok": True, "action": "start", "name": name, "mode": args.mode, "pid": proc.pid, "receipt_id": receipt_id, "saved_var": f"{name}_id"}
+        write_evidence(run_dir, args.evidence, payload, {"stderr": tail_file(err_f)})
+        emit(payload)
+
+    if name not in state["jobs"]:
+        fail(f"Unknown job name: {name}", known_jobs=sorted(state["jobs"]))
+    rec = state["jobs"][name]
+    pid, ticks = int(rec["pid"]), int(rec["start_ticks"])
+    if args.action == "kill-client":
+        if not is_proc_alive(pid, ticks):
+            fail(f"Job {name} client process {pid} is no longer running.")
+        os.kill(pid, signal.SIGKILL)
+        dead = wait_until(5.0, lambda: not is_proc_alive(pid, ticks))
+        rec["client_killed"] = dead
+        write_json_atomic(run_dir / STATE_FILE, state)
+        payload = {"ok": dead, "action": "kill-client", "name": name, "pid": pid, "client_alive": not dead}
+        write_evidence(run_dir, args.evidence, payload)
+        emit(payload, exit_code=0 if dead else 1)
+    if args.action == "release":
+        caught_ok = wait_until(3.0, lambda: Path(rec["caught_file"]).is_file()) if args.assert_caught else True
+        Path(rec["release_file"]).touch()
+        exit_ok = True if rec.get("client_killed") else wait_until(float(args.timeout_s), lambda: not is_proc_alive(pid, ticks))
+        failures = [*([] if caught_ok else [f"expected SIGTERM trap marker {rec['caught_file']}"]), *([] if exit_ok else [f"job {name} did not exit within {args.timeout_s}s"])]
+        payload = {"ok": not failures, "action": "release", "name": name, "caught_sigterm": caught_ok, "failures": failures, **({"error": "; ".join(failures)} if failures else {})}
+        write_evidence(run_dir, args.evidence, payload)
+        emit(payload, exit_code=0 if not failures else 1)
+
+    finished = wait_until(float(args.timeout_s), lambda: not is_proc_alive(pid, ticks))
+    failures = [] if finished else [f"job {name} still running after {args.timeout_s}s"]
+    actual_rc = int(Path(rec["rc_file"]).read_text(encoding="utf-8").strip()) if rec.get("rc_file") and Path(rec["rc_file"]).is_file() else None
+    if args.expect_exit is not None and actual_rc != args.expect_exit:
+        failures.append(f"expected exit {args.expect_exit}, got {actual_rc}")
+    failures += check_paths(run_dir, args.assert_exists, args.assert_not_exists)
+    out_s = Path(rec["out_file"]).read_text(encoding="utf-8", errors="replace") if Path(rec["out_file"]).is_file() else ""
+    err_s = Path(rec["err_file"]).read_text(encoding="utf-8", errors="replace") if Path(rec["err_file"]).is_file() else ""
+    payload = {"ok": not failures, "action": "wait", "name": name, "receipt_id": rec.get("receipt_id"), "exit_code": actual_rc, "failures": failures, **({"error": "; ".join(failures)} if failures else {})}
+    write_evidence(run_dir, args.evidence, payload, {"stdout": out_s, "stderr": err_s})
+    emit(payload, exit_code=0 if not failures else 1)
+
+
+def cmd_seed_offline(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    load_state(run_dir)
+    scratch_root, state_root = (run_dir / "scratch").resolve(), Path(args.state_dir).resolve()
+    if not state_root.is_relative_to(scratch_root):
+        fail(f"Offline fixture directory must live under {scratch_root}.")
+    cede_dir = state_root / "cede"
+    cede_dir.mkdir(parents=True, exist_ok=True)
+    cede_dir.chmod(0o700)
+    mib, uid = 1024 * 1024, os.getuid()
+    limits = [{"path": "/pool/job.scope", "max_bytes": 128 * mib, "current_bytes": 28 * mib}]
+    boundary = {"kind": "created_scope", "cgroup": "/pool/job.scope", "requested_limit_bytes": 128 * mib, "covers": ["command", "ordinary_children"], "leaves_outside": ["caller_cgroup", "sibling_scopes", "other_cgroups", "external_services"]}
+    mk = lambda sc, rid, ts, req, out, hr=None: {
+        "schema": sc, "id": rid, "host": "offline-host", "uid": uid, "sampled_at_unix_ms": ts, "recorded_at_unix_ms": ts + 100, "requested_bytes": req,
+        "memory": {"available_bytes": 512 * mib, "reserve_bytes": 64 * mib, "ceiling_bytes": 128 * mib, "cgroup_free_bytes": 100 * mib, "headroom_bytes": 100 * mib if hr is None else hr, **({"limits": limits} if sc >= 2 else {})},
+        "outcome": out, **({"boundary": boundary} if sc >= 3 else {}),
+    }
+    receipts = {
+        "11111111-1111-4000-8000-000000000001": mk(1, "11111111-1111-4000-8000-000000000001", 1700000001000, 16 * mib, {"kind": "exited", "code": 0}),
+        "11111111-1111-4000-8000-000000000002": mk(2, "11111111-1111-4000-8000-000000000002", 1700000002000, 129 * mib, {"kind": "deferred", "reason": "memory"}),
+        "11111111-1111-4000-8000-000000000003": mk(3, "11111111-1111-4000-8000-000000000003", 1700000003000, 16 * mib, {"kind": "uncollected"}),
+        "11111111-1111-4000-8000-000000000004": mk(3, "11111111-1111-4000-8000-000000000004", 1700000004000, 16 * mib, {"kind": "exited", "code": 0}),
+    }
+    if args.corrupt:
+        receipts["11111111-1111-4000-8000-000000000005"] = mk(1, "11111111-1111-4000-8000-000000000005", 1700000005000, 1, {"kind": "exited", "code": 0}, 600 * mib)
+    for rid, body in receipts.items():
+        (cede_dir / f"{rid}.json").write_text(json.dumps(body, separators=(",", ":")) + "\n", encoding="utf-8")
+    emit({"ok": True, "state_dir": str(state_root), "seeded_ids": sorted(receipts), "corrupt": bool(args.corrupt)})
+
+
+def cmd_cleanup(args: argparse.Namespace) -> NoReturn:
+    run_dir = Path(args.run_dir).resolve()
+    state = load_state(run_dir)
+    stopped_jobs = {name: stop_managed_proc(rec) for name, rec in state.get("jobs", {}).items()}
+    stopped_service, scope_state = stop_managed_proc(state.get("service")), stop_scope_unit(state.get("scope_unit"))
+    scratch = run_dir / "scratch"
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    (run_dir / STATE_FILE).unlink(missing_ok=True)
+    ev_dir = run_dir / "evidence"
+    ev_files = sorted(str(p.relative_to(ev_dir)) for p in ev_dir.rglob("*") if p.is_file()) if ev_dir.is_dir() else []
+    remaining = [*stopped_service["remaining_pids"], *(p for j in stopped_jobs.values() for p in j["remaining_pids"])]
+    ok = not remaining and scope_state in ("not-found", "none") and ev_dir.is_dir()
+    emit({"ok": ok, "run_dir": str(run_dir), "stopped_service": stopped_service, "stopped_jobs": stopped_jobs, "scope_load_state": scope_state, "scratch_removed": not scratch.exists(), "evidence_dir": str(ev_dir), "evidence_file_count": len(ev_files), "evidence_files": ev_files, **({} if ok else {"error": "Cleanup left running processes, an active scope, or a missing evidence directory."})}, exit_code=0 if ok else 1)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="verify-cede", description="Launch, check, drive, capture evidence from, and clean up Cede locally.")
+    sub = p.add_subparsers(dest="command", required=True)
+    for name, hlp, fn, opts in [
+        ("launch", "Start an isolated Cede service in a bounded systemd user scope.", cmd_launch, [("--run-dir", {"required": True}), ("--limit-mib", {"type": int, "default": 128}), ("--timeout-s", {"type": int, "default": 30})]),
+        ("doctor", "Check build freshness, service health, and socket ownership without writing to disk.", cmd_doctor, [("--run-dir", {"required": True})]),
+        ("cli", "Run the built cede binary with assertions and evidence capture.", cmd_cli, [("--run-dir", {"required": True}), ("--state-dir", {}), ("--cwd", {}), ("--scope-max-mib", {"type": int}), ("--scope-high-mib", {"type": int}), ("--env", {"dest": "envs", "action": "append"}), ("--stdin-text", {}), ("--expect-exit", {"type": int, "default": 0}), ("--max-elapsed-ms", {"type": int}), ("--retry-s", {"type": float, "default": 0.0}), ("--assert", {"dest": "asserts", "action": "append"}), ("--assert-absent", {"dest": "absents", "action": "append"}), ("--assert-stdout", {"action": "append"}), ("--assert-not-stdout", {"action": "append"}), ("--assert-stdout-exact", {}), ("--assert-stderr", {"action": "append"}), ("--assert-exists", {"action": "append"}), ("--assert-not-exists", {"action": "append"}), ("--assert-not-in-state", {"action": "append"}), ("--save-receipt-id", {}), ("--extract", {"dest": "extracts", "action": "append"}), ("--evidence", {}), ("cli_args", {"nargs": argparse.REMAINDER})]),
+        ("job", "Start, disconnect, release, or wait on managed background service workloads.", cmd_job, [("--run-dir", {"required": True}), ("action", {"choices": ("start", "kill-client", "release", "wait")}), ("--name", {"required": True}), ("--mode", {"choices": ("hold", "hold-trap", "queued"), "default": "hold"}), ("--need-mib", {"type": int, "default": 16}), ("--wait", {}), ("--exit-code", {"type": int, "default": 0}), ("--output-text", {}), ("--touch-file", {}), ("--timeout-s", {"type": float, "default": 15.0}), ("--expect-exit", {"type": int}), ("--assert-caught", {"action": "store_true"}), ("--assert-exists", {"action": "append"}), ("--assert-not-exists", {"action": "append"}), ("--evidence", {})]),
+        ("seed-offline", "Create synthetic offline receipt fixtures under the run scratch directory.", cmd_seed_offline, [("--run-dir", {"required": True}), ("--state-dir", {"required": True}), ("--corrupt", {"action": "store_true"})]),
+        ("cleanup", "Stop managed processes and delete scratch state while preserving evidence.", cmd_cleanup, [("--run-dir", {"required": True})]),
+    ]:
+        sp = sub.add_parser(name, help=hlp)
+        for flag, kw in opts:
+            sp.add_argument(flag, **kw)
+        sp.set_defaults(func=fn)
+    return p
+
+
+if __name__ == "__main__":
+    args = build_parser().parse_args()
+    args.func(args)
