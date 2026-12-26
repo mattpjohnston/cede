@@ -169,7 +169,11 @@ pub enum ControlSnapshot {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    JobAdopted(JobId, NonZeroU64, String),
+    JobAdopted {
+        id: JobId,
+        requested_bytes: NonZeroU64,
+        scope: String,
+    },
     RunSubmitted(ConnId, RunRequest),
     ClientDisconnected(ConnId),
     SampleReady {
@@ -368,7 +372,11 @@ impl SchedulerState {
     pub fn step(&mut self, event: Event) -> Vec<Effect> {
         let mut fx = Vec::new();
         match event {
-            Event::JobAdopted(id, bytes, scope) => self.on_adopted(id, bytes, scope, &mut fx),
+            Event::JobAdopted {
+                id,
+                requested_bytes,
+                scope,
+            } => self.on_adopted(id, requested_bytes, scope, &mut fx),
             Event::RunSubmitted(c, r) => self.on_submit(c, r, &mut fx),
             Event::ClientDisconnected(c) => {
                 for j in self.jobs.values_mut().filter(|j| j.conn == Some(c)) {
@@ -479,7 +487,13 @@ impl SchedulerState {
         }
         Some("parent stopping")
     }
-    fn on_adopted(&mut self, id: JobId, bytes: NonZeroU64, scope: String, fx: &mut Vec<Effect>) {
+    fn on_adopted(
+        &mut self,
+        id: JobId,
+        requested_bytes: NonZeroU64,
+        scope: String,
+        fx: &mut Vec<Effect>,
+    ) {
         if self.stopping || self.jobs.contains_key(&id) {
             return;
         }
@@ -487,7 +501,7 @@ impl SchedulerState {
             id,
             pool: PoolId::DEFAULT,
             parent: None,
-            requested_bytes: bytes,
+            requested_bytes,
             limit_bytes: None,
             wait_ms: 0,
         };
@@ -813,7 +827,8 @@ impl SchedulerState {
             JobPhase::Adopted { scope, cancel } => {
                 fx.push(Effect::SignalScope(r, id, None));
                 if !cancel {
-                    let td = teardown_by(id, &scope, false, TeardownRunner::DetachedCleanup);
+                    let teardown_effect =
+                        teardown_by(id, &scope, false, TeardownRunner::DetachedCleanup);
                     self.set_phase(
                         id,
                         JobPhase::Adopted {
@@ -821,7 +836,7 @@ impl SchedulerState {
                             cancel: true,
                         },
                     );
-                    fx.push(td);
+                    fx.push(teardown_effect);
                 }
                 return self.abort_descendants(id, false, fx);
             }

@@ -557,7 +557,10 @@ fn fmt_workload_view(
             f,
             "\nThe live process ID is {pid} with start time {start} ticks."
         )?;
-    } else if w.state == WorkloadState::Running || w.state == WorkloadState::CancelPending {
+    } else if matches!(
+        w.state,
+        WorkloadState::Running | WorkloadState::CancelPending
+    ) {
         write!(
             f,
             "\nAdopted after the service stopped. Its result was lost."
@@ -1282,15 +1285,27 @@ fn explain_text(
                 receipt.id
             ),
         ),
-        (Outcome::Uncollected, s @ (WorkloadState::Running | WorkloadState::CancelPending))
-            if adopted =>
-        {
-            let run = s == WorkloadState::Running;
-            let bytes = format_bytes(receipt.requested_bytes.get());
-            let sum = if run { format!("Still running with {bytes} requested. Its result was lost when the service stopped.") } else { "Cede sent SIGTERM to the adopted scope and is waiting for it to empty. Its result was lost when the service stopped.".into() };
-            let act = if run && can_cancel { format!("Wait or run cede cancel {} without --expect-pid or --expect-start-ticks. Check the work yourself.", receipt.id) } else { "Wait for it to finish and check the work yourself, because Cede will not record a final result.".into() };
-            (sum, act)
-        }
+        (Outcome::Uncollected, WorkloadState::Running) if adopted => (
+            format!(
+                "Still running with {} requested. Its result was lost when the service stopped.",
+                format_bytes(receipt.requested_bytes.get())
+            ),
+            if can_cancel {
+                format!(
+                    "Wait or run cede cancel {} without --expect-pid or --expect-start-ticks. Check the work yourself.",
+                    receipt.id
+                )
+            } else {
+                "Wait for it to finish and check the work yourself, because Cede will not record a final result."
+                    .to_owned()
+            },
+        ),
+        (Outcome::Uncollected, WorkloadState::CancelPending) if adopted => (
+            "Cede sent SIGTERM to the adopted scope and is waiting for it to empty. Its result was lost when the service stopped."
+                .to_owned(),
+            "Wait for it to finish and check the work yourself, because Cede will not record a final result."
+                .to_owned(),
+        ),
         (Outcome::Uncollected, WorkloadState::Running) => (
             format!(
                 "The command is running with {} requested.",
@@ -1508,13 +1523,17 @@ impl fmt::Display for CancelReport {
                 format_timestamp(self.observed_at_unix_ms, now_ms)
             )?;
         } else if self.state == WorkloadState::CancelPending {
-            let ts = format_timestamp(self.observed_at_unix_ms, now_ms);
+            let timestamp = format_timestamp(self.observed_at_unix_ms, now_ms);
             writeln!(
                 f,
-                "Cancellation is pending for workload {} on {} for user ID {}.\nCede sent SIGTERM to the adopted workload scope at {ts}.",
+                "Cancellation is pending for workload {} on {} for user ID {}.",
                 self.id,
                 self.host.escape_default(),
                 self.actor
+            )?;
+            writeln!(
+                f,
+                "Cede sent SIGTERM to the adopted workload scope at {timestamp}."
             )?;
         } else {
             writeln!(

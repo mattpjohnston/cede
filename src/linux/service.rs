@@ -4,7 +4,7 @@
 use super::{
     LaunchSpec, Outcome, PinnedDir, RunNotice,
     caller::{Caller, CallerEnv},
-    cgroup::probe_scope_in_root,
+    cgroup::{ScopeProbe, probe_scope_in_root},
     hostname, memory, observe_live_service_binding, prepare, read_cgroup_limits,
     runtime::{AdoptedJob, Runtime},
     scope,
@@ -991,56 +991,79 @@ const RECOVERY_HINT: &str = "Check whether an earlier command is still running, 
 
 fn check_recovery_in_root(
     state: &Path,
-    cg_root: &Path,
-    who: (&str, u32, &str),
+    cgroup_root: &Path,
+    host: &str,
+    uid: u32,
+    service_cgroup: &str,
 ) -> Result<Vec<AdoptedJob>> {
-    let (host, uid, svc_cg) = who;
-    File::open(state)?.lock()?;
+    let directory = File::open(state)?;
+    directory.lock()?;
     let mut adopted = Vec::new();
     for (_, path, id) in receipt_files(state)? {
-        let fail = |w: &str| anyhow::anyhow!("Receipt file {} {w} {RECOVERY_HINT}", path.display());
+        let refusal = |reason: &str| {
+            anyhow::anyhow!("Receipt file {} {reason} {RECOVERY_HINT}", path.display())
+        };
         let saved = match read_receipt_file(&path, id) {
             Ok(saved) => saved,
-            Err(e) if e.is::<UnsupportedSchema>() => anyhow::bail!("{e} {RECOVERY_HINT}"),
-            Err(e) => return Err(fail(&format!("could not be read. {e:#}"))),
+            Err(error) if error.is::<UnsupportedSchema>() => {
+                anyhow::bail!("{error} {RECOVERY_HINT}");
+            }
+            Err(error) => return Err(refusal(&format!("could not be read. {error:#}"))),
         };
         if !matches!(saved.outcome, Outcome::Uncollected) {
             continue;
         }
-        let scope = saved.boundary.as_ref().map_or("", |b| b.cgroup.as_str());
+        let scope = saved
+            .boundary
+            .as_ref()
+            .map_or("", |boundary| boundary.cgroup.as_str());
         if saved.host != host || saved.uid != uid {
-            return Err(fail("belongs to another host or user."));
+            return Err(refusal("belongs to another host or user."));
         }
         if !scope::is_job_scope_cgroup(scope, uid, id) {
-            return Err(fail(
+            return Err(refusal(
                 "does not name its Cede job scope and may belong to a direct run.",
             ));
         }
-        if is_same_or_descendant(svc_cg, scope) {
-            return Err(fail("names a scope containing this service."));
+        if is_same_or_descendant(service_cgroup, scope) {
+            return Err(refusal("names a scope containing this service."));
         }
-        match probe_scope_in_root(cg_root, scope) {
-            Ok(Some(cg)) => adopted.push((saved, Arc::new(cg))),
-            Ok(None) => {}
-            Err(e) => return Err(fail(&format!("cannot be verified for {scope}. {e:#}"))),
+        match probe_scope_in_root(cgroup_root, scope) {
+            Ok(ScopeProbe::Populated(cgroup)) => adopted.push(AdoptedJob {
+                receipt: saved,
+                cgroup: Arc::new(cgroup),
+            }),
+            Ok(ScopeProbe::EmptyOrGone) => {}
+            Err(error) => {
+                return Err(refusal(&format!(
+                    "cannot be verified for {scope}. {error:#}"
+                )));
+            }
         }
     }
     Ok(adopted)
 }
 
-fn check_recovery(state: &Path, svc: &str, slot: File) -> Result<(Vec<AdoptedJob>, Option<File>)> {
+fn check_recovery(
+    state: &Path,
+    service_cgroup: &str,
+    slot: File,
+) -> Result<(Vec<AdoptedJob>, Option<File>)> {
     let host = hostname()?;
-    let got = check_recovery_in_root(
+    let uid = getuid().as_raw();
+    let adopted = check_recovery_in_root(
         state,
         Path::new("/sys/fs/cgroup"),
-        (&host, getuid().as_raw(), svc),
+        &host,
+        uid,
+        service_cgroup,
     )?;
-    if got.is_empty() {
-        return Ok((got, None));
+    if adopted.is_empty() {
+        return Ok((adopted, None));
     }
     slot.try_lock_shared()
         .context("Cannot hold the shared slot lock for adopted workloads.")?;
-    Ok((got, Some(slot)))
+    Ok((adopted, Some(slot)))
 }
 
 pub fn serve(state: &Path) -> Result<u8> {
@@ -1166,48 +1189,131 @@ mod tests {
         assert!(ensure_same_user(Uid::from_raw(own.as_raw() ^ 1)).is_err());
     }
 
+    fn write_uncollected_receipt(
+        state_dir: &Path,
+        id: Uuid,
+        host: &str,
+        uid: u32,
+        cgroup_path: &str,
+    ) -> PathBuf {
+        let file = state_dir.join(format!("{id}.json"));
+        let receipt = serde_json::json!({
+            "schema": 3,
+            "id": id,
+            "host": host,
+            "uid": uid,
+            "sampled_at_unix_ms": 1,
+            "recorded_at_unix_ms": 2,
+            "requested_bytes": 1,
+            "memory": {
+                "available_bytes": 10,
+                "reserve_bytes": 1,
+                "ceiling_bytes": 4,
+                "cgroup_free_bytes": 3,
+                "headroom_bytes": 3,
+                "limits": [{"path": "/user.slice", "max_bytes": 4, "current_bytes": 1}]
+            },
+            "boundary": {
+                "kind": "inherited_cgroup",
+                "cgroup": cgroup_path,
+                "covers": [
+                    "command",
+                    "ordinary_children",
+                    "same_cgroup_processes",
+                    "shared_ancestor_cgroups"
+                ],
+                "leaves_outside": ["other_cgroups"]
+            },
+            "outcome": {"kind": "uncollected"}
+        });
+        fs::write(&file, receipt.to_string()).unwrap();
+        file
+    }
+
     #[test]
     fn recovery_rules() {
-        let (st, cg) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let b = "/user.slice/user-1000.slice/user@1000.service/app.slice";
-        let svc = format!("{b}/svc.scope");
-        let [id1, id2, id3] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
-        let s1 = format!("{b}/cede-{id1}.scope");
-        let s2 = format!("{b}/cede-{id2}.scope");
-        let wr = |id: Uuid, host: &str, uid: u32, path: &str| {
-            let file = st.path().join(format!("{id}.json"));
-            fs::write(&file, format!(r#"{{"schema":3,"id":"{id}","host":"{host}","uid":{uid},"sampled_at_unix_ms":1,"recorded_at_unix_ms":2,"requested_bytes":1,"memory":{{"available_bytes":10,"reserve_bytes":1,"ceiling_bytes":4,"cgroup_free_bytes":3,"headroom_bytes":3,"limits":[{{"path":"/user.slice","max_bytes":4,"current_bytes":1}}]}},"boundary":{{"kind":"inherited_cgroup","cgroup":"{path}","covers":["command","ordinary_children","same_cgroup_processes","shared_ancestor_cgroups"],"leaves_outside":["other_cgroups"]}},"outcome":{{"kind":"uncollected"}}}}"#)).unwrap();
-            file
+        let state_dir = tempfile::tempdir().unwrap();
+        let cgroup_root = tempfile::tempdir().unwrap();
+        let slice_dir = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+        let service_cgroup = format!("{slice_dir}/svc.scope");
+        let populated_id = Uuid::new_v4();
+        let empty_id = Uuid::new_v4();
+        let gone_id = Uuid::new_v4();
+        let populated_scope = format!("{slice_dir}/cede-{populated_id}.scope");
+        let empty_scope = format!("{slice_dir}/cede-{empty_id}.scope");
+        let gone_scope = format!("{slice_dir}/cede-{gone_id}.scope");
+        let run_check = |check_service_cgroup| {
+            check_recovery_in_root(
+                state_dir.path(),
+                cgroup_root.path(),
+                "test-host",
+                1000,
+                check_service_cgroup,
+            )
         };
-        let chk = |s| check_recovery_in_root(st.path(), cg.path(), ("h", 1000, s));
-        let p1 = wr(id1, "h", 1000, &s1);
-        assert!(chk(&svc).is_err());
-        fs::write(cg.path().join("cgroup.controllers"), "memory\n").unwrap();
-        let p2 = wr(id2, "h", 1000, &s2);
-        let p3 = wr(id3, "h", 1000, &format!("{b}/cede-{id3}.scope"));
-        for (scope, pop) in [(&s1, "1"), (&s2, "0")] {
-            let dir = cg.path().join(scope.trim_start_matches('/'));
+
+        let populated_file = write_uncollected_receipt(
+            state_dir.path(),
+            populated_id,
+            "test-host",
+            1000,
+            &populated_scope,
+        );
+        // Refuse startup when cgroup v2 is not mounted.
+        assert!(run_check(&service_cgroup).is_err());
+
+        fs::write(cgroup_root.path().join("cgroup.controllers"), "memory\n").unwrap();
+        let empty_file =
+            write_uncollected_receipt(state_dir.path(), empty_id, "test-host", 1000, &empty_scope);
+        let gone_file =
+            write_uncollected_receipt(state_dir.path(), gone_id, "test-host", 1000, &gone_scope);
+        for (scope, populated) in [(&populated_scope, "1"), (&empty_scope, "0")] {
+            let dir = cgroup_root.path().join(scope.trim_start_matches('/'));
             fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("cgroup.events"), format!("populated {pop}\n")).unwrap();
+            fs::write(
+                dir.join("cgroup.events"),
+                format!("populated {populated}\n"),
+            )
+            .unwrap();
             fs::write(dir.join("cgroup.kill"), "").unwrap();
             fs::write(dir.join("cgroup.procs"), "").unwrap();
         }
-        assert_eq!(chk(&svc).unwrap()[0].0.id, id1);
-        let dir1 = cg.path().join(s1.trim_start_matches('/'));
-        fs::remove_file(dir1.join("cgroup.events")).unwrap();
-        assert!(chk(&svc).is_err());
-        for f in [p1, p2, p3] {
-            fs::remove_file(f).unwrap();
+        let adopted = run_check(&service_cgroup).unwrap();
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(adopted[0].receipt.id, populated_id);
+
+        // Refuse startup when a scope directory exists but cgroup.events cannot be read.
+        let populated_dir = cgroup_root
+            .path()
+            .join(populated_scope.trim_start_matches('/'));
+        fs::remove_file(populated_dir.join("cgroup.events")).unwrap();
+        assert!(run_check(&service_cgroup).is_err());
+
+        for file in [populated_file, empty_file, gone_file] {
+            fs::remove_file(file).unwrap();
         }
-        let bad = |id, host, uid, path: &str, check_svc| {
-            let file = wr(id, host, uid, path);
-            let err = chk(check_svc).err().unwrap().to_string();
-            assert!(err.contains(&file.display().to_string()), "{err}");
+
+        let assert_refused = |id, host, uid, cgroup_path: &str, check_service_cgroup| {
+            let file = write_uncollected_receipt(state_dir.path(), id, host, uid, cgroup_path);
+            let error = run_check(check_service_cgroup).err().unwrap().to_string();
+            assert!(error.contains(&file.display().to_string()), "{error}");
             fs::remove_file(file).unwrap();
         };
-        bad(id2, "x", 1000, &s2, &svc);
-        bad(id2, "h", 1001, &s2, &svc);
-        bad(id2, "h", 1000, &format!("{b}/d.scope"), &svc);
-        bad(id1, "h", 1000, &s1, &s1);
+        assert_refused(empty_id, "other-host", 1000, &empty_scope, &service_cgroup);
+        assert_refused(empty_id, "test-host", 1001, &empty_scope, &service_cgroup);
+        assert_refused(
+            empty_id,
+            "test-host",
+            1000,
+            &format!("{slice_dir}/direct.scope"),
+            &service_cgroup,
+        );
+        assert_refused(
+            populated_id,
+            "test-host",
+            1000,
+            &populated_scope,
+            &populated_scope,
+        );
     }
 }

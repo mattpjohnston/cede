@@ -221,7 +221,7 @@ impl TraceGen {
         s.slot_free = self.range(5) != 0;
         for (&id, j) in st.jobs() {
             if matches!(j.phase, JobPhase::Running { .. } | JobPhase::Draining(_))
-                || is_ad(&j.phase)
+                || is_adopted(&j.phase)
             {
                 s.scope_usage.insert(id, self.range(5) * 12 * MIB);
             }
@@ -284,7 +284,7 @@ impl TraceGen {
                     .then(|| self.pick(&ids))
                     .filter(|c| {
                         matches!(d.st.jobs()[c].phase, JobPhase::Running { .. })
-                            || is_ad(&d.st.jobs()[c].phase)
+                            || is_adopted(&d.st.jobs()[c].phase)
                     })
                     .map(|c| c.0);
                 let wait = u64::from(self.range(3) != 0) * (self.range(5) + 1) * 200;
@@ -471,45 +471,53 @@ impl RefModel {
         let pre = ctx.pre.jobs();
         let ph = |id| pre.get(id).map(|j| &j.phase);
         match ctx.trace.last().expect("ev") {
-            Event::JobAdopted(id, b, _) => {
+            Event::JobAdopted {
+                id,
+                requested_bytes,
+                ..
+            } => {
                 ctx.ok(no_out(ctx.fx, id.0) && !prepared(ctx.fx, id.0), "adopted");
                 if !ctx.pre.is_stopping() && !pre.contains_key(id) {
                     self.adopted.insert(*id);
-                    self.reserving.insert(*id, (None, b.get()));
+                    self.reserving.insert(*id, (None, requested_bytes.get()));
                     self.announced.insert(*id);
                     self.uncollected.insert(*id);
                 }
             }
-            Event::ScopeTornDown(id) if ph(id).is_some_and(is_ad) => {
+            Event::ScopeTornDown(id) if ph(id).is_some_and(is_adopted) => {
                 ctx.ok(no_out(ctx.fx, id.0), "adopted outcome");
                 self.check_desc(st, ctx, *id, false);
                 self.reserving = self.without(*id);
                 self.done.insert(*id);
             }
-            Event::WorkerDied(id) if ph(id).is_some_and(is_ad) => {
+            Event::WorkerDied(id) if ph(id).is_some_and(is_adopted) => {
                 ctx.ok(ctx.fx.is_empty(), "worker died touched adopted");
             }
             Event::CancelRequested {
-                reply: r,
+                reply,
                 id,
                 pid,
-                start_ticks: t,
+                start_ticks,
                 ..
             } => {
                 let Some(JobPhase::Adopted { cancel, .. }) = ph(id) else {
                     return false;
                 };
-                let (flt, sig) = (pid.is_some() || t.is_some(), has_sig(ctx.fx, *id));
-                let td = (!*cancel && detached(ctx.fx, id.0, false))
-                    || (*cancel && no_teardown(ctx.fx, id.0));
-                let ok = if flt {
-                    !sig && rej_msg(ctx.fx, r.0) == Some("no verified pid")
+                let has_filter = pid.is_some() || start_ticks.is_some();
+                let signaled = has_sig(ctx.fx, *id);
+                let teardown_ok = if *cancel {
+                    no_teardown(ctx.fx, id.0)
                 } else {
-                    sig && td
+                    detached(ctx.fx, id.0, false)
+                };
+                let ok = if has_filter {
+                    !signaled && rej_msg(ctx.fx, reply.0) == Some("no verified pid")
+                } else {
+                    signaled && teardown_ok
                 };
                 ctx.ok(ok, "adopted cancel");
-                if !flt {
-                    self.accepted_cancels.insert(*r, *id);
+                if !has_filter {
+                    self.accepted_cancels.insert(*reply, *id);
                     self.check_desc(st, ctx, *id, true);
                 }
             }
@@ -820,9 +828,13 @@ fn random_traces_match_reference_model() {
         if seed % 3 == 0 {
             for _ in 0..=tg.range(14) {
                 tg.1 += 1;
-                let b = NonZeroU64::new((tg.range(4) + 1) * 16 * MIB).expect("nz");
-                let sc = format!("/p/cede-{}.scope", tg.1);
-                trace.push(Event::JobAdopted(JobId(tg.1), b, sc));
+                let requested_bytes = NonZeroU64::new((tg.range(4) + 1) * 16 * MIB).expect("nz");
+                let scope = format!("/pool/cede-{}.scope", tg.1);
+                trace.push(Event::JobAdopted {
+                    id: JobId(tg.1),
+                    requested_bytes,
+                    scope,
+                });
                 model.check_step(&mut drv, seed, &trace);
             }
         }
@@ -834,7 +846,7 @@ fn random_traces_match_reference_model() {
             } else {
                 let live = |j: &Job| {
                     matches!(j.phase, JobPhase::Running { .. } | JobPhase::Uncollected(_))
-                        || is_ad(&j.phase)
+                        || is_adopted(&j.phase)
                 };
                 let Some((&id, _)) = drv.st.jobs().iter().find(|(_, j)| !stop_seed || !live(j))
                 else {
@@ -1551,38 +1563,71 @@ fn parent_cancel_before_go_ends_child_as_launch_failed_not_cancelled() {
     assert!(!saved(&final_fx, 2, Outcome::Cancelled));
 }
 
-fn is_ad(p: &JobPhase) -> bool {
-    matches!(p, JobPhase::Adopted { .. })
+fn is_adopted(phase: &JobPhase) -> bool {
+    matches!(phase, JobPhase::Adopted { .. })
 }
 
 #[test]
 fn adopted_jobs_rules() {
-    let ad = |d: &mut Driver, id, m| {
-        let b = NonZeroU64::new(m * MIB).unwrap();
-        d.step(Event::JobAdopted(JobId(id), b, format!("/p/{id}")))
+    let adopt = |driver: &mut Driver, id, mib| {
+        let requested_bytes = NonZeroU64::new(mib * MIB).unwrap();
+        driver.step(Event::JobAdopted {
+            id: JobId(id),
+            requested_bytes,
+            scope: format!("/pool/cede-{id}.scope"),
+        })
     };
-    let (mut d, base) = (Driver::default(), pool(100 * MIB, 0));
-    assert!(no_out(&ad(&mut d, 1, 80), 1) && d.st.total_reserved_bytes() == u128::from(80 * MIB));
-    let mut u = pool(100 * MIB, 20 * MIB);
-    u.scope_usage.insert(JobId(1), 60 * MIB);
-    let fx = d.q(2, 20 * MIB, 0, u, 1_000);
-    assert!(d.st.total_used_bytes() == 0 && !prepared(&fx, 2));
-    assert!(saved(&fx, 2, Outcome::Deferred(WaitBlockReason::Memory)));
-    d.start(3, Some(1), 50 * MIB, 30, &base, 2_000);
-    let r = d.step(ev_cancel(10, JobId(1), Some(30), None, 3_000));
-    assert!(rej_msg(&r, 10) == Some("no verified pid") && !has_sig(&r, JobId(1)));
-    let r = d.step(ev_cancel(10, JobId(1), None, Some(300), 3_000));
-    assert!(rej_msg(&r, 10) == Some("no verified pid") && no_teardown(&r, 1));
-    let c = d.cancel(11, 1, 3_000);
-    assert!(has_sig(&c, JobId(1)) && detached(&c, 1, false) && teardown(&c, 3) && d.sig_ok(11, 1));
-    assert!(no_teardown(&d.cancel(12, 1, 3_500), 1) && d.sig_ok(12, 1));
-    assert!(no_out(&d.torn_down(1), 1) && d.st.total_reserved_bytes() == u128::from(50 * MIB));
-    let mut d = Driver::default();
-    (10..15).for_each(|id| drop(ad(&mut d, id, 10)));
-    assert!(rejected(&d.submit(1, req(20, None, 10 * MIB, 0)), 1, 20));
-    d.torn_down(10);
-    assert!(rejected(&d.submit(2, req(21, None, 10 * MIB, 0)), 2, 21));
-    d.torn_down(11);
-    assert!(prepared(&d.q(22, 10 * MIB, 0, base, 4_000), 22));
-    assert!(no_teardown(&d.step(Event::ServiceStopRequested), 12));
+    let mut driver = Driver::default();
+    let base = pool(100 * MIB, 0);
+    let adopted_fx = adopt(&mut driver, 1, 80);
+    assert!(no_out(&adopted_fx, 1));
+    assert_eq!(driver.st.total_reserved_bytes(), u128::from(80 * MIB));
+
+    let mut used_sample = pool(100 * MIB, 20 * MIB);
+    used_sample.scope_usage.insert(JobId(1), 60 * MIB);
+    let defer_fx = driver.q(2, 20 * MIB, 0, used_sample, 1_000);
+    assert_eq!(driver.st.total_used_bytes(), 0);
+    assert!(!prepared(&defer_fx, 2));
+    assert!(saved(
+        &defer_fx,
+        2,
+        Outcome::Deferred(WaitBlockReason::Memory)
+    ));
+
+    driver.start(3, Some(1), 50 * MIB, 30, &base, 2_000);
+    let pid_cancel = driver.step(ev_cancel(10, JobId(1), Some(30), None, 3_000));
+    assert_eq!(rej_msg(&pid_cancel, 10), Some("no verified pid"));
+    assert!(!has_sig(&pid_cancel, JobId(1)));
+    let ticks_cancel = driver.step(ev_cancel(10, JobId(1), None, Some(300), 3_000));
+    assert_eq!(rej_msg(&ticks_cancel, 10), Some("no verified pid"));
+    assert!(no_teardown(&ticks_cancel, 1));
+
+    let cancel_fx = driver.cancel(11, 1, 3_000);
+    assert!(has_sig(&cancel_fx, JobId(1)));
+    assert!(detached(&cancel_fx, 1, false));
+    assert!(teardown(&cancel_fx, 3));
+    assert!(driver.sig_ok(11, 1));
+    assert!(no_teardown(&driver.cancel(12, 1, 3_500), 1));
+    assert!(driver.sig_ok(12, 1));
+    assert!(no_out(&driver.torn_down(1), 1));
+    assert_eq!(driver.st.total_reserved_bytes(), u128::from(50 * MIB));
+
+    let mut driver = Driver::default();
+    for id in 10..15 {
+        adopt(&mut driver, id, 10);
+    }
+    assert!(rejected(
+        &driver.submit(1, req(20, None, 10 * MIB, 0)),
+        1,
+        20
+    ));
+    driver.torn_down(10);
+    assert!(rejected(
+        &driver.submit(2, req(21, None, 10 * MIB, 0)),
+        2,
+        21
+    ));
+    driver.torn_down(11);
+    assert!(prepared(&driver.q(22, 10 * MIB, 0, base, 4_000), 22));
+    assert!(no_teardown(&driver.step(Event::ServiceStopRequested), 12));
 }

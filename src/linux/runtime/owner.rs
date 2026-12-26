@@ -3,7 +3,7 @@
 use super::cleanup::CleanupTestConfig;
 use super::{
     AdoptedJob, ControlAction, JobCommand, OwnerMessage, RuntimeHealth, SamplerMessage,
-    ScopeTarget, boottime_nanos,
+    ScopeTarget, StartupAdoption, boottime_nanos,
     cleanup::spawn_detached_cleanup,
     present::{
         JobReading, build_receipt, sample_reading, send_control_reply, to_receipt_reserved,
@@ -129,6 +129,50 @@ impl Drop for Owner {
 }
 
 impl Owner {
+    fn adopt_jobs(&mut self, adopted: Vec<AdoptedJob>) {
+        self.active_slot_hold = (!adopted.is_empty()).then_some(1);
+        for AdoptedJob { receipt, cgroup } in adopted {
+            let Some(boundary) = receipt.boundary else {
+                continue;
+            };
+            let id = JobId(receipt.id.as_u128());
+            let requested_bytes = receipt.requested_bytes;
+            let _ = self.state.step(Event::JobAdopted {
+                id,
+                requested_bytes,
+                scope: boundary.cgroup.clone(),
+            });
+            let reading = Some(JobReading {
+                memory: receipt.memory,
+                boundary,
+                sampled_at_unix_ms: receipt.sampled_at_unix_ms,
+            });
+            self.jobs.insert(
+                id,
+                OwnerJob {
+                    uuid: receipt.id,
+                    job_tx: mpsc::channel().0,
+                    requested_bytes,
+                    limit_bytes: None,
+                    wait_ms: 0,
+                    queued_at_unix_ms: None,
+                    deadline_unix_ms: None,
+                    last_wait_reason: None,
+                    reading,
+                    wait_record: receipt.wait,
+                    recheck_memory: None,
+                    live: None,
+                    cgroup: Some(cgroup),
+                    pidfd: None,
+                    stop_fd: None,
+                    uncollected_receipt: None,
+                    finalizing_receipt: None,
+                    launch_error: None,
+                },
+            );
+        }
+    }
+
     fn resolve_parent(&self, caller_cgroup: &str, ancestors: &[(u32, u64)]) -> Option<JobId> {
         for (&id, meta) in &self.jobs {
             // Use the recorded path: detached cleanup takes the cgroup handle, but
@@ -311,13 +355,13 @@ impl Owner {
                                 .map_or_else(Vec::new, |r| r.memory.limits.clone());
                             saved_live.clone_from(&live);
                         }
-                        if let Some(cg) = &meta.cgroup
+                        if let Some(cgroup) = &meta.cgroup
                             && (live.is_none() || meta.pidfd.is_some())
                         {
                             let _ = waiter.control_tx.send(ControlAction::SignalScope {
                                 job_id: id,
                                 live,
-                                cgroup: Arc::clone(cg),
+                                cgroup: Arc::clone(cgroup),
                                 pidfd: meta.pidfd.clone(),
                             });
                         } else {
@@ -687,7 +731,7 @@ pub(super) fn owner_loop(
     self_tx: mpsc::Sender<OwnerMessage>,
     sampler_tx: mpsc::Sender<SamplerMessage>,
     health: Arc<RuntimeHealth>,
-    startup: Option<(Vec<AdoptedJob>, mpsc::SyncSender<()>)>,
+    startup: Option<StartupAdoption>,
     #[cfg(test)] cleanup_test: CleanupTestConfig,
 ) {
     let mut owner = Owner {
@@ -709,44 +753,9 @@ pub(super) fn owner_loop(
         #[cfg(test)]
         cleanup_test,
     };
-    if let Some((adopted, ready)) = startup {
-        owner.active_slot_hold = (!adopted.is_empty()).then_some(1);
-        for (r, cgroup) in adopted {
-            let Some(boundary) = r.boundary else { continue };
-            let (id, bytes) = (JobId(r.id.as_u128()), r.requested_bytes);
-            let _ = owner
-                .state
-                .step(Event::JobAdopted(id, bytes, boundary.cgroup.clone()));
-            let reading = Some(JobReading {
-                memory: r.memory,
-                boundary,
-                sampled_at_unix_ms: r.sampled_at_unix_ms,
-            });
-            owner.jobs.insert(
-                id,
-                OwnerJob {
-                    uuid: r.id,
-                    job_tx: mpsc::channel().0,
-                    requested_bytes: bytes,
-                    limit_bytes: None,
-                    wait_ms: 0,
-                    queued_at_unix_ms: None,
-                    deadline_unix_ms: None,
-                    last_wait_reason: None,
-                    reading,
-                    wait_record: r.wait,
-                    recheck_memory: None,
-                    live: None,
-                    cgroup: Some(cgroup),
-                    pidfd: None,
-                    stop_fd: None,
-                    uncollected_receipt: None,
-                    finalizing_receipt: None,
-                    launch_error: None,
-                },
-            );
-        }
-        drop(ready);
+    if let Some(StartupAdoption { jobs, ready_tx }) = startup {
+        owner.adopt_jobs(jobs);
+        drop(ready_tx);
     }
     loop {
         if owner.fatal_stop {

@@ -43,7 +43,15 @@ use std::{
 };
 use uuid::Uuid;
 
-pub type AdoptedJob = (Receipt, Arc<JobCgroup>);
+pub struct AdoptedJob {
+    pub receipt: Receipt,
+    pub cgroup: Arc<JobCgroup>,
+}
+
+pub(super) struct StartupAdoption {
+    pub jobs: Vec<AdoptedJob>,
+    pub ready_tx: mpsc::SyncSender<()>,
+}
 
 pub(super) struct ScopeTarget {
     pub id: JobId,
@@ -264,7 +272,7 @@ impl Runtime {
         let (sampler_tx, sampler_rx) = mpsc::channel();
         let watched: Vec<_> = adopted
             .iter()
-            .map(|(r, cg)| (JobId(r.id.as_u128()), Arc::clone(cg)))
+            .map(|job| (JobId(job.receipt.id.as_u128()), Arc::clone(&job.cgroup)))
             .collect();
         if let Some(file) = slot {
             let _ = sampler_tx.send(SamplerMessage::AdoptSlot(file));
@@ -281,6 +289,10 @@ impl Runtime {
         let owner_health = Arc::clone(&health);
         let owner_self_tx = owner_tx.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+        let startup = StartupAdoption {
+            jobs: adopted,
+            ready_tx,
+        };
         #[cfg(test)]
         let test_sampler_tx = sampler_tx.clone();
         thread::Builder::new()
@@ -293,7 +305,7 @@ impl Runtime {
                     owner_self_tx,
                     sampler_tx,
                     owner_health,
-                    Some((adopted, ready_tx)),
+                    Some(startup),
                     #[cfg(test)]
                     cleanup::CleanupTestConfig::default(),
                 );

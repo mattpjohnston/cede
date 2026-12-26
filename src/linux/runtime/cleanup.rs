@@ -175,7 +175,7 @@ pub(super) fn signal_scope_once(
         .processes()
         .unwrap_or_default()
         .into_iter()
-        .filter(|&other| live.is_none_or(|l| other != l.pid))
+        .filter(|&other| live.is_none_or(|info| other != info.pid))
         .collect();
     if let (Some(live), Some(pidfd)) = (live, pidfd)
         && process_identity(live.pid) == Some((live.pid, live.start_ticks))
@@ -185,39 +185,54 @@ pub(super) fn signal_scope_once(
     cgroup.send_sigterm(&others);
 }
 
+/// Poll adopted job scopes off the owner thread until each confirms `populated 0`,
+/// notifying the owner thread with `ScopeTornDown` and exiting once none remain.
 pub(super) fn spawn_adopted_watcher(
-    tx: mpsc::Sender<OwnerMessage>,
+    owner_tx: mpsc::Sender<OwnerMessage>,
     health: Arc<RuntimeHealth>,
     mut watched: Vec<(JobId, Arc<JobCgroup>)>,
 ) -> Result<()> {
     thread::Builder::new()
         .name("cede-adopted".to_owned())
         .spawn(move || {
-            let fail = |msg: String| {
-                health.record_fatal(msg.clone());
-                let _ = tx.send(OwnerMessage::SamplerDied(msg));
+            let record_fatal = |message: String| {
+                health.record_fatal(message.clone());
+                let _ = owner_tx.send(OwnerMessage::SamplerDied(message));
             };
             while !watched.is_empty() && health.fatal_error().is_none() {
-                let mut next = Vec::with_capacity(watched.len());
-                for (id, cg) in watched.drain(..) {
-                    match cg.is_empty() {
-                        Ok(true) if tx.send(OwnerMessage::ScopeTornDown(id)).is_err() => return,
-                        Ok(true) => {}
-                        Ok(false) => next.push((id, cg)),
-                        Err(e) => return fail(format!("Adopted scope check failed. {e:#}")),
+                let mut remaining = Vec::with_capacity(watched.len());
+                for (id, cgroup) in watched.drain(..) {
+                    match cgroup.is_empty() {
+                        Ok(true) => {
+                            if owner_tx.send(OwnerMessage::ScopeTornDown(id)).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(false) => remaining.push((id, cgroup)),
+                        Err(error) => {
+                            record_fatal(format!("Adopted scope check failed. {error:#}"));
+                            return;
+                        }
                     }
                 }
-                watched = next;
-                let mut fds = vec![PollFd::new(health.shutdown_fd(), PollFlags::IN)];
-                for (_, cg) in &watched {
-                    fds.push(PollFd::new(cg.events_fd(), PollFlags::PRI | PollFlags::ERR));
+                watched = remaining;
+                if watched.is_empty() {
+                    break;
                 }
-                let wait = poll_timeout(Duration::from_millis(50));
-                if !watched.is_empty()
-                    && let Err(e) = poll(&mut fds, Some(&wait))
-                    && e != rustix::io::Errno::INTR
+                let mut poll_fds = Vec::with_capacity(watched.len() + 1);
+                poll_fds.push(PollFd::new(health.shutdown_fd(), PollFlags::IN));
+                for (_, cgroup) in &watched {
+                    poll_fds.push(PollFd::new(
+                        cgroup.events_fd(),
+                        PollFlags::PRI | PollFlags::ERR,
+                    ));
+                }
+                let timeout = poll_timeout(Duration::from_millis(50));
+                if let Err(error) = poll(&mut poll_fds, Some(&timeout))
+                    && error != rustix::io::Errno::INTR
                 {
-                    return fail(format!("Adopted scope poll failed. {e}."));
+                    record_fatal(format!("Adopted scope poll failed. {error}."));
+                    return;
                 }
             }
         })
