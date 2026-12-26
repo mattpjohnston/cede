@@ -192,6 +192,18 @@ def stop_scope_unit(unit: str | None) -> str:
     return unit_load_state(unit)
 
 
+def stop_slice_unit(unit: str | None) -> str:
+    if not unit:
+        return "none"
+    subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True, check=False)
+    subprocess.run(["systemctl", "--user", "revert", unit], capture_output=True, check=False)
+    def active_state() -> str:
+        res = subprocess.run(["systemctl", "--user", "show", unit, "-p", "ActiveState", "--value"], capture_output=True, text=True, check=False)
+        return res.stdout.strip() if res.returncode == 0 else "unknown"
+    wait_until(2.0, lambda: active_state() == "inactive")
+    return active_state()
+
+
 def probe_service_health(state_root: Path, limit_bytes: int) -> tuple[bool, bool, Any, Any]:
     env, out = {**os.environ, "XDG_STATE_HOME": str(state_root)}, []
     for subcmd in ("doctor", "status"):
@@ -285,16 +297,24 @@ def cmd_launch(args: argparse.Namespace) -> NoReturn:
         fail("Socket path exceeds the 107-byte Unix socket limit. Use a shorter --run-dir.", socket_path=str(sock_path))
     if sock_path.exists() or sock_path.is_symlink() or unix_listening_inodes(sock_path):
         fail(f"Socket path is already in use: {sock_path}")
-    scope_unit = f"cede-verify-{hashlib.sha256(str(run_dir).encode()).hexdigest()[:10]}.scope"
+    run_hash = hashlib.sha256(str(run_dir).encode()).hexdigest()[:10]
+    scope_unit = f"cede-verify-{run_hash}.scope"
     if unit_load_state(scope_unit) != "not-found":
         fail(f"Systemd scope unit is already active: {scope_unit}")
     for sub in (state_root, run_dir / "scratch/logs", run_dir / "scratch/work", run_dir / "evidence"):
         sub.mkdir(parents=True, exist_ok=True)
     target_slice, limit_bytes = caller_slice(), int(args.limit_mib) * 1024 * 1024
+    service_slice = f"{target_slice[:-6]}-cedeverify_{run_hash}.slice"
+    set_prop = subprocess.run(
+        ["systemctl", "--user", "set-property", "--runtime", service_slice, f"MemoryMax={args.limit_mib}M", "MemorySwapMax=0"],
+        capture_output=True, text=True, check=False,
+    )
+    if set_prop.returncode != 0:
+        fail(f"Could not configure slice {service_slice}.", stderr=set_prop.stderr.strip())
     state: dict[str, Any] = {
         "schema": "cede.verify_state/1", "status": "starting", "repo_root": str(REPO_ROOT), "run_dir": str(run_dir),
         "evidence_dir": str(run_dir / "evidence"), "state_root": str(state_root), "socket_path": str(sock_path),
-        "scope_unit": scope_unit, "slice": target_slice, "limit_mib": int(args.limit_mib), "limit_bytes": limit_bytes,
+        "scope_unit": scope_unit, "slice": target_slice, "service_slice": service_slice, "limit_mib": int(args.limit_mib), "limit_bytes": limit_bytes,
         "build": fresh, "service": None, "jobs": {},
     }
     write_json_atomic(run_dir / STATE_FILE, state)
@@ -302,6 +322,7 @@ def cmd_launch(args: argparse.Namespace) -> NoReturn:
     def stop_launch(status: str) -> None:
         stop_managed_proc(state.get("service"))
         stop_scope_unit(scope_unit)
+        stop_slice_unit(service_slice)
         state["status"] = status
         write_json_atomic(run_dir / STATE_FILE, state)
 
@@ -309,7 +330,7 @@ def cmd_launch(args: argparse.Namespace) -> NoReturn:
         signal.signal(sig, lambda s, _: (stop_launch("interrupted"), emit({"ok": False, "error": f"Interrupted by signal {s}.", "state": state}, exit_code=128 + s)))
 
     service_log = run_dir / "scratch/logs/service.log"
-    cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--slice={target_slice}", f"--unit={scope_unit}", "-p", f"MemoryMax={args.limit_mib}M", "-p", "MemorySwapMax=0", "-p", "RuntimeMaxSec=600s", "--", str(CEDE_BIN), "serve"]
+    cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--slice={service_slice}", f"--unit={scope_unit}", "-p", "RuntimeMaxSec=600s", "--", str(CEDE_BIN), "serve"]
     with service_log.open("wb") as fh:
         proc = subprocess.Popen(cmd, cwd="/", env={**os.environ, "XDG_STATE_HOME": str(state_root)}, stdout=fh, stderr=fh, start_new_session=True)
     st = proc_stat(proc.pid)
@@ -564,6 +585,7 @@ def cmd_cleanup(args: argparse.Namespace) -> NoReturn:
     state = load_state(run_dir)
     stopped_jobs = {name: stop_managed_proc(rec) for name, rec in state.get("jobs", {}).items()}
     stopped_service, scope_state = stop_managed_proc(state.get("service")), stop_scope_unit(state.get("scope_unit"))
+    slice_state = stop_slice_unit(state.get("service_slice"))
     scratch = run_dir / "scratch"
     if scratch.exists():
         shutil.rmtree(scratch)
@@ -571,8 +593,8 @@ def cmd_cleanup(args: argparse.Namespace) -> NoReturn:
     ev_dir = run_dir / "evidence"
     ev_files = sorted(str(p.relative_to(ev_dir)) for p in ev_dir.rglob("*") if p.is_file()) if ev_dir.is_dir() else []
     remaining = [*stopped_service["remaining_pids"], *(p for j in stopped_jobs.values() for p in j["remaining_pids"])]
-    ok = not remaining and scope_state in ("not-found", "none") and ev_dir.is_dir()
-    emit({"ok": ok, "run_dir": str(run_dir), "stopped_service": stopped_service, "stopped_jobs": stopped_jobs, "scope_load_state": scope_state, "scratch_removed": not scratch.exists(), "evidence_dir": str(ev_dir), "evidence_file_count": len(ev_files), "evidence_files": ev_files, **({} if ok else {"error": "Cleanup left running processes, an active scope, or a missing evidence directory."})}, exit_code=0 if ok else 1)
+    ok = not remaining and scope_state in ("not-found", "none") and slice_state in ("inactive", "none") and ev_dir.is_dir()
+    emit({"ok": ok, "run_dir": str(run_dir), "stopped_service": stopped_service, "stopped_jobs": stopped_jobs, "scope_load_state": scope_state, "service_slice_state": slice_state, "scratch_removed": not scratch.exists(), "evidence_dir": str(ev_dir), "evidence_file_count": len(ev_files), "evidence_files": ev_files, **({} if ok else {"error": "Cleanup left running processes, an active scope or slice, or a missing evidence directory."})}, exit_code=0 if ok else 1)
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -124,11 +124,15 @@ See [Security and recovery](docs/SECURITY.md).
 ## Try the Linux service
 
 By default, the client waits for the command and records its exit. With
-`--service`, a separate process does that work. Start it in a bounded shell
-and keep that shell open.
+`--service`, a separate process does that work. Put the memory limit on a
+disposable systemd user slice rather than on the service scope itself, because
+every service job runs in a sibling scope under that slice. Keep this shell
+open while trying the service.
 
 ```sh
-systemd-run --user --scope --collect -p MemoryMax=128M -p MemorySwapMax=0 -- bash
+slice="app-cede-try.slice"
+systemctl --user set-property --runtime "$slice" MemoryMax=128M MemorySwapMax=0
+systemd-run --user --scope --collect --slice="$slice" -- bash
 export XDG_STATE_HOME="$(mktemp -d)"
 ./target/debug/cede serve &
 owner=$!
@@ -144,14 +148,26 @@ client=$!
 Copy the receipt ID. While the command runs, `kill "$client"` disconnects
 that client. Run `./target/debug/cede inspect <id>` again after three seconds.
 The service records exit 42 even if the client has gone. Stop the idle
-service with `kill "$owner"` before leaving the shell.
+service and leave the shell:
+
+```sh
+kill "$owner"
+exit
+```
+
+Back in your original shell, remove the disposable slice:
+
+```sh
+systemctl --user stop "$slice"
+systemctl --user revert "$slice"
+```
 
 You can submit from any of your terminals or background jobs. Set the same
-`XDG_STATE_HOME` there first. The command runs with the client's environment,
-working directory and streams, but inside the service's memory budget. With
-`--limit-mib` it gets its own scope beside the service, so start the service
-from a slice that has the limit. If the client's own cgroup has a memory limit
-that would no longer apply, Cede refuses the request.
+`XDG_STATE_HOME` there first. Each job runs with the client's environment,
+working directory, and streams inside its own scope under the service's slice.
+With `--limit-mib`, that job scope also sets its own `MemoryMax` and
+`MemorySwapMax=0`. If the client's own cgroup has a memory limit that would no
+longer apply, Cede refuses the request.
 
 Closing a terminal can still close a pipe or stop the service itself.
 This test does not install a login service or support terminal reattachment.

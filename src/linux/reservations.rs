@@ -2,6 +2,7 @@
 //! admission, arbitrary-depth nested accounting and pidfd-backed cancellation.
 use super::{
     MemorySample,
+    caller::Caller,
     cgroup::{JobCgroup, TEARDOWN_GRACE},
     hostname, read_cgroup_limits, read_limits_for_cgroup_path, save_with_on_persisted,
     try_acquire_shared_slot,
@@ -469,22 +470,28 @@ impl ReservationState {
         None
     }
 
-    fn is_ancestor_stopping(&self, mut parent_id: Option<Uuid>) -> bool {
+    fn ensure_parent_active(&self, mut parent_id: Option<Uuid>) -> Result<()> {
         let mut hops = 0usize;
         while let Some(id) = parent_id {
-            if hops > self.nodes.len() {
-                break;
-            }
+            ensure!(
+                hops <= self.nodes.len(),
+                "The parent workload is stopping. Nothing started."
+            );
             hops += 1;
             let Some(node) = self.nodes.iter().find(|n| n.id == id) else {
-                break;
+                anyhow::bail!("The parent workload is no longer active. Nothing started.");
             };
-            if node.grace_deadline.is_some() {
-                return true;
-            }
+            ensure!(
+                node.grace_deadline.is_none()
+                    && matches!(
+                        node.lifecycle,
+                        NodeLifecycle::Starting | NodeLifecycle::Running
+                    ),
+                "The parent workload is stopping. Nothing started."
+            );
             parent_id = node.parent_id;
         }
-        false
+        Ok(())
     }
 
     fn collect_subtree_node_ids(&self, root_id: Uuid) -> HashSet<Uuid> {
@@ -1327,12 +1334,28 @@ impl Reservations {
         }
     }
 
+    /// Resolve the immediate active parent workload once when a request is verified.
+    pub fn resolve_parent(&self, peer_pid: i32, caller: &Caller) -> Result<Option<Uuid>> {
+        let state = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
+        let ancestors = ancestor_identities(Some(caller.identity));
+        let parent_id = state.find_immediate_parent(Some(&caller.cgroup), &ancestors);
+        if parent_id.is_none() {
+            // Confirm the caller did not exit and release its parent before we locked.
+            Caller::verify(peer_pid, &caller.cgroup, caller.identity.1)?;
+        }
+        state.ensure_parent_active(parent_id)?;
+        Ok(parent_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn admit_or_wait(
         &self,
         state_dir: &Path,
         id: Uuid,
-        peer: Option<((u32, u64), &str)>,
+        parent_id: Option<Uuid>,
         requested_bytes: NonZeroU64,
         limit_bytes: Option<NonZeroU64>,
         initial_slot: Option<File>,
@@ -1343,7 +1366,7 @@ impl Reservations {
         self.admit_or_wait_with_slot(
             state_dir,
             id,
-            peer,
+            parent_id,
             requested_bytes,
             limit_bytes,
             initial_slot,
@@ -1359,7 +1382,7 @@ impl Reservations {
         &self,
         state_dir: &Path,
         id: Uuid,
-        peer: Option<((u32, u64), &str)>,
+        parent_id: Option<Uuid>,
         requested_bytes: NonZeroU64,
         limit_bytes: Option<NonZeroU64>,
         initial_slot: Option<File>,
@@ -1391,12 +1414,7 @@ impl Reservations {
             }
         }
 
-        let ancestors = ancestor_identities(peer.map(|(id, _)| id));
-        let parent_id = state.find_immediate_parent(peer.map(|(_, cg)| cg), &ancestors);
-        ensure!(
-            !state.is_ancestor_stopping(parent_id),
-            "The parent workload is stopping. Nothing started."
-        );
+        state.ensure_parent_active(parent_id)?;
         let (competing_reserved, delta) =
             state.compute_competing(id, parent_id, requested_bytes)?;
         let leaf_limited = sampled
@@ -1625,7 +1643,7 @@ impl Reservations {
 
     pub fn refresh_scoped_unreserved(
         &self,
-        peer: Option<((u32, u64), &str)>,
+        parent_id: Option<Uuid>,
         requested_bytes: NonZeroU64,
         memory: &mut Memory,
         boundary: &Boundary,
@@ -1634,11 +1652,10 @@ impl Reservations {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
-        let ancestors = ancestor_identities(peer.map(|(id, _)| id));
-        let parent_id = state.find_immediate_parent(peer.map(|(_, cg)| cg), &ancestors);
+        let active_parent = parent_id.filter(|p| state.nodes.iter().any(|n| n.id == *p));
         state.refresh_usage();
         let (competing_reserved, _) =
-            state.compute_competing(Uuid::nil(), parent_id, requested_bytes)?;
+            state.compute_competing(Uuid::nil(), active_parent, requested_bytes)?;
         memory.apply_reservation(competing_reserved, Some(boundary));
         Ok(())
     }
@@ -1697,7 +1714,9 @@ impl Reservations {
             anyhow::bail!("The active memory reservation is missing.");
         };
         let parent_id = state.nodes[idx].parent_id;
-        if state.nodes[idx].grace_deadline.is_some() || state.is_ancestor_stopping(parent_id) {
+        if state.nodes[idx].grace_deadline.is_some()
+            || state.ensure_parent_active(parent_id).is_err()
+        {
             return Ok(None);
         }
         let pidfd = Arc::new(
@@ -2943,7 +2962,92 @@ mod tests {
             subtree.contains(&root) && subtree.contains(&child) && subtree.contains(&grandchild)
         );
         assert!(!subtree.contains(&unrelated));
-        assert!(state.is_ancestor_stopping(Some(grandchild)));
-        assert!(!state.is_ancestor_stopping(Some(unrelated)));
+        assert!(state.ensure_parent_active(Some(grandchild)).is_err());
+        assert!(state.ensure_parent_active(Some(unrelated)).is_ok());
+
+        // A resolved parent that later becomes finalizing or exits must still be refused.
+        state.mark_exited(unrelated);
+        assert!(state.ensure_parent_active(Some(unrelated)).is_err());
+        state.release(unrelated);
+        assert!(state.ensure_parent_active(Some(unrelated)).is_err());
+    }
+
+    #[test]
+    fn nested_admission_refuses_when_resolved_parent_stops_or_exits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reservations = Reservations::new();
+        let parent_id = Uuid::new_v4();
+        {
+            let mut state = reservations.inner.lock().expect("lock");
+            state.nodes.push(ReservationNode {
+                id: parent_id,
+                parent_id: None,
+                bytes: NonZeroU64::new(40 * MIB).unwrap(),
+                child: None,
+                pidfd: None,
+                cgroup: None,
+                stop_fd: None,
+                boundary: None,
+                enforced_limits: Vec::new(),
+                sampled_at_unix_ms: 0,
+                memory: None,
+                wait: None,
+                lifecycle: NodeLifecycle::Running,
+                grace_deadline: Some(Instant::now()),
+            });
+        }
+        let sample = || Ok(sample_with_free(200));
+        let slot = || File::create(dir.path().join("slot")).expect("slot");
+
+        // Parent is being cancelled: refuse nested admission.
+        let err = reservations
+            .admit_or_wait(
+                dir.path(),
+                Uuid::new_v4(),
+                Some(parent_id),
+                NonZeroU64::new(10 * MIB).unwrap(),
+                None,
+                Some(slot()),
+                0,
+                sample,
+                |_| {},
+            )
+            .err()
+            .expect("stopping parent must refuse");
+        assert!(err.to_string().contains("stopping"));
+
+        // Parent transitioned to finalizing (grace_deadline cleared) then released: still refuse.
+        reservations.mark_exited(parent_id);
+        assert!(
+            reservations
+                .admit_or_wait(
+                    dir.path(),
+                    Uuid::new_v4(),
+                    Some(parent_id),
+                    NonZeroU64::new(10 * MIB).unwrap(),
+                    None,
+                    Some(slot()),
+                    0,
+                    sample,
+                    |_| {},
+                )
+                .is_err()
+        );
+        reservations.release(parent_id);
+        assert!(
+            reservations
+                .admit_or_wait(
+                    dir.path(),
+                    Uuid::new_v4(),
+                    Some(parent_id),
+                    NonZeroU64::new(10 * MIB).unwrap(),
+                    None,
+                    Some(slot()),
+                    0,
+                    sample,
+                    |_| {},
+                )
+                .is_err()
+        );
     }
 }

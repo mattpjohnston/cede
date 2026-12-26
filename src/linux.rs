@@ -372,14 +372,14 @@ fn memory_with_cgroup_impl(allow_limit_mib: bool) -> Result<MemorySample> {
             if allow_limit_mib {
                 "Cede found no memory limit. Pass --limit-mib or run this command in a bounded cgroup v2 scope."
             } else {
-                "Cede found no memory limit. Run cede serve in a bounded cgroup v2 scope with a finite memory.max."
+                "Cede found no memory limit. Run cede serve inside a bounded cgroup v2 slice with a finite memory.max."
             }
         } else if can_suggest_limit_mib {
             "Cede found memory.high without a finite memory.max hard limit. Pass --limit-mib or run this command in a cgroup v2 scope with a finite memory.max."
         } else if allow_limit_mib {
             "Cede found memory.high without a finite memory.max hard limit. Run this command in a cgroup v2 scope with a finite memory.max."
         } else {
-            "Cede found memory.high without a finite memory.max hard limit. Run cede serve in a cgroup v2 scope with a finite memory.max."
+            "Cede found memory.high without a finite memory.max hard limit. Run cede serve inside a bounded cgroup v2 slice with a finite memory.max."
         };
         anyhow::bail!("{message}");
     }
@@ -558,6 +558,7 @@ pub fn run(
 pub struct ServiceContext<'a> {
     pub reservations: &'a Reservations,
     pub caller: Caller,
+    pub parent_id: Option<Uuid>,
 }
 
 fn outcome_from_status(status: ExitStatus) -> Result<(Outcome, u8)> {
@@ -710,27 +711,8 @@ fn persist_pre_scope_failure(
     Ok(failed)
 }
 
-fn keep_unconfirmed(
-    cgroup: &JobCgroup,
-    reason: &str,
-    guard: Option<reservations::ReservationGuard<'_>>,
-    slot: File,
-    announce: &mut impl FnMut(RunNotice<'_>),
-) {
-    if let Some(g) = guard {
-        g.keep_reserved(slot);
-    }
-    let note = format!(
-        "cede: Could not confirm that cgroup {} is empty (populated 0). {reason} Keeping the memory reservation.",
-        cgroup.path()
-    );
-    eprintln!("{note}");
-    announce(RunNotice::Diagnostic(&note));
-}
-
 /// Wait for the first process to exit and tear down any leftover processes in
-/// `cgroup`. Returns `(first_exit, None)` when `populated 0` is confirmed, or
-/// `(first_exit, Some(reason))` if emptiness cannot be confirmed.
+/// `cgroup`, returning only once `cgroup.events` confirms `populated 0`.
 fn supervise_running_cgroup(
     mut child: Child,
     child_pidfd: &OwnedFd,
@@ -738,7 +720,8 @@ fn supervise_running_cgroup(
     stop_fd: &OwnedFd,
     reservations: &Reservations,
     id: Uuid,
-) -> (Option<ExitStatus>, Option<String>) {
+    mut on_slow: impl FnMut(&str),
+) -> Result<ExitStatus> {
     let mut first_exit = None;
     let mut teardown_deadline = None;
     loop {
@@ -747,13 +730,17 @@ fn supervise_running_cgroup(
                 Ok(Some(status)) => {
                     first_exit = Some(status);
                     if cgroup.is_empty().unwrap_or(false) {
-                        return (Some(status), None);
+                        return Ok(status);
                     }
                     teardown_deadline
                         .get_or_insert_with(|| reservations.begin_teardown_on_exit(id));
                 }
                 Ok(None) => {}
-                Err(_) => return (None, cgroup.ensure_empty_or_kill()),
+                Err(err) => {
+                    let _ = cgroup.kill_and_wait_empty(&mut on_slow);
+                    return Err(err)
+                        .context("Cede lost the exit status. Check the command before you retry.");
+                }
             }
         }
         if teardown_deadline.is_none()
@@ -763,22 +750,21 @@ fn supervise_running_cgroup(
             teardown_deadline = Some(deadline);
         }
         if let Some(deadline) = teardown_deadline {
-            let done = if matches!(cgroup.is_empty(), Ok(true)) {
-                Some(None)
+            let empty = if matches!(cgroup.is_empty(), Ok(true)) {
+                true
             } else if Instant::now() >= deadline {
-                Some(cgroup.ensure_empty_or_kill())
+                cgroup.kill_and_wait_empty(&mut on_slow)?;
+                true
             } else {
-                None
+                false
             };
-            if let Some(err) = done {
-                if first_exit.is_none() {
-                    first_exit = if err.is_none() {
-                        child.wait().ok()
-                    } else {
-                        child.try_wait().ok().flatten()
-                    };
-                }
-                return (first_exit, err);
+            if empty {
+                return match first_exit {
+                    Some(status) => Ok(status),
+                    None => child
+                        .wait()
+                        .context("Cede lost the exit status. Check the command before you retry."),
+                };
             }
         }
         let timeout =
@@ -822,7 +808,7 @@ fn supervise_scoped(
         match ctx.reservations.admit_or_wait(
             state,
             id,
-            Some((ctx.caller.identity, &ctx.caller.cgroup)),
+            ctx.parent_id,
             requested_bytes,
             limit_bytes,
             initial_slot,
@@ -889,7 +875,7 @@ fn supervise_scoped(
                 };
                 let (mut memory, boundary) = scope::verify_refused_scope(state, id, limit_bytes)?;
                 ctx.reservations.refresh_scoped_unreserved(
-                    Some((ctx.caller.identity, &ctx.caller.cgroup)),
+                    ctx.parent_id,
                     requested_bytes,
                     &mut memory,
                     &boundary,
@@ -1111,6 +1097,10 @@ fn supervise_scoped(
         Some(ctx) => ctx.reservations.competing_reserved(id, requested_bytes)?,
         None => Reserved::default(),
     };
+    let mut on_slow = |note: &str| {
+        eprintln!("{note}");
+        announce(RunNotice::Diagnostic(note));
+    };
     let mut child = match prepared.launch(launch_reserved) {
         Ok(scope::ScopeOutcome::Running(child)) => child,
         Ok(scope::ScopeOutcome::LaunchFailed {
@@ -1118,19 +1108,25 @@ fn supervise_scoped(
             recheck_memory,
         }) => {
             if let Some((_, cgroup, _, _)) = service_run
-                && let Some(reason) = cgroup.ensure_empty_or_kill()
+                && let Err(err) = cgroup.kill_and_wait_empty(&mut on_slow)
             {
-                let _ = finish_launch_failed(state, &mut receipt, recheck_memory, None);
-                keep_unconfirmed(&cgroup, &reason, guard, slot.file, &mut announce);
-            } else {
-                finish_launch_failed(state, &mut receipt, recheck_memory, guard)?;
+                if let Some(g) = guard {
+                    g.keep_reserved(slot.file);
+                }
+                return Err(err).context(
+                    "Cede could not confirm that the cgroup is empty. Keeping the memory reservation.",
+                );
             }
+            finish_launch_failed(state, &mut receipt, recheck_memory, guard)?;
             return Err(anyhow::anyhow!(message)).context("Cede could not launch the command.");
         }
         Err(error) => {
             if let Some((_, cgroup, _, _)) = service_run {
                 let _ = cgroup.send_sigterm(None);
-                let _ = cgroup.ensure_empty_or_kill();
+                if cgroup.kill_and_wait_empty(&mut on_slow).is_ok() {
+                    finish_launch_failed(state, &mut receipt, None, guard)?;
+                    return Err(error);
+                }
             }
             if let Some(g) = guard {
                 g.keep_reserved(slot.file);
@@ -1138,29 +1134,29 @@ fn supervise_scoped(
             return Err(error);
         }
     };
-    let (status, unconfirmed) = if let Some((ctx, cgroup, child_pidfd, stop_fd)) = service_run {
-        let (first_exit, empty_err) =
-            supervise_running_cgroup(child, &child_pidfd, &cgroup, &stop_fd, ctx.reservations, id);
-        let Some(status) = first_exit else {
-            let reason = empty_err.as_deref().unwrap_or("Exit status was lost.");
-            keep_unconfirmed(&cgroup, reason, guard, slot.file, &mut announce);
-            anyhow::bail!(
-                "Cede lost the exit status for cgroup {}. {reason} Keeping the memory reservation.",
-                cgroup.path()
-            );
-        };
-        (status, empty_err.map(|reason| (cgroup, reason)))
+    let status = if let Some((ctx, cgroup, child_pidfd, stop_fd)) = service_run {
+        match supervise_running_cgroup(
+            child,
+            &child_pidfd,
+            &cgroup,
+            &stop_fd,
+            ctx.reservations,
+            id,
+            on_slow,
+        ) {
+            Ok(status) => status,
+            Err(error) => {
+                if let Some(g) = guard {
+                    g.keep_reserved(slot.file);
+                }
+                return Err(error);
+            }
+        }
     } else {
-        let status = child
+        child
             .wait()
-            .context("Cede lost the exit status. Check the command before you retry.")?;
-        (status, None)
+            .context("Cede lost the exit status. Check the command before you retry.")?
     };
-    if let Some((cgroup, reason)) = unconfirmed {
-        let exit = finish_receipt(state, &mut receipt, status);
-        keep_unconfirmed(&cgroup, &reason, guard, slot.file, &mut announce);
-        return exit;
-    }
     if let Some(ref g) = guard {
         g.mark_exited();
     }

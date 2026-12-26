@@ -6,7 +6,7 @@ use super::{
     caller::{Caller, CallerEnv},
     hostname, memory, observe_live_service_binding, prepare, read_cgroup_limits,
     reservations::{InspectReply, Reservations},
-    supervise,
+    scope, supervise,
 };
 use crate::{
     receipt::{UnsupportedSchema, now_unix_ms, read_receipt_file, receipt_files, scan_receipts},
@@ -701,6 +701,7 @@ fn handle_run(
         .and_then(OsStr::to_str)
         .context("The service request is missing the caller cgroup.")?;
     let caller = Caller::verify(peer_pid, stated_cgroup, start_ticks)?;
+    let parent_id = service.reservations.resolve_parent(peer_pid, &caller)?;
     let program = fields
         .next()
         .context("The service request is missing a command.")?;
@@ -728,6 +729,7 @@ fn handle_run(
     let ctx = ServiceContext {
         reservations: &service.reservations,
         caller,
+        parent_id,
     };
     supervise(
         &service.dir,
@@ -923,6 +925,11 @@ pub fn serve(state: &Path) -> Result<u8> {
     slot.try_lock()
         .context("Another Cede command is active in this state directory.")?;
     memory()?;
+    let (service_cgroup, service_limits) = read_cgroup_limits()?;
+    ensure!(
+        scope::can_preserve_limits_for_new_scope(&service_cgroup, &service_limits),
+        "The service cgroup {service_cgroup} has its own memory limit, which sibling job scopes would leave behind. Put MemoryMax and MemorySwapMax=0 on a systemd user slice instead: run 'systemctl --user set-property --runtime app-cede.slice MemoryMax=128M MemorySwapMax=0' and start cede serve inside 'systemd-run --user --scope --collect --slice=app-cede.slice -- cede serve'."
+    );
     check_recovery(state)?;
     let token = write_owner_token(state)?;
     let path = state.join(SOCKET);

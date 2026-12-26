@@ -21,8 +21,8 @@ use std::{
 
 /// Grace period between SIGTERM and cgroup.kill during teardown.
 pub const TEARDOWN_GRACE: Duration = Duration::from_secs(2);
-/// Maximum wait after cgroup.kill for cgroup.events to report populated 0.
-pub const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Delay after cgroup.kill before printing one diagnostic while continuing to wait.
+pub const SLOW_KILL_NOTICE: Duration = Duration::from_secs(5);
 
 /// Open handles pinned to one job's cgroup v2 directory.
 pub struct JobCgroup {
@@ -143,38 +143,54 @@ impl JobCgroup {
         Ok(())
     }
 
-    /// Confirm emptiness or force cgroup.kill and wait up to `KILL_WAIT_TIMEOUT`.
-    /// Returns `None` when confirmed empty, or `Some(reason)` when not confirmed.
-    pub fn ensure_empty_or_kill(&self) -> Option<String> {
-        if matches!(self.is_empty(), Ok(true)) {
-            return None;
+    /// Confirm emptiness or write cgroup.kill and wait on cgroup.events until
+    /// `populated 0` with no deadline, invoking `on_slow` once after `SLOW_KILL_NOTICE`.
+    pub fn kill_and_wait_empty(&self, mut on_slow: impl FnMut(&str)) -> Result<()> {
+        if self.is_empty()? {
+            return Ok(());
         }
-        if let Err(err) = write(&self.kill, b"1") {
-            if matches!(self.is_empty(), Ok(true)) {
-                return None;
-            }
-            return Some(format!("Cede could not write cgroup.kill. {err}."));
+        if let Err(err) = write(&self.kill, b"1")
+            && !matches!(self.is_empty(), Ok(true))
+        {
+            return Err(err)
+                .with_context(|| format!("Cede could not write cgroup.kill for {}.", self.path));
         }
-        let deadline = Instant::now() + KILL_WAIT_TIMEOUT;
-        loop {
-            match self.is_empty() {
-                Ok(true) => return None,
-                Ok(false) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Some(
-                            "Processes remained in the cgroup after cgroup.kill.".to_owned(),
-                        );
-                    }
-                    let wait_for = poll_timeout(remaining);
-                    let _ = poll(
-                        &mut [PollFd::new(&self.events, PollFlags::PRI | PollFlags::ERR)],
-                        Some(&wait_for),
-                    );
-                }
-                Err(err) => return Some(format!("Cede could not read cgroup.events. {err:#}.")),
-            }
+        let notice = format!(
+            "cede: Waiting for cgroup {} to become empty (populated 0) after cgroup.kill. Holding the memory reservation.",
+            self.path
+        );
+        wait_until_empty(
+            || self.is_empty(),
+            || {
+                let wait_for = poll_timeout(Duration::from_millis(50));
+                let _ = poll(
+                    &mut [PollFd::new(&self.events, PollFlags::PRI | PollFlags::ERR)],
+                    Some(&wait_for),
+                );
+            },
+            SLOW_KILL_NOTICE,
+            || on_slow(&notice),
+        )
+    }
+}
+
+fn wait_until_empty(
+    mut is_empty: impl FnMut() -> Result<bool>,
+    mut wait_step: impl FnMut(),
+    slow_after: Duration,
+    mut on_slow: impl FnMut(),
+) -> Result<()> {
+    let warn_at = Instant::now() + slow_after;
+    let mut warned = false;
+    loop {
+        if is_empty()? {
+            return Ok(());
         }
+        if !warned && Instant::now() >= warn_at {
+            warned = true;
+            on_slow();
+        }
+        wait_step();
     }
 }
 
@@ -245,5 +261,32 @@ mod tests {
         assert!(JobCgroup::open("relative/path").is_err());
         assert!(JobCgroup::open("/../escape").is_err());
         assert!(JobCgroup::open("/cede-nonexistent-test-cgroup.scope").is_err());
+    }
+
+    #[test]
+    fn wait_until_empty_warns_once_and_waits_until_populated_zero() {
+        let mut checks = 0u32;
+        let mut notices = 0u32;
+        wait_until_empty(
+            || {
+                checks += 1;
+                Ok(checks >= 6)
+            },
+            || std::thread::sleep(Duration::from_millis(5)),
+            Duration::from_millis(10),
+            || notices += 1,
+        )
+        .expect("becomes empty");
+        assert_eq!(notices, 1);
+        assert!(checks >= 6);
+
+        let err = wait_until_empty(
+            || anyhow::bail!("events unreadable"),
+            || {},
+            Duration::from_millis(10),
+            || notices += 1,
+        );
+        assert!(err.is_err());
+        assert_eq!(notices, 1);
     }
 }
