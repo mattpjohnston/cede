@@ -40,7 +40,7 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
   not check `memory.swap.max`. Cede never falls back to an unrestricted launch.
 - Supply chain and code safety. `Cargo.toml` forbids `unsafe` code, CI runs
   `gitleaks`, `cargo deny`, and `cargo machete`, and `scripts/check` runs copy
-  and policy checks plus Z3 model checks.
+  checks and policy tests.
 
 ## Out of scope
 
