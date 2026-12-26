@@ -15,7 +15,8 @@ Cede is a local workload governor for shared workstations. It checks whether a c
 - Cede does not choose a model, provider, or subscription.
 - Cede does not read provider credentials or allowances.
 - Cede does not orchestrate agents or schedule across multiple machines.
-- Cede does not install login services, reattach terminals, or isolate untrusted code.
+- Cede does not reattach terminals or isolate untrusted code.
+- Cede does not change host limits or start at login unless the owner turns that on. Neither is built yet.
 - Cede does not enforce memory limits on macOS or Windows yet. Cede rejects unsupported controls rather than replacing them with weaker controls.
 
 ## Evidence and testing rules
