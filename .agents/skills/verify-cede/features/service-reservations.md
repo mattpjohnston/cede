@@ -33,4 +33,4 @@ Preconditions:
 
 - `cede serve` accepts at most four active run handlers at once while keeping four control slots open for `status`, `inspect`, and `cancel`. Keep concurrent jobs within that cap.
 - Peer user ID rejection across different Linux accounts requires a second OS user or elevated privileges and is not covered here.
-- Service recovery refusal after a service crash with an unresolved `uncollected` receipt is verified in `tests/linux.sh` and `tests/service.sh` and is not exercised on the shared run service here.
+- Service crash recovery is verified in `tests/service.sh` and is not exercised on the shared run service here. That suite covers adopting surviving `cede-<id>.scope` jobs on restart, starting cleanly when a scope is empty or gone, and refusing startup when Cede cannot verify a receipt.

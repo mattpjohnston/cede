@@ -226,7 +226,7 @@ fn stale_sample_does_not_release_later_jobs_slot_lock() {
         match mock.sampler_rx.recv_timeout(TIMEOUT).expect("sampler msg") {
             SamplerMessage::ReleaseSlot { hold_id } => released_hold = Some(hold_id),
             SamplerMessage::Read { sample_gen, .. } => break sample_gen,
-            SamplerMessage::PanicForTest => {}
+            SamplerMessage::PanicForTest | SamplerMessage::AdoptSlot(_) => {}
         }
     };
     let old_hold = released_hold.expect("owner must release hold 1 when Job 1 finishes");
@@ -401,7 +401,7 @@ fn signal_scope_once_signals_remaining_processes_when_target_already_exited() {
         pid: u32::MAX,
         start_ticks: 1,
     };
-    signal_scope_once(&live, &cgroup, &pidfd);
+    signal_scope_once(Some(&live), &cgroup, Some(&pidfd));
 
     let deadline = Instant::now() + TIMEOUT;
     while !got_term.exists() {

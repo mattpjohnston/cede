@@ -21,7 +21,7 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" 2>/dev/null || true
   if [[ -s "$state/trap-pid" ]]; then
     kill -KILL "$(<"$state/trap-pid")" 2>/dev/null || true
   fi
@@ -1621,40 +1621,206 @@ grep -F 'The service cannot accept another request. Nothing started.' overload-o
 test ! -e unexpected
 echo 'PASS: overload rejection preserved the service refusal message'
 
-# A service crash is different from losing the client. Keep the unknown
-# receipt and refuse to start another service until the user checks it.
-rm release
-"${run[@]}" sh -c '
-  echo once >>crash-starts
-  while ! test -f release; do sleep .01; done
-  touch finished
-' 2>pending &
+# Crash recovery: SIGKILL during an 80 MiB job, restart, adopt and count it,
+# defer competing work, survive a second crash, cancel, release memory, and
+# confirm the command ran once.
+kill_owner() {
+  kill -KILL "$owner"
+  wait "$owner" 2>/dev/null || true
+  owner=
+}
+adopted_released() {
+  "$bin" status --json | jq -e --arg id "$1" '
+    .total_reserved_bytes == 0
+    and any(.workloads[]; .id == $id and .state == "unknown")
+  ' >/dev/null
+}
+rm -f release crash-starts crash-caught td-crash.pid alone-starts alone-release alone-done
+cat >crash-job.sh <<'SH'
+#!/bin/sh
+state_dir="$1"
+trap 'touch "$state_dir/crash-caught"; wait' TERM
+sh -c '
+  trap "" TERM
+  echo "$$" >"$1/td-crash.pid"
+  exec sleep 30
+' _ "$state_dir" &
+echo once >>"$state_dir/crash-starts"
+while ! test -f "$state_dir/release"; do
+  sleep .01
+done
+SH
+"$bin" run --service --need-mib 80 -- sh crash-job.sh "$state" 2>pending &
 client=$!
+wait_for test -s td-crash.pid
 wait_for test -s crash-starts
 wait_for grep -q '^cede: receipt ' pending
 id=$(awk '/^cede: receipt / {print $3}' pending)
-kill -KILL "$owner"
-wait "$owner" 2>/dev/null || true
-owner=
-rc=0; wait "$client" || rc=$?
+kill_owner
+rc=0
+wait "$client" || rc=$?
 client=
 test "$rc" = 1
 grep -F 'unknown' pending >/dev/null
 grep -F "cede inspect $id" pending >/dev/null
 if grep -Fi 'Nothing started' pending; then exit 1; fi
-touch release
-wait_for test -e finished
-"$bin" inspect "$id" --json | jq -e '.outcome.kind == "uncollected" and .view.stale == true and .view.state == "unknown" and (.view.permissions | index("cancel") == null)' >/dev/null
-"$bin" status --json | jq -e --arg id "$id" '.stale == true and .service_state == "unreachable" and has("total_reserved_bytes") and .total_reserved_bytes == null and any(.workloads[]; .id == $id and .stale == true and .state == "unknown")' >/dev/null
-"$bin" explain "$id" --json | jq -e '.stale == true and .state == "unknown" and (.permissions | index("cancel") == null)' >/dev/null
-expect_serve_refused restart
-grep -F "Receipt $id has no final result" restart
+"$bin" inspect "$id" --json | jq -e '
+  .outcome.kind == "uncollected"
+  and .view.stale == true
+  and .view.state == "unknown"
+  and (.view.permissions | index("cancel") == null)
+' >/dev/null
+"$bin" status --json | jq -e --arg id "$id" '
+  .stale == true
+  and .service_state == "unreachable"
+  and has("total_reserved_bytes")
+  and .total_reserved_bytes == null
+  and any(.workloads[]; .id == $id and .stale == true and .state == "unknown")
+' >/dev/null
+"$bin" explain "$id" --json | jq -e '
+  .stale == true
+  and .state == "unknown"
+  and (.permissions | index("cancel") == null)
+' >/dev/null
+start
+"$bin" status --json | jq -e --arg id "$id" '
+  .service_state == "running"
+  and .total_reserved_bytes == 83886080
+  and any(
+    .workloads[];
+    .id == $id
+    and .state == "running"
+    and .stale == false
+    and .pid == null
+    and (.permissions | index("cancel") != null)
+  )
+' >/dev/null
+"$bin" inspect "$id" | grep -F 'result was lost when the service stopped' >/dev/null
+"$bin" explain "$id" | grep -F 'result was lost when the service stopped' >/dev/null
+rc=0
+"$bin" run --service --need-mib 80 -- touch unexpected 2>adopt-comp.err || rc=$?
+test "$rc" = 75
+test ! -e unexpected
+adopt_comp_id=$(awk '/^cede: receipt / {print $3}' adopt-comp.err)
+"$bin" inspect "$adopt_comp_id" --json | jq -e '
+  .outcome == {kind:"deferred", reason:"memory"}
+  and .memory.reserved_bytes == 83886080
+  and (.memory.reserved_used_bytes // 0) == 0
+' >/dev/null
+rc=0
+"$bin" run --need-mib 1 -- touch unexpected 2>adopt-direct.err || rc=$?
+test "$rc" = 75
+test ! -e unexpected
+adopt_direct_id=$(awk '/^cede: receipt / {print $3}' adopt-direct.err)
+"$bin" inspect "$adopt_direct_id" --json | jq -e '
+  .outcome == {kind:"deferred", reason:"busy"}
+' >/dev/null
+kill_owner
+start
+"$bin" status --json | jq -e --arg id "$id" '
+  .total_reserved_bytes == 83886080
+  and any(.workloads[]; .id == $id and .state == "running")
+' >/dev/null
+if "$bin" cancel "$id" --expect-pid 1 2>adopt-pid-cancel.err; then exit 1; fi
+grep -F 'cannot verify its process ID or start time' adopt-pid-cancel.err >/dev/null
+if "$bin" cancel "$id" --expect-start-ticks 1 2>/dev/null; then exit 1; fi
+"$bin" cancel "$id" --json | jq -e --arg id "$id" '
+  .id == $id
+  and .state == "cancel_pending"
+  and .pid == null
+  and .start_time_ticks == null
+' >/dev/null
+wait_for adopted_released "$id"
+test -e crash-caught
+assert_dead "$(<td-crash.pid)" "adopted child"
+rm -f td-crash.pid
+"$bin" inspect "$id" --json | jq -e '
+  .outcome.kind == "uncollected"
+  and .view.state == "unknown"
+' >/dev/null
+"$bin" run --need-mib 1 -- true
+"$bin" run --service --need-mib 80 -- true 2>after-adopt.err
 printf 'once\n' | cmp - crash-starts
-echo 'PASS: restart refused unresolved work without repeating it'
+echo 'PASS: restart adopted a surviving job across crashes, deferred competing work, cancelled it, and released memory'
+
+# Natural exit of an adopted job releases memory and foreground.lock via the
+# watcher thread, and a restart after a job finished alone holds nothing.
+"$bin" run --service --need-mib 80 -- sh -c '
+  echo alone >>alone-starts
+  while ! test -f alone-release; do
+    sleep .01
+  done
+  touch alone-done
+' 2>alone.err &
+client=$!
+wait_for test -s alone-starts
+wait_for grep -q '^cede: receipt ' alone.err
+alone_id=$(awk '/^cede: receipt / {print $3}' alone.err)
+kill_owner
+rc=0
+wait "$client" || rc=$?
+client=
+test "$rc" = 1
+grep -F 'unknown' alone.err >/dev/null
+grep -F "cede inspect $alone_id" alone.err >/dev/null
+if grep -Fi 'Nothing started' alone.err; then exit 1; fi
+start
+"$bin" status --json | jq -e --arg id "$alone_id" '
+  .total_reserved_bytes == 83886080
+  and any(.workloads[]; .id == $id and .state == "running")
+' >/dev/null
+touch alone-release
+wait_for test -e alone-done
+wait_for adopted_released "$alone_id"
+"$bin" run --need-mib 1 -- true
+kill_owner
+start
+"$bin" status --json | jq -e --arg id "$alone_id" '
+  .service_state == "running"
+  and .total_reserved_bytes == 0
+  and any(.workloads[]; .id == $id and .state == "unknown")
+' >/dev/null
+"$bin" inspect "$alone_id" --json | jq -e '
+  .outcome.kind == "uncollected"
+  and .view.state == "unknown"
+' >/dev/null
+"$bin" run --service --need-mib 80 -- true 2>after-alone.err
+printf 'alone\n' | cmp - alone-starts
+kill_owner
+echo 'PASS: adopted watcher released finished scope and restart after job finished alone held nothing'
+
+# Refuse startup untouched when Cede cannot verify a receipt: non-scope or bad JSON.
+rm -f "cede/$id.json" "cede/$alone_id.json"
+nonscope_id='33333333-3333-4333-8333-333333333333'
+nonscope_file="$state/cede/$nonscope_id.json"
+after_alone_id=$(awk '/^cede: receipt / {print $3}' after-alone.err)
+python3 - "cede/$after_alone_id.json" "$nonscope_file" "$nonscope_id" <<'PYEOF'
+import json
+import pathlib
+import sys
+
+src, dst, new_id = sys.argv[1], sys.argv[2], sys.argv[3]
+receipt = json.loads(pathlib.Path(src).read_text())
+receipt["id"] = new_id
+receipt["outcome"] = {"kind": "uncollected"}
+parent = receipt["boundary"]["cgroup"].rsplit("/", 1)[0]
+receipt["boundary"]["cgroup"] = f"{parent}/direct.scope"
+pathlib.Path(dst).write_text(json.dumps(receipt) + "\n")
+PYEOF
+cp "$nonscope_file" nonscope.orig
+expect_serve_refused nonscope.err
+grep -F "$nonscope_file" nonscope.err >/dev/null
+cmp nonscope.orig "$nonscope_file"
+rm "$nonscope_file"
+bad_file="$state/cede/44444444-4444-4444-8444-444444444444.json"
+printf '{not-json\n' >"$bad_file"
+expect_serve_refused bad-serve.err
+grep -F "$bad_file" bad-serve.err >/dev/null
+rm "$bad_file"
+echo 'PASS: serve refused non-scope and invalid JSON receipts untouched'
 
 # Serve must refuse to start when an unresolved old-schema receipt sits in the
 # state directory, naming its schema and file without modifying or deleting it.
-rm "cede/$id.json"
 old_id='22222222-2222-4222-8222-222222222222'
 old_file="$state/cede/$old_id.json"
 printf '{"schema":1,"id":"%s","host":"old","uid":1000,"sampled_at_unix_ms":1,"recorded_at_unix_ms":2,"requested_bytes":1,"memory":{"available_bytes":10,"reserve_bytes":1,"ceiling_bytes":4,"cgroup_free_bytes":3,"headroom_bytes":3},"outcome":{"kind":"uncollected"}}\n' "$old_id" >"$old_file"

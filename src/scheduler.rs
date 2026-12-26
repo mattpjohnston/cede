@@ -169,6 +169,11 @@ pub enum ControlSnapshot {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    JobAdopted {
+        id: JobId,
+        requested_bytes: NonZeroU64,
+        scope: String,
+    },
     RunSubmitted(ConnId, RunRequest),
     ClientDisconnected(ConnId),
     SampleReady {
@@ -225,7 +230,7 @@ pub enum Effect {
     AbortScope(JobId),
     SaveReceipt(JobId, SavePhase, Outcome, Reserved),
     /// Send the one SIGTERM round for an explicit cancel, then report the result.
-    SignalScope(ReplyId, JobId, ScopeInfo),
+    SignalScope(ReplyId, JobId, Option<ScopeInfo>),
     /// Wait out the grace period, kill what is left and report `ScopeTornDown`.
     /// `sigterm` is false when `SignalScope` already sent the signal: a second
     /// round would kill the job's own cleanup commands.
@@ -251,6 +256,7 @@ pub enum JobPhase {
     Releasing(ScopeInfo),
     Starting { live: ScopeInfo, cancel: bool },
     Running { live: ScopeInfo, cancel: bool },
+    Adopted { scope: String, cancel: bool },
     Draining(DrainingInfo),
     AwaitingExit,
     Finalizing(Outcome, Option<ReplyId>, bool),
@@ -272,6 +278,7 @@ impl JobPhase {
                 | Self::Releasing(_)
                 | Self::Starting { cancel: false, .. }
                 | Self::Running { cancel: false, .. }
+                | Self::Adopted { cancel: false, .. }
         )
     }
     fn live_scope(&self) -> Option<&str> {
@@ -285,8 +292,12 @@ impl JobPhase {
     pub const fn view(&self) -> JobView {
         match self {
             Self::Queued(_) => JobView::Queued,
-            Self::Running { cancel: false, .. } => JobView::Running,
-            Self::Running { cancel: true, .. } => JobView::CancelPending,
+            Self::Running { cancel: false, .. } | Self::Adopted { cancel: false, .. } => {
+                JobView::Running
+            }
+            Self::Running { cancel: true, .. } | Self::Adopted { cancel: true, .. } => {
+                JobView::CancelPending
+            }
             Self::Draining(d) if d.live.is_some() => JobView::CancelPending,
             Self::Draining(_)
             | Self::AwaitingExit
@@ -307,6 +318,7 @@ pub struct Job {
     pub wait_reason: Option<WaitBlockReason>,
     pub reserved: Reserved,
     pub phase: JobPhase,
+    signaled: bool,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SchedulerState {
@@ -360,6 +372,11 @@ impl SchedulerState {
     pub fn step(&mut self, event: Event) -> Vec<Effect> {
         let mut fx = Vec::new();
         match event {
+            Event::JobAdopted {
+                id,
+                requested_bytes,
+                scope,
+            } => self.on_adopted(id, requested_bytes, scope, &mut fx),
             Event::RunSubmitted(c, r) => self.on_submit(c, r, &mut fx),
             Event::ClientDisconnected(c) => {
                 for j in self.jobs.values_mut().filter(|j| j.conn == Some(c)) {
@@ -432,7 +449,12 @@ impl SchedulerState {
             }
         }
         self.sync_timer(&mut fx);
-        let live = |j: &Job| matches!(j.phase, JobPhase::Running { .. } | JobPhase::Uncollected(_));
+        let live = |j: &Job| {
+            matches!(
+                j.phase,
+                JobPhase::Running { .. } | JobPhase::Adopted { .. } | JobPhase::Uncollected(_)
+            )
+        };
         if self.stopping && !self.exited && self.jobs.values().all(live) {
             self.exited = true;
             fx.push(Effect::ExitService);
@@ -465,6 +487,42 @@ impl SchedulerState {
         }
         Some("parent stopping")
     }
+    fn on_adopted(
+        &mut self,
+        id: JobId,
+        requested_bytes: NonZeroU64,
+        scope: String,
+        fx: &mut Vec<Effect>,
+    ) {
+        if self.stopping || self.jobs.contains_key(&id) {
+            return;
+        }
+        let req = RunRequest {
+            id,
+            pool: PoolId::DEFAULT,
+            parent: None,
+            requested_bytes,
+            limit_bytes: None,
+            wait_ms: 0,
+        };
+        let phase = JobPhase::Adopted {
+            scope,
+            cancel: false,
+        };
+        let job = Job {
+            req,
+            conn: None,
+            announced: true,
+            uncollected_saved: true,
+            wait_reason: None,
+            reserved: Reserved::default(),
+            phase,
+            signaled: false,
+        };
+        self.jobs.insert(id, job);
+        self.sample_gen = self.sample_gen.saturating_add(1);
+        self.request_sample(fx);
+    }
     fn on_submit(&mut self, conn: ConnId, req: RunRequest, fx: &mut Vec<Effect>) {
         let checks = [
             (self.stopping, "stopping"),
@@ -487,6 +545,7 @@ impl SchedulerState {
             wait_reason: None,
             reserved: Reserved::default(),
             phase,
+            signaled: false,
         };
         self.jobs.insert(req.id, job);
         self.request_sample(fx);
@@ -686,6 +745,10 @@ impl SchedulerState {
                 self.last_usage.remove(&id);
                 self.set_phase(id, JobPhase::AwaitingExit);
             }
+            Some(JobPhase::Adopted { .. }) => {
+                self.abort_descendants(id, true, fx);
+                self.release_res(id, true, fx);
+            }
             Some(JobPhase::Uncollected(Some(_))) => self.set_phase(id, JobPhase::Uncollected(None)),
             _ => {}
         }
@@ -696,7 +759,7 @@ impl SchedulerState {
     // reservations until ScopeTornDown via DetachedCleanup with no outcome.
     fn on_worker_died(&mut self, id: JobId, fx: &mut Vec<Effect>) {
         let (scope, sigterm) = match self.phase_of(id) {
-            None => return,
+            None | Some(JobPhase::Adopted { .. }) => return,
             Some(JobPhase::Pending(_)) => return drop(self.jobs.remove(&id)),
             Some(JobPhase::Queued(_)) => {
                 self.queue.retain(|&x| x != id);
@@ -724,7 +787,7 @@ impl SchedulerState {
             // Teardown was already asked for, and a second round would kill the
             // job's own cleanup commands. The kill after the grace period still runs.
             Some(JobPhase::Draining(d)) => (d.scope, false),
-            Some(JobPhase::Uncollected(Some(s))) => (s, true),
+            Some(JobPhase::Uncollected(Some(s))) => (s, !self.jobs[&id].signaled),
         };
         self.abort_descendants(id, true, fx);
         let _ = self.jobs.get_mut(&id).map(|j| j.conn = None);
@@ -760,6 +823,23 @@ impl SchedulerState {
                 return self.request_sample(fx);
             }
             JobPhase::Running { live, cancel } => (live, !cancel),
+            JobPhase::Adopted { .. } if flt => return rej(r, id, "no verified pid", fx),
+            JobPhase::Adopted { scope, cancel } => {
+                fx.push(Effect::SignalScope(r, id, None));
+                if !cancel {
+                    let teardown_effect =
+                        teardown_by(id, &scope, false, TeardownRunner::DetachedCleanup);
+                    self.set_phase(
+                        id,
+                        JobPhase::Adopted {
+                            scope,
+                            cancel: true,
+                        },
+                    );
+                    fx.push(teardown_effect);
+                }
+                return self.abort_descendants(id, false, fx);
+            }
             JobPhase::Draining(d) if d.live.is_some() => {
                 let live = d.live.expect("live");
                 if flt {
@@ -788,12 +868,13 @@ impl SchedulerState {
         }
         if td {
             let j = self.jobs.get_mut(&id).expect("r");
+            j.signaled = true;
             if let JobPhase::Running { cancel, .. } = &mut j.phase {
                 *cancel = true;
             }
         }
         let scope = live.scope.clone();
-        fx.push(Effect::SignalScope(r, id, live));
+        fx.push(Effect::SignalScope(r, id, Some(live)));
         if td {
             fx.push(teardown(id, &scope, false));
         }

@@ -23,6 +23,35 @@ pub const TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 /// Delay after cgroup.kill before printing one diagnostic while continuing to wait.
 pub const SLOW_KILL_NOTICE: Duration = Duration::from_secs(5);
 
+pub enum ScopeProbe {
+    Populated(JobCgroup),
+    EmptyOrGone,
+}
+
+pub fn probe_scope_in_root(cgroup_root: &Path, cgroup_path: &str) -> Result<ScopeProbe> {
+    ensure!(
+        is_valid_cgroup_path(cgroup_path),
+        "invalid cgroup path {cgroup_path}"
+    );
+    ensure!(
+        cgroup_root.join("cgroup.controllers").try_exists()?,
+        "cgroup v2 not mounted"
+    );
+    let full_path = cgroup_root.join(cgroup_path.trim_start_matches('/'));
+    if matches!(
+        full_path.symlink_metadata(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Ok(ScopeProbe::EmptyOrGone);
+    }
+    match JobCgroup::open_in_root(cgroup_root, cgroup_path) {
+        Ok(cgroup) if cgroup.is_empty()? => Ok(ScopeProbe::EmptyOrGone),
+        Ok(cgroup) => Ok(ScopeProbe::Populated(cgroup)),
+        Err(_) if !full_path.try_exists().unwrap_or(true) => Ok(ScopeProbe::EmptyOrGone),
+        Err(error) => Err(error),
+    }
+}
+
 /// Open handles pinned to one job's cgroup v2 directory.
 pub struct JobCgroup {
     path: String,

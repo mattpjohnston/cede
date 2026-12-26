@@ -185,7 +185,8 @@ intact. The receipt records the first
 process's exit result, and Cede saves the final receipt and releases the
 reservation only once `cgroup.events` confirms `populated 0`. After
 `cgroup.kill`, Cede waits with no deadline, prints one diagnostic after five
-seconds, and leaves the receipt unresolved until empty so a restart refuses. For queued workloads, cancellation removes the waiting
+seconds, and leaves the receipt unresolved until empty so a restart adopts the
+populated scope instead of dropping its reservation. For queued workloads, cancellation removes the waiting
 entry immediately before launch, rejects any `--expect-pid` or
 `--expect-start-ticks` filter, writes a final `cancelled` receipt, and reports
 state `cancelled`.
@@ -193,12 +194,23 @@ state `cancelled`.
 The service accepts only run protocol version 8 and control protocol version 6.
 Any other version receives a version mismatch error from either endpoint.
 
-On restart the service checks stored receipts before it accepts requests.
-It refuses to start with an unresolved attempt or an unsupported receipt schema
-and never replays a command. Cede cannot verify whether an unsupported schema
-file represents a command that is still running. It leaves the file untouched
-and tells the owner to check it and move it out of the state directory before
-restarting. The lock does not reserve bytes across users.
+On restart the service checks stored receipts before accepting requests. For
+each uncollected receipt from this host and user, Cede checks `cede-<id>.scope`
+under the user slice tree. If populated, Cede adopts it before accepting work.
+It holds full `requested_bytes`, one run slot, and shared `foreground.lock`
+with zero credited memory use until `populated 0`. More adopted jobs than
+`MAX_RUNS` are all counted until a slot is free. `status` shows them.
+Unfiltered `cancel` runs one `SIGTERM` round, grace period, and `cgroup.kill`,
+PID and start-time filters are refused, and requests from inside the scope run
+as its children. If the scope is empty or gone with cgroupfs mounted, Cede holds
+nothing and starts. Cede never writes a new outcome or replays a command, and
+`inspect` and `explain` say the result was lost when the service stopped. If
+Cede cannot tell because of an unreadable cgroup, missing cgroupfs, non-scope
+boundary, wrong host or user, unsupported schema, or bad JSON, it refuses
+untouched and names the file and resolution. A second crash adopts surviving
+scopes again. A restart forgets which job submitted which, so cancelling an
+adopted job does not stop jobs it submitted before the crash. Cancel those by
+their own ID. The lock does not reserve bytes across users.
 
 ## Service runtime threads
 
@@ -218,7 +230,9 @@ holds a reservation. Stale samples from an earlier generation never admit work.
 
 Each socket connection runs on its own thread and carries out the I/O work that
 the owner thread requests: scope preparation, receipt saves, launch release,
-process watching, single-round cancel signaling, and cgroup teardown. Control
+process watching, single-round cancel signaling, and cgroup teardown. One
+watcher thread polls adopted scopes' `cgroup.events` off the owner thread, sends
+`ScopeTornDown` when each empties, and exits once none remain. Control
 queries such as `status`, `inspect`, and `cancel` read live cgroup limits on the
 calling connection thread instead of the owner thread.
 

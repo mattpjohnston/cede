@@ -112,6 +112,10 @@ pub(super) fn sampler_loop_with(
         let mut latest_read: Option<(u64, Vec<ScopeTarget>)> = None;
         loop {
             match message {
+                SamplerMessage::AdoptSlot(file) => {
+                    next_hold_id = 1;
+                    held_slot = Some((1, file));
+                }
                 SamplerMessage::Read {
                     sample_gen,
                     targets,

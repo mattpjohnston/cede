@@ -63,6 +63,7 @@ pub(super) fn start_mock_runtime() -> MockRuntime {
                 owner_self_tx,
                 owner_sampler_tx,
                 owner_health,
+                None,
                 owner_cleanup_test,
             );
         })
@@ -133,7 +134,9 @@ pub(super) fn recv_sample_gen(sampler_rx: &mpsc::Receiver<SamplerMessage>) -> u6
     loop {
         match sampler_rx.recv_timeout(TIMEOUT).expect("sample request") {
             SamplerMessage::Read { sample_gen, .. } => return sample_gen,
-            SamplerMessage::ReleaseSlot { .. } | SamplerMessage::PanicForTest => {}
+            SamplerMessage::ReleaseSlot { .. }
+            | SamplerMessage::AdoptSlot(_)
+            | SamplerMessage::PanicForTest => {}
         }
     }
 }
@@ -590,7 +593,8 @@ fn views_stay_stale_on_owner_and_refresh_on_caller_thread() {
 #[test]
 fn owner_thread_death_wakes_shutdown_fd_fails_clients_and_refuses_new_work() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let runtime = Runtime::start(dir.path().to_path_buf()).expect("start runtime");
+    let runtime =
+        Runtime::start(dir.path().to_path_buf(), Vec::new(), None).expect("start runtime");
     let uuid = Uuid::new_v4();
     let (_, job_rx) = submit_job(&runtime.owner_tx, 1, uuid, 16, 0, "/user.slice/test.slice");
 
@@ -626,7 +630,8 @@ fn owner_thread_death_wakes_shutdown_fd_fails_clients_and_refuses_new_work() {
 #[test]
 fn sampler_thread_death_wakes_shutdown_fd_stops_owner_and_refuses_new_work() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let runtime = Runtime::start(dir.path().to_path_buf()).expect("start runtime");
+    let runtime =
+        Runtime::start(dir.path().to_path_buf(), Vec::new(), None).expect("start runtime");
     let uuid = Uuid::new_v4();
     let (_, job_rx) = submit_job(&runtime.owner_tx, 1, uuid, 16, 0, "/user.slice/test.slice");
 
