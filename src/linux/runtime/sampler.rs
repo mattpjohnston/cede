@@ -104,6 +104,10 @@ pub(super) fn sampler_loop(
                 SamplerMessage::ReleaseSlot => {
                     held_slot = None;
                 }
+                #[cfg(test)]
+                SamplerMessage::PanicForTest => {
+                    panic!("simulated sampler thread failure");
+                }
             }
             match sampler_rx.try_recv() {
                 Ok(next) => message = next,

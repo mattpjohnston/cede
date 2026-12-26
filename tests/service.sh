@@ -119,6 +119,36 @@ rm "cede/$launch_id.json"
 rm "cede/$(awk '/^cede: receipt / {print $3}' after-launch-fail).json"
 echo 'PASS: failed launch released its memory reservation'
 
+# A failed first receipt save (before GO) must still tear down the scope and
+# release its reservation and run slot so the next >50% request starts.
+"$bin" run --service --need-mib 1 -- true 2>first-save-seed.err
+seed_id=$(awk '/^cede: receipt / {print $3}' first-save-seed.err)
+python3 - "cede/$seed_id.json" cede <<'PYEOF'
+import json, pathlib, sys
+
+seed_path = pathlib.Path(sys.argv[1])
+out_dir = pathlib.Path(sys.argv[2])
+record = json.loads(seed_path.read_text(encoding="utf-8"))
+seed_path.unlink()
+record["outcome"] = {"kind": "uncollected"}
+for i in range(1, 257):
+    key = f"00000000-0000-4000-8000-{i:012d}"
+    record["id"] = key
+    (out_dir / f"{key}.json").write_text(
+        json.dumps(record, separators=(",", ":")) + "\n", encoding="utf-8"
+    )
+PYEOF
+rc=0
+"$bin" run --service --need-mib 80 -- touch unexpected 2>first-save-fail.err || rc=$?
+test "$rc" = 1
+grep -F 'Cede could not save the receipt. The command did not start.' first-save-fail.err >/dev/null
+test ! -e unexpected
+rm cede/00000000-0000-4000-8000-*.json
+"$bin" status --json | jq -e '.workloads == [] and .total_reserved_bytes == 0' >/dev/null
+"$bin" run --service --need-mib 80 -- true 2>after-first-save-fail.err
+rm "cede/$(awk '/^cede: receipt / {print $3}' after-first-save-fail.err).json"
+echo 'PASS: failed first receipt save tore down scope and released reservation'
+
 # Two simultaneous requests each needing >50% of the 128 MiB scope: only one may start.
 rm -f race-starts
 "$bin" run --service --need-mib 80 -- sh -c '

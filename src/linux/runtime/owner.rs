@@ -638,6 +638,10 @@ impl Owner {
                 self.fatal_stop = true;
                 return;
             }
+            #[cfg(test)]
+            OwnerMessage::PanicForTest => {
+                panic!("simulated scheduler owner thread failure");
+            }
         };
         self.dispatch(effects);
     }

@@ -42,10 +42,10 @@ use std::{
 };
 use uuid::Uuid;
 
-struct WorkerDropGuard<'a> {
-    owner_tx: &'a mpsc::Sender<OwnerMessage>,
-    id: JobId,
-    armed: bool,
+pub(super) struct WorkerDropGuard<'a> {
+    pub(super) owner_tx: &'a mpsc::Sender<OwnerMessage>,
+    pub(super) id: JobId,
+    pub(super) armed: bool,
 }
 
 impl Drop for WorkerDropGuard<'_> {
@@ -58,11 +58,13 @@ impl Drop for WorkerDropGuard<'_> {
 
 /// Ensures any scope created during `PrepareScope` is aborted and empty before
 /// `WorkerDropGuard` notifies the owner of `WorkerDied`.
-struct PreparingScopeGuard {
-    expected_cgroup: String,
-    prepared: Option<scope::PreparedScope>,
-    cgroup: Option<Arc<JobCgroup>>,
-    disarmed: bool,
+pub(super) struct PreparingScopeGuard {
+    pub(super) expected_cgroup: String,
+    pub(super) prepared: Option<scope::PreparedScope>,
+    pub(super) cgroup: Option<Arc<JobCgroup>>,
+    pub(super) disarmed: bool,
+    #[cfg(test)]
+    pub(super) on_drop: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Drop for PreparingScopeGuard {
@@ -79,6 +81,10 @@ impl Drop for PreparingScopeGuard {
             .or_else(|| JobCgroup::open(&self.expected_cgroup).ok().map(Arc::new));
         if let Some(cgroup) = cgroup {
             let _ = cgroup.kill_and_wait_empty(|_| {});
+        }
+        #[cfg(test)]
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
         }
     }
 }
@@ -213,6 +219,8 @@ fn prepare_scope_for_job(
         prepared: None,
         cgroup: None,
         disarmed: false,
+        #[cfg(test)]
+        on_drop: None,
     };
     let scope_usage = measure_targets(running_targets);
     let prep_result = parent_memory

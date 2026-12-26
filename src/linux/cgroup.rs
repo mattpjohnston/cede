@@ -34,11 +34,20 @@ pub struct JobCgroup {
 impl JobCgroup {
     /// Open and verify a job's cgroup directory and control files before launch.
     pub fn open(cgroup_path: &str) -> Result<Self> {
+        Self::open_in_root(Path::new("/sys/fs/cgroup"), cgroup_path)
+    }
+
+    #[cfg(test)]
+    pub fn open_at(root: &Path, cgroup_path: &str) -> Result<Self> {
+        Self::open_in_root(root, cgroup_path)
+    }
+
+    fn open_in_root(root: &Path, cgroup_path: &str) -> Result<Self> {
         ensure!(
             is_valid_cgroup_path(cgroup_path),
             "Cede received an invalid cgroup path {cgroup_path}. Nothing started."
         );
-        let full = Path::new("/sys/fs/cgroup").join(cgroup_path.trim_start_matches('/'));
+        let full = root.join(cgroup_path.trim_start_matches('/'));
         let dir = open(
             &full,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,

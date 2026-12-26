@@ -4,6 +4,8 @@ mod connection;
 mod owner;
 mod present;
 mod sampler;
+#[cfg(test)]
+mod tests;
 
 use super::{
     LaunchSpec, MemorySample, RunNotice,
@@ -50,6 +52,8 @@ pub(super) enum SamplerMessage {
         targets: Vec<ScopeTarget>,
     },
     ReleaseSlot,
+    #[cfg(test)]
+    PanicForTest,
 }
 
 pub(super) enum JobCommand {
@@ -175,6 +179,8 @@ pub(super) enum OwnerMessage {
     },
     WorkerDied(JobId),
     SamplerDied(String),
+    #[cfg(test)]
+    PanicForTest,
 }
 
 pub(super) struct RuntimeHealth {
@@ -226,6 +232,8 @@ pub(super) fn boottime_nanos() -> u64 {
 pub struct Runtime {
     state_dir: PathBuf,
     owner_tx: mpsc::Sender<OwnerMessage>,
+    #[cfg(test)]
+    sampler_tx: mpsc::Sender<SamplerMessage>,
     health: Arc<RuntimeHealth>,
     next_connection_id: AtomicU64,
     next_reply_id: AtomicU64,
@@ -249,6 +257,8 @@ impl Runtime {
             .context("Cannot start the sampler thread.")?;
         let owner_health = Arc::clone(&health);
         let owner_self_tx = owner_tx.clone();
+        #[cfg(test)]
+        let test_sampler_tx = sampler_tx.clone();
         thread::Builder::new()
             .name("cede-owner".to_owned())
             .spawn(move || {
@@ -265,6 +275,8 @@ impl Runtime {
         Ok(Self {
             state_dir,
             owner_tx,
+            #[cfg(test)]
+            sampler_tx: test_sampler_tx,
             health,
             next_connection_id: AtomicU64::new(0),
             next_reply_id: AtomicU64::new(0),

@@ -52,6 +52,19 @@ pub(super) fn teardown_cgroup(
     cgroup.kill_and_wait_empty(&mut on_slow)
 }
 
+#[cfg(test)]
+type CleanupHook = Arc<dyn Fn(JobId, &str, thread::ThreadId, Option<&str>) + Send + Sync>;
+
+#[cfg(test)]
+static DETACHED_CLEANUP_HOOK: std::sync::Mutex<Option<CleanupHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(super) fn set_detached_cleanup_hook(hook: Option<CleanupHook>) {
+    *DETACHED_CLEANUP_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+}
+
 pub(super) fn spawn_detached_cleanup(
     owner_tx: mpsc::Sender<OwnerMessage>,
     id: JobId,
@@ -65,6 +78,17 @@ pub(super) fn spawn_detached_cleanup(
     if let Err(error) = thread::Builder::new()
         .name("cede-cleanup".to_owned())
         .spawn(move || {
+            #[cfg(test)]
+            {
+                let hook = DETACHED_CLEANUP_HOOK
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if let Some(hook) = hook {
+                    let current = thread::current();
+                    hook(id, &cleanup_path, current.id(), current.name());
+                }
+            }
             run_detached_cleanup(&owner_tx, id, &cleanup_path, cgroup.as_deref(), sigterm);
             drop(pidfd);
             drop(stop_fd);

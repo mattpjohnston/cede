@@ -1085,6 +1085,41 @@ fn pid_filtered_cancel_during_draining_and_exact_cancel_refusals() {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WorkerDeathPhase {
+    Pending,
+    Preparing,
+    Persisting,
+    Releasing,
+    Starting,
+    Running,
+    RunningCancelPending,
+    DrainingAfterExit,
+    AwaitingExitAfterCancelTeardown,
+    UncollectedWithScope,
+    UncollectedWithoutScope,
+    FinalizingAfterExit,
+    FinalizingQueuedCancel,
+}
+
+impl WorkerDeathPhase {
+    const ALL: [Self; 13] = [
+        Self::Pending,
+        Self::Preparing,
+        Self::Persisting,
+        Self::Releasing,
+        Self::Starting,
+        Self::Running,
+        Self::RunningCancelPending,
+        Self::DrainingAfterExit,
+        Self::AwaitingExitAfterCancelTeardown,
+        Self::UncollectedWithScope,
+        Self::UncollectedWithoutScope,
+        Self::FinalizingAfterExit,
+        Self::FinalizingQueuedCancel,
+    ];
+}
+
 #[test]
 fn worker_died_ends_every_phase_without_leaks_or_false_outcomes() {
     let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
@@ -1096,32 +1131,91 @@ fn worker_died_ends_every_phase_without_leaks_or_false_outcomes() {
     let fq = die(&mut d, 3);
     assert!(no_out(&fq, 3) && sampled(&fq) && prepared(&d.reply(s.clone(), 5_000), 5));
     let mut d = Driver::default();
-    for case in 9u128..=21 {
-        let (j, c) = (JobId(case), u64::try_from(case).expect("c"));
-        let need_td = if case <= 13 {
-            d.submit(c, req(case, None, 40 * MIB, 0));
-            let _ = (case >= 10).then(|| d.reply(s.clone(), 1_000));
-            let _ = (case >= 11).then(|| d.step(ev_prep(j, 20, s.clone())));
-            let _ = (case >= 12).then(|| d.save_ok(case, SavePhase::Uncollected));
-            let _ = (case == 13).then(|| d.reply(s.clone(), 2_000));
-            (case >= 11).then_some(true)
-        } else if case == 21 {
-            d.q(case, 50 * MIB, 5_000, pool(100 * MIB, 80 * MIB), 1_000);
-            d.cancel(77, case, 2_000);
-            None
-        } else {
-            d.start(case, None, 40 * MIB, 20, &s, 1_000);
-            let _ = matches!(case, 15 | 17 | 19).then(|| d.cancel(1, case, 2_000));
-            let _ = matches!(case, 16 | 20).then(|| d.exited(case));
-            let _ = matches!(case, 17 | 19 | 20).then(|| d.torn_down(case));
-            let _ = matches!(case, 18 | 19).then(|| d.step(Event::JobExited(j, ExitOutcome::Lost)));
-            matches!(case, 14..=16 | 18).then_some(!matches!(case, 15 | 16))
+    for (index, phase_case) in WorkerDeathPhase::ALL.into_iter().enumerate() {
+        let id = u128::try_from(index + 10).expect("id");
+        let (job_id, conn_id) = (JobId(id), u64::try_from(id).expect("conn"));
+        let expected_detached_sigterm = match phase_case {
+            WorkerDeathPhase::Pending => {
+                d.submit(conn_id, req(id, None, 40 * MIB, 0));
+                None
+            }
+            WorkerDeathPhase::Preparing => {
+                d.submit(conn_id, req(id, None, 40 * MIB, 0));
+                d.reply(s.clone(), 1_000);
+                None
+            }
+            WorkerDeathPhase::Persisting => {
+                d.submit(conn_id, req(id, None, 40 * MIB, 0));
+                d.reply(s.clone(), 1_000);
+                d.step(ev_prep(job_id, 20, s.clone()));
+                Some(true)
+            }
+            WorkerDeathPhase::Releasing => {
+                d.submit(conn_id, req(id, None, 40 * MIB, 0));
+                d.reply(s.clone(), 1_000);
+                d.step(ev_prep(job_id, 20, s.clone()));
+                d.save_ok(id, SavePhase::Uncollected);
+                Some(true)
+            }
+            WorkerDeathPhase::Starting => {
+                d.submit(conn_id, req(id, None, 40 * MIB, 0));
+                d.reply(s.clone(), 1_000);
+                d.step(ev_prep(job_id, 20, s.clone()));
+                d.save_ok(id, SavePhase::Uncollected);
+                d.reply(s.clone(), 2_000);
+                Some(true)
+            }
+            WorkerDeathPhase::Running => {
+                d.start(id, None, 40 * MIB, 20, &s, 1_000);
+                Some(true)
+            }
+            WorkerDeathPhase::RunningCancelPending => {
+                d.start(id, None, 40 * MIB, 20, &s, 1_000);
+                d.cancel(1, id, 2_000);
+                Some(false)
+            }
+            WorkerDeathPhase::DrainingAfterExit => {
+                d.start(id, None, 40 * MIB, 20, &s, 1_000);
+                d.exited(id);
+                Some(false)
+            }
+            WorkerDeathPhase::AwaitingExitAfterCancelTeardown => {
+                d.start(id, None, 40 * MIB, 20, &s, 1_000);
+                d.cancel(1, id, 2_000);
+                d.torn_down(id);
+                None
+            }
+            WorkerDeathPhase::UncollectedWithScope => {
+                d.start(id, None, 40 * MIB, 20, &s, 1_000);
+                d.step(Event::JobExited(job_id, ExitOutcome::Lost));
+                Some(true)
+            }
+            WorkerDeathPhase::UncollectedWithoutScope => {
+                d.start(id, None, 40 * MIB, 20, &s, 1_000);
+                d.cancel(1, id, 2_000);
+                d.torn_down(id);
+                d.step(Event::JobExited(job_id, ExitOutcome::Lost));
+                None
+            }
+            WorkerDeathPhase::FinalizingAfterExit => {
+                d.start(id, None, 40 * MIB, 20, &s, 1_000);
+                d.exited(id);
+                d.torn_down(id);
+                None
+            }
+            WorkerDeathPhase::FinalizingQueuedCancel => {
+                d.q(id, 50 * MIB, 5_000, pool(100 * MIB, 80 * MIB), 1_000);
+                d.cancel(77, id, 2_000);
+                None
+            }
         };
-        let fx = die(&mut d, case);
-        assert!(no_out(&fx, case) && (case != 21 || rej_msg(&fx, 77) == Some("worker died")));
-        if let Some(sig) = need_td {
+        let fx = die(&mut d, id);
+        let cancel_rejected_ok = !matches!(phase_case, WorkerDeathPhase::FinalizingQueuedCancel)
+            || rej_msg(&fx, 77) == Some("worker died");
+        assert!(no_out(&fx, id) && cancel_rejected_ok);
+        if let Some(sigterm) = expected_detached_sigterm {
             let held = d.st.total_reserved_bytes() == u128::from(40 * MIB);
-            assert!(detached(&fx, case, sig) && held && no_out(&d.torn_down(case), case));
+            assert!(detached(&fx, id, sigterm) && held && no_out(&d.torn_down(id), id));
         }
         assert!(d.st.jobs().is_empty() && d.st.total_reserved_bytes() == 0);
     }
