@@ -201,7 +201,7 @@ pub enum Event {
         start_ticks: Option<u64>,
         boot_ns: u64,
     },
-    CancelSignaled(ReplyId, JobId, Result<(), String>),
+    CancelSignaled(ReplyId, JobId),
     ControlQuery(ReplyId, QueryKind),
     TimerFired(u64),
     WorkerDied(JobId),
@@ -392,11 +392,12 @@ impl SchedulerState {
             } => self.on_prepared(id, live, &sample, created_scope, &mut fx),
             Event::LaunchStarted(id) => {
                 if let Some(JobPhase::Starting { live, cancel }) = self.phase_of(id) {
-                    if cancel {
-                        fx.push(teardown(id, &live.scope, true));
-                    }
+                    let scope = live.scope.clone();
                     self.set_phase(id, JobPhase::Running { live, cancel });
                     fx.push(Effect::WatchPidfd(id));
+                    if cancel {
+                        fx.push(teardown(id, &scope, true));
+                    }
                 }
             }
             Event::LaunchFailed { id, scope } => self.on_failed(id, scope, &mut fx),
@@ -410,15 +411,8 @@ impl SchedulerState {
                 start_ticks,
                 boot_ns,
             } => self.on_cancel(reply, id, (pid, start_ticks), boot_ns, &mut fx),
-            Event::CancelSignaled(r, id, res) => {
-                let ok = self.jobs.get(&id).is_some_and(|j| {
-                    matches!(j.phase.view(), JobView::Running | JobView::CancelPending)
-                });
-                let snap = match res {
-                    Err(m) => ControlSnapshot::CancelRejected(id, m),
-                    Ok(()) if ok => ControlSnapshot::CancelAccepted(id, JobView::CancelPending),
-                    Ok(()) => ControlSnapshot::CancelRejected(id, String::from("already finished")),
-                };
+            Event::CancelSignaled(r, id) => {
+                let snap = ControlSnapshot::CancelAccepted(id, JobView::CancelPending);
                 fx.push(Effect::ReplyControl(r, snap));
             }
             Event::ControlQuery(r, q) => self.on_query(r, q, &mut fx),
@@ -866,13 +860,13 @@ impl SchedulerState {
             }
             JobPhase::Queued(_) => self.end_queued(id, out, None, fx),
             JobPhase::Preparing(a @ None) => {
-                *a = Some(out);
+                *a = Some(Outcome::LaunchFailed);
                 fx.push(Effect::AbortScope(id));
             }
-            JobPhase::Persisting(_, a @ None) => *a = Some(out),
+            JobPhase::Persisting(_, a @ None) => *a = Some(Outcome::LaunchFailed),
             JobPhase::Releasing(live) => {
                 let sc = live.scope.clone();
-                self.drain(id, sc, Some(out), true, fx);
+                self.drain(id, sc, Some(Outcome::LaunchFailed), true, fx);
             }
             JobPhase::Starting { cancel, .. } if live_ok => *cancel = true,
             JobPhase::Running { live, cancel } if live_ok && !*cancel => {

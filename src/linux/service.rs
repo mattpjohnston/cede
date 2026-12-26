@@ -2,11 +2,11 @@
 //! all three streams and the caller's environment, so a partial request can
 //! never start a command.
 use super::{
-    LaunchSpec, Outcome, PinnedDir, RunNotice, ServiceContext,
+    LaunchSpec, Outcome, PinnedDir, RunNotice,
     caller::{Caller, CallerEnv},
     hostname, memory, observe_live_service_binding, prepare, read_cgroup_limits,
-    reservations::Reservations,
-    scope, supervise,
+    runtime::Runtime,
+    scope,
     workload::InspectReply,
 };
 use crate::{
@@ -16,6 +16,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use cede::{MAX_WAIT_MS, constant_time_eq};
 use rustix::{
+    event::{PollFd, PollFlags, poll},
     net::{
         self, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
         SendAncillaryBuffer, SendAncillaryMessage, SendFlags, Shutdown, SocketAddrUnix,
@@ -116,6 +117,15 @@ fn socket() -> Result<OwnedFd> {
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
         SocketFlags::CLOEXEC,
+        None,
+    )?)
+}
+
+fn listener_socket() -> Result<OwnedFd> {
+    Ok(net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
         None,
     )?)
 }
@@ -433,7 +443,7 @@ pub fn request_cancel(
 struct ServiceState {
     dir: PathBuf,
     token: String,
-    reservations: Reservations,
+    runtime: Runtime,
     active_runs: AtomicUsize,
 }
 
@@ -473,11 +483,10 @@ fn build_live_status(
     cancel_authorized: bool,
 ) -> ControlReply {
     let scan = scan_receipts(&service.dir);
-    let (total_reserved, mut workloads) =
-        match service.reservations.snapshot(&host, uid, now_ms, true) {
-            Ok(v) => v,
-            Err(error) => return ControlReply::Error(format!("{error:#}")),
-        };
+    let (total_reserved, mut workloads) = match service.runtime.snapshot(&host, uid, now_ms) {
+        Ok(v) => v,
+        Err(error) => return ControlReply::Error(format!("{error:#}")),
+    };
     let (cgroup, enforced_limits) = match read_cgroup_limits() {
         Ok(v) => v,
         Err(error) => return ControlReply::Error(format!("{error:#}")),
@@ -557,7 +566,7 @@ fn handle_control_inspect(
     live_reply: bool,
 ) -> ControlReply {
     match service
-        .reservations
+        .runtime
         .find_active(id, ctx.host, ctx.uid, ctx.now_ms)
     {
         Ok(mut reply) => {
@@ -625,16 +634,10 @@ fn handle_control(payload: &[u8], service: &ServiceState) -> ControlReply {
                     "The cancel request is not authorised. Nothing cancelled.".to_owned(),
                 );
             }
-            match service.reservations.cancel(
-                &service.dir,
-                id,
-                expected_pid,
-                expected_start_ticks,
-                &host,
-                uid,
-                now_ms,
-                true,
-            ) {
+            match service
+                .runtime
+                .cancel(id, expected_pid, expected_start_ticks, &host, uid, now_ms)
+            {
                 Ok(Some(report)) => ControlReply::Cancel(report),
                 Ok(None) => {
                     let receipt_path = service.dir.join(format!("{id}.json"));
@@ -702,7 +705,6 @@ fn handle_run(
         .and_then(OsStr::to_str)
         .context("The service request is missing the caller cgroup.")?;
     let caller = Caller::verify(peer_pid, stated_cgroup, start_ticks)?;
-    let parent_id = service.reservations.resolve_parent(peer_pid, &caller)?;
     let program = fields
         .next()
         .context("The service request is missing a command.")?;
@@ -727,17 +729,9 @@ fn handle_run(
         limit_bytes,
         wait_ms,
     };
-    let ctx = ServiceContext {
-        reservations: &service.reservations,
-        caller,
-        parent_id,
-    };
-    supervise(
-        &service.dir,
-        bytes,
-        spec,
-        Some(&ctx),
-        |notice| match notice {
+    service
+        .runtime
+        .run_job(bytes, spec, &caller, |notice| match notice {
             RunNotice::Queued(info) => {
                 let message = format!("cede: receipt {}\n{}", info.id, info.format_queued_line());
                 reply(connection, message.as_bytes());
@@ -767,8 +761,7 @@ fn handle_run(
             RunNotice::Diagnostic(message) => {
                 reply(connection, message.as_bytes());
             }
-        },
-    )
+        })
 }
 
 fn handle(connection: &OwnedFd, service: &ServiceState) {
@@ -941,21 +934,48 @@ pub fn serve(state: &Path) -> Result<u8> {
         );
         fs::remove_file(&path)?;
     }
-    let listener = socket()?;
+    let listener = listener_socket()?;
     net::bind(&listener, &SocketAddrUnix::new(path)?)?;
     net::listen(&listener, i32::try_from(MAX_HANDLERS)?)?;
     drop(slot);
+    let runtime = Runtime::start(state.to_owned())?;
     eprintln!("cede: service ready");
     let service = Arc::new(ServiceState {
         dir: state.to_owned(),
         token,
-        reservations: Reservations::new(),
+        runtime,
         active_runs: AtomicUsize::new(0),
     });
     loop {
+        if let Some(error) = service.runtime.fatal_error() {
+            drop(listener);
+            wait_for_handlers(&service, Duration::from_secs(2));
+            anyhow::bail!("{error}");
+        }
+        let mut poll_fds = [
+            PollFd::new(&listener, PollFlags::IN),
+            PollFd::new(service.runtime.shutdown_fd(), PollFlags::IN),
+        ];
+        match poll(&mut poll_fds, None) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => {
+                eprintln!("cede: Cannot poll the service socket: {error}");
+                thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        }
+        if let Some(error) = service.runtime.fatal_error() {
+            drop(listener);
+            wait_for_handlers(&service, Duration::from_secs(2));
+            anyhow::bail!("{error}");
+        }
+        if !poll_fds[0].revents().intersects(PollFlags::IN) {
+            continue;
+        }
         let connection = match net::accept_with(&listener, SocketFlags::CLOEXEC) {
             Ok(fd) => fd,
-            Err(rustix::io::Errno::INTR) => continue,
+            Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => continue,
             Err(error) => {
                 // Admission failures must not take down the exit collector.
                 eprintln!("cede: Cannot accept a request: {error}");
@@ -985,6 +1005,13 @@ pub fn serve(state: &Path) -> Result<u8> {
                 b"cede: The service cannot start a request handler. Nothing started.",
             );
         }
+    }
+}
+
+fn wait_for_handlers(service: &Arc<ServiceState>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Arc::strong_count(service) > 1 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
     }
 }
 

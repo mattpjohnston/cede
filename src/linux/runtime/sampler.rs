@@ -1,0 +1,188 @@
+//! Coalescing sampler thread that measures memory, per-job usage, and the shared slot lock.
+use super::{OwnerMessage, RuntimeHealth, SamplerMessage, ScopeTarget, boottime_nanos};
+use crate::{
+    linux::{
+        MemorySample, memory_with_cgroup_for_service, process::process_identity,
+        read_cgroup_limits, try_acquire_shared_slot, usage::job_bytes,
+    },
+    receipt::now_unix_ms,
+};
+use cede::{
+    GroupMemory,
+    scheduler::{JobId, Sample},
+};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::File,
+    path::Path,
+    sync::{Arc, mpsc},
+};
+
+pub(super) fn measure_targets(targets: &[ScopeTarget]) -> BTreeMap<JobId, u64> {
+    if targets.is_empty() {
+        return BTreeMap::new();
+    }
+    let Some(limit) = read_cgroup_limits()
+        .ok()
+        .and_then(|(_, limits)| limits.into_iter().next())
+    else {
+        return BTreeMap::new();
+    };
+    let mut seen = HashSet::new();
+    targets
+        .iter()
+        .filter(|target| process_identity(target.pid) == Some((target.pid, target.start_ticks)))
+        .map(|target| (target.id, job_bytes(target.pid, &limit.path, &mut seen)))
+        .collect()
+}
+
+pub(super) fn to_scheduler_sample(
+    sample: &MemorySample,
+    slot_free: bool,
+    scope_usage: BTreeMap<JobId, u64>,
+) -> Sample {
+    Sample {
+        cgroup: sample.cgroup.clone(),
+        total_memory_bytes: sample.total_memory_bytes,
+        available_bytes: sample.memory.available_bytes,
+        reserve_bytes: sample.memory.reserve_bytes,
+        groups: sample
+            .memory
+            .limits
+            .iter()
+            .map(|group| GroupMemory {
+                max_bytes: group.max_bytes,
+                high_bytes: group.high_bytes,
+                current_bytes: group.current_bytes,
+                reclaimable_bytes: group.reclaimable_bytes.unwrap_or(0),
+            })
+            .collect(),
+        slot_free,
+        scope_usage,
+    }
+}
+
+struct SamplerDeathGuard {
+    owner_tx: mpsc::Sender<OwnerMessage>,
+    health: Arc<RuntimeHealth>,
+    clean_exit: bool,
+}
+
+impl Drop for SamplerDeathGuard {
+    fn drop(&mut self) {
+        if !self.clean_exit {
+            let message = "The service sampler thread died. Stopping the service.".to_owned();
+            self.health.record_fatal(message.clone());
+            let _ = self.owner_tx.send(OwnerMessage::SamplerDied(message));
+        }
+    }
+}
+
+pub(super) fn sampler_loop(
+    state_dir: &Path,
+    sampler_rx: &mpsc::Receiver<SamplerMessage>,
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    health: Arc<RuntimeHealth>,
+) {
+    sampler_loop_with(
+        state_dir,
+        sampler_rx,
+        owner_tx,
+        health,
+        memory_with_cgroup_for_service,
+    );
+}
+
+pub(super) fn sampler_loop_with(
+    state_dir: &Path,
+    sampler_rx: &mpsc::Receiver<SamplerMessage>,
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    health: Arc<RuntimeHealth>,
+    mut sample_memory: impl FnMut() -> anyhow::Result<MemorySample>,
+) {
+    let mut death_guard = SamplerDeathGuard {
+        owner_tx: owner_tx.clone(),
+        health,
+        clean_exit: false,
+    };
+    let mut next_hold_id: u64 = 0;
+    let mut held_slot: Option<(u64, File)> = None;
+
+    while let Ok(mut message) = sampler_rx.recv() {
+        let mut latest_read: Option<(u64, Vec<ScopeTarget>)> = None;
+        loop {
+            match message {
+                SamplerMessage::Read {
+                    sample_gen,
+                    targets,
+                } => {
+                    latest_read = Some((sample_gen, targets));
+                }
+                SamplerMessage::ReleaseSlot { hold_id } => {
+                    if held_slot
+                        .as_ref()
+                        .is_some_and(|(current_id, _)| *current_id <= hold_id)
+                    {
+                        held_slot = None;
+                    }
+                }
+                #[cfg(test)]
+                SamplerMessage::PanicForTest => {
+                    panic!("simulated sampler thread failure");
+                }
+            }
+            match sampler_rx.try_recv() {
+                Ok(next) => message = next,
+                Err(_) => break,
+            }
+        }
+        let Some((sample_gen, targets)) = latest_read else {
+            continue;
+        };
+        // Measure running jobs before reading free memory so memory allocated
+        // between the two readings cannot count as free twice.
+        let scope_usage = measure_targets(&targets);
+        let sampled = sample_memory().and_then(|memory_sample| {
+            let slot_hold = if let Some((hold_id, _)) = &held_slot {
+                Some(*hold_id)
+            } else if let Some(file) = try_acquire_shared_slot(state_dir)? {
+                next_hold_id = next_hold_id.saturating_add(1);
+                held_slot = Some((next_hold_id, file));
+                Some(next_hold_id)
+            } else {
+                None
+            };
+            let sampled_at_unix_ms = now_unix_ms()?;
+            let boot_ns = boottime_nanos();
+            let sample = to_scheduler_sample(&memory_sample, slot_hold.is_some(), scope_usage);
+            Ok((
+                memory_sample,
+                sample,
+                slot_hold,
+                sampled_at_unix_ms,
+                boot_ns,
+            ))
+        });
+        let reply = match sampled {
+            Ok((memory_sample, sample, slot_hold, sampled_at_unix_ms, boot_ns)) => {
+                OwnerMessage::SampleReady {
+                    sample_gen,
+                    sample,
+                    slot_hold,
+                    memory_sample: Box::new(memory_sample),
+                    sampled_at_unix_ms,
+                    boot_ns,
+                }
+            }
+            Err(error) => OwnerMessage::SampleFailed {
+                sample_gen,
+                error: format!("{error:#}"),
+            },
+        };
+        if owner_tx.send(reply).is_err() {
+            death_guard.clean_exit = true;
+            return;
+        }
+    }
+    death_guard.clean_exit = true;
+}

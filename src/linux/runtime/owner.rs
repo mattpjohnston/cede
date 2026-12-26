@@ -1,0 +1,728 @@
+//! Single-owner scheduler thread: owns `SchedulerState` and dispatches effects without I/O.
+#[cfg(test)]
+use super::cleanup::CleanupTestConfig;
+use super::{
+    ControlAction, JobCommand, OwnerMessage, RuntimeHealth, SamplerMessage, ScopeTarget,
+    boottime_nanos,
+    cleanup::spawn_detached_cleanup,
+    present::{
+        JobReading, build_receipt, sample_reading, send_control_reply, to_receipt_reserved,
+        update_queued_snapshots,
+    },
+};
+use crate::{
+    linux::{MemorySample, cgroup::JobCgroup, workload::QueueAnnouncement},
+    receipt::{
+        Boundary, GroupLimit, Memory, Receipt, WaitReason, WaitRecord, WaitResolution, now_unix_ms,
+    },
+};
+use cede::{
+    is_same_or_descendant,
+    scheduler::{
+        ClientNotice, ConnId, Effect, Event, JobId, JobPhase, PoolId, QueryKind, ReplyId,
+        RunRequest, SchedulerConfig, SchedulerState, ScopeInfo, TeardownRunner,
+    },
+};
+use std::{
+    collections::BTreeMap,
+    num::NonZeroU64,
+    os::fd::OwnedFd,
+    sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    },
+    time::Duration,
+};
+use uuid::Uuid;
+
+pub(super) struct SampleSnapshot {
+    pub memory_sample: MemorySample,
+    pub sampled_at_unix_ms: u64,
+}
+
+pub(super) struct OwnerJob {
+    pub uuid: Uuid,
+    pub job_tx: mpsc::Sender<JobCommand>,
+    pub requested_bytes: NonZeroU64,
+    pub limit_bytes: Option<NonZeroU64>,
+    pub wait_ms: u64,
+    pub queued_at_unix_ms: Option<u64>,
+    pub deadline_unix_ms: Option<u64>,
+    pub last_wait_reason: Option<WaitReason>,
+    pub reading: Option<JobReading>,
+    pub wait_record: Option<WaitRecord>,
+    pub recheck_memory: Option<Memory>,
+    pub live: Option<ScopeInfo>,
+    pub cgroup: Option<Arc<JobCgroup>>,
+    pub pidfd: Option<Arc<OwnedFd>>,
+    pub stop_fd: Option<Arc<OwnedFd>>,
+    pub uncollected_receipt: Option<Receipt>,
+    pub finalizing_receipt: Option<Receipt>,
+    pub launch_error: Option<String>,
+}
+
+pub(super) struct ControlWaiter {
+    pub control_tx: mpsc::Sender<ControlAction>,
+    pub kind: PendingControl,
+}
+
+pub(super) enum PendingControl {
+    Status {
+        host: String,
+        actor: u32,
+        now_ms: u64,
+    },
+    Inspect {
+        id: JobId,
+        host: String,
+        actor: u32,
+        now_ms: u64,
+    },
+    Cancel {
+        id: JobId,
+        host: String,
+        actor: u32,
+        now_ms: u64,
+        last_boundary: Option<Boundary>,
+        enforced_limits: Vec<GroupLimit>,
+        live: Option<ScopeInfo>,
+    },
+}
+
+struct Owner {
+    state: SchedulerState,
+    host: String,
+    uid: u32,
+    armed_timer: Option<u64>,
+    self_tx: mpsc::Sender<OwnerMessage>,
+    sampler_tx: mpsc::Sender<SamplerMessage>,
+    health: Arc<RuntimeHealth>,
+    jobs: BTreeMap<JobId, OwnerJob>,
+    connection_to_job: BTreeMap<ConnId, JobId>,
+    controls: BTreeMap<ReplyId, ControlWaiter>,
+    latest_sample: Option<SampleSnapshot>,
+    active_slot_hold: Option<u64>,
+    released_slot_hold: u64,
+    fatal_stop: bool,
+    clean_exit: bool,
+    #[cfg(test)]
+    cleanup_test: CleanupTestConfig,
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // Record fatal health before waking stop_fds or dropping job channels so
+        // woken connection threads always see the fatal error immediately.
+        if !self.clean_exit {
+            self.health.record_fatal(
+                "The service scheduler thread died. Stopping the service.".to_owned(),
+            );
+        }
+        for job in self.jobs.values() {
+            if let Some(fd) = &job.stop_fd {
+                let _ = rustix::io::write(fd, &1u64.to_ne_bytes());
+            }
+        }
+        self.jobs.clear();
+        self.controls.clear();
+    }
+}
+
+impl Owner {
+    fn resolve_parent(&self, caller_cgroup: &str, ancestors: &[(u32, u64)]) -> Option<JobId> {
+        for (&id, meta) in &self.jobs {
+            // Use the recorded path: detached cleanup takes the cgroup handle, but
+            // a survivor in that scope is still this job's child.
+            if meta
+                .live
+                .as_ref()
+                .is_some_and(|live| is_same_or_descendant(caller_cgroup, &live.scope))
+            {
+                return Some(id);
+            }
+        }
+        for &(pid, ticks) in ancestors {
+            for (&id, meta) in &self.jobs {
+                if meta
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| live.pid == pid && live.start_ticks == ticks)
+                {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    fn running_targets(&self, exclude: Option<JobId>) -> Vec<ScopeTarget> {
+        self.state
+            .jobs()
+            .iter()
+            .filter(|(id, _)| Some(**id) != exclude)
+            .filter_map(|(&id, job)| {
+                let live = match &job.phase {
+                    JobPhase::Running { live, .. } => Some(live),
+                    JobPhase::Draining(draining) => draining.live.as_ref(),
+                    _ => None,
+                }?;
+                Some(ScopeTarget {
+                    id,
+                    pid: live.pid,
+                    start_ticks: live.start_ticks,
+                })
+            })
+            .collect()
+    }
+
+    fn wake_job(meta: &OwnerJob, command: JobCommand) {
+        let _ = meta.job_tx.send(command);
+        if let Some(fd) = &meta.stop_fd {
+            let _ = rustix::io::write(fd, &1u64.to_ne_bytes());
+        }
+    }
+
+    fn send_sampler(&mut self, message: SamplerMessage) {
+        if self.sampler_tx.send(message).is_err() {
+            self.health
+                .record_fatal("The service sampler thread died. Stopping the service.".to_owned());
+            self.fatal_stop = true;
+        }
+    }
+
+    fn step_timer_if_due(&mut self, target_ns: u64) -> Option<Duration> {
+        let now_ns = boottime_nanos();
+        if now_ns >= target_ns {
+            self.armed_timer = None;
+            let effects = self.state.step(Event::TimerFired(now_ns));
+            self.dispatch(effects);
+            None
+        } else {
+            Some(Duration::from_nanos(target_ns - now_ns).min(Duration::from_secs(1)))
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn dispatch(&mut self, effects: Vec<Effect>) {
+        update_queued_snapshots(&self.state, self.latest_sample.as_ref(), &mut self.jobs);
+        let mut pending_sample: Option<u64> = None;
+        for effect in effects {
+            match effect {
+                Effect::RequestSample { sample_gen, .. } => {
+                    pending_sample = Some(sample_gen);
+                }
+                Effect::ArmTimer(deadline) => {
+                    self.armed_timer = deadline;
+                }
+                Effect::PrepareScope(id, _, _, reserved) => {
+                    let running_targets = self.running_targets(Some(id));
+                    let parent_sample = self.latest_sample.as_ref().map(|snapshot| {
+                        let limit = self.jobs.get(&id).and_then(|meta| meta.limit_bytes);
+                        let reading = sample_reading(snapshot, limit, reserved);
+                        (reading, snapshot.memory_sample.cgroup.clone())
+                    });
+                    if let Some(meta) = self.jobs.get_mut(&id) {
+                        let was_queued = meta.queued_at_unix_ms.is_some();
+                        if let Some(queued_at) = meta.queued_at_unix_ms {
+                            let now_ms = now_unix_ms().unwrap_or(queued_at);
+                            meta.wait_record = Some(WaitRecord {
+                                queued_at_unix_ms: queued_at,
+                                deadline_unix_ms: meta.deadline_unix_ms.unwrap_or(queued_at),
+                                wait_ms: meta.wait_ms,
+                                ended_at_unix_ms: now_ms.max(queued_at),
+                                reason: meta.last_wait_reason.unwrap_or(WaitReason::Memory),
+                                resolution: WaitResolution::Admitted,
+                            });
+                        }
+                        let (parent_memory, parent_cgroup) =
+                            if let Some((reading, cgroup)) = parent_sample {
+                                let memory = reading.memory.clone();
+                                meta.reading = Some(reading);
+                                (Some(memory), Some(cgroup))
+                            } else {
+                                (None, None)
+                            };
+                        let _ = meta.job_tx.send(JobCommand::PrepareScope {
+                            reserved: to_receipt_reserved(reserved),
+                            parent_memory,
+                            parent_cgroup,
+                            running_targets,
+                            was_queued,
+                        });
+                    }
+                }
+                Effect::ReleaseGo(id, reserved) => {
+                    if let Some(meta) = self.jobs.get(&id) {
+                        let _ = meta.job_tx.send(JobCommand::ReleaseGo {
+                            reserved: to_receipt_reserved(reserved),
+                        });
+                    }
+                }
+                Effect::AbortScope(id) => {
+                    if let Some(meta) = self.jobs.get(&id) {
+                        Self::wake_job(meta, JobCommand::AbortScope);
+                    }
+                }
+                Effect::SaveReceipt(id, phase, outcome, reserved) => {
+                    if let Some((receipt, refused_scoped_limit, started_job)) = build_receipt(
+                        &self.state,
+                        self.latest_sample.as_ref(),
+                        &self.host,
+                        self.uid,
+                        &mut self.jobs,
+                        id,
+                        phase,
+                        outcome,
+                        reserved,
+                    ) && let Some(meta) = self.jobs.get(&id)
+                    {
+                        Self::wake_job(
+                            meta,
+                            JobCommand::SaveReceipt {
+                                phase,
+                                receipt: Box::new(receipt),
+                                refused_scoped_limit,
+                                started_job,
+                            },
+                        );
+                    }
+                }
+                Effect::SignalScope(reply_id, id, live) => {
+                    if let Some(waiter) = self.controls.get_mut(&reply_id)
+                        && let Some(meta) = self.jobs.get(&id)
+                    {
+                        if let PendingControl::Cancel {
+                            last_boundary,
+                            enforced_limits,
+                            live: saved_live,
+                            ..
+                        } = &mut waiter.kind
+                        {
+                            *last_boundary = meta.reading.as_ref().map(|r| r.boundary.clone());
+                            *enforced_limits = meta
+                                .reading
+                                .as_ref()
+                                .map_or_else(Vec::new, |r| r.memory.limits.clone());
+                            *saved_live = Some(live.clone());
+                        }
+                        if let (Some(cgroup), Some(pidfd)) = (&meta.cgroup, &meta.pidfd) {
+                            let _ = waiter.control_tx.send(ControlAction::SignalScope {
+                                job_id: id,
+                                live,
+                                cgroup: Arc::clone(cgroup),
+                                pidfd: Arc::clone(pidfd),
+                            });
+                        } else {
+                            let _ = waiter.control_tx.send(ControlAction::CancelDone(Err(
+                                anyhow::anyhow!(
+                                    "Cede does not hold a live process handle for workload {}. Nothing cancelled.",
+                                    meta.uuid
+                                ),
+                            )));
+                            self.controls.remove(&reply_id);
+                        }
+                    }
+                }
+                Effect::TeardownScope {
+                    id,
+                    scope,
+                    sigterm,
+                    runner,
+                } => match runner {
+                    TeardownRunner::JobThread => {
+                        if let Some(meta) = self.jobs.get(&id) {
+                            Self::wake_job(meta, JobCommand::Teardown { sigterm });
+                        }
+                    }
+                    TeardownRunner::DetachedCleanup => {
+                        let (cgroup, pidfd, stop_fd) =
+                            self.jobs.get_mut(&id).map_or((None, None, None), |meta| {
+                                (meta.cgroup.take(), meta.pidfd.take(), meta.stop_fd.take())
+                            });
+                        if let Err(message) = spawn_detached_cleanup(
+                            self.self_tx.clone(),
+                            id,
+                            &scope,
+                            cgroup,
+                            pidfd,
+                            stop_fd,
+                            sigterm,
+                            #[cfg(test)]
+                            &self.cleanup_test,
+                        ) {
+                            self.health.record_fatal(message);
+                            self.fatal_stop = true;
+                            return;
+                        }
+                    }
+                },
+                Effect::WatchPidfd(id) => {
+                    if let Some(meta) = self.jobs.get(&id) {
+                        let _ = meta.job_tx.send(JobCommand::WatchPidfd);
+                    }
+                }
+                Effect::NotifyClient(connection_id, notice) => {
+                    if let Some(&id) = self.connection_to_job.get(&connection_id)
+                        && let Some(meta) = self.jobs.get_mut(&id)
+                    {
+                        match notice {
+                            ClientNotice::Queued {
+                                reason, wait_ms, ..
+                            } => {
+                                let now_ms = now_unix_ms().unwrap_or(0);
+                                let deadline_unix_ms = now_ms.saturating_add(wait_ms);
+                                let wait_reason = WaitReason::from(reason);
+                                meta.queued_at_unix_ms = Some(now_ms);
+                                meta.deadline_unix_ms = Some(deadline_unix_ms);
+                                meta.last_wait_reason = Some(wait_reason);
+                                let binding_limit = if wait_reason == WaitReason::Memory {
+                                    meta.reading
+                                        .as_ref()
+                                        .and_then(|reading| reading.memory.binding_limit.clone())
+                                } else {
+                                    None
+                                };
+                                let _ = meta.job_tx.send(JobCommand::Queued(QueueAnnouncement {
+                                    id: meta.uuid,
+                                    reason: wait_reason,
+                                    deadline_unix_ms,
+                                    binding_limit,
+                                }));
+                            }
+                            other => {
+                                let _ = meta.job_tx.send(JobCommand::Notify(other));
+                            }
+                        }
+                    }
+                }
+                Effect::ReplyControl(reply_id, snapshot) => {
+                    if let Some(waiter) = self.controls.remove(&reply_id) {
+                        send_control_reply(&self.state, &self.jobs, waiter, snapshot);
+                    }
+                }
+                Effect::ExitService => {}
+            }
+        }
+        // Tell finished connection threads their job is done only after
+        // SchedulerState has removed the job. Drop owner-held handles before
+        // sending JobDone so final closes stay off the owner thread.
+        let removed: Vec<JobId> = self
+            .jobs
+            .keys()
+            .copied()
+            .filter(|id| !self.state.jobs().contains_key(id))
+            .collect();
+        for id in removed {
+            if let Some(meta) = self.jobs.remove(&id) {
+                let (job_tx, stop_fd, error_detail) = {
+                    let OwnerJob {
+                        job_tx,
+                        stop_fd,
+                        launch_error,
+                        ..
+                    } = meta;
+                    (job_tx, stop_fd, launch_error)
+                };
+                let _ = job_tx.send(JobCommand::JobDone { error_detail });
+                if let Some(fd) = stop_fd {
+                    let _ = rustix::io::write(&fd, &1u64.to_ne_bytes());
+                }
+            }
+        }
+        self.connection_to_job
+            .retain(|_, id| self.state.jobs().contains_key(id));
+        // Release foreground.lock on the sampler thread whenever no job holds a
+        // reservation, naming the exact hold ID before requesting a fresh sample.
+        let any_reserving = self
+            .state
+            .jobs()
+            .values()
+            .any(|job| job.phase.holds_reservation());
+        if !any_reserving && let Some(hold_id) = self.active_slot_hold.take() {
+            self.released_slot_hold = self.released_slot_hold.max(hold_id);
+            self.send_sampler(SamplerMessage::ReleaseSlot { hold_id });
+        }
+        if let Some(sample_gen) = pending_sample {
+            let targets = self.running_targets(None);
+            self.send_sampler(SamplerMessage::Read {
+                sample_gen,
+                targets,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_message(&mut self, message: OwnerMessage) {
+        let effects = match message {
+            OwnerMessage::Submit {
+                connection_id,
+                id,
+                uuid,
+                requested_bytes,
+                limit_bytes,
+                wait_ms,
+                caller_cgroup,
+                ancestors,
+                job_tx,
+            } => {
+                let parent = self.resolve_parent(&caller_cgroup, &ancestors);
+                self.connection_to_job.insert(connection_id, id);
+                self.jobs.insert(
+                    id,
+                    OwnerJob {
+                        uuid,
+                        job_tx,
+                        requested_bytes,
+                        limit_bytes,
+                        wait_ms,
+                        queued_at_unix_ms: None,
+                        deadline_unix_ms: None,
+                        last_wait_reason: None,
+                        reading: None,
+                        wait_record: None,
+                        recheck_memory: None,
+                        live: None,
+                        cgroup: None,
+                        pidfd: None,
+                        stop_fd: None,
+                        uncollected_receipt: None,
+                        finalizing_receipt: None,
+                        launch_error: None,
+                    },
+                );
+                self.state.step(Event::RunSubmitted(
+                    connection_id,
+                    RunRequest {
+                        id,
+                        pool: PoolId::DEFAULT,
+                        parent,
+                        requested_bytes,
+                        limit_bytes,
+                        wait_ms,
+                    },
+                ))
+            }
+            OwnerMessage::SampleReady {
+                sample_gen,
+                mut sample,
+                slot_hold,
+                memory_sample,
+                sampled_at_unix_ms,
+                boot_ns,
+            } => {
+                if let Some(hold_id) = slot_hold {
+                    if hold_id > self.released_slot_hold {
+                        self.active_slot_hold = Some(
+                            self.active_slot_hold
+                                .map_or(hold_id, |cur| cur.max(hold_id)),
+                        );
+                    } else {
+                        sample.slot_free = false;
+                    }
+                }
+                self.latest_sample = Some(SampleSnapshot {
+                    memory_sample: *memory_sample,
+                    sampled_at_unix_ms,
+                });
+                self.state.step(Event::SampleReady {
+                    sample_gen,
+                    sample,
+                    boot_ns,
+                })
+            }
+            OwnerMessage::SampleFailed { sample_gen, error } => {
+                self.state.step(Event::SampleFailed { sample_gen, error })
+            }
+            OwnerMessage::ScopePrepared(payload) => {
+                let super::PreparedScopePayload {
+                    id,
+                    live,
+                    sample,
+                    created_scope,
+                    memory,
+                    boundary,
+                    sampled_at_unix_ms,
+                    cgroup,
+                    pidfd,
+                    stop_fd,
+                } = *payload;
+                if let Some(meta) = self.jobs.get_mut(&id) {
+                    meta.live = Some(live.clone());
+                    meta.reading = Some(JobReading {
+                        memory: *memory,
+                        boundary,
+                        sampled_at_unix_ms,
+                    });
+                    meta.cgroup = Some(cgroup);
+                    meta.pidfd = Some(pidfd);
+                    meta.stop_fd = Some(stop_fd);
+                }
+                self.state.step(Event::ScopePrepared {
+                    id,
+                    live,
+                    sample,
+                    created_scope,
+                })
+            }
+            OwnerMessage::LaunchStarted(id) => self.state.step(Event::LaunchStarted(id)),
+            OwnerMessage::LaunchFailed {
+                id,
+                scope,
+                recheck_memory,
+                message,
+            } => {
+                if let Some(meta) = self.jobs.get_mut(&id) {
+                    meta.recheck_memory = recheck_memory.map(|memory| *memory);
+                    meta.launch_error = Some(message);
+                }
+                self.state.step(Event::LaunchFailed { id, scope })
+            }
+            OwnerMessage::ReceiptSaved { id, phase, result } => {
+                self.state.step(Event::ReceiptSaved(id, phase, result))
+            }
+            OwnerMessage::JobExited { id, outcome } => {
+                self.state.step(Event::JobExited(id, outcome))
+            }
+            OwnerMessage::ScopeTornDown(id) => self.state.step(Event::ScopeTornDown(id)),
+            OwnerMessage::CancelRequested {
+                reply,
+                id,
+                pid,
+                start_ticks,
+                boot_ns,
+                host,
+                actor,
+                now_ms,
+                control_tx,
+            } => {
+                let (last_boundary, enforced_limits, live) =
+                    self.jobs.get(&id).map_or_default(|meta| {
+                        (
+                            meta.reading.as_ref().map(|r| r.boundary.clone()),
+                            meta.reading
+                                .as_ref()
+                                .map_or_else(Vec::new, |r| r.memory.limits.clone()),
+                            meta.live.clone(),
+                        )
+                    });
+                self.controls.insert(
+                    reply,
+                    ControlWaiter {
+                        control_tx,
+                        kind: PendingControl::Cancel {
+                            id,
+                            host,
+                            actor,
+                            now_ms,
+                            last_boundary,
+                            enforced_limits,
+                            live,
+                        },
+                    },
+                );
+                self.state.step(Event::CancelRequested {
+                    reply,
+                    id,
+                    pid,
+                    start_ticks,
+                    boot_ns,
+                })
+            }
+            OwnerMessage::CancelSignaled { reply, id } => {
+                self.state.step(Event::CancelSignaled(reply, id))
+            }
+            OwnerMessage::ControlQuery {
+                reply,
+                query,
+                host,
+                actor,
+                now_ms,
+                control_tx,
+            } => {
+                let kind = match query {
+                    QueryKind::Status { .. } => PendingControl::Status {
+                        host,
+                        actor,
+                        now_ms,
+                    },
+                    QueryKind::Inspect(id) => PendingControl::Inspect {
+                        id,
+                        host,
+                        actor,
+                        now_ms,
+                    },
+                };
+                self.controls
+                    .insert(reply, ControlWaiter { control_tx, kind });
+                self.state.step(Event::ControlQuery(reply, query))
+            }
+            OwnerMessage::WorkerDied(id) => self.state.step(Event::WorkerDied(id)),
+            OwnerMessage::SamplerDied(reason) => {
+                self.health.record_fatal(reason);
+                self.fatal_stop = true;
+                return;
+            }
+            #[cfg(test)]
+            OwnerMessage::PanicForTest => {
+                panic!("simulated scheduler owner thread failure");
+            }
+        };
+        self.dispatch(effects);
+    }
+}
+
+pub(super) fn owner_loop(
+    host: String,
+    uid: u32,
+    owner_rx: &mpsc::Receiver<OwnerMessage>,
+    self_tx: mpsc::Sender<OwnerMessage>,
+    sampler_tx: mpsc::Sender<SamplerMessage>,
+    health: Arc<RuntimeHealth>,
+    #[cfg(test)] cleanup_test: CleanupTestConfig,
+) {
+    let mut owner = Owner {
+        state: SchedulerState::new(SchedulerConfig::default()),
+        host,
+        uid,
+        armed_timer: None,
+        self_tx,
+        sampler_tx,
+        health,
+        jobs: BTreeMap::new(),
+        connection_to_job: BTreeMap::new(),
+        controls: BTreeMap::new(),
+        latest_sample: None,
+        active_slot_hold: None,
+        released_slot_hold: 0,
+        fatal_stop: false,
+        clean_exit: false,
+        #[cfg(test)]
+        cleanup_test,
+    };
+    loop {
+        if owner.fatal_stop {
+            return;
+        }
+        let next = match owner.armed_timer {
+            None => owner_rx.recv().ok(),
+            Some(target_ns) => {
+                let Some(wait) = owner.step_timer_if_due(target_ns) else {
+                    continue;
+                };
+                match owner_rx.recv_timeout(wait) {
+                    Ok(message) => Some(message),
+                    Err(RecvTimeoutError::Timeout) => {
+                        let _ = owner.step_timer_if_due(target_ns);
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => None,
+                }
+            }
+        };
+        let Some(message) = next else {
+            owner.clean_exit = true;
+            break;
+        };
+        owner.handle_message(message);
+    }
+}
