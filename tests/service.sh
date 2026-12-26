@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run only inside a disposable bounded scope. No installed service is needed.
+# Run only inside a disposable bounded slice. No installed service is needed.
 set -euo pipefail
 bin=$(realpath "$1")
 state=$(mktemp -d)
@@ -25,6 +25,12 @@ cleanup() {
   if [[ -s "$state/trap-pid" ]]; then
     kill -KILL "$(<"$state/trap-pid")" 2>/dev/null || true
   fi
+  local pf
+  for pf in "$state"/td-*.pid; do
+    if [[ -s $pf ]]; then
+      kill -KILL "$(<"$pf")" 2>/dev/null || true
+    fi
+  done
   local p
   for p in "$locker" "$bystander" "$client" "$owner" "$r1" "$r2" "$r3" "$ext_pid" "$reader"; do
     if [[ -n $p ]]; then
@@ -266,10 +272,14 @@ for i in 1 2; do
 done
 wait_for test -e sib-ready.1
 wait_for test -e sib-ready.2
+service_slice_cg="${service_cg%/*}"
 if cmp -s sib-caller.1 sib-caller.2; then exit 1; fi
 test "$(<sib-caller.1)" != "$service_cg"
-test "$(<sib-command.1)" = "$service_cg"
-test "$(<sib-command.2)" = "$service_cg"
+test "$(<sib-command.1)" != "$service_cg"
+test "$(<sib-command.2)" != "$service_cg"
+test "$(<sib-command.1)" != "$(<sib-command.2)"
+case $(<sib-command.1) in "$service_slice_cg"/cede-*.scope) ;; *) exit 1 ;; esac
+case $(<sib-command.2) in "$service_slice_cg"/cede-*.scope) ;; *) exit 1 ;; esac
 "$bin" status --json | jq -e '
   .total_reserved_bytes == 83886080 and (.workloads | length) == 2
 ' >/dev/null
@@ -780,6 +790,158 @@ client=
 "$bin" inspect "$fin_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .view.state == "completed" and .view.stale == false' >/dev/null
 wait_for service_idle
 echo 'PASS: finalising workload stays conservative until receipt save completes'
+
+# Teardown helpers for cgroup cancel and leftover-child checks.
+start_td() {
+  local pidfile=$1 err=$2
+  shift 2
+  rm -f "$pidfile" "$err"
+  "$bin" run --service "$@" 2>"$err" &
+  client=$!
+  wait_for test -s "$pidfile"
+  wait_for grep -q '^cede: receipt ' "$err"
+  td_id=$(awk '/^cede: receipt / {print $3}' "$err")
+  td_pid=$(<"$pidfile")
+}
+assert_dead() {
+  # A dead process stays visible until its new parent collects it.
+  if [[ -r /proc/$1/stat && $(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null) == [^ZX]* ]]; then
+    echo "FAIL: $2 ($1) survived" >&2
+    exit 1
+  fi
+}
+assert_held_while_alive() {
+  local pid=$1 err=$2 comp_rc=0
+  sleep .3
+  kill -0 "$pid"
+  "$bin" status --json | jq -e '.total_reserved_bytes == 83886080' >/dev/null
+  "$bin" run --service --need-mib 80 -- touch unexpected 2>"$err" || comp_rc=$?
+  test "$comp_rc" = 75
+  test ! -e unexpected
+}
+
+# A job's shutdown handler can still run commands after a cancel. Many children
+# make the first round of signals slow enough to overlap the handler.
+rm -f td-handler.done td-handler.broken
+# shellcheck disable=SC2016 # The job shell expands these.
+start_td td-handler.pid td-handler.err --need-mib 40 -- sh -c '
+  trap "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep .01 || touch td-handler.broken; done; touch td-handler.done; exit 0" TERM
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do sleep 25 & done
+  echo "$$" >td-handler.pid
+  wait'
+"$bin" cancel "$td_id" >/dev/null
+rc=0; wait "$client" || rc=$?; client=''
+test "$rc" = 0
+test -e td-handler.done
+test ! -e td-handler.broken
+wait_for service_idle
+echo 'PASS: cancel let a shutdown handler finish its own commands'
+
+# Cancel stops a job and its background child (with or without --limit-mib).
+for mode in plain scoped; do
+  extra=()
+  if [[ $mode == scoped ]]; then extra=(--limit-mib 60); fi
+  # shellcheck disable=SC2016 # The job shells expand these.
+  start_td "td-child-$mode.pid" "td-child-$mode.err" --need-mib 40 "${extra[@]}" -- \
+    sh -c 'sleep 25 & echo "$!" >"$1"; wait' _ "$state/td-child-$mode.pid"
+  "$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+  rc=0; wait "$client" || rc=$?; client=''
+  test "$rc" = 143
+  assert_dead "$td_pid" "background child ($mode)"
+  "$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"signaled", signal:15}' >/dev/null
+  wait_for service_idle
+done
+echo 'PASS: cancel stopped the job and its background child'
+
+# A child ignoring SIGTERM holds the reservation during grace until cgroup.kill.
+rm -f td-ign-comp.err
+# shellcheck disable=SC2016 # The job shells expand these.
+start_td td-ign.pid td-ign.err --need-mib 80 -- \
+  sh -c 'sh -c '\''trap "" TERM; echo "$$" >"$1"; exec sleep 25'\'' _ "$1" & wait' _ "$state/td-ign.pid"
+"$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+assert_held_while_alive "$td_pid" td-ign-comp.err
+rc=0; wait "$client" || rc=$?; client=''
+test "$rc" = 143
+assert_dead "$td_pid" "SIGTERM-ignoring child"
+"$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"signaled", signal:15}' >/dev/null
+wait_for service_idle
+echo 'PASS: SIGTERM-ignoring child held the reservation until cgroup.kill emptied the cgroup'
+
+# A setsid double-forked child stays in the job's cgroup and is stopped by cancel.
+# shellcheck disable=SC2016 # The job shells expand these.
+start_td td-setsid.pid td-setsid.err --need-mib 40 -- \
+  sh -c 'setsid sh -c '\''sleep 25 </dev/null >/dev/null 2>&1 & echo "$!" >"$1"'\'' _ "$1" </dev/null >/dev/null 2>&1; exec sleep 25' _ "$state/td-setsid.pid"
+"$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+rc=0; wait "$client" || rc=$?; client=''
+test "$rc" = 143
+assert_dead "$td_pid" "setsid child"
+"$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"signaled", signal:15}' >/dev/null
+wait_for service_idle
+echo 'PASS: cancel stopped a setsid double-forked child'
+
+# Natural exit with a leftover child holds the reservation until empty and keeps exit code.
+rm -f td-left-comp.err
+# shellcheck disable=SC2016 # The job shells expand these.
+start_td td-left.pid td-left.err --need-mib 80 -- \
+  sh -c 'sh -c '\''trap "" TERM; echo "$$" >"$1"; exec sleep 25'\'' _ "$1" </dev/null >/dev/null 2>&1 & while ! test -s "$1"; do sleep .01; done; exit 7' _ "$state/td-left.pid"
+assert_held_while_alive "$td_pid" td-left-comp.err
+rc=0; wait "$client" || rc=$?; client=''
+test "$rc" = 7
+assert_dead "$td_pid" "leftover child"
+"$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"exited", code:7}' >/dev/null
+wait_for service_idle
+echo 'PASS: natural exit tore down leftover child, held reservation until empty, and kept exit code'
+
+# Cancelling a job also stops child jobs it submitted in sibling scopes.
+rm -f td-sub-child.err
+# shellcheck disable=SC2016 # The job shells expand these.
+start_td td-sub-child.pid td-sub-parent.err --need-mib 40 -- \
+  sh -c '"$1" run --service --need-mib 20 -- sh -c '\''echo "$$" >"$1"; exec sleep 25'\'' _ "$2" 2>"$3" & wait' _ "$bin" "$state/td-sub-child.pid" "$state/td-sub-child.err"
+wait_for grep -q '^cede: receipt ' td-sub-child.err
+td_sub_id=$(awk '/^cede: receipt / {print $3}' td-sub-child.err)
+"$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+rc=0; wait "$client" || rc=$?; client=''
+test "$rc" = 143
+wait_for service_idle
+assert_dead "$td_pid" "submitted sibling-scope child"
+"$bin" inspect "$td_sub_id" --json | jq -e '.outcome == {kind:"signaled", signal:15}' >/dev/null
+echo 'PASS: cancelling a job also stopped a child job it submitted in a sibling scope'
+
+# A nested submission from a parent that is being cancelled must be refused,
+# and cancelling a parent also cancels a queued child it submitted.
+rm -f td-nest.pid td-nest.err td-nest-c.rc td-nest-c.err td-nest-escaped
+# shellcheck disable=SC2016 # The job shells expand these.
+start_td td-nest.pid td-nest.err --need-mib 40 -- \
+  sh -c 'trap '\''rc=0; "$1" run --service --need-mib 10 -- touch "$2" 2>"$3" || rc=$?; echo "$rc" >"$4"; exit 0'\'' TERM; echo "$$" >"$5"; while :; do sleep .05; done' \
+  _ "$bin" "$state/td-nest-escaped" "$state/td-nest-c.err" "$state/td-nest-c.rc" "$state/td-nest.pid"
+"$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+rc=0; wait "$client" || rc=$?; client=''
+wait_for service_idle
+test "$(<td-nest-c.rc)" = 1
+grep -F 'parent workload is stopping' td-nest-c.err >/dev/null
+test ! -e td-nest-escaped
+
+rm -f td-qhold.ready td-qhold.rel td-qhold.err td-qp.pid td-qp.err td-qc.err td-qchild-escaped
+# shellcheck disable=SC2016 # The job shells expand these.
+"$bin" run --service --need-mib 60 -- \
+  sh -c 'touch "$1"; while ! test -f "$2"; do sleep .01; done' _ "$state/td-qhold.ready" "$state/td-qhold.rel" 2>td-qhold.err &
+r1=$!
+wait_for test -e td-qhold.ready
+# shellcheck disable=SC2016 # The job shells expand these.
+start_td td-qp.pid td-qp.err --need-mib 20 -- \
+  sh -c 'echo "$$" >"$1"; "$2" run --service --need-mib 70 --wait 10s -- touch "$3" 2>"$4" & wait' \
+  _ "$state/td-qp.pid" "$bin" "$state/td-qchild-escaped" "$state/td-qc.err"
+wait_for grep -q '^cede: queued ' td-qc.err
+td_qc_id=$(awk '/^cede: receipt / {print $3}' td-qc.err)
+"$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+rc=0; wait "$client" || rc=$?; client=''
+test "$rc" = 143
+"$bin" inspect "$td_qc_id" --json | jq -e '.outcome.kind == "cancelled"' >/dev/null
+touch td-qhold.rel
+wait "$r1"; r1=''
+wait_for service_idle
+test ! -e td-qchild-escaped
+echo 'PASS: nested requests from a stopping parent were refused and queued children were cancelled'
 
 # Four active run handlers must still leave control slots open for status and
 # cancel while rejecting a fifth run request.

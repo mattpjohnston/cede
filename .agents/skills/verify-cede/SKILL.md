@@ -23,7 +23,7 @@ On shared hosts, build through `bg-compute` after checking available memory:
 free -g && bg-compute cargo build --locked
 ```
 
-Pick a fresh, nonexistent run directory under `/tmp` so parallel runs never collide, and start an isolated `cede serve` instance inside a 128 MiB systemd user scope:
+Pick a fresh, nonexistent run directory under `/tmp` so parallel runs never collide, and start an isolated `cede serve` instance inside a disposable 128 MiB systemd user slice:
 
 ```bash
 RUN_DIR="/tmp/cede-verify-$(date +%s)-$$"
@@ -38,7 +38,7 @@ The `launch` subcommand enforces these checks:
 - It verifies that the unique systemd user scope unit `cede-verify-<hash>.scope` is not already loaded.
 - It writes `$RUN_DIR/state.json` atomically before spawning `cede serve` and updates it with the exact PID, process group ID, session ID, `/proc/<pid>/stat` start ticks, binary SHA-256 digest, and scope unit before waiting for readiness.
 - It waits until `service.log` prints `cede: service ready`, `/proc/net/unix` and `/proc/<pid>/fd` confirm this run owns the listening `owner.sock` inode, `/proc/<pid>/exe` resolves to `target/debug/cede`, `cede doctor --json` passes with `cancel` permission, and `cede status --json` reports `service_state` as `"running"` with the 128 MiB enforced limit.
-- It stops only the processes and transient scope unit it started if startup fails, times out, or receives `SIGINT` or `SIGTERM`.
+- It stops only the processes, transient scope unit, and disposable slice it started if startup fails, times out, or receives `SIGINT` or `SIGTERM`.
 
 Two verification runs can execute side by side when each uses a distinct `--run-dir`. Never drive a `cede serve` instance that was not started by the active `--run-dir`.
 
@@ -89,7 +89,7 @@ Always run cleanup after both passing and failed runs:
 The `cleanup` subcommand performs these steps:
 
 - It touches recorded release sentinels and stops only the job and service PIDs recorded in `state.json` after verifying their `/proc/<pid>/stat` process group, session ID, and start ticks match. It never kills processes by name.
-- It stops the run's transient `cede-verify-<hash>.scope` unit if it is still loaded and waits until systemd reports `not-found`.
+- It stops the run's transient `cede-verify-<hash>.scope` unit and stops and reverts its disposable `<slice>-cedeverify_<hash>.slice` unit.
 - It deletes `$RUN_DIR/scratch/` and `$RUN_DIR/state.json`.
 - It preserves `$RUN_DIR/evidence/` and prints the exact preserved file list in JSON.
 
