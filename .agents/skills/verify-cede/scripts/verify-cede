@@ -243,7 +243,7 @@ def check_json_assertions(data: Any, exprs: list[str], absents: list[str]) -> li
             failures.append(f"{expr}: got {actual!r}")
         elif op == "~=" and str(expected) not in str(actual):
             failures.append(f"{expr}: {str(expected)!r} not in {str(actual)!r}")
-        elif op in num_ops and (not isinstance(actual, (int, float)) or not isinstance(expected, (int, float)) or not num_ops[op](actual, expected)):
+        elif op in num_ops and (isinstance(actual, bool) or not isinstance(actual, (int, float)) or not isinstance(expected, (int, float)) or not num_ops[op](actual, expected)):
             failures.append(f"{expr}: got {actual!r}")
     return failures
 
@@ -541,20 +541,22 @@ def cmd_seed_offline(args: argparse.Namespace) -> NoReturn:
     boundary = {"kind": "created_scope", "cgroup": "/pool/job.scope", "requested_limit_bytes": 128 * mib, "covers": ["command", "ordinary_children"], "leaves_outside": ["caller_cgroup", "sibling_scopes", "other_cgroups", "external_services"]}
     mk = lambda sc, rid, ts, req, out, hr=None: {
         "schema": sc, "id": rid, "host": "offline-host", "uid": uid, "sampled_at_unix_ms": ts, "recorded_at_unix_ms": ts + 100, "requested_bytes": req,
-        "memory": {"available_bytes": 512 * mib, "reserve_bytes": 64 * mib, "ceiling_bytes": 128 * mib, "cgroup_free_bytes": 100 * mib, "headroom_bytes": 100 * mib if hr is None else hr, **({"limits": limits} if sc >= 2 else {})},
-        "outcome": out, **({"boundary": boundary} if sc >= 3 else {}),
+        "memory": {"available_bytes": 512 * mib, "reserve_bytes": 64 * mib, "ceiling_bytes": 128 * mib, "cgroup_free_bytes": 100 * mib, "headroom_bytes": 100 * mib if hr is None else hr, "limits": limits},
+        "outcome": out, "boundary": boundary,
     }
     receipts = {
-        "11111111-1111-4000-8000-000000000001": mk(1, "11111111-1111-4000-8000-000000000001", 1700000001000, 16 * mib, {"kind": "exited", "code": 0}),
-        "11111111-1111-4000-8000-000000000002": mk(2, "11111111-1111-4000-8000-000000000002", 1700000002000, 129 * mib, {"kind": "deferred", "reason": "memory"}),
+        "11111111-1111-4000-8000-000000000001": mk(3, "11111111-1111-4000-8000-000000000001", 1700000001000, 16 * mib, {"kind": "exited", "code": 0}),
+        "11111111-1111-4000-8000-000000000002": mk(3, "11111111-1111-4000-8000-000000000002", 1700000002000, 129 * mib, {"kind": "deferred", "reason": "memory"}),
         "11111111-1111-4000-8000-000000000003": mk(3, "11111111-1111-4000-8000-000000000003", 1700000003000, 16 * mib, {"kind": "uncollected"}),
         "11111111-1111-4000-8000-000000000004": mk(3, "11111111-1111-4000-8000-000000000004", 1700000004000, 16 * mib, {"kind": "exited", "code": 0}),
     }
     if args.corrupt:
-        receipts["11111111-1111-4000-8000-000000000005"] = mk(1, "11111111-1111-4000-8000-000000000005", 1700000005000, 1, {"kind": "exited", "code": 0}, 600 * mib)
+        receipts["11111111-1111-4000-8000-000000000005"] = mk(3, "11111111-1111-4000-8000-000000000005", 1700000005000, 1, {"kind": "exited", "code": 0}, 600 * mib)
+    if args.legacy:
+        receipts["11111111-1111-4000-8000-000000000006"] = mk(2, "11111111-1111-4000-8000-000000000006", 1700000006000, 16 * mib, {"kind": "exited", "code": 0})
     for rid, body in receipts.items():
         (cede_dir / f"{rid}.json").write_text(json.dumps(body, separators=(",", ":")) + "\n", encoding="utf-8")
-    emit({"ok": True, "state_dir": str(state_root), "seeded_ids": sorted(receipts), "corrupt": bool(args.corrupt)})
+    emit({"ok": True, "state_dir": str(state_root), "seeded_ids": sorted(receipts), "corrupt": bool(args.corrupt), "legacy": bool(args.legacy)})
 
 
 def cmd_cleanup(args: argparse.Namespace) -> NoReturn:
@@ -581,7 +583,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("doctor", "Check build freshness, service health, and socket ownership without writing to disk.", cmd_doctor, [("--run-dir", {"required": True})]),
         ("cli", "Run the built cede binary with assertions and evidence capture.", cmd_cli, [("--run-dir", {"required": True}), ("--state-dir", {}), ("--cwd", {}), ("--scope-max-mib", {"type": int}), ("--scope-high-mib", {"type": int}), ("--env", {"dest": "envs", "action": "append"}), ("--stdin-text", {}), ("--expect-exit", {"type": int, "default": 0}), ("--max-elapsed-ms", {"type": int}), ("--retry-s", {"type": float, "default": 0.0}), ("--assert", {"dest": "asserts", "action": "append"}), ("--assert-absent", {"dest": "absents", "action": "append"}), ("--assert-stdout", {"action": "append"}), ("--assert-not-stdout", {"action": "append"}), ("--assert-stdout-exact", {}), ("--assert-stderr", {"action": "append"}), ("--assert-exists", {"action": "append"}), ("--assert-not-exists", {"action": "append"}), ("--assert-not-in-state", {"action": "append"}), ("--save-receipt-id", {}), ("--extract", {"dest": "extracts", "action": "append"}), ("--evidence", {}), ("cli_args", {"nargs": argparse.REMAINDER})]),
         ("job", "Start, disconnect, release, or wait on managed background service workloads.", cmd_job, [("--run-dir", {"required": True}), ("action", {"choices": ("start", "kill-client", "release", "wait")}), ("--name", {"required": True}), ("--mode", {"choices": ("hold", "hold-trap", "queued"), "default": "hold"}), ("--need-mib", {"type": int, "default": 16}), ("--wait", {}), ("--exit-code", {"type": int, "default": 0}), ("--output-text", {}), ("--touch-file", {}), ("--timeout-s", {"type": float, "default": 15.0}), ("--expect-exit", {"type": int}), ("--assert-caught", {"action": "store_true"}), ("--assert-exists", {"action": "append"}), ("--assert-not-exists", {"action": "append"}), ("--evidence", {})]),
-        ("seed-offline", "Create synthetic offline receipt fixtures under the run scratch directory.", cmd_seed_offline, [("--run-dir", {"required": True}), ("--state-dir", {"required": True}), ("--corrupt", {"action": "store_true"})]),
+        ("seed-offline", "Create synthetic offline receipt fixtures under the run scratch directory.", cmd_seed_offline, [("--run-dir", {"required": True}), ("--state-dir", {"required": True}), ("--corrupt", {"action": "store_true"}), ("--legacy", {"action": "store_true"})]),
         ("cleanup", "Stop managed processes and delete scratch state while preserving evidence.", cmd_cleanup, [("--run-dir", {"required": True})]),
     ]:
         sp = sub.add_parser(name, help=hlp)

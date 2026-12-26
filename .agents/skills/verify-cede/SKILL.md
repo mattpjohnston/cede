@@ -63,7 +63,7 @@ Read the feature map in [`features/README.md`](./features/README.md) first, then
 
 - Run synchronous CLI commands through `verify-cede cli --run-dir "$RUN_DIR" ... -- <cede args>`. Pass `--scope-max-mib` or `--scope-high-mib` to execute inside a disposable systemd user scope, `--state-dir` to query an offline fixture directory, `--save-receipt-id` or `--extract` to store values for later `@var:<name>` steps, and `--assert` or `--assert-absent` for JSON checks.
 - Run concurrent background service workloads through `verify-cede job --run-dir "$RUN_DIR" <start|kill-client|release|wait> --name <name> ...` so every background PID and release sentinel stays tracked in `$RUN_DIR/state.json`.
-- Seed synthetic offline schema 1, schema 2, schema 3, uncollected, and corrupted receipts under `$RUN_DIR/scratch/` through `verify-cede seed-offline --run-dir "$RUN_DIR" --state-dir <path> [--corrupt]`.
+- Seed synthetic offline receipts (completed, deferred and uncollected, plus a corrupted or old-schema one on request) under `$RUN_DIR/scratch/` through `verify-cede seed-offline --run-dir "$RUN_DIR" --state-dir <path> [--corrupt] [--legacy]`.
 
 ## Evidence
 
