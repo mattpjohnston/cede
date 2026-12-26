@@ -1,8 +1,11 @@
 //! Atomic in-service memory reservations, bounded wait queue with fair
 //! admission, arbitrary-depth nested accounting and pidfd-backed cancellation.
 use super::{
-    MemorySample, hostname, read_cgroup_limits, read_limits_for_cgroup_path,
-    save_with_on_persisted, try_acquire_shared_slot, usage::job_bytes,
+    MemorySample,
+    cgroup::{JobCgroup, TEARDOWN_GRACE},
+    hostname, read_cgroup_limits, read_limits_for_cgroup_path, save_with_on_persisted,
+    try_acquire_shared_slot,
+    usage::job_bytes,
 };
 use crate::{
     receipt::{
@@ -15,9 +18,11 @@ use anyhow::{Context, Result, ensure};
 use cede::{
     AdmissionAction, Decision, MAX_QUEUE_BYPASSES, QueueAction, QueueCandidate, WaitBlockReason,
     arrival_can_bypass_queue, competing_reserved_bytes, decide_with_wait, is_deadline_reached,
-    select_queued_to_admit, subtree_reserved_bytes, subtree_used_bytes, target_identity_matches,
+    is_same_or_descendant, select_queued_to_admit, subtree_reserved_bytes, subtree_used_bytes,
+    target_identity_matches,
 };
 use rustix::{
+    event::{EventfdFlags, eventfd},
     process::{Pid, PidfdFlags, Signal, getuid, pidfd_open, pidfd_send_signal},
     time::{ClockId, clock_gettime},
 };
@@ -25,13 +30,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io,
     num::NonZeroU64,
     os::fd::OwnedFd,
     path::Path,
-    process::{Child, Command},
-    sync::{Condvar, Mutex},
-    time::Duration,
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -168,14 +171,17 @@ struct ReservationNode {
     // (pid, starttime ticks from /proc/<pid>/stat field 22) prevents PID reuse
     // from granting an unrelated process credit or misdirecting cancellation.
     child: Option<(u32, u64)>,
-    pidfd: Option<OwnedFd>,
+    pidfd: Option<Arc<OwnedFd>>,
+    cgroup: Option<Arc<JobCgroup>>,
+    stop_fd: Option<Arc<OwnedFd>>,
     boundary: Option<Boundary>,
     enforced_limits: Vec<GroupLimit>,
     sampled_at_unix_ms: u64,
     memory: Option<Memory>,
     wait: Option<WaitRecord>,
     lifecycle: NodeLifecycle,
-    cancel_pending: bool,
+    // Set when cancellation or post-exit teardown begins; derives cancel_pending.
+    grace_deadline: Option<Instant>,
 }
 
 struct QueuedEntry {
@@ -408,13 +414,15 @@ impl ReservationState {
             bytes: requested_bytes,
             child: None,
             pidfd: None,
+            cgroup: None,
+            stop_fd: None,
             boundary: None,
             enforced_limits: Vec::new(),
             sampled_at_unix_ms: 0,
             memory: None,
             wait: None,
             lifecycle: NodeLifecycle::Starting,
-            cancel_pending: false,
+            grace_deadline: None,
         });
         let total_after = self.total_reserved();
         // The new request is in the tree, so what a parent uses never counts
@@ -431,7 +439,22 @@ impl ReservationState {
         Ok((reserved, delta))
     }
 
-    fn find_immediate_parent(&self, ancestors: &[(u32, u64)]) -> Option<Uuid> {
+    fn find_immediate_parent(
+        &self,
+        caller_cgroup: Option<&str>,
+        ancestors: &[(u32, u64)],
+    ) -> Option<Uuid> {
+        // Match by job cgroup first so setsid or double-forked processes inside
+        // a job still attach to that job.
+        if let Some(cg) = caller_cgroup
+            && let Some(node) = self.nodes.iter().find(|n| {
+                n.cgroup
+                    .as_ref()
+                    .is_some_and(|job_cg| is_same_or_descendant(cg, job_cg.path()))
+            })
+        {
+            return Some(node.id);
+        }
         // Walk from the peer outward so multi-level nesting attaches to the
         // closest active ancestor rather than flattening to the root.
         for &(pid, starttime) in ancestors {
@@ -446,17 +469,39 @@ impl ReservationState {
         None
     }
 
-    fn set_pid(&mut self, id: Uuid, pid: u32) {
-        let identity = process_identity(pid);
-        let pidfd = i32::try_from(pid)
-            .ok()
-            .and_then(Pid::from_raw)
-            .and_then(|p| pidfd_open(p, PidfdFlags::empty()).ok());
-        if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
-            node.lifecycle = NodeLifecycle::Running;
-            node.child = identity;
-            node.pidfd = pidfd;
+    fn is_ancestor_stopping(&self, mut parent_id: Option<Uuid>) -> bool {
+        let mut hops = 0usize;
+        while let Some(id) = parent_id {
+            if hops > self.nodes.len() {
+                break;
+            }
+            hops += 1;
+            let Some(node) = self.nodes.iter().find(|n| n.id == id) else {
+                break;
+            };
+            if node.grace_deadline.is_some() {
+                return true;
+            }
+            parent_id = node.parent_id;
         }
+        false
+    }
+
+    fn collect_subtree_node_ids(&self, root_id: Uuid) -> HashSet<Uuid> {
+        let mut ids = HashSet::new();
+        ids.insert(root_id);
+        loop {
+            let before = ids.len();
+            for node in &self.nodes {
+                if node.parent_id.is_some_and(|p| ids.contains(&p)) {
+                    ids.insert(node.id);
+                }
+            }
+            if ids.len() == before {
+                break;
+            }
+        }
+        ids
     }
 
     fn set_boundary(
@@ -478,7 +523,7 @@ impl ReservationState {
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
             node.child = None;
             node.pidfd = None;
-            node.cancel_pending = false;
+            node.grace_deadline = None;
             node.lifecycle = NodeLifecycle::Uncollected;
         }
     }
@@ -487,7 +532,7 @@ impl ReservationState {
         if let Some(node) = self.nodes.iter_mut().find(|n| n.id == id) {
             node.child = None;
             node.pidfd = None;
-            node.cancel_pending = false;
+            node.grace_deadline = None;
             node.lifecycle = NodeLifecycle::Finalizing;
         }
     }
@@ -548,7 +593,7 @@ impl ReservationState {
                 outcome: None,
             };
         }
-        let state = if node.cancel_pending {
+        let state = if node.grace_deadline.is_some() {
             WorkloadState::CancelPending
         } else if node.lifecycle == NodeLifecycle::Running {
             WorkloadState::Running
@@ -859,13 +904,15 @@ impl ReservationState {
             bytes: entry.bytes,
             child: None,
             pidfd: None,
+            cgroup: None,
+            stop_fd: None,
             boundary: Some(boundary),
             enforced_limits: mem.limits.clone(),
             sampled_at_unix_ms: now_ms,
             memory: Some(mem.clone()),
             wait: Some(wait.clone()),
             lifecycle: NodeLifecycle::Starting,
-            cancel_pending: false,
+            grace_deadline: None,
         });
         self.queue_results.insert(
             entry.id,
@@ -1206,6 +1253,15 @@ fn ancestor_identities(peer: Option<(u32, u64)>) -> Vec<(u32, u64)> {
     chain
 }
 
+struct RunningCancelPlan {
+    report: CancelReport,
+    target_cgroup: Arc<JobCgroup>,
+    skip_pid: Option<u32>,
+    descendant_cgroups: Vec<Arc<JobCgroup>>,
+    fds_to_wake: Vec<Arc<OwnedFd>>,
+    queued_descendants: Vec<(QueuedEntry, Receipt)>,
+}
+
 impl Reservations {
     pub fn new() -> Self {
         Self {
@@ -1276,7 +1332,7 @@ impl Reservations {
         &self,
         state_dir: &Path,
         id: Uuid,
-        peer: Option<(u32, u64)>,
+        peer: Option<((u32, u64), &str)>,
         requested_bytes: NonZeroU64,
         limit_bytes: Option<NonZeroU64>,
         initial_slot: Option<File>,
@@ -1303,7 +1359,7 @@ impl Reservations {
         &self,
         state_dir: &Path,
         id: Uuid,
-        peer: Option<(u32, u64)>,
+        peer: Option<((u32, u64), &str)>,
         requested_bytes: NonZeroU64,
         limit_bytes: Option<NonZeroU64>,
         initial_slot: Option<File>,
@@ -1335,8 +1391,12 @@ impl Reservations {
             }
         }
 
-        let ancestors = ancestor_identities(peer);
-        let parent_id = state.find_immediate_parent(&ancestors);
+        let ancestors = ancestor_identities(peer.map(|(id, _)| id));
+        let parent_id = state.find_immediate_parent(peer.map(|(_, cg)| cg), &ancestors);
+        ensure!(
+            !state.is_ancestor_stopping(parent_id),
+            "The parent workload is stopping. Nothing started."
+        );
         let (competing_reserved, delta) =
             state.compute_competing(id, parent_id, requested_bytes)?;
         let leaf_limited = sampled
@@ -1385,13 +1445,15 @@ impl Reservations {
                     bytes: requested_bytes,
                     child: None,
                     pidfd: None,
+                    cgroup: None,
+                    stop_fd: None,
                     boundary: Some(entry_boundary),
                     enforced_limits: memory.limits.clone(),
                     sampled_at_unix_ms,
                     memory: Some(memory.clone()),
                     wait: None,
                     lifecycle: NodeLifecycle::Starting,
-                    cancel_pending: false,
+                    grace_deadline: None,
                 });
                 Ok(AdmitOutcome::Admitted {
                     memory,
@@ -1563,7 +1625,7 @@ impl Reservations {
 
     pub fn refresh_scoped_unreserved(
         &self,
-        peer: Option<(u32, u64)>,
+        peer: Option<((u32, u64), &str)>,
         requested_bytes: NonZeroU64,
         memory: &mut Memory,
         boundary: &Boundary,
@@ -1572,8 +1634,8 @@ impl Reservations {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
-        let ancestors = ancestor_identities(peer);
-        let parent_id = state.find_immediate_parent(&ancestors);
+        let ancestors = ancestor_identities(peer.map(|(id, _)| id));
+        let parent_id = state.find_immediate_parent(peer.map(|(_, cg)| cg), &ancestors);
         state.refresh_usage();
         let (competing_reserved, _) =
             state.compute_competing(Uuid::nil(), parent_id, requested_bytes)?;
@@ -1621,26 +1683,72 @@ impl Reservations {
         Ok(())
     }
 
-    pub fn spawn_and_register(&self, id: Uuid, mut command: Command) -> Result<io::Result<Child>> {
+    pub fn register_running(
+        &self,
+        id: Uuid,
+        pid: u32,
+        cgroup: Arc<JobCgroup>,
+    ) -> Result<Option<(Arc<OwnedFd>, Arc<OwnedFd>)>> {
         let mut state = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
-        let spawned = command.spawn();
-        drop(command);
-        if let Ok(ref child) = spawned {
-            state.set_pid(id, child.id());
+        let Some(idx) = state.nodes.iter().position(|n| n.id == id) else {
+            anyhow::bail!("The active memory reservation is missing.");
+        };
+        let parent_id = state.nodes[idx].parent_id;
+        if state.nodes[idx].grace_deadline.is_some() || state.is_ancestor_stopping(parent_id) {
+            return Ok(None);
         }
-        Ok(spawned)
+        let pidfd = Arc::new(
+            i32::try_from(pid)
+                .ok()
+                .and_then(Pid::from_raw)
+                .and_then(|p| pidfd_open(p, PidfdFlags::empty()).ok())
+                .context("Cede could not open a process handle for the job. Nothing started.")?,
+        );
+        let stop_fd = Arc::new(
+            eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+                .context("Cede could not create a cancellation notifier.")?,
+        );
+        let node = &mut state.nodes[idx];
+        node.lifecycle = NodeLifecycle::Running;
+        node.child = process_identity(pid);
+        node.pidfd = Some(Arc::clone(&pidfd));
+        node.stop_fd = Some(Arc::clone(&stop_fd));
+        node.cgroup = Some(cgroup);
+        Ok(Some((pidfd, stop_fd)))
     }
 
-    pub fn register_pid(&self, id: Uuid, pid: u32) -> Result<()> {
-        let mut state = self
-            .inner
+    pub fn cancel_deadline(&self, id: Uuid) -> Option<Instant> {
+        self.inner
             .lock()
-            .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
-        state.set_pid(id, pid);
-        Ok(())
+            .ok()?
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .and_then(|n| n.grace_deadline)
+    }
+
+    pub fn begin_teardown_on_exit(&self, id: Uuid) -> Instant {
+        let (deadline, cgroup) = {
+            let Ok(mut state) = self.inner.lock() else {
+                return Instant::now() + TEARDOWN_GRACE;
+            };
+            let Some(node) = state.nodes.iter_mut().find(|n| n.id == id) else {
+                return Instant::now() + TEARDOWN_GRACE;
+            };
+            if let Some(existing) = node.grace_deadline {
+                return existing;
+            }
+            let deadline = Instant::now() + TEARDOWN_GRACE;
+            node.grace_deadline = Some(deadline);
+            (deadline, node.cgroup.clone())
+        };
+        if let Some(cg) = cgroup {
+            let _ = cg.send_sigterm(None);
+        }
+        deadline
     }
 
     pub fn snapshot(
@@ -1728,15 +1836,19 @@ impl Reservations {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn cancel_running_node(
-        node: &mut ReservationNode,
+        state: &mut ReservationState,
+        id: Uuid,
         expected_pid: Option<u32>,
         expected_start_ticks: Option<u64>,
         host: &str,
         actor: u32,
         now_ms: u64,
-    ) -> Result<CancelReport> {
-        let id = node.id;
+    ) -> Result<RunningCancelPlan> {
+        let Some(node) = state.nodes.iter().find(|n| n.id == id) else {
+            anyhow::bail!("Workload {id} is not active in this service. Nothing cancelled.");
+        };
         match node.lifecycle {
             NodeLifecycle::Finalizing => {
                 anyhow::bail!("Workload {id} already finished. Nothing cancelled.");
@@ -1753,12 +1865,9 @@ impl Reservations {
             }
             NodeLifecycle::Running => {}
         }
-        let Some((pid, start_ticks)) = node.child else {
-            anyhow::bail!(
-                "Cede does not hold a live process handle for workload {id}. Nothing cancelled."
-            );
-        };
-        let Some(pidfd) = node.pidfd.as_ref() else {
+        let (Some((pid, start_ticks)), Some(pidfd), Some(target_cgroup)) =
+            (node.child, node.pidfd.as_deref(), node.cgroup.clone())
+        else {
             anyhow::bail!(
                 "Cede does not hold a live process handle for workload {id}. Nothing cancelled."
             );
@@ -1767,25 +1876,30 @@ impl Reservations {
             target_identity_matches(pid, start_ticks, expected_pid, expected_start_ticks),
             "The target process identity does not match workload {id}. Nothing cancelled."
         );
-        // Verify /proc/<pid>/stat starttime still matches before signalling
-        // through pidfd so a stale request can never target a reused PID.
-        ensure!(
-            process_identity(pid) == Some((pid, start_ticks)),
-            "The target process for workload {id} is no longer running. Nothing cancelled."
-        );
-        match pidfd_send_signal(pidfd, Signal::TERM) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::SRCH) => {
-                anyhow::bail!("Workload {id} already exited. Nothing cancelled.");
+        let no_filter = expected_pid.is_none() && expected_start_ticks.is_none();
+        let has_remaining = || no_filter && !target_cgroup.is_empty().unwrap_or(true);
+        let skip_pid = if process_identity(pid) == Some((pid, start_ticks)) {
+            match pidfd_send_signal(pidfd, Signal::TERM) {
+                Ok(()) => Some(pid),
+                Err(rustix::io::Errno::SRCH) if has_remaining() => None,
+                Err(rustix::io::Errno::SRCH) => {
+                    anyhow::bail!("Workload {id} already exited. Nothing cancelled.");
+                }
+                Err(error) => return Err(error).context("Cede could not signal the workload."),
             }
-            Err(error) => {
-                return Err(error).context("Cede could not signal the workload.");
-            }
-        }
-        node.cancel_pending = true;
+        } else if has_remaining() {
+            None
+        } else if no_filter && node.grace_deadline.is_some() {
+            anyhow::bail!("Workload {id} already exited. Nothing cancelled.");
+        } else {
+            anyhow::bail!(
+                "The target process for workload {id} is no longer running. Nothing cancelled."
+            );
+        };
+
         let (enforced_limits, limits_live) =
             ReservationState::live_limits(node.boundary.as_ref(), &node.enforced_limits);
-        Ok(CancelReport {
+        let report = CancelReport {
             id,
             host: host.to_owned(),
             actor,
@@ -1800,10 +1914,52 @@ impl Reservations {
             enforced_limits,
             pid: Some(pid),
             start_time_ticks: Some(start_ticks),
+        };
+        let subtree_ids = state.collect_subtree_node_ids(id);
+        let deadline = Instant::now() + TEARDOWN_GRACE;
+        let mut descendant_cgroups = Vec::new();
+        let mut fds_to_wake = Vec::new();
+        for n in &mut state.nodes {
+            if !subtree_ids.contains(&n.id) {
+                continue;
+            }
+            n.grace_deadline.get_or_insert(deadline);
+            if n.id != id
+                && let Some(cg) = &n.cgroup
+            {
+                descendant_cgroups.push(Arc::clone(cg));
+            }
+            if let Some(fd) = &n.stop_fd {
+                fds_to_wake.push(Arc::clone(fd));
+            }
+        }
+        let mut queued_descendants = Vec::new();
+        for idx in (0..state.queue.len()).rev() {
+            if state.queue[idx]
+                .parent_id
+                .is_some_and(|p| subtree_ids.contains(&p))
+            {
+                let entry = state.queue.remove(idx);
+                state.queue_checked_at = None;
+                let receipt = Self::build_cancelled_wait_receipt(&entry, host, now_ms);
+                state.finalizing_queued.insert(entry.id, receipt.clone());
+                state
+                    .queue_results
+                    .insert(entry.id, QueueResolution::Cancelling);
+                queued_descendants.push((entry, receipt));
+            }
+        }
+        Ok(RunningCancelPlan {
+            report,
+            target_cgroup,
+            skip_pid,
+            descendant_cgroups,
+            fds_to_wake,
+            queued_descendants,
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn cancel(
         &self,
         state_dir: &Path,
@@ -1815,23 +1971,28 @@ impl Reservations {
         now_ms: u64,
         allow_queued: bool,
     ) -> Result<Option<CancelReport>> {
+        let mut running_plan = None;
         let queued_cancel = {
             let mut state = self
                 .inner
                 .lock()
                 .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
-            if let Some(node) = state.nodes.iter_mut().find(|n| n.id == id) {
-                return Ok(Some(Self::cancel_running_node(
-                    node,
+            if state.nodes.iter().any(|n| n.id == id) {
+                let plan = Self::cancel_running_node(
+                    &mut state,
+                    id,
                     expected_pid,
                     expected_start_ticks,
                     host,
                     actor,
                     now_ms,
-                )?));
-            }
-
-            if let Some(pos) = state.queue.iter().position(|e| e.id == id) {
+                )?;
+                if !plan.queued_descendants.is_empty() {
+                    self.changed.notify_all();
+                }
+                running_plan = Some(plan);
+                None
+            } else if let Some(pos) = state.queue.iter().position(|e| e.id == id) {
                 if is_deadline_reached(
                     boottime_now().as_nanos(),
                     state.queue[pos].deadline_boot.as_nanos(),
@@ -1901,6 +2062,28 @@ impl Reservations {
                 None
             }
         };
+
+        if let Some(plan) = running_plan {
+            plan.target_cgroup
+                .send_sigterm(plan.skip_pid)
+                .context("Cede could not signal the workload cgroup.")?;
+            for cg in &plan.descendant_cgroups {
+                let _ = cg.send_sigterm(None);
+            }
+            for fd in &plan.fds_to_wake {
+                let _ = rustix::io::write(fd, &1u64.to_ne_bytes());
+            }
+            for (entry, receipt) in plan.queued_descendants {
+                let finalizing = FinalizingGuard {
+                    table: self,
+                    id: entry.id,
+                };
+                let _ = self.finish_queued_cancel(
+                    state_dir, &entry, receipt, finalizing, host, actor, now_ms,
+                );
+            }
+            return Ok(Some(plan.report));
+        }
 
         let Some((entry, receipt)) = queued_cancel else {
             return Ok(None);
@@ -2209,13 +2392,15 @@ mod tests {
                 bytes: NonZeroU64::new(mib * MIB).unwrap(),
                 child: None,
                 pidfd: None,
+                cgroup: None,
+                stop_fd: None,
                 boundary: None,
                 enforced_limits: Vec::new(),
                 sampled_at_unix_ms: 0,
                 memory: None,
                 wait: None,
                 lifecycle: NodeLifecycle::Running,
-                cancel_pending: false,
+                grace_deadline: None,
             });
             id
         };
@@ -2255,13 +2440,15 @@ mod tests {
                 bytes: NonZeroU64::new(MIB).unwrap(),
                 child: process_identity(own_pid),
                 pidfd: None,
+                cgroup: None,
+                stop_fd: None,
                 boundary: None,
                 enforced_limits: Vec::new(),
                 sampled_at_unix_ms: 0,
                 memory: None,
                 wait: None,
                 lifecycle: NodeLifecycle::Running,
-                cancel_pending: false,
+                grace_deadline: None,
             });
             state.queue.push(QueuedEntry {
                 id: Uuid::new_v4(),
@@ -2721,5 +2908,42 @@ mod tests {
         let wait = receipt.wait.expect("wait record");
         assert_eq!(wait.resolution, WaitResolution::Deferred);
         assert_eq!(wait.reason, WaitReason::Busy);
+    }
+
+    #[test]
+    fn cancel_subtree_finds_nested_descendants_and_blocks_new_children() {
+        let mut state = ReservationState::default();
+        let mut push_node = |parent_id, stopping: bool| {
+            let id = Uuid::new_v4();
+            state.nodes.push(ReservationNode {
+                id,
+                parent_id,
+                bytes: NonZeroU64::new(MIB).unwrap(),
+                child: None,
+                pidfd: None,
+                cgroup: None,
+                stop_fd: None,
+                boundary: None,
+                enforced_limits: Vec::new(),
+                sampled_at_unix_ms: 0,
+                memory: None,
+                wait: None,
+                lifecycle: NodeLifecycle::Running,
+                grace_deadline: stopping.then(Instant::now),
+            });
+            id
+        };
+        let root = push_node(None, true);
+        let child = push_node(Some(root), false);
+        let grandchild = push_node(Some(child), false);
+        let unrelated = push_node(None, false);
+
+        let subtree = state.collect_subtree_node_ids(root);
+        assert!(
+            subtree.contains(&root) && subtree.contains(&child) && subtree.contains(&grandchild)
+        );
+        assert!(!subtree.contains(&unrelated));
+        assert!(state.is_ancestor_stopping(Some(grandchild)));
+        assert!(!state.is_ancestor_stopping(Some(unrelated)));
     }
 }

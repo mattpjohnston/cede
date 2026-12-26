@@ -2,9 +2,14 @@
 
 ## Memory limits and scope verification
 
-Without `--limit-mib`, Cede runs the command in its current Linux cgroup and
-refuses to start if it cannot verify a finite limit in the visible cgroup v2
-tree.
+For a direct `cede run` without `--limit-mib`, Cede runs the command in its
+current Linux cgroup and refuses to start if it cannot verify a finite limit in
+the visible cgroup v2 tree. Through `cede serve`, every job runs in its own
+transient systemd scope under the service's nearest slice. With `--limit-mib`,
+the scope sets `MemoryMax` and `MemorySwapMax=0`. Without `--limit-mib`, the
+scope sets no memory limit of its own and inherits the slice's limits. If Cede
+cannot create the scope or open its cgroup control files, it refuses to start
+the job.
 
 With `--limit-mib`, Cede asks the systemd user manager for a transient scope
 under the caller's nearest user slice, with `MemoryMax` set to the requested
@@ -47,8 +52,10 @@ the service. The service subtracts competing reservations from headroom so two
 idle requests cannot reserve the same memory. When a client descends from an
 active workload, the service counts the larger of the parent reservation and
 the sum of its child reservations. Any nested demand above the parent
-reservation adds only the excess. Reservations release after a confirmed exit,
-a confirmed signal or a failed launch.
+reservation adds only the excess. Reservations release only after
+`cgroup.events` confirms `populated 0`, or after a deferral or failed launch
+with an empty cgroup. If Cede cannot confirm that the job's cgroup is empty, it
+keeps the reservation and reports that it did so.
 
 A running job's memory has already lowered the free memory, so the service
 holds back only the part of each reservation that the job has not used. It adds
@@ -79,8 +86,8 @@ request. Zero-delta nested children covered by an active ancestor reservation
 can proceed without deadlocking behind unrelated queued requests. Cancelling a
 queued workload or letting its deadline expire removes it from the queue and
 writes a final receipt so freeing capacity later never starts it. Separate
-users, different state directories and children that outlive Cede can consume
-memory outside this check.
+users, different state directories and children from direct launches that
+outlive Cede can consume memory outside this check.
 
 ## Record the decision before starting the command
 
@@ -129,8 +136,9 @@ check the peer's user ID. There is no fallback.
 The client can be in any cgroup. It states its cgroup and process start time,
 and the service compares both with `/proc`. If they differ, the client exited,
 moved or lost its process ID to another process, and Cede refuses the request.
-The command runs in the service's own cgroup, or with `--limit-mib` in a new
-scope under the service's nearest slice. Every cgroup above the client with a
+Every service job runs in its own transient scope under the service's nearest
+slice, with `MemoryMax` and `MemorySwapMax=0` when `--limit-mib` is set or
+without its own memory limit otherwise. Every cgroup above the client with a
 finite `memory.max` or `memory.high` must also be above the command.
 Otherwise the command would escape a limit, so Cede refuses it. Cede checks
 again just before launch, because a limit can change while a request waits.
@@ -152,13 +160,23 @@ arguments and four file descriptors in one packet of at most 64 KiB. The
 environment can be up to 4 MiB. Read-only `status` and `inspect` queries require
 the same user ID so a user can reconnect from another terminal. Cancellation
 requires the same user ID and the service's private `owner.token` verified in
-constant time. For running workloads, the service opens a Linux `pidfd` and
-records `/proc/<pid>/stat` start time when starting each workload so stale
-cancellation requests cannot signal a reused process ID, and cancellation
-reports `cancel_pending` until the host confirms exit. For queued workloads,
-cancellation removes the waiting entry immediately before launch, rejects any
-`--expect-pid` or `--expect-start-ticks` filter, writes a final `cancelled`
-receipt, and reports state `cancelled`.
+constant time. For running workloads, the service opens a Linux `pidfd`, records
+`/proc/<pid>/stat` start time, and pins open file descriptors to the job's
+cgroup directory, `cgroup.events`, and `cgroup.kill` before launch.
+Cancellation checks the target identity, reports `cancel_pending`, and tears
+down the job's cgroup by sending `SIGTERM` to every process in it through
+verified `pidfd`s, waiting a fixed 2 second grace period, and then writing to
+`cgroup.kill` if processes remain. Cancelling a job also stops running jobs it
+submitted in sibling scopes and cancels any queued jobs it submitted. The same
+cgroup teardown runs when a job's first process exits while other processes
+remain in its cgroup. A client disconnect does not stop a running job, and
+stopping the service leaves running scopes intact. The receipt records the first
+process's exit result, and the reservation releases only once `cgroup.events`
+confirms `populated 0`. If Cede cannot confirm an empty cgroup, it keeps the
+reservation and says so. For queued workloads, cancellation removes the waiting
+entry immediately before launch, rejects any `--expect-pid` or
+`--expect-start-ticks` filter, writes a final `cancelled` receipt, and reports
+state `cancelled`.
 
 The service accepts only run protocol version 8 and control protocol version 6.
 Any other version receives a version mismatch error from either endpoint.

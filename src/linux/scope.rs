@@ -28,7 +28,7 @@ use std::{
         unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
     },
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus},
+    process::{Child, Command},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -51,7 +51,8 @@ struct CallerLimit {
 #[derive(Serialize, Deserialize)]
 struct ScopeRequest {
     expected_cgroup: String,
-    limit_bytes: NonZeroU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit_bytes: Option<NonZeroU64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requested_bytes: Option<NonZeroU64>,
     caller_limits: Vec<CallerLimit>,
@@ -88,7 +89,7 @@ enum ScopeLaunchError {
 }
 
 pub enum ScopeOutcome {
-    Exited(ExitStatus),
+    Running(Child),
     LaunchFailed {
         message: String,
         recheck_memory: Option<Box<Memory>>,
@@ -273,7 +274,7 @@ pub fn can_preserve_limits_for_new_scope(
 
 pub fn check_can_create_scope(
     requested_bytes: NonZeroU64,
-    limit_bytes: NonZeroU64,
+    limit_bytes: Option<NonZeroU64>,
     spec: &LaunchSpec,
 ) -> Result<String> {
     let uid = getuid().as_raw();
@@ -284,7 +285,7 @@ pub fn check_can_create_scope(
     // Reject feasible scoped requests whose encoded handshake exceeds 128 KiB
     // upfront before queueing, while letting impossible requests (> limit_bytes)
     // proceed to verify_refused_scope without encoding user command arguments.
-    if requested_bytes <= limit_bytes {
+    if limit_bytes.is_none_or(|limit| requested_bytes <= limit) {
         let request = ScopeRequest {
             expected_cgroup: expected_cgroup.clone(),
             limit_bytes,
@@ -321,7 +322,7 @@ pub fn verify_refused_scope(
         limit_bytes: Some(limit_bytes),
         wait_ms: 0,
     };
-    let prepared = prepare_with_request(state, id, None, limit_bytes, dummy)?;
+    let prepared = prepare_with_request(state, id, None, Some(limit_bytes), dummy)?;
     let memory = prepared.memory.clone();
     let boundary = prepared.boundary.clone();
     prepared.abort();
@@ -332,17 +333,30 @@ pub fn prepare(
     state: &Path,
     id: Uuid,
     requested_bytes: NonZeroU64,
-    limit_bytes: NonZeroU64,
+    limit_bytes: Option<NonZeroU64>,
     spec: LaunchSpec,
 ) -> Result<PreparedScope> {
     prepare_with_request(state, id, Some(requested_bytes), limit_bytes, spec)
+}
+
+fn boundary_for_scope(
+    cgroup: String,
+    memory: &Memory,
+    limit_bytes: Option<NonZeroU64>,
+) -> Boundary {
+    if let Some(limit) = limit_bytes {
+        Boundary::created_scope(cgroup, limit)
+    } else {
+        let leaf_limited = memory.limits.first().is_some_and(|g| g.path == cgroup);
+        Boundary::inherited(cgroup, leaf_limited)
+    }
 }
 
 fn prepare_with_request(
     state: &Path,
     id: Uuid,
     requested_bytes: Option<NonZeroU64>,
-    limit_bytes: NonZeroU64,
+    limit_bytes: Option<NonZeroU64>,
     spec: LaunchSpec,
 ) -> Result<PreparedScope> {
     let uid = getuid().as_raw();
@@ -387,22 +401,21 @@ fn prepare_with_request(
     net::listen(&listener, 1)?;
 
     let mut launcher = Command::new("systemd-run");
+    launcher.args([
+        "--user",
+        "--quiet",
+        "--collect",
+        "--scope",
+        "--slice",
+        &slice_name,
+        "--unit",
+        &unit,
+    ]);
+    if let Some(limit) = limit_bytes {
+        launcher.args(["-p", &format!("MemoryMax={limit}"), "-p", "MemorySwapMax=0"]);
+    }
     launcher
-        .args([
-            "--user",
-            "--quiet",
-            "--collect",
-            "--scope",
-            "--slice",
-            &slice_name,
-            "--unit",
-            &unit,
-            "-p",
-            &format!("MemoryMax={limit_bytes}"),
-            "-p",
-            "MemorySwapMax=0",
-            "--",
-        ])
+        .arg("--")
         .arg(exe)
         .arg("__enter-scope")
         .env(SCOPE_SOCK_ENV, &sock_path);
@@ -431,8 +444,8 @@ fn prepare_with_request(
             child,
             dir_pin: spec.dir_pin,
             env: spec.env,
+            boundary: boundary_for_scope(cgroup, &memory, limit_bytes),
             memory,
-            boundary: Boundary::created_scope(cgroup, limit_bytes),
         }),
     }
 }
@@ -453,7 +466,7 @@ impl PreparedScope {
         self.child.finish_bounded(Duration::from_millis(500));
     }
 
-    pub fn launch_and_wait(self, competing_reserved: Reserved) -> Result<ScopeOutcome> {
+    pub fn launch(self, competing_reserved: Reserved) -> Result<ScopeOutcome> {
         let child = self.child;
         let sock = self.sock;
         let dir_pin = self.dir_pin;
@@ -492,11 +505,7 @@ impl PreparedScope {
                 // replaced the helper or an external signal ended it before exec.
                 drop(sock);
                 drop(dir_pin);
-                let status = child
-                    .into_inner()
-                    .wait()
-                    .context("Cede lost the exit status. Check the command before you retry.")?;
-                Ok(ScopeOutcome::Exited(status))
+                Ok(ScopeOutcome::Running(child.into_inner()))
             }
             Ok(count) => {
                 let (message, recheck_memory) =
@@ -548,30 +557,35 @@ fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
         "Cede did not enter the requested scope {}. Nothing started.",
         req.expected_cgroup
     );
-    let Some(innermost) = memory.limits.first() else {
-        anyhow::bail!("Cede could not verify a memory limit in the new scope. Nothing started.");
-    };
-    ensure!(
-        innermost.path == leaf
-            && innermost
-                .max_bytes
-                .is_some_and(|m| m > 0 && m <= req.limit_bytes.get()),
-        "Cede could not verify the requested memory limit on {leaf}. Nothing started."
-    );
-    let swap_max = Path::new("/sys/fs/cgroup")
-        .join(leaf.trim_start_matches('/'))
-        .join("memory.swap.max");
-    if swap_max.try_exists()? {
-        let value = fs::read_to_string(&swap_max)
-            .context("Cede could not verify the swap limit on the new scope. Nothing started.")?;
+    if let Some(limit_bytes) = req.limit_bytes {
+        let Some(innermost) = memory.limits.first() else {
+            anyhow::bail!(
+                "Cede could not verify a memory limit in the new scope. Nothing started."
+            );
+        };
         ensure!(
-            value.trim() == "0",
-            "Cede could not verify a zero swap limit on {leaf}. Nothing started."
+            innermost.path == leaf
+                && innermost
+                    .max_bytes
+                    .is_some_and(|m| m > 0 && m <= limit_bytes.get()),
+            "Cede could not verify the requested memory limit on {leaf}. Nothing started."
         );
-    } else if host_has_swap()? {
-        anyhow::bail!(
-            "Cede could not verify the swap limit on {leaf} while host swap is enabled. Nothing started."
-        );
+        let swap_max = Path::new("/sys/fs/cgroup")
+            .join(leaf.trim_start_matches('/'))
+            .join("memory.swap.max");
+        if swap_max.try_exists()? {
+            let value = fs::read_to_string(&swap_max).context(
+                "Cede could not verify the swap limit on the new scope. Nothing started.",
+            )?;
+            ensure!(
+                value.trim() == "0",
+                "Cede could not verify a zero swap limit on {leaf}. Nothing started."
+            );
+        } else if host_has_swap()? {
+            anyhow::bail!(
+                "Cede could not verify the swap limit on {leaf} while host swap is enabled. Nothing started."
+            );
+        }
     }
     let caller_refs: Vec<&str> = req
         .caller_limits
@@ -725,7 +739,7 @@ pub fn enter_scope() -> Result<u8> {
     match verify_in_scope(&req) {
         Ok((mut verified_memory, leaf)) => {
             if let Some(requested) = req.requested_bytes {
-                let boundary = Boundary::created_scope(leaf, req.limit_bytes);
+                let boundary = boundary_for_scope(leaf, &verified_memory, req.limit_bytes);
                 verified_memory.apply_reservation(competing_reserved, Some(&boundary));
                 if verified_memory
                     .budget(Some(&boundary))

@@ -1,4 +1,5 @@
 pub mod caller;
+pub mod cgroup;
 pub mod reservations;
 pub mod scope;
 pub mod service;
@@ -6,17 +7,19 @@ mod usage;
 
 use crate::{
     receipt::{
-        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, MAX_RECEIPTS, Memory, Outcome, Reason,
-        Receipt, Reserved, UnsupportedSchema, WaitRecord, WaitResolution, effective_limits,
-        now_unix_ms, read_receipt_file, receipt_files, scan_receipts,
+        BindingLimit, Boundary, BoundaryKind, CURRENT_SCHEMA, GroupLimit, MAX_RECEIPTS, Memory,
+        Outcome, Reason, Receipt, Reserved, UnsupportedSchema, WaitRecord, WaitResolution,
+        effective_limits, now_unix_ms, read_receipt_file, receipt_files, scan_receipts,
     },
     view::{ActionPermission, DoctorReport, ServiceHealth, StatusReport},
 };
 use anyhow::{Context, Result, ensure};
 use caller::{Caller, CallerEnv};
 use cede::{Decision, StaticLimits, is_same_or_descendant_limit, preserves_all_limits};
+use cgroup::{JobCgroup, poll_timeout};
 use reservations::{AdmitOutcome, QueueAnnouncement, Reservations};
 use rustix::{
+    event::{PollFd, PollFlags, poll},
     fs::{Mode, OFlags, fstat, open},
     process::getuid,
 };
@@ -32,7 +35,9 @@ use std::{
         },
     },
     path::{Component, Path, PathBuf},
-    process::{Command, ExitStatus},
+    process::{Child, Command, ExitStatus},
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -94,6 +99,7 @@ pub enum RunNotice<'a> {
         receipt: &'a Receipt,
         already_announced_id: bool,
     },
+    Diagnostic(&'a str),
 }
 
 pub(super) struct MemorySample {
@@ -543,6 +549,9 @@ pub fn run(
                 eprintln!("{receipt}");
             }
         }
+        RunNotice::Diagnostic(message) => {
+            eprintln!("{message}");
+        }
     })
 }
 
@@ -657,7 +666,7 @@ fn persist_pre_scope_failure(
     state: &Path,
     id: Uuid,
     requested_bytes: NonZeroU64,
-    limit_bytes: NonZeroU64,
+    limit_bytes: Option<NonZeroU64>,
     mut parent_memory: Memory,
     parent_cgroup: String,
     sampled_at: u64,
@@ -671,7 +680,7 @@ fn persist_pre_scope_failure(
         .first()
         .is_some_and(|g| g.path == parent_cgroup);
     let boundary =
-        Boundary::inherited_with_requested_limit(parent_cgroup, leaf_limited, Some(limit_bytes));
+        Boundary::inherited_with_requested_limit(parent_cgroup, leaf_limited, limit_bytes);
     let reserved = parent_memory.reserved();
     parent_memory.apply_reservation(reserved, Some(&boundary));
     let recheck_memory = recheck_memory.map(|mut m| {
@@ -701,11 +710,102 @@ fn persist_pre_scope_failure(
     Ok(failed)
 }
 
+fn keep_unconfirmed(
+    cgroup: &JobCgroup,
+    reason: &str,
+    guard: Option<reservations::ReservationGuard<'_>>,
+    slot: File,
+    announce: &mut impl FnMut(RunNotice<'_>),
+) {
+    if let Some(g) = guard {
+        g.keep_reserved(slot);
+    }
+    let note = format!(
+        "cede: Could not confirm that cgroup {} is empty (populated 0). {reason} Keeping the memory reservation.",
+        cgroup.path()
+    );
+    eprintln!("{note}");
+    announce(RunNotice::Diagnostic(&note));
+}
+
+/// Wait for the first process to exit and tear down any leftover processes in
+/// `cgroup`. Returns `(first_exit, None)` when `populated 0` is confirmed, or
+/// `(first_exit, Some(reason))` if emptiness cannot be confirmed.
+fn supervise_running_cgroup(
+    mut child: Child,
+    child_pidfd: &OwnedFd,
+    cgroup: &JobCgroup,
+    stop_fd: &OwnedFd,
+    reservations: &Reservations,
+    id: Uuid,
+) -> (Option<ExitStatus>, Option<String>) {
+    let mut first_exit = None;
+    let mut teardown_deadline = None;
+    loop {
+        if first_exit.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    first_exit = Some(status);
+                    if cgroup.is_empty().unwrap_or(false) {
+                        return (Some(status), None);
+                    }
+                    teardown_deadline
+                        .get_or_insert_with(|| reservations.begin_teardown_on_exit(id));
+                }
+                Ok(None) => {}
+                Err(_) => return (None, cgroup.ensure_empty_or_kill()),
+            }
+        }
+        if teardown_deadline.is_none()
+            && let Some(deadline) = reservations.cancel_deadline(id)
+        {
+            let _ = rustix::io::read(stop_fd, &mut [0u8; 8]);
+            teardown_deadline = Some(deadline);
+        }
+        if let Some(deadline) = teardown_deadline {
+            let done = if matches!(cgroup.is_empty(), Ok(true)) {
+                Some(None)
+            } else if Instant::now() >= deadline {
+                Some(cgroup.ensure_empty_or_kill())
+            } else {
+                None
+            };
+            if let Some(err) = done {
+                if first_exit.is_none() {
+                    first_exit = if err.is_none() {
+                        child.wait().ok()
+                    } else {
+                        child.try_wait().ok().flatten()
+                    };
+                }
+                return (first_exit, err);
+            }
+        }
+        let timeout =
+            teardown_deadline.map(|d| poll_timeout(d.saturating_duration_since(Instant::now())));
+        let mut fds = Vec::with_capacity(2);
+        if first_exit.is_none() {
+            fds.push(PollFd::new(child_pidfd, PollFlags::IN));
+        }
+        if teardown_deadline.is_none() {
+            fds.push(PollFd::new(stop_fd, PollFlags::IN));
+        } else {
+            fds.push(PollFd::new(
+                cgroup.events_fd(),
+                PollFlags::PRI | PollFlags::ERR,
+            ));
+        }
+        if matches!(poll(&mut fds, timeout.as_ref()), Err(e) if e != rustix::io::Errno::INTR) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn supervise_scoped(
     state: &Path,
     requested_bytes: NonZeroU64,
-    limit_bytes: NonZeroU64,
+    limit_bytes: Option<NonZeroU64>,
     slot: SlotLock,
     spec: LaunchSpec,
     service: Option<&ServiceContext<'_>>,
@@ -722,9 +822,9 @@ fn supervise_scoped(
         match ctx.reservations.admit_or_wait(
             state,
             id,
-            Some(ctx.caller.identity),
+            Some((ctx.caller.identity, &ctx.caller.cgroup)),
             requested_bytes,
-            Some(limit_bytes),
+            limit_bytes,
             initial_slot,
             spec.wait_ms,
             memory_with_cgroup_for_service,
@@ -761,7 +861,7 @@ fn supervise_scoped(
                 let boundary = Boundary::inherited_with_requested_limit(
                     caller_cgroup,
                     leaf_limited,
-                    Some(limit_bytes),
+                    limit_bytes,
                 );
                 let reserved = pre_memory.reserved();
                 pre_memory.apply_reservation(reserved, Some(&boundary));
@@ -784,9 +884,12 @@ fn supervise_scoped(
                 return Ok(75);
             }
             AdmitOutcome::RefusedScopedExceedsLimit => {
+                let Some(limit_bytes) = limit_bytes else {
+                    unreachable!("non-scoped requests have no requested scope limit");
+                };
                 let (mut memory, boundary) = scope::verify_refused_scope(state, id, limit_bytes)?;
                 ctx.reservations.refresh_scoped_unreserved(
-                    Some(ctx.caller.identity),
+                    Some((ctx.caller.identity, &ctx.caller.cgroup)),
                     requested_bytes,
                     &mut memory,
                     &boundary,
@@ -848,7 +951,7 @@ fn supervise_scoped(
 
     // Measured before the scope reads free memory. See refresh_usage.
     let mut competing = Reserved::default();
-    let mut prepared = match admitted_parent
+    let (prepared, job_cgroup, final_decision) = match admitted_parent
         .as_ref()
         .zip(service)
         .map_or(Ok(()), |((parent_memory, parent_cgroup, _), ctx)| {
@@ -867,8 +970,42 @@ fn supervise_scoped(
         .and_then(|()| {
             scope::prepare(state, id, requested_bytes, limit_bytes, spec)
                 .map_err(RecheckError::Other)
+        })
+        .and_then(|mut prepared| {
+            let cgroup = if service.is_some() {
+                match JobCgroup::open(&prepared.boundary.cgroup) {
+                    Ok(cg) => Some(Arc::new(cg)),
+                    Err(err) => {
+                        prepared.abort();
+                        return Err(RecheckError::Other(err));
+                    }
+                }
+            } else {
+                None
+            };
+            prepared
+                .memory
+                .apply_reservation(competing, Some(&prepared.boundary));
+            let final_decision = prepared
+                .memory
+                .budget(Some(&prepared.boundary))
+                .decide(requested_bytes, slot.free);
+            if final_decision != Decision::Admit
+                && wait_record.is_some()
+                && prepared.boundary.kind == BoundaryKind::InheritedCgroup
+                && prepared
+                    .memory
+                    .expected_static_limit(Some(&prepared.boundary))
+                    .is_none_or(|limit| requested_bytes.get() <= limit.limit_bytes)
+            {
+                let message = format_recheck_refusal(&prepared.memory);
+                let memory = Box::new(prepared.memory.clone());
+                prepared.abort();
+                return Err(RecheckError::Capacity { message, memory });
+            }
+            Ok((prepared, cgroup, final_decision))
         }) {
-        Ok(prepared) => prepared,
+        Ok(triple) => triple,
         Err(recheck_err) => {
             let (error, recheck_memory) = match recheck_err {
                 RecheckError::Capacity { message, memory } => {
@@ -909,13 +1046,6 @@ fn supervise_scoped(
             return Err(error);
         }
     };
-    prepared
-        .memory
-        .apply_reservation(competing, Some(&prepared.boundary));
-    let final_decision = prepared
-        .memory
-        .budget(Some(&prepared.boundary))
-        .decide(requested_bytes, slot.free);
     if final_decision != Decision::Admit
         && let Some(ref mut wait) = wait_record
     {
@@ -958,34 +1088,79 @@ fn supervise_scoped(
         receipt: &receipt,
         already_announced_id: announced_id,
     });
-    if let Some(ctx) = service {
-        if let Err(error) = ctx.caller.recheck_placement(&prepared.boundary.cgroup) {
-            prepared.abort();
-            finish_launch_failed(state, &mut receipt, None, guard)?;
-            return Err(error);
+    let service_run = if let (Some(ctx), Some(cgroup)) = (service, job_cgroup) {
+        match ctx
+            .caller
+            .recheck_placement(&prepared.boundary.cgroup)
+            .and_then(|()| {
+                ctx.reservations
+                    .register_running(id, prepared.child_pid(), Arc::clone(&cgroup))?
+                    .context("The parent workload is stopping. Nothing started.")
+            }) {
+            Ok((child_pidfd, stop_fd)) => Some((ctx, cgroup, child_pidfd, stop_fd)),
+            Err(error) => {
+                prepared.abort();
+                finish_launch_failed(state, &mut receipt, None, guard)?;
+                return Err(error);
+            }
         }
-        ctx.reservations.register_pid(id, prepared.child_pid())?;
-    }
+    } else {
+        None
+    };
     let launch_reserved = match service {
         Some(ctx) => ctx.reservations.competing_reserved(id, requested_bytes)?,
         None => Reserved::default(),
     };
-    let status = match prepared.launch_and_wait(launch_reserved) {
-        Ok(scope::ScopeOutcome::Exited(status)) => status,
+    let mut child = match prepared.launch(launch_reserved) {
+        Ok(scope::ScopeOutcome::Running(child)) => child,
         Ok(scope::ScopeOutcome::LaunchFailed {
             message,
             recheck_memory,
         }) => {
-            finish_launch_failed(state, &mut receipt, recheck_memory, guard)?;
+            if let Some((_, cgroup, _, _)) = service_run
+                && let Some(reason) = cgroup.ensure_empty_or_kill()
+            {
+                let _ = finish_launch_failed(state, &mut receipt, recheck_memory, None);
+                keep_unconfirmed(&cgroup, &reason, guard, slot.file, &mut announce);
+            } else {
+                finish_launch_failed(state, &mut receipt, recheck_memory, guard)?;
+            }
             return Err(anyhow::anyhow!(message)).context("Cede could not launch the command.");
         }
         Err(error) => {
+            if let Some((_, cgroup, _, _)) = service_run {
+                let _ = cgroup.send_sigterm(None);
+                let _ = cgroup.ensure_empty_or_kill();
+            }
             if let Some(g) = guard {
                 g.keep_reserved(slot.file);
             }
             return Err(error);
         }
     };
+    let (status, unconfirmed) = if let Some((ctx, cgroup, child_pidfd, stop_fd)) = service_run {
+        let (first_exit, empty_err) =
+            supervise_running_cgroup(child, &child_pidfd, &cgroup, &stop_fd, ctx.reservations, id);
+        let Some(status) = first_exit else {
+            let reason = empty_err.as_deref().unwrap_or("Exit status was lost.");
+            keep_unconfirmed(&cgroup, reason, guard, slot.file, &mut announce);
+            anyhow::bail!(
+                "Cede lost the exit status for cgroup {}. {reason} Keeping the memory reservation.",
+                cgroup.path()
+            );
+        };
+        (status, empty_err.map(|reason| (cgroup, reason)))
+    } else {
+        let status = child
+            .wait()
+            .context("Cede lost the exit status. Check the command before you retry.")?;
+        (status, None)
+    };
+    if let Some((cgroup, reason)) = unconfirmed {
+        let exit = finish_receipt(state, &mut receipt, status);
+        keep_unconfirmed(&cgroup, &reason, guard, slot.file, &mut announce);
+        return exit;
+    }
     if let Some(ref g) = guard {
         g.mark_exited();
     }
@@ -1021,11 +1196,11 @@ fn supervise(
         Err(TryLockError::Error(e)) => return Err(e.into()),
     };
     let slot = SlotLock { file, free };
-    if let Some(limit_bytes) = spec.limit_bytes {
+    if spec.limit_bytes.is_some() || service.is_some() {
         return supervise_scoped(
             state,
             requested_bytes,
-            limit_bytes,
+            spec.limit_bytes,
             slot,
             spec,
             service,
@@ -1033,117 +1208,9 @@ fn supervise(
         );
     }
 
-    if let Some(ctx) = service {
-        ctx.caller.check_placement(&current_cgroup_path()?)?;
-    }
     let id = Uuid::new_v4();
-    let mut announced_id = false;
-    let (memory, cgroup, sampled_at_unix_ms, slot, guard, wait_record) = if let Some(ctx) = service
-    {
-        let initial_slot = if slot.free { Some(slot.file) } else { None };
-        match ctx.reservations.admit_or_wait(
-            state,
-            id,
-            Some(ctx.caller.identity),
-            requested_bytes,
-            None,
-            initial_slot,
-            spec.wait_ms,
-            memory_with_cgroup_for_service,
-            |info| {
-                announced_id = true;
-                announce(RunNotice::Queued(info));
-            },
-        )? {
-            AdmitOutcome::Admitted {
-                memory,
-                cgroup,
-                sampled_at_unix_ms,
-                slot_file,
-                guard,
-                wait,
-            } => (
-                memory,
-                cgroup,
-                sampled_at_unix_ms,
-                SlotLock {
-                    file: slot_file,
-                    free: true,
-                },
-                Some(guard),
-                wait,
-            ),
-            AdmitOutcome::DeferredImmediate {
-                memory,
-                cgroup,
-                reason,
-            } => {
-                let leaf_limited = memory.limits.first().is_some_and(|g| g.path == cgroup);
-                let receipt = build_receipt_with_outcome(
-                    id,
-                    requested_bytes,
-                    memory,
-                    Boundary::inherited(cgroup, leaf_limited),
-                    Outcome::Deferred {
-                        reason: Reason::from(reason),
-                    },
-                    None,
-                )?;
-                save(state, &receipt)
-                    .context("Cede could not save the receipt. The command did not start.")?;
-                announce(RunNotice::Receipt {
-                    receipt: &receipt,
-                    already_announced_id: announced_id,
-                });
-                return Ok(75);
-            }
-            AdmitOutcome::RefusedScopedExceedsLimit => {
-                unreachable!("non-scoped requests have no requested scope limit")
-            }
-            AdmitOutcome::WaitExpired {
-                mut receipt,
-                finalizing,
-            }
-            | AdmitOutcome::WaitDeferred {
-                mut receipt,
-                finalizing,
-            } => {
-                receipt.recorded_at_unix_ms = now_unix_ms()?.max(receipt.sampled_at_unix_ms);
-                save_with_on_persisted(state, &receipt, move || drop(finalizing))
-                    .context("Cede could not save the receipt. The command did not start.")?;
-                announce(RunNotice::Receipt {
-                    receipt: &receipt,
-                    already_announced_id: announced_id,
-                });
-                return Ok(75);
-            }
-            AdmitOutcome::WaitCancelled {
-                receipt,
-                save_error,
-            } => {
-                if let Some(err) = save_error {
-                    anyhow::bail!(
-                        "Workload {id} was cancelled while waiting and did not start, but Cede could not save the receipt. {err}"
-                    );
-                }
-                announce(RunNotice::Receipt {
-                    receipt: &receipt,
-                    already_announced_id: announced_id,
-                });
-                return Ok(1);
-            }
-        }
-    } else {
-        let sampled = memory_with_cgroup()?;
-        (
-            sampled.memory,
-            sampled.cgroup,
-            now_unix_ms()?,
-            slot,
-            None,
-            None,
-        )
-    };
+    let sampled = memory_with_cgroup()?;
+    let (memory, cgroup, sampled_at_unix_ms) = (sampled.memory, sampled.cgroup, now_unix_ms()?);
     let leaf_limited = memory.limits.first().is_some_and(|g| g.path == cgroup);
     let expected_cgroup = cgroup.clone();
     let boundary = Boundary::inherited(cgroup, leaf_limited);
@@ -1154,67 +1221,45 @@ fn supervise(
         id,
         requested_bytes,
         memory,
-        boundary.clone(),
+        boundary,
         decision_outcome(decision),
-        wait_record,
+        None,
         sampled_at_unix_ms,
     )?;
-    if let Some(ctx) = service
-        && !matches!(receipt.outcome, Outcome::Deferred { .. })
-    {
-        ctx.reservations.set_boundary(
-            id,
-            boundary,
-            receipt.memory.clone(),
-            receipt.sampled_at_unix_ms,
-        )?;
-    }
     save(state, &receipt).context("Cede could not save the receipt. The command did not start.")?;
     announce(RunNotice::Receipt {
         receipt: &receipt,
-        already_announced_id: announced_id,
+        already_announced_id: false,
     });
     if let Outcome::Deferred { .. } = receipt.outcome {
         return Ok(75);
     }
 
-    let competing = match service {
-        Some(ctx) => ctx
-            .reservations
-            .competing_reserved(id, requested_bytes)
-            .map_err(RecheckError::Other),
-        None => Ok(Reserved::default()),
-    };
-    let recheck = competing.and_then(|competing| {
-        if let Some(ctx) = service {
-            ctx.caller.recheck_placement(&expected_cgroup)?;
-        }
-        verify_inherited_boundary(
-            &expected_cgroup,
-            &receipt.memory.limits,
-            requested_bytes,
-            competing,
-            service.is_some(),
-        )
-    });
+    let recheck = verify_inherited_boundary(
+        &expected_cgroup,
+        &receipt.memory.limits,
+        requested_bytes,
+        Reserved::default(),
+        false,
+    );
     if let Err(recheck_err) = recheck {
         let (error, recheck_memory) = match recheck_err {
             RecheckError::Capacity { message, memory } => (anyhow::anyhow!(message), Some(memory)),
             RecheckError::Other(err) => (err, None),
         };
-        finish_launch_failed(state, &mut receipt, recheck_memory, guard)?;
+        finish_launch_failed(state, &mut receipt, recheck_memory, None)?;
         return Err(error);
     }
     if let (Some(dir), Some(pin)) = (&spec.dir, &spec.dir_pin)
         && let Err(error) = pin.verify_path(dir)
     {
-        finish_launch_failed(state, &mut receipt, None, guard)?;
+        finish_launch_failed(state, &mut receipt, None, None)?;
         return Err(error);
     }
     let env = match spec.env.map(|env| env.vars()).transpose() {
         Ok(env) => env,
         Err(error) => {
-            finish_launch_failed(state, &mut receipt, None, guard)?;
+            finish_launch_failed(state, &mut receipt, None, None)?;
             return Err(error);
         }
     };
@@ -1234,41 +1279,22 @@ fn supervise(
     if let Some((input, output, error)) = spec.stdio {
         command.stdin(input).stdout(output).stderr(error);
     }
-    // Close any stream descriptors owned by Command right after spawn so the
-    // service does not keep child pipes open while waiting for exit.
-    let spawned = if let Some(ctx) = service {
-        ctx.reservations.spawn_and_register(id, command)?
-    } else {
-        let res = command.spawn();
-        drop(command);
-        res
-    };
+    // Close any stream descriptors owned by Command right after spawn so we do
+    // not keep child pipes open while waiting for exit.
+    let spawned = command.spawn();
+    drop(command);
     drop(spec.dir_pin);
     let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
-            finish_launch_failed(state, &mut receipt, None, guard)?;
+            finish_launch_failed(state, &mut receipt, None, None)?;
             return Err(error).context("Cede could not launch the command.");
         }
     };
-    let status = match child.wait() {
-        Ok(status) => status,
-        Err(error) => {
-            if let Some(g) = guard {
-                g.keep_reserved(slot.file);
-            }
-            return Err(error)
-                .context("Cede lost the exit status. Check the command before you retry.");
-        }
-    };
-    if let Some(ref g) = guard {
-        g.mark_exited();
-    }
-    let exit = finish_receipt(state, &mut receipt, status);
-    if let Some(g) = guard {
-        g.release();
-    }
-    exit
+    let status = child
+        .wait()
+        .context("Cede lost the exit status. Check the command before you retry.")?;
+    finish_receipt(state, &mut receipt, status)
 }
 
 pub fn status(state: &Path, recent_limit: Option<usize>) -> Result<StatusReport> {
@@ -1499,7 +1525,7 @@ mod tests {
             state,
             id,
             NonZeroU64::new(32 * mib).unwrap(),
-            NonZeroU64::new(48 * mib).unwrap(),
+            Some(NonZeroU64::new(48 * mib).unwrap()),
             make_mem(10),
             "/pool.slice/caller.scope".to_owned(),
             now_unix_ms().unwrap(),

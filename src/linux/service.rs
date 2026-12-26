@@ -657,6 +657,7 @@ fn handle_control(payload: &[u8], service: &ServiceState) -> ControlReply {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn handle_run(
     connection: &OwnedFd,
     service: &ServiceState,
@@ -759,6 +760,9 @@ fn handle_run(
                 if !message.is_empty() {
                     reply(connection, message.as_bytes());
                 }
+            }
+            RunNotice::Diagnostic(message) => {
+                reply(connection, message.as_bytes());
             }
         },
     )

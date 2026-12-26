@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run only inside a disposable bounded scope. No installed service is needed.
+# Run only inside a disposable bounded slice. No installed service is needed.
 set -euo pipefail
 bin=$(realpath "$1")
 state=$(mktemp -d)
@@ -25,6 +25,12 @@ cleanup() {
   if [[ -s "$state/trap-pid" ]]; then
     kill -KILL "$(<"$state/trap-pid")" 2>/dev/null || true
   fi
+  local pf
+  for pf in "$state"/td-*.pid; do
+    if [[ -s $pf ]]; then
+      kill -KILL "$(<"$pf")" 2>/dev/null || true
+    fi
+  done
   local p
   for p in "$locker" "$bystander" "$client" "$owner" "$r1" "$r2" "$r3" "$ext_pid" "$reader"; do
     if [[ -n $p ]]; then
@@ -266,10 +272,14 @@ for i in 1 2; do
 done
 wait_for test -e sib-ready.1
 wait_for test -e sib-ready.2
+service_slice_cg="${service_cg%/*}"
 if cmp -s sib-caller.1 sib-caller.2; then exit 1; fi
 test "$(<sib-caller.1)" != "$service_cg"
-test "$(<sib-command.1)" = "$service_cg"
-test "$(<sib-command.2)" = "$service_cg"
+test "$(<sib-command.1)" != "$service_cg"
+test "$(<sib-command.2)" != "$service_cg"
+test "$(<sib-command.1)" != "$(<sib-command.2)"
+case $(<sib-command.1) in "$service_slice_cg"/cede-*.scope) ;; *) exit 1 ;; esac
+case $(<sib-command.2) in "$service_slice_cg"/cede-*.scope) ;; *) exit 1 ;; esac
 "$bin" status --json | jq -e '
   .total_reserved_bytes == 83886080 and (.workloads | length) == 2
 ' >/dev/null
@@ -780,6 +790,99 @@ client=
 "$bin" inspect "$fin_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .view.state == "completed" and .view.stale == false' >/dev/null
 wait_for service_idle
 echo 'PASS: finalising workload stays conservative until receipt save completes'
+
+# Teardown helpers for cgroup cancel and leftover-child checks.
+start_td() {
+  local pidfile=$1 err=$2
+  shift 2
+  rm -f "$pidfile" "$err"
+  "$bin" run --service "$@" 2>"$err" &
+  client=$!
+  wait_for test -s "$pidfile"
+  wait_for grep -q '^cede: receipt ' "$err"
+  td_id=$(awk '/^cede: receipt / {print $3}' "$err")
+  td_pid=$(<"$pidfile")
+}
+assert_dead() {
+  if kill -0 "$1" 2>/dev/null; then
+    echo "FAIL: $2 ($1) survived" >&2
+    exit 1
+  fi
+}
+assert_held_while_alive() {
+  local pid=$1 err=$2 comp_rc=0
+  sleep .3
+  kill -0 "$pid"
+  "$bin" status --json | jq -e '.total_reserved_bytes == 83886080' >/dev/null
+  "$bin" run --service --need-mib 80 -- touch unexpected 2>"$err" || comp_rc=$?
+  test "$comp_rc" = 75
+  test ! -e unexpected
+}
+
+# Cancel stops a job and its background child (with or without --limit-mib).
+for mode in plain scoped; do
+  extra=()
+  if [[ $mode == scoped ]]; then extra=(--limit-mib 60); fi
+  start_td "td-child-$mode.pid" "td-child-$mode.err" --need-mib 40 "${extra[@]}" -- \
+    sh -c 'sleep 25 & echo "$!" >"$1"; wait' _ "$state/td-child-$mode.pid"
+  "$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+  rc=0; wait "$client" || rc=$?; client=''
+  test "$rc" = 143
+  assert_dead "$td_pid" "background child ($mode)"
+  "$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"signaled", signal:15}' >/dev/null
+  wait_for service_idle
+done
+echo 'PASS: cancel stopped the job and its background child'
+
+# A child ignoring SIGTERM holds the reservation during grace until cgroup.kill.
+rm -f td-ign-comp.err
+start_td td-ign.pid td-ign.err --need-mib 80 -- \
+  sh -c 'sh -c '\''trap "" TERM; echo "$$" >"$1"; exec sleep 25'\'' _ "$1" & wait' _ "$state/td-ign.pid"
+"$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+assert_held_while_alive "$td_pid" td-ign-comp.err
+rc=0; wait "$client" || rc=$?; client=''
+test "$rc" = 143
+assert_dead "$td_pid" "SIGTERM-ignoring child"
+"$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"signaled", signal:15}' >/dev/null
+wait_for service_idle
+echo 'PASS: SIGTERM-ignoring child held the reservation until cgroup.kill emptied the cgroup'
+
+# A setsid double-forked child stays in the job's cgroup and is stopped by cancel.
+start_td td-setsid.pid td-setsid.err --need-mib 40 -- \
+  sh -c 'setsid sh -c '\''sleep 25 </dev/null >/dev/null 2>&1 & echo "$!" >"$1"'\'' _ "$1" </dev/null >/dev/null 2>&1; exec sleep 25' _ "$state/td-setsid.pid"
+"$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+rc=0; wait "$client" || rc=$?; client=''
+test "$rc" = 143
+assert_dead "$td_pid" "setsid child"
+"$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"signaled", signal:15}' >/dev/null
+wait_for service_idle
+echo 'PASS: cancel stopped a setsid double-forked child'
+
+# Natural exit with a leftover child holds the reservation until empty and keeps exit code.
+rm -f td-left-comp.err
+start_td td-left.pid td-left.err --need-mib 80 -- \
+  sh -c 'sh -c '\''trap "" TERM; echo "$$" >"$1"; exec sleep 25'\'' _ "$1" </dev/null >/dev/null 2>&1 & while ! test -s "$1"; do sleep .01; done; exit 7' _ "$state/td-left.pid"
+assert_held_while_alive "$td_pid" td-left-comp.err
+rc=0; wait "$client" || rc=$?; client=''
+test "$rc" = 7
+assert_dead "$td_pid" "leftover child"
+"$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"exited", code:7}' >/dev/null
+wait_for service_idle
+echo 'PASS: natural exit tore down leftover child, held reservation until empty, and kept exit code'
+
+# Cancelling a job also stops child jobs it submitted in sibling scopes.
+rm -f td-sub-child.err
+start_td td-sub-child.pid td-sub-parent.err --need-mib 40 -- \
+  sh -c '"$1" run --service --need-mib 20 -- sh -c '\''echo "$$" >"$1"; exec sleep 25'\'' _ "$2" 2>"$3" & wait' _ "$bin" "$state/td-sub-child.pid" "$state/td-sub-child.err"
+wait_for grep -q '^cede: receipt ' td-sub-child.err
+td_sub_id=$(awk '/^cede: receipt / {print $3}' td-sub-child.err)
+"$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+rc=0; wait "$client" || rc=$?; client=''
+test "$rc" = 143
+wait_for service_idle
+assert_dead "$td_pid" "submitted sibling-scope child"
+"$bin" inspect "$td_sub_id" --json | jq -e '.outcome == {kind:"signaled", signal:15}' >/dev/null
+echo 'PASS: cancelling a job also stopped a child job it submitted in a sibling scope'
 
 # Four active run handlers must still leave control slots open for status and
 # cancel while rejecting a fifth run request.
