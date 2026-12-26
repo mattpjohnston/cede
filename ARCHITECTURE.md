@@ -208,7 +208,9 @@ nothing and starts. Cede never writes a new outcome or replays a command, and
 Cede cannot tell because of an unreadable cgroup, missing cgroupfs, non-scope
 boundary, wrong host or user, unsupported schema, or bad JSON, it refuses
 untouched and names the file and resolution. A second crash adopts surviving
-scopes again. The lock does not reserve bytes across users.
+scopes again. A restart forgets which job submitted which, so cancelling an
+adopted job does not stop jobs it submitted before the crash. Cancel those by
+their own ID. The lock does not reserve bytes across users.
 
 ## Service runtime threads
 
