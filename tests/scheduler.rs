@@ -1,7 +1,7 @@
 use cede::scheduler::{
     ClientNotice, ConnId, ControlSnapshot, Effect, Event, ExitOutcome, Job, JobId, JobPhase,
     JobView, Outcome, PoolId, QueryKind, ReplyId, Reserved, RunRequest, Sample, SavePhase,
-    SchedulerConfig, SchedulerState, ScopeInfo,
+    SchedulerConfig, SchedulerState, ScopeInfo, TeardownRunner,
 };
 use cede::{GroupMemory, MAX_QUEUE_BYPASSES, WaitBlockReason};
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,6 +83,27 @@ fn teardown(fx: &[Effect], id: u128) -> bool {
     fx.iter()
         .any(|e| matches!(e, Effect::TeardownScope { id: j, .. } if j.0 == id))
 }
+fn detached(fx: &[Effect], id: u128, sig: bool) -> bool {
+    let r = TeardownRunner::DetachedCleanup;
+    fx.iter().any(|e| matches!(e, Effect::TeardownScope { id: j, sigterm, runner, .. } if j.0 == id && *sigterm == sig && *runner == r))
+}
+fn no_out(fx: &[Effect], id: u128) -> bool {
+    !fx.iter().any(|e| matches!(e, Effect::SaveReceipt(j, ..) | Effect::NotifyClient(_, ClientNotice::Finished(j, _)) if j.0 == id))
+}
+fn rej_msg(fx: &[Effect], r: u64) -> Option<&str> {
+    fx.iter().find_map(|e| match e {
+        Effect::ReplyControl(p, ControlSnapshot::CancelRejected(_, m)) if p.0 == r => Some(&**m),
+        _ => None,
+    })
+}
+fn queued_as(fx: &[Effect], id: u128, r: WaitBlockReason) -> bool {
+    fx.iter().any(|e| matches!(e, Effect::NotifyClient(_, ClientNotice::Queued { id: j, reason, .. }) if j.0 == id && *reason == r))
+}
+fn high_sample(high_mib: u64, slot_free: bool) -> Sample {
+    let mut s = pool(256 * MIB, 16 * MIB);
+    (s.groups[0].high_bytes, s.slot_free) = (Some(high_mib * MIB), slot_free);
+    s
+}
 fn has_sig(fx: &[Effect], id: JobId) -> bool {
     fx.iter()
         .any(|e| matches!(e, Effect::SignalScope(_, j, _) if *j == id))
@@ -118,6 +139,10 @@ impl Driver {
     }
     fn submit(&mut self, c: u64, r: RunRequest) -> Vec<Effect> {
         self.step(Event::RunSubmitted(ConnId(c), r))
+    }
+    fn q(&mut self, id: u128, b: u64, w: u64, s: Sample, t: u64) -> Vec<Effect> {
+        self.submit(u64::try_from(id).expect("c"), req(id, None, b, w));
+        self.reply(s, t)
     }
     fn reply(&mut self, s: Sample, boot: u64) -> Vec<Effect> {
         let g = self.samples.pop().expect("no RequestSample in flight");
@@ -220,10 +245,12 @@ impl TraceGen {
             JobPhase::Starting { .. } => Event::LaunchStarted(id),
             JobPhase::Running { cancel: true, .. } if hit(3) => Event::ScopeTornDown(id),
             JobPhase::Running { .. } | JobPhase::AwaitingExit => {
-                Event::JobExited(id, ExitOutcome::Exited(0))
+                let ex = [ExitOutcome::Exited(0), ExitOutcome::Lost][usize::from(hit(16))];
+                Event::JobExited(id, ex)
             }
             JobPhase::Draining(_) => Event::ScopeTornDown(id),
             JobPhase::Finalizing(..) => Event::ReceiptSaved(id, SavePhase::Final, io(hit(10))),
+            JobPhase::Uncollected(_) if g.is_none() => Event::WorkerDied(id),
             _ => return None,
         })
     }
@@ -239,7 +266,7 @@ impl TraceGen {
             return Event::CancelSignaled(r, id, out);
         }
         let ids: Vec<JobId> = d.st.jobs().keys().copied().collect();
-        match self.range(12) {
+        match self.range(13) {
             0..=2 => {
                 self.1 += 1;
                 let p = (!ids.is_empty() && self.range(2) == 0)
@@ -268,6 +295,7 @@ impl TraceGen {
                 self.2 = self.2.max(d.timer.expect("t")).saturating_add(jump);
                 Event::TimerFired(self.2)
             }
+            11 if !ids.is_empty() => Event::WorkerDied(self.pick(&ids)),
             _ => self.effect_ev(d, false),
         }
     }
@@ -424,16 +452,16 @@ impl RefModel {
                     && pre.iter().all(|(id, pj)| st.jobs()[id].phase == pj.phase);
                 ctx.ok(same, "disconnect changed state");
             }
-            Event::ScopeTornDown(id) => match ph(id) {
-                Some(JobPhase::Draining(d)) => {
-                    self.reserving = self.without(*id);
+            Event::ScopeTornDown(id) => {
+                if let Some(JobPhase::Draining(d)) = ph(id) {
+                    if !(d.next.is_some() && self.uncollected.contains(id)) {
+                        self.reserving = self.without(*id);
+                    }
                     if d.next.is_none() {
                         self.done.insert(*id);
                     }
                 }
-                Some(JobPhase::Running { cancel: true, .. }) => self.reserving = self.without(*id),
-                _ => {}
-            },
+            }
             Event::LaunchFailed { id, scope: None } => {
                 if matches!(ph(id), Some(JobPhase::Preparing(_))) {
                     self.reserving = self.without(*id);
@@ -444,7 +472,10 @@ impl RefModel {
                     self.uncollected.insert(*id);
                     self.announced.insert(*id);
                 }
-                (SavePhase::Final, Some(JobPhase::Finalizing(..)), _) => {
+                (SavePhase::Final, Some(JobPhase::Finalizing(.., holds_res)), _) => {
+                    if *holds_res {
+                        self.reserving = self.without(*id);
+                    }
                     self.done.insert(*id);
                 }
                 _ => {}
@@ -452,13 +483,39 @@ impl RefModel {
             Event::CancelRequested { id, .. } if has_sig(ctx.fx, *id) => {
                 self.check_desc(st, ctx, *id, true);
             }
-            Event::JobExited(id, out) => {
-                if *out == ExitOutcome::Lost && matches!(ph(id), Some(JobPhase::AwaitingExit)) {
-                    self.done.insert(*id);
-                }
+            Event::JobExited(id, _) => {
                 if matches!(ph(id), Some(JobPhase::Running { cancel: false, .. })) {
                     self.check_desc(st, ctx, *id, false);
                 }
+            }
+            Event::WorkerDied(id) => {
+                ctx.ok(no_out(ctx.fx, id.0), "worker died claimed outcome");
+                let Some(p) = ph(id) else { return };
+                match p {
+                    JobPhase::Pending(_) | JobPhase::Queued(_) => {
+                        self.never_start.insert(*id);
+                    }
+                    JobPhase::Preparing(_)
+                    | JobPhase::AwaitingExit
+                    | JobPhase::Uncollected(None) => {
+                        self.check_desc(st, ctx, *id, false);
+                        self.reserving = self.without(*id);
+                    }
+                    JobPhase::Finalizing(_, rep, holds_res) => {
+                        let ok = rep.is_none_or(|r| rej_msg(ctx.fx, r.0) == Some("worker died"));
+                        ctx.ok(ok, "reply");
+                        let _ = holds_res.then(|| self.reserving = self.without(*id));
+                    }
+                    _ => {
+                        self.check_desc(st, ctx, *id, false);
+                        let sig = !matches!(p, JobPhase::Running { cancel: true, .. });
+                        ctx.ok(detached(ctx.fx, id.0, sig), "missing detached teardown");
+                        let pre = matches!(p, JobPhase::Persisting(..) | JobPhase::Releasing(_));
+                        let _ = pre.then(|| self.never_start.insert(*id));
+                        return;
+                    }
+                }
+                self.done.insert(*id);
             }
             Event::ServiceStopRequested => {
                 self.stopped = true;
@@ -629,6 +686,7 @@ impl RefModel {
         for (jid, view) in jobs {
             let ok = match &d.st.jobs()[&jid].phase {
                 JobPhase::Draining(dr) if dr.live.is_some() => view == JobView::CancelPending,
+                JobPhase::Finalizing(.., true) => view == JobView::Unknown,
                 JobPhase::Finalizing(..) | JobPhase::Draining(_) | JobPhase::AwaitingExit => {
                     !view.can_cancel() && view.is_stale()
                 }
@@ -661,15 +719,13 @@ fn random_traces_match_reference_model() {
             } else if step_idx < 100 {
                 tg.next_event(&mut drv)
             } else {
-                let live =
-                    |j: &Job| matches!(j.phase, JobPhase::Running { .. } | JobPhase::Uncollected);
-                let Some((&id, j)) = drv.st.jobs().iter().find(|(_, j)| !stop_seed || !live(j))
+                let live = |j: &Job| {
+                    matches!(j.phase, JobPhase::Running { .. } | JobPhase::Uncollected(_))
+                };
+                let Some((&id, _)) = drv.st.jobs().iter().find(|(_, j)| !stop_seed || !live(j))
                 else {
                     break;
                 };
-                if matches!(j.phase, JobPhase::Uncollected) {
-                    break;
-                }
                 if let Some(ev) = TraceGen::progress(&drv.st, id, roomy.clone(), None) {
                     ev
                 } else if let Some(g) = drv.samples.pop() {
@@ -702,19 +758,23 @@ fn stale_sample_admits_nothing() {
     d.submit(2, req(2, None, 60 * MIB, 5_000));
     let stale_gen = d.samples.remove(0);
     d.torn_down(1);
+    d.save_ok(1, SavePhase::Final);
     assert_eq!(d.st.sample_gen(), stale_gen + 1);
     let fx = d.step(ev_sample(stale_gen, s.clone(), 2_000));
     assert!(!prepared(&fx, 2) && prepared(&d.reply(s, 3_000), 2));
 }
 
 #[test]
-fn reservation_held_until_scope_torn_down() {
+fn reservation_held_until_final_receipt_saved_for_started_job() {
     let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
     d.start(1, None, 80 * MIB, 100, &s, 1_000);
     assert!(teardown(&d.exited(1), 1) && d.st.total_reserved_bytes() == u128::from(80 * MIB));
     d.submit(2, req(2, None, 60 * MIB, 5_000));
     assert!(!prepared(&d.reply(s.clone(), 2_000), 2));
-    assert!(sampled(&d.torn_down(1)) && d.st.total_reserved_bytes() == 0);
+    assert!(saved(&d.torn_down(1), 1, Outcome::Exited(0)));
+    assert_eq!(d.st.total_reserved_bytes(), u128::from(80 * MIB));
+    assert_eq!(d.phase(1).view(), JobView::Unknown);
+    assert!(sampled(&d.save_ok(1, SavePhase::Final)) && d.st.total_reserved_bytes() == 0);
     assert!(prepared(&d.reply(s, 3_000), 2));
 }
 
@@ -965,6 +1025,146 @@ fn disconnect_stop_and_boundaries() {
     assert!(matches!(d.phase(1), JobPhase::Running { .. }));
     assert!(rejected(&d.submit(5, req(5, None, 1, 0)), 5, 5));
     d.step(Event::JobExited(JobId(1), ExitOutcome::Lost));
-    assert!(matches!(d.phase(1), JobPhase::Uncollected));
+    assert!(matches!(d.phase(1), JobPhase::Uncollected(Some(_))));
     assert_eq!(d.st.total_reserved_bytes(), u128::from(60 * MIB));
+}
+
+#[test]
+fn pid_filtered_cancel_during_draining_and_exact_cancel_refusals() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    let chk = |d: &mut Driver, id, p, t, b, w| {
+        let fx = d.step(ev_cancel(1, JobId(id), p, t, b));
+        assert_eq!(rej_msg(&fx, 1), Some(w));
+        fx
+    };
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, Some(1), 20 * MIB, 11, &s, 2_000);
+    d.exited(1);
+    chk(&mut d, 1, Some(99), None, 3_000, "identity mismatch");
+    let (p10, t10) = (Some(10), Some(100));
+    let f2 = chk(&mut d, 1, p10, t10, 3_000, "target process exited");
+    let r2 = matches!(d.phase(2), JobPhase::Running { cancel: false, .. });
+    assert!(!has_sig(&f2, JobId(1)) && !teardown(&f2, 2) && r2);
+    d.torn_down(1);
+    chk(&mut d, 1, None, None, 3_000, "already finished");
+    d.save_ok(1, SavePhase::Final);
+    d.step(Event::JobExited(JobId(2), ExitOutcome::Lost));
+    chk(&mut d, 2, None, None, 3_000, "no live process handle");
+    d.submit(3, req(3, None, 20 * MIB, 0));
+    chk(&mut d, 3, None, None, 3_000, "not found");
+    d.reply(s, 4_000);
+    chk(&mut d, 3, Some(1), None, 4_000, "starting");
+    let (id, scope) = (JobId(3), None);
+    d.step(Event::LaunchFailed { id, scope });
+    chk(&mut d, 3, None, None, 4_000, "already finished");
+    d.save_ok(3, SavePhase::Final);
+    let dl = 5_000 + u64::try_from(100 * NS_PER_MS).expect("ns");
+    let sw = "already stopped waiting";
+    for (id, want) in [(4, "already cancelled"), (5, "already expired"), (6, sw)] {
+        d.q(id, 50 * MIB, 100, pool(100 * MIB, 80 * MIB), 5_000);
+        if id == 4 {
+            chk(&mut d, id, Some(1), None, 5_000, "no pid yet");
+            d.cancel(11, id, 5_000);
+        } else if id == 5 {
+            chk(&mut d, id, None, None, dl, "expired");
+        } else {
+            d.step(Event::ServiceStopRequested);
+        }
+        chk(&mut d, id, None, None, 6_000, want);
+        d.save_ok(id, SavePhase::Final);
+    }
+}
+
+#[test]
+fn worker_died_ends_every_phase_without_leaks_or_false_outcomes() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    let die = |d: &mut Driver, id| d.step(Event::WorkerDied(JobId(id)));
+    d.start(2, None, 50 * MIB, 10, &s, 1_000);
+    d.q(3, 80 * MIB, 5_000, s.clone(), 2_000);
+    d.q(4, 20 * MIB, 0, s.clone(), 3_000);
+    d.q(5, 20 * MIB, 5_000, s.clone(), 4_000);
+    let fq = die(&mut d, 3);
+    assert!(no_out(&fq, 3) && sampled(&fq) && prepared(&d.reply(s.clone(), 5_000), 5));
+    let mut d = Driver::default();
+    for case in 9u128..=21 {
+        let (j, c) = (JobId(case), u64::try_from(case).expect("c"));
+        let need_td = if case <= 13 {
+            d.submit(c, req(case, None, 40 * MIB, 0));
+            let _ = (case >= 10).then(|| d.reply(s.clone(), 1_000));
+            let _ = (case >= 11).then(|| d.step(ev_prep(j, 20, s.clone())));
+            let _ = (case >= 12).then(|| d.save_ok(case, SavePhase::Uncollected));
+            let _ = (case == 13).then(|| d.reply(s.clone(), 2_000));
+            (case >= 11).then_some(true)
+        } else if case == 21 {
+            d.q(case, 50 * MIB, 5_000, pool(100 * MIB, 80 * MIB), 1_000);
+            d.cancel(77, case, 2_000);
+            None
+        } else {
+            d.start(case, None, 40 * MIB, 20, &s, 1_000);
+            let _ = matches!(case, 15 | 17 | 19).then(|| d.cancel(1, case, 2_000));
+            let _ = matches!(case, 16 | 20).then(|| d.exited(case));
+            let _ = matches!(case, 17 | 19 | 20).then(|| d.torn_down(case));
+            let _ = matches!(case, 18 | 19).then(|| d.step(Event::JobExited(j, ExitOutcome::Lost)));
+            matches!(case, 14..=16 | 18).then_some(case != 15)
+        };
+        let fx = die(&mut d, case);
+        assert!(no_out(&fx, case) && (case != 21 || rej_msg(&fx, 77) == Some("worker died")));
+        if let Some(sig) = need_td {
+            let held = d.st.total_reserved_bytes() == u128::from(40 * MIB);
+            assert!(detached(&fx, case, sig) && held && no_out(&d.torn_down(case), case));
+        }
+        assert!(d.st.jobs().is_empty() && d.st.total_reserved_bytes() == 0);
+    }
+}
+
+#[test]
+fn migrated_service_cgroup_aborts_queued_wait_instead_of_promoting() {
+    let mut d = Driver::default();
+    let (mut tight, mut wider) = (pool(128 * MIB, 88 * MIB), pool(512 * MIB, 32 * MIB));
+    (tight.cgroup, wider.cgroup) = (String::from("/slice/tight"), String::from("/slice/wider"));
+    d.q(1, 80 * MIB, 5_000, tight, 1_000);
+    assert!(matches!(d.phase(1), JobPhase::Queued(q) if q.cgroup == "/slice/tight"));
+    d.step(Event::TimerFired(d.timer.expect("timer")));
+    let fx = d.reply(wider, 2_000);
+    let q0 = d.st.queue(PoolId::DEFAULT).expect("q").is_empty();
+    assert!(!prepared(&fx, 1) && saved(&fx, 1, Outcome::Aborted) && q0);
+    let n = ClientNotice::Finished(JobId(1), Outcome::Aborted);
+    let fx2 = d.save_ok(1, SavePhase::Final);
+    assert!(fx2.contains(&Effect::NotifyClient(ConnId(1), n)));
+    assert!(d.st.jobs().is_empty() && d.st.total_reserved_bytes() == 0);
+}
+
+#[test]
+fn tightened_memory_high_defers_impossible_waiter_and_unblocks_smaller_waiter() {
+    let mut d = Driver::default();
+    let (s128, s64) = (high_sample(128, true), high_sample(64, true));
+    let (mem, que) = (WaitBlockReason::Memory, WaitBlockReason::Queue);
+    d.start(1, None, 50 * MIB, 10, &s128, 1_000);
+    let q2 = d.q(2, 80 * MIB, 60_000, s128.clone(), 2_000);
+    assert!(queued_as(&q2, 2, mem));
+    d.start(3, None, 20 * MIB, 11, &s128, 3_000);
+    d.exited(3);
+    d.torn_down(3);
+    d.save_ok(3, SavePhase::Final);
+    assert!(queued_as(&d.q(4, 40 * MIB, 60_000, s128, 4_000), 4, que));
+    d.exited(1);
+    d.torn_down(1);
+    d.save_ok(1, SavePhase::Final);
+    let fx = d.reply(s64, 5_000);
+    let q0 = d.st.queue(PoolId::DEFAULT).expect("q").is_empty();
+    assert!(!prepared(&fx, 2) && saved(&fx, 2, Outcome::Deferred(mem)) && prepared(&fx, 4));
+    assert!(d.st.jobs()[&JobId(2)].wait_reason == Some(mem) && q0);
+}
+
+#[test]
+fn tightened_memory_high_preserves_busy_wait_reason_on_early_deferral() {
+    let mut d = Driver::default();
+    let (busy, mem) = (WaitBlockReason::Busy, WaitBlockReason::Memory);
+    let q1 = d.q(1, 80 * MIB, 60_000, high_sample(128, false), 1_000);
+    assert!(queued_as(&q1, 1, busy));
+    d.step(Event::TimerFired(d.timer.expect("timer")));
+    let fx = d.reply(high_sample(64, false), 2_000);
+    let wr = d.st.jobs()[&JobId(1)].wait_reason;
+    assert!(!prepared(&fx, 1) && saved(&fx, 1, Outcome::Deferred(mem)) && wr == Some(busy));
+    assert!(d.st.queue(PoolId::DEFAULT).expect("q").is_empty());
 }
