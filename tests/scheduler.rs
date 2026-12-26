@@ -81,7 +81,7 @@ fn rejected(fx: &[Effect], conn: u64, id: u128) -> bool {
 }
 fn teardown(fx: &[Effect], id: u128) -> bool {
     fx.iter()
-        .any(|e| matches!(e, Effect::TeardownScope(j, _) if j.0 == id))
+        .any(|e| matches!(e, Effect::TeardownScope { id: j, .. } if j.0 == id))
 }
 fn has_sig(fx: &[Effect], id: JobId) -> bool {
     fx.iter()
@@ -799,6 +799,64 @@ fn cancel_requested_marks_descendants_before_signal_result() {
     assert!(saved(&fx, 4, Outcome::Cancelled));
     d.exited(1);
     assert!(d.sig_ok(2, 1));
+}
+
+#[test]
+fn explicit_cancel_sends_each_scope_one_sigterm_round() {
+    let (mut d, s) = (Driver::default(), pool(200 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, Some(1), 40 * MIB, 11, &s, 2_000);
+    let rounds = |fx: &[Effect], id: u128| {
+        let hit = |e: &&Effect| match e {
+            Effect::SignalScope(_, j, _) => j.0 == id,
+            Effect::TeardownScope { id: j, sigterm, .. } => j.0 == id && *sigterm,
+            _ => false,
+        };
+        fx.iter().filter(hit).count()
+    };
+    let fx = d.cancel(1, 1, 3_000);
+    assert_eq!((rounds(&fx, 1), rounds(&fx, 2)), (1, 1));
+    let at = |f: fn(&Effect) -> bool| fx.iter().position(f).expect("effect");
+    let sig = at(|e| matches!(e, Effect::SignalScope(..)));
+    let down = at(|e| matches!(e, Effect::TeardownScope { id: JobId(1), .. }));
+    assert!(sig < down);
+    assert_eq!(rounds(&d.exited(1), 1), 0);
+    assert!(!teardown(&d.cancel(2, 1, 4_000), 1));
+}
+
+#[test]
+fn failed_measurement_before_go_ends_as_launch_failed() {
+    let mut no_max = pool(100 * MIB, 0);
+    no_max.groups[0].max_bytes = None;
+    for bad in [None, Some(no_max)] {
+        let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+        d.submit(1, req(1, None, 20 * MIB, 0));
+        d.reply(s.clone(), 1_000);
+        d.step(ev_prep(JobId(1), 10, s));
+        d.save_ok(1, SavePhase::Uncollected);
+        let sample_gen = d.samples.pop().expect("sample");
+        let error = String::from("proc error");
+        let fx = d.step(match bad {
+            None => Event::SampleFailed { sample_gen, error },
+            Some(s) => ev_sample(sample_gen, s, 2_000),
+        });
+        assert!(teardown(&fx, 1));
+        assert!(saved(&d.torn_down(1), 1, Outcome::LaunchFailed));
+    }
+}
+
+#[test]
+fn release_go_ignores_sample_requested_before_receipt_was_saved() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    d.submit(1, req(1, None, 20 * MIB, 0));
+    d.reply(s.clone(), 1_000);
+    d.step(ev_prep(JobId(1), 10, s.clone()));
+    d.submit(2, req(2, None, 20 * MIB, 0));
+    let early = d.samples.pop().expect("sample");
+    d.save_ok(1, SavePhase::Uncollected);
+    let go = |fx: &[Effect]| fx.iter().any(|e| matches!(e, Effect::ReleaseGo(..)));
+    assert!(!go(&d.step(ev_sample(early, s.clone(), 2_000))));
+    assert!(go(&d.reply(s, 3_000)));
 }
 
 #[test]

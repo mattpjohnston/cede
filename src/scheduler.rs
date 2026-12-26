@@ -217,8 +217,16 @@ pub enum Effect {
     ReleaseGo(JobId, Reserved),
     AbortScope(JobId),
     SaveReceipt(JobId, SavePhase, Outcome, Reserved),
+    /// Send the one SIGTERM round for an explicit cancel, then report the result.
     SignalScope(ReplyId, JobId, ScopeInfo),
-    TeardownScope(JobId, String),
+    /// Wait out the grace period, kill what is left and report `ScopeTornDown`.
+    /// `sigterm` is false when `SignalScope` already sent the signal: a second
+    /// round would kill the job's own cleanup commands.
+    TeardownScope {
+        id: JobId,
+        scope: String,
+        sigterm: bool,
+    },
     WatchPidfd(JobId),
     NotifyClient(ConnId, ClientNotice),
     ReplyControl(ReplyId, ControlSnapshot),
@@ -372,7 +380,7 @@ impl SchedulerState {
             Event::LaunchStarted(id) => {
                 if let Some(JobPhase::Starting { live, cancel }) = self.phase_of(id) {
                     if cancel {
-                        fx.push(Effect::TeardownScope(id, live.scope.clone()));
+                        fx.push(teardown(id, &live.scope, true));
                     }
                     self.set_phase(id, JobPhase::Running { live, cancel });
                     fx.push(Effect::WatchPidfd(id));
@@ -579,6 +587,8 @@ impl SchedulerState {
                     }
                     j.announced = true;
                     j.phase = JobPhase::Releasing(live);
+                    // A sample already in flight may predate this point.
+                    self.sample_gen = self.sample_gen.saturating_add(1);
                     self.request_sample(fx);
                 }
                 (Err(e), _) => {
@@ -623,7 +633,7 @@ impl SchedulerState {
                 };
                 let scope = live.scope.clone();
                 if !cancel {
-                    fx.push(Effect::TeardownScope(id, scope.clone()));
+                    fx.push(teardown(id, &scope, true));
                 }
                 let (next, live) = (Some(o), Some(live));
                 self.set_phase(id, JobPhase::Draining(DrainingInfo { scope, next, live }));
@@ -695,10 +705,13 @@ impl SchedulerState {
             if let JobPhase::Running { cancel, .. } = &mut j.phase {
                 *cancel = true;
             }
-            fx.push(Effect::TeardownScope(id, live.scope.clone()));
+        }
+        let scope = live.scope.clone();
+        fx.push(Effect::SignalScope(r, id, live));
+        if td {
+            fx.push(teardown(id, &scope, false));
         }
         self.abort_descendants(id, false, fx);
-        fx.push(Effect::SignalScope(r, id, live));
     }
     fn on_query(&self, r: ReplyId, query: QueryKind, fx: &mut Vec<Effect>) {
         let vis = |j: &&Job| !matches!(j.phase, JobPhase::Pending(_));
@@ -772,7 +785,7 @@ impl SchedulerState {
             JobPhase::Starting { cancel, .. } if live_ok => *cancel = true,
             JobPhase::Running { live, cancel } if live_ok && !*cancel => {
                 *cancel = true;
-                fx.push(Effect::TeardownScope(id, live.scope.clone()));
+                fx.push(teardown(id, &live.scope, true));
             }
             _ => {}
         }
@@ -785,8 +798,10 @@ impl SchedulerState {
                     notify(self.jobs.remove(&id).and_then(|j| j.conn), note, fx);
                 }
                 Some(JobPhase::Releasing(live)) => {
-                    notify(self.jobs[&id].conn, note, fx);
-                    self.drain(id, live.scope, None, true, fx);
+                    // The receipt is already saved, so it needs a final outcome.
+                    let conn = self.jobs.get_mut(&id).and_then(|j| j.conn.take());
+                    notify(conn, note, fx);
+                    self.drain(id, live.scope, Some(Outcome::LaunchFailed), true, fx);
                 }
                 Some(JobPhase::Queued(_)) => self.end_queued(id, Outcome::Aborted, None, fx),
                 _ => {}
@@ -943,7 +958,7 @@ impl SchedulerState {
             fx.push(Effect::AbortScope(id));
         }
         self.abort_descendants(id, true, fx);
-        fx.push(Effect::TeardownScope(id, s.clone()));
+        fx.push(teardown(id, &s, true));
         let (scope, next, live) = (s, o, None);
         self.set_phase(id, JobPhase::Draining(DrainingInfo { scope, next, live }));
     }
@@ -1101,6 +1116,10 @@ fn notify(conn: Option<ConnId>, notice: ClientNotice, fx: &mut Vec<Effect>) {
     if let Some(c) = conn {
         fx.push(Effect::NotifyClient(c, notice));
     }
+}
+fn teardown(id: JobId, scope: &str, sigterm: bool) -> Effect {
+    let scope = String::from(scope);
+    Effect::TeardownScope { id, scope, sigterm }
 }
 fn rej(r: ReplyId, id: JobId, msg: &str, fx: &mut Vec<Effect>) {
     let snap = ControlSnapshot::CancelRejected(id, String::from(msg));
