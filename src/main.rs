@@ -121,7 +121,7 @@ fn query_inspect_if_reachable(state: &Path, id: Uuid) -> Result<Option<view::Wor
 fn query_inspect_live_if_reachable(
     state: &Path,
     id: Uuid,
-) -> Result<Option<linux::reservations::InspectReply>> {
+) -> Result<Option<linux::workload::InspectReply>> {
     match linux::service::query_inspect_live(state, id) {
         Ok(reply) => Ok(reply),
         Err(error) if linux::service::is_protocol_version_mismatch(&error) => Err(error),

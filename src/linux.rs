@@ -1,9 +1,11 @@
 pub mod caller;
 pub mod cgroup;
+mod process;
 pub mod reservations;
 pub mod scope;
 pub mod service;
 mod usage;
+pub mod workload;
 
 use crate::{
     receipt::{
@@ -17,7 +19,7 @@ use anyhow::{Context, Result, ensure};
 use caller::{Caller, CallerEnv};
 use cede::{Decision, StaticLimits, is_same_or_descendant_limit, preserves_all_limits};
 use cgroup::{JobCgroup, poll_timeout};
-use reservations::{AdmitOutcome, QueueAnnouncement, Reservations};
+use reservations::{AdmitOutcome, Reservations};
 use rustix::{
     event::{PollFd, PollFlags, poll},
     fs::{Mode, OFlags, fstat, open},
@@ -41,6 +43,7 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+use workload::QueueAnnouncement;
 
 pub struct PinnedDir {
     handle: OwnedFd,

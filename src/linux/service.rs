@@ -5,8 +5,9 @@ use super::{
     LaunchSpec, Outcome, PinnedDir, RunNotice, ServiceContext,
     caller::{Caller, CallerEnv},
     hostname, memory, observe_live_service_binding, prepare, read_cgroup_limits,
-    reservations::{InspectReply, Reservations},
+    reservations::Reservations,
     scope, supervise,
+    workload::InspectReply,
 };
 use crate::{
     receipt::{UnsupportedSchema, now_unix_ms, read_receipt_file, receipt_files, scan_receipts},

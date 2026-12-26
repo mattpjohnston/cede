@@ -1,7 +1,7 @@
 //! Identify the process that asked for work and carry its environment.
 use super::{
-    current_cgroup_path, ensure_limits_preserved, process_cgroup_path, read_limits_for_cgroup_path,
-    reservations::process_identity_for_raw_pid,
+    current_cgroup_path, ensure_limits_preserved, process::process_identity_for_raw_pid,
+    process_cgroup_path, read_limits_for_cgroup_path,
 };
 use anyhow::{Context, Result, ensure};
 use rustix::{

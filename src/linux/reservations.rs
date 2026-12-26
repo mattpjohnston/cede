@@ -4,16 +4,20 @@ use super::{
     MemorySample,
     caller::Caller,
     cgroup::{JobCgroup, TEARDOWN_GRACE},
-    hostname, read_cgroup_limits, read_limits_for_cgroup_path, save_with_on_persisted,
-    try_acquire_shared_slot,
+    hostname,
+    process::{ancestor_identities, process_identity},
+    read_cgroup_limits, save_with_on_persisted, try_acquire_shared_slot,
     usage::job_bytes,
+    workload::{
+        self, ActiveWorkload, InspectReply, QueueAnnouncement, QueuedWorkload, WaitOutcome,
+    },
 };
 use crate::{
     receipt::{
-        BindingLimit, Boundary, GroupLimit, Memory, Outcome, Reason, Receipt, Reserved, WaitReason,
-        WaitRecord, WaitResolution, now_unix_ms,
+        Boundary, GroupLimit, Memory, Outcome, Reason, Receipt, Reserved, WaitReason, WaitRecord,
+        WaitResolution, now_unix_ms,
     },
-    view::{ActionPermission, CancelReport, QueueWaitView, WorkloadState, WorkloadView},
+    view::{ActionPermission, CancelReport, WorkloadState, WorkloadView},
 };
 use anyhow::{Context, Result, ensure};
 use cede::{
@@ -27,10 +31,9 @@ use rustix::{
     process::{Pid, PidfdFlags, Signal, getuid, pidfd_open, pidfd_send_signal},
     time::{ClockId, clock_gettime},
 };
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File},
+    fs::File,
     num::NonZeroU64,
     os::fd::OwnedFd,
     path::Path,
@@ -53,41 +56,6 @@ fn boottime_now() -> Duration {
     let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
     let nanos = u32::try_from(ts.tv_nsec).unwrap_or(0);
     Duration::new(secs, nanos)
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct InspectReply {
-    pub view: WorkloadView,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<Receipt>,
-}
-
-pub struct QueueAnnouncement {
-    pub id: Uuid,
-    pub reason: WaitReason,
-    pub deadline_unix_ms: u64,
-    pub binding_limit: Option<BindingLimit>,
-}
-
-impl QueueAnnouncement {
-    pub fn format_queued_line(&self) -> String {
-        if self.reason == WaitReason::Memory
-            && let Some(binding) = &self.binding_limit
-        {
-            format!(
-                "cede: queued until Unix time {} ms waiting for {}. The binding limit is {}.",
-                self.deadline_unix_ms,
-                self.reason.phrase(),
-                binding.phrase()
-            )
-        } else {
-            format!(
-                "cede: queued until Unix time {} ms waiting for {}.",
-                self.deadline_unix_ms,
-                self.reason.phrase()
-            )
-        }
-    }
 }
 
 pub struct FinalizingGuard<'a> {
@@ -199,6 +167,59 @@ struct QueuedEntry {
     last_sampled_at_unix_ms: u64,
     last_memory: Memory,
     last_boundary: Boundary,
+}
+
+impl ReservationNode {
+    fn as_active(&self) -> ActiveWorkload<'_> {
+        let state = match self.lifecycle {
+            NodeLifecycle::Finalizing | NodeLifecycle::Uncollected => WorkloadState::Unknown,
+            _ if self.grace_deadline.is_some() => WorkloadState::CancelPending,
+            NodeLifecycle::Running => WorkloadState::Running,
+            NodeLifecycle::Starting => WorkloadState::Starting,
+        };
+        let known = state != WorkloadState::Unknown;
+        ActiveWorkload {
+            id: self.id,
+            state,
+            requested_bytes: self.bytes,
+            memory: self.memory.as_ref(),
+            boundary: self.boundary.as_ref(),
+            wait: self.wait.as_ref(),
+            child: known.then_some(self.child).flatten(),
+            can_cancel: known && self.child.is_some() && self.pidfd.is_some(),
+        }
+    }
+
+    fn view(&self, host: &str, actor: u32, now_ms: u64) -> WorkloadView {
+        let active = self.as_active();
+        let mut view = workload::active_view(&active, host, actor, now_ms);
+        if active.state != WorkloadState::Unknown {
+            workload::refresh_view_limits(&mut view);
+        }
+        view
+    }
+}
+
+impl QueuedEntry {
+    fn as_queued(&self) -> QueuedWorkload<'_> {
+        QueuedWorkload {
+            id: self.id,
+            requested_bytes: self.bytes,
+            queued_at_unix_ms: self.queued_at_unix_ms,
+            deadline_unix_ms: self.deadline_unix_ms,
+            wait_ms: self.wait_ms,
+            reason: self.reason,
+            sampled_at_unix_ms: self.last_sampled_at_unix_ms,
+            memory: &self.last_memory,
+            boundary: &self.last_boundary,
+        }
+    }
+
+    fn view(&self, pos: usize, host: &str, actor: u32, now_ms: u64) -> WorkloadView {
+        let mut view = workload::queued_view(&self.as_queued(), pos, host, actor, now_ms);
+        workload::refresh_view_limits(&mut view);
+        view
+    }
 }
 
 enum QueueResolution {
@@ -564,183 +585,6 @@ impl ReservationState {
         }
     }
 
-    fn live_limits(
-        boundary: Option<&Boundary>,
-        fallback: &[GroupLimit],
-    ) -> (Vec<GroupLimit>, bool) {
-        if let Some(limits) = boundary.and_then(|b| read_limits_for_cgroup_path(&b.cgroup).ok()) {
-            (limits, true)
-        } else {
-            (fallback.to_vec(), false)
-        }
-    }
-
-    fn node_view(node: &ReservationNode, host: &str, actor: u32, now_ms: u64) -> WorkloadView {
-        if matches!(
-            node.lifecycle,
-            NodeLifecycle::Finalizing | NodeLifecycle::Uncollected
-        ) {
-            return WorkloadView {
-                id: node.id,
-                host: host.to_owned(),
-                actor,
-                observed_at_unix_ms: now_ms,
-                stale: true,
-                state: WorkloadState::Unknown,
-                permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
-                requested_bytes: node.bytes,
-                enforced_limits: node.enforced_limits.clone(),
-                binding_limit: node.memory.as_ref().and_then(|m| m.binding_limit.clone()),
-                static_limit: node.memory.as_ref().and_then(|m| m.static_limit.clone()),
-                boundary: node.boundary.clone(),
-                pid: None,
-                start_time_ticks: None,
-                queue: None,
-                wait: node.wait.clone(),
-                outcome: None,
-            };
-        }
-        let state = if node.grace_deadline.is_some() {
-            WorkloadState::CancelPending
-        } else if node.lifecycle == NodeLifecycle::Running {
-            WorkloadState::Running
-        } else {
-            WorkloadState::Starting
-        };
-        let mut permissions = vec![ActionPermission::Inspect, ActionPermission::Explain];
-        if node.child.is_some() && node.pidfd.is_some() {
-            permissions.push(ActionPermission::Cancel);
-        }
-        let (enforced_limits, limits_live) =
-            Self::live_limits(node.boundary.as_ref(), &node.enforced_limits);
-        WorkloadView {
-            id: node.id,
-            host: host.to_owned(),
-            actor,
-            observed_at_unix_ms: now_ms,
-            stale: !limits_live,
-            state,
-            permissions,
-            requested_bytes: node.bytes,
-            enforced_limits,
-            binding_limit: node.memory.as_ref().and_then(|m| m.binding_limit.clone()),
-            static_limit: node.memory.as_ref().and_then(|m| m.static_limit.clone()),
-            boundary: node.boundary.clone(),
-            pid: node.child.map(|(p, _)| p),
-            start_time_ticks: node.child.map(|(_, s)| s),
-            queue: None,
-            wait: node.wait.clone(),
-            outcome: None,
-        }
-    }
-
-    fn node_snapshot(node: &ReservationNode, host: &str, actor: u32) -> Option<Receipt> {
-        let memory = node.memory.clone()?;
-        let boundary = node.boundary.clone()?;
-        Some(Receipt {
-            schema: 3,
-            id: node.id,
-            host: host.to_owned(),
-            uid: actor,
-            sampled_at_unix_ms: node.sampled_at_unix_ms,
-            recorded_at_unix_ms: node.sampled_at_unix_ms,
-            requested_bytes: node.bytes,
-            memory,
-            recheck_memory: None,
-            boundary: Some(boundary),
-            wait: node.wait.clone(),
-            outcome: Outcome::Uncollected,
-        })
-    }
-
-    fn queued_view(
-        entry: &QueuedEntry,
-        queue_position: usize,
-        host: &str,
-        actor: u32,
-        now_ms: u64,
-    ) -> WorkloadView {
-        let (enforced_limits, limits_live) =
-            Self::live_limits(Some(&entry.last_boundary), &entry.last_memory.limits);
-        WorkloadView {
-            id: entry.id,
-            host: host.to_owned(),
-            actor,
-            observed_at_unix_ms: now_ms,
-            stale: !limits_live,
-            state: WorkloadState::Queued,
-            permissions: vec![
-                ActionPermission::Inspect,
-                ActionPermission::Explain,
-                ActionPermission::Cancel,
-            ],
-            requested_bytes: entry.bytes,
-            enforced_limits,
-            binding_limit: entry.last_memory.binding_limit.clone(),
-            static_limit: entry.last_memory.static_limit.clone(),
-            boundary: Some(entry.last_boundary.clone()),
-            pid: None,
-            start_time_ticks: None,
-            queue: Some(QueueWaitView {
-                reason: entry.reason,
-                queued_at_unix_ms: entry.queued_at_unix_ms,
-                deadline_unix_ms: entry.deadline_unix_ms,
-                wait_ms: entry.wait_ms,
-                queue_position,
-                sampled_at_unix_ms: entry.last_sampled_at_unix_ms,
-                headroom_bytes: entry.last_memory.headroom_bytes,
-                reserved_bytes: entry.last_memory.reserved_bytes,
-                reserved_used_bytes: entry.last_memory.reserved_used_bytes,
-                binding_limit: entry.last_memory.binding_limit.clone(),
-            }),
-            wait: None,
-            outcome: Some(Outcome::Queued {
-                reason: entry.reason,
-            }),
-        }
-    }
-
-    fn queued_snapshot(entry: &QueuedEntry, host: &str, actor: u32) -> Receipt {
-        Receipt {
-            schema: 3,
-            id: entry.id,
-            host: host.to_owned(),
-            uid: actor,
-            sampled_at_unix_ms: entry.last_sampled_at_unix_ms,
-            recorded_at_unix_ms: entry.queued_at_unix_ms,
-            requested_bytes: entry.bytes,
-            memory: entry.last_memory.clone(),
-            recheck_memory: None,
-            boundary: Some(entry.last_boundary.clone()),
-            wait: None,
-            outcome: Outcome::Queued {
-                reason: entry.reason,
-            },
-        }
-    }
-
-    fn finalizing_view(receipt: &Receipt, host: &str, actor: u32, now_ms: u64) -> WorkloadView {
-        WorkloadView {
-            id: receipt.id,
-            host: host.to_owned(),
-            actor,
-            observed_at_unix_ms: now_ms,
-            stale: true,
-            state: WorkloadState::from_outcome(&receipt.outcome),
-            permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
-            requested_bytes: receipt.requested_bytes,
-            enforced_limits: receipt.memory.limits.clone(),
-            binding_limit: receipt.memory.binding_limit.clone(),
-            static_limit: receipt.memory.static_limit.clone(),
-            boundary: receipt.boundary.clone(),
-            pid: None,
-            start_time_ticks: None,
-            queue: None,
-            wait: receipt.wait.clone(),
-            outcome: Some(receipt.outcome.clone()),
-        }
-    }
-
     fn expire_entry_at(
         &mut self,
         idx: usize,
@@ -787,30 +631,19 @@ impl ReservationState {
         } else {
             Reason::Timeout
         };
-        let wait = WaitRecord {
-            queued_at_unix_ms: entry.queued_at_unix_ms,
-            deadline_unix_ms: entry.deadline_unix_ms,
-            wait_ms: entry.wait_ms,
-            ended_at_unix_ms: now_ms.max(entry.deadline_unix_ms),
-            reason: final_reason,
-            resolution: WaitResolution::Expired,
-        };
-        let receipt = Receipt {
-            schema: 3,
-            id: entry.id,
-            uid: getuid().as_raw(),
-            host,
-            sampled_at_unix_ms: now_ms,
-            recorded_at_unix_ms: now_ms,
-            requested_bytes: entry.bytes,
-            memory: mem,
-            recheck_memory: None,
-            boundary: Some(entry_boundary),
-            wait: Some(wait),
-            outcome: Outcome::Deferred {
-                reason: outcome_reason,
+        let receipt = workload::wait_receipt(
+            &QueuedWorkload {
+                reason: final_reason,
+                sampled_at_unix_ms: now_ms,
+                memory: &mem,
+                boundary: &entry_boundary,
+                ..entry.as_queued()
             },
-        };
+            host,
+            getuid().as_raw(),
+            now_ms,
+            WaitOutcome::Expired(outcome_reason),
+        );
         self.finalizing_queued.insert(entry.id, receipt.clone());
         self.queue_results
             .insert(entry.id, QueueResolution::Expired(receipt));
@@ -1053,8 +886,13 @@ impl ReservationState {
         for &idx in migrated_indices.iter().rev() {
             let entry = self.queue.remove(idx);
             let submitted = entry.last_boundary.cgroup.clone();
-            let receipt =
-                Reservations::build_aborted_wait_receipt_with_host(&entry, host.clone(), now_ms);
+            let receipt = workload::wait_receipt(
+                &entry.as_queued(),
+                host.clone(),
+                getuid().as_raw(),
+                now_ms,
+                WaitOutcome::Aborted,
+            );
             self.finalizing_queued.insert(entry.id, receipt.clone());
             self.queue_results.insert(
                 entry.id,
@@ -1107,30 +945,18 @@ impl ReservationState {
             );
             let mut mem = sampled.memory.clone();
             mem.apply_reservation(competing, Some(&entry_boundary));
-            let wait = WaitRecord {
-                queued_at_unix_ms: entry.queued_at_unix_ms,
-                deadline_unix_ms: entry.deadline_unix_ms,
-                wait_ms: entry.wait_ms,
-                ended_at_unix_ms: now_ms.max(entry.queued_at_unix_ms),
-                reason: entry.reason,
-                resolution: WaitResolution::Deferred,
-            };
-            let receipt = Receipt {
-                schema: 3,
-                id: entry.id,
-                uid: getuid().as_raw(),
-                host: host.clone(),
-                sampled_at_unix_ms: now_ms,
-                recorded_at_unix_ms: now_ms,
-                requested_bytes: entry.bytes,
-                memory: mem,
-                recheck_memory: None,
-                boundary: Some(entry_boundary),
-                wait: Some(wait),
-                outcome: Outcome::Deferred {
-                    reason: Reason::Memory,
+            let receipt = workload::wait_receipt(
+                &QueuedWorkload {
+                    sampled_at_unix_ms: now_ms,
+                    memory: &mem,
+                    boundary: &entry_boundary,
+                    ..entry.as_queued()
                 },
-            };
+                host.clone(),
+                getuid().as_raw(),
+                now_ms,
+                WaitOutcome::Deferred,
+            );
             self.finalizing_queued.insert(entry.id, receipt.clone());
             self.queue_results
                 .insert(entry.id, QueueResolution::Deferred(receipt));
@@ -1209,55 +1035,6 @@ impl ReservationState {
         let sampled = sample()?;
         self.evaluate_queue_with_sample(&sampled, acquire_slot)
     }
-}
-
-fn proc_stat_fields(pid: u32) -> Option<(u32, u64)> {
-    // Read raw bytes because Linux process names in /proc/<pid>/stat may
-    // contain non-UTF-8 bytes or closing parentheses.
-    let raw = fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let rparen = raw.iter().rposition(|&b| b == b')')?;
-    let after = std::str::from_utf8(raw.get(rparen + 1..)?).ok()?;
-    let mut fields = after.split_whitespace();
-    let _state = fields.next()?;
-    let parent = fields.next()?.parse::<u32>().ok()?;
-    // Field 22 (starttime) is index 19 after the state field (index 0).
-    let starttime = fields.nth(17)?.parse::<u64>().ok()?;
-    Some((parent, starttime))
-}
-
-fn process_identity(pid: u32) -> Option<(u32, u64)> {
-    let (_, starttime) = proc_stat_fields(pid)?;
-    Some((pid, starttime))
-}
-
-pub fn process_identity_for_raw_pid(pid: i32) -> Option<(u32, u64)> {
-    let pid = u32::try_from(pid).ok()?;
-    process_identity(pid)
-}
-
-fn ancestor_identities(peer: Option<(u32, u64)>) -> Vec<(u32, u64)> {
-    let Some((start_pid, expected_start)) = peer else {
-        return Vec::new();
-    };
-    let Some((first_ppid, actual_start)) = proc_stat_fields(start_pid) else {
-        return Vec::new();
-    };
-    if actual_start != expected_start {
-        return Vec::new();
-    }
-    let mut chain = vec![(start_pid, actual_start)];
-    let mut current = first_ppid;
-    loop {
-        if current <= 1 || chain.iter().any(|&(p, _)| p == current) {
-            break;
-        }
-        let Some((parent, starttime)) = proc_stat_fields(current) else {
-            break;
-        };
-        chain.push((current, starttime));
-        current = parent;
-    }
-    chain
 }
 
 struct RunningCancelPlan {
@@ -1342,7 +1119,7 @@ impl Reservations {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
-        let ancestors = ancestor_identities(Some(caller.identity));
+        let ancestors = ancestor_identities(caller.identity);
         let parent_id = state.find_immediate_parent(Some(&caller.cgroup), &ancestors);
         if parent_id.is_none() {
             // Confirm the caller did not exit and release its parent before we locked.
@@ -1592,7 +1369,15 @@ impl Reservations {
                                 .map(|pos| state.queue.remove(pos));
                             let aborted_receipt = aborted
                                 .as_ref()
-                                .map(Self::build_aborted_wait_receipt)
+                                .map(|entry| -> Result<Receipt> {
+                                    Ok(workload::wait_receipt(
+                                        &entry.as_queued(),
+                                        hostname()?,
+                                        getuid().as_raw(),
+                                        now_unix_ms()?,
+                                        WaitOutcome::Aborted,
+                                    ))
+                                })
                                 .transpose();
                             let finalizing_guard = if let Ok(Some(ref receipt)) = aborted_receipt {
                                 state.finalizing_queued.insert(id, receipt.clone());
@@ -1790,22 +1575,14 @@ impl Reservations {
         let mut views: Vec<WorkloadView> = state
             .nodes
             .iter()
-            .map(|n| ReservationState::node_view(n, host, actor, now_ms))
+            .map(|n| n.view(host, actor, now_ms))
             .collect();
         if include_queued {
             for (idx, entry) in state.queue.iter().enumerate() {
-                views.push(ReservationState::queued_view(
-                    entry,
-                    idx + 1,
-                    host,
-                    actor,
-                    now_ms,
-                ));
+                views.push(entry.view(idx + 1, host, actor, now_ms));
             }
             for receipt in state.finalizing_queued.values() {
-                views.push(ReservationState::finalizing_view(
-                    receipt, host, actor, now_ms,
-                ));
+                views.push(workload::finalizing_view(receipt, host, actor, now_ms));
             }
         }
         Ok((total, views))
@@ -1823,21 +1600,21 @@ impl Reservations {
             .lock()
             .map_err(|_| anyhow::anyhow!("The service reservation lock was poisoned."))?;
         if let Some(node) = state.nodes.iter().find(|n| n.id == id) {
-            let view = ReservationState::node_view(node, host, actor, now_ms);
+            let view = node.view(host, actor, now_ms);
             let snapshot = if node.lifecycle == NodeLifecycle::Starting {
-                ReservationState::node_snapshot(node, host, actor)
+                workload::starting_snapshot(&node.as_active(), host, actor, node.sampled_at_unix_ms)
             } else {
                 None
             };
             return Ok(Some(InspectReply { view, snapshot }));
         }
         if let Some((idx, entry)) = state.queue.iter().enumerate().find(|(_, e)| e.id == id) {
-            let view = ReservationState::queued_view(entry, idx + 1, host, actor, now_ms);
-            let snapshot = Some(ReservationState::queued_snapshot(entry, host, actor));
+            let view = entry.view(idx + 1, host, actor, now_ms);
+            let snapshot = Some(workload::queued_snapshot(&entry.as_queued(), host, actor));
             return Ok(Some(InspectReply { view, snapshot }));
         }
         if let Some(receipt) = state.finalizing_queued.get(&id) {
-            let view = ReservationState::finalizing_view(receipt, host, actor, now_ms);
+            let view = workload::finalizing_view(receipt, host, actor, now_ms);
             return Ok(Some(InspectReply {
                 view,
                 snapshot: Some(receipt.clone()),
@@ -1924,7 +1701,7 @@ impl Reservations {
         }
 
         let (enforced_limits, limits_live) =
-            ReservationState::live_limits(node.boundary.as_ref(), &node.enforced_limits);
+            workload::live_limits(node.boundary.as_ref(), &node.enforced_limits);
         let report = CancelReport {
             id,
             host: host.to_owned(),
@@ -2118,28 +1895,13 @@ impl Reservations {
     }
 
     fn build_cancelled_wait_receipt(entry: &QueuedEntry, host: &str, now_ms: u64) -> Receipt {
-        let wait = WaitRecord {
-            queued_at_unix_ms: entry.queued_at_unix_ms,
-            deadline_unix_ms: entry.deadline_unix_ms,
-            wait_ms: entry.wait_ms,
-            ended_at_unix_ms: now_ms.max(entry.queued_at_unix_ms),
-            reason: entry.reason,
-            resolution: WaitResolution::Cancelled,
-        };
-        Receipt {
-            schema: 3,
-            id: entry.id,
-            host: hostname().unwrap_or_else(|_| host.to_owned()),
-            uid: getuid().as_raw(),
-            sampled_at_unix_ms: entry.last_sampled_at_unix_ms,
-            recorded_at_unix_ms: now_ms,
-            requested_bytes: entry.bytes,
-            memory: entry.last_memory.clone(),
-            recheck_memory: None,
-            boundary: Some(entry.last_boundary.clone()),
-            wait: Some(wait),
-            outcome: Outcome::Cancelled,
-        }
+        workload::wait_receipt(
+            &entry.as_queued(),
+            hostname().unwrap_or_else(|_| host.to_owned()),
+            getuid().as_raw(),
+            now_ms,
+            WaitOutcome::Cancelled,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2164,7 +1926,7 @@ impl Reservations {
         save_guard.complete(receipt, save_error);
         save_result.context("Cede cancelled the queued request but could not save its receipt.")?;
         let (enforced_limits, limits_live) =
-            ReservationState::live_limits(Some(&entry.last_boundary), &entry.last_memory.limits);
+            workload::live_limits(Some(&entry.last_boundary), &entry.last_memory.limits);
         Ok(CancelReport {
             id,
             host: host.to_owned(),
@@ -2220,45 +1982,6 @@ impl Reservations {
         }
     }
 
-    fn build_aborted_wait_receipt_with_host(
-        entry: &QueuedEntry,
-        host: String,
-        now_ms: u64,
-    ) -> Receipt {
-        let wait = WaitRecord {
-            queued_at_unix_ms: entry.queued_at_unix_ms,
-            deadline_unix_ms: entry.deadline_unix_ms,
-            wait_ms: entry.wait_ms,
-            ended_at_unix_ms: now_ms.max(entry.queued_at_unix_ms),
-            reason: entry.reason,
-            resolution: WaitResolution::Aborted,
-        };
-        Receipt {
-            schema: 3,
-            id: entry.id,
-            host,
-            uid: getuid().as_raw(),
-            sampled_at_unix_ms: entry.last_sampled_at_unix_ms,
-            recorded_at_unix_ms: now_ms,
-            requested_bytes: entry.bytes,
-            memory: entry.last_memory.clone(),
-            recheck_memory: None,
-            boundary: Some(entry.last_boundary.clone()),
-            wait: Some(wait),
-            outcome: Outcome::Deferred {
-                reason: Reason::Aborted,
-            },
-        }
-    }
-
-    fn build_aborted_wait_receipt(entry: &QueuedEntry) -> Result<Receipt> {
-        let now_ms = now_unix_ms()?;
-        let host = hostname()?;
-        Ok(Self::build_aborted_wait_receipt_with_host(
-            entry, host, now_ms,
-        ))
-    }
-
     fn cleanup_queued(&self, id: Uuid) {
         if let Ok(mut state) = self.inner.lock() {
             state.queue.retain(|e| e.id != id);
@@ -2275,6 +1998,7 @@ impl Reservations {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
