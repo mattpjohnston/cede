@@ -272,6 +272,14 @@ pub fn can_preserve_limits_for_new_scope(
     preserves_all_limits(&expected_cgroup, &limit_paths)
 }
 
+pub fn expected_scope_cgroup(id: Uuid) -> Result<String> {
+    let uid = getuid().as_raw();
+    let (caller_cgroup, _) = read_cgroup_limits()?;
+    let unit = format!("cede-{id}.scope");
+    let (_, expected_cgroup) = target_slice_and_expected_cgroup(&caller_cgroup, uid, &unit);
+    Ok(expected_cgroup)
+}
+
 pub fn check_can_create_scope(
     requested_bytes: NonZeroU64,
     limit_bytes: Option<NonZeroU64>,

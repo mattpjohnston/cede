@@ -1547,8 +1547,9 @@ task_dir = f"/proc/{owner_pid}/task"
 socks = []
 try:
     deadline = time.monotonic() + 5.0
-    # Wait for prior control handlers to exit so thread count reflects only our sockets.
-    while len(os.listdir(task_dir)) != 1:
+    # Wait for prior control handlers to exit so thread count reflects only the
+    # accept thread, cede-owner, cede-sampler, and our sockets.
+    while len(os.listdir(task_dir)) != 3:
         assert time.monotonic() < deadline, "timed out waiting for idle service threads"
         time.sleep(0.005)
     while True:
@@ -1561,7 +1562,7 @@ try:
             for s in ready:
                 socks.remove(s)
                 s.close()
-        elif len(os.listdir(task_dir)) >= 9:
+        elif len(os.listdir(task_dir)) >= 11:
             break
         assert time.monotonic() < deadline, "timed out holding eight handler slots"
     proc = subprocess.run(

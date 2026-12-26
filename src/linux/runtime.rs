@@ -1,0 +1,448 @@
+//! Single-owner scheduler runtime split into owner loop, connection side, presentation, and sampler.
+mod cleanup;
+mod connection;
+mod owner;
+mod present;
+mod sampler;
+
+use super::{
+    LaunchSpec, MemorySample, RunNotice,
+    caller::Caller,
+    cgroup::JobCgroup,
+    hostname,
+    workload::{InspectReply, QueueAnnouncement, live_limits, refresh_view_limits},
+};
+use crate::{
+    receipt::{Boundary, Memory, Receipt, Reserved as ReceiptReserved},
+    view::{CancelReport, WorkloadView},
+};
+use anyhow::{Context, Result};
+use cede::scheduler::{
+    ClientNotice, ConnId, ExitOutcome, JobId, QueryKind, ReplyId, Sample, SavePhase, ScopeInfo,
+};
+use rustix::{
+    event::{EventfdFlags, eventfd},
+    process::getuid,
+    time::{ClockId, clock_gettime},
+};
+use std::{
+    num::NonZeroU64,
+    os::fd::OwnedFd,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+};
+use uuid::Uuid;
+
+pub(super) struct ScopeTarget {
+    pub id: JobId,
+    pub pid: u32,
+    pub start_ticks: u64,
+}
+
+pub(super) enum SamplerMessage {
+    Read {
+        sample_gen: u64,
+        targets: Vec<ScopeTarget>,
+    },
+    ReleaseSlot,
+}
+
+pub(super) enum JobCommand {
+    Queued(QueueAnnouncement),
+    Notify(ClientNotice),
+    PrepareScope {
+        reserved: ReceiptReserved,
+        parent_memory: Option<Memory>,
+        parent_cgroup: Option<String>,
+        running_targets: Vec<ScopeTarget>,
+        was_queued: bool,
+    },
+    AbortScope,
+    SaveReceipt {
+        phase: SavePhase,
+        receipt: Box<Receipt>,
+        refused_scoped_limit: Option<NonZeroU64>,
+        started_job: bool,
+    },
+    ReleaseGo {
+        reserved: ReceiptReserved,
+    },
+    WatchPidfd,
+    Teardown {
+        sigterm: bool,
+    },
+    JobDone {
+        error_detail: Option<String>,
+    },
+}
+
+pub(super) enum ControlAction {
+    Status {
+        total_reserved: ReceiptReserved,
+        workloads: Vec<(WorkloadView, bool)>,
+    },
+    Inspect(Option<(Box<InspectReply>, bool)>),
+    SignalScope {
+        job_id: JobId,
+        uuid: Uuid,
+        live: ScopeInfo,
+        cgroup: Arc<JobCgroup>,
+        pidfd: Arc<OwnedFd>,
+    },
+    CancelDone(Result<Option<(CancelReport, Option<Boundary>)>>),
+}
+
+pub(super) enum OwnerMessage {
+    Submit {
+        connection_id: ConnId,
+        id: JobId,
+        uuid: Uuid,
+        requested_bytes: NonZeroU64,
+        limit_bytes: Option<NonZeroU64>,
+        wait_ms: u64,
+        caller_cgroup: String,
+        ancestors: Vec<(u32, u64)>,
+        job_tx: mpsc::Sender<JobCommand>,
+    },
+    SampleReady {
+        sample_gen: u64,
+        sample: Sample,
+        memory_sample: Box<MemorySample>,
+        sampled_at_unix_ms: u64,
+        boot_ns: u64,
+    },
+    SampleFailed {
+        sample_gen: u64,
+        error: String,
+    },
+    ScopePrepared {
+        id: JobId,
+        live: ScopeInfo,
+        sample: Sample,
+        created_scope: bool,
+        memory: Box<Memory>,
+        boundary: Boundary,
+        sampled_at_unix_ms: u64,
+        cgroup: Arc<JobCgroup>,
+        pidfd: Arc<OwnedFd>,
+        stop_fd: Arc<OwnedFd>,
+    },
+    LaunchStarted(JobId),
+    LaunchFailed {
+        id: JobId,
+        scope: Option<String>,
+        recheck_memory: Option<Box<Memory>>,
+        message: String,
+    },
+    ReceiptSaved {
+        id: JobId,
+        phase: SavePhase,
+        result: std::result::Result<(), String>,
+    },
+    JobExited {
+        id: JobId,
+        outcome: ExitOutcome,
+    },
+    ScopeTornDown(JobId),
+    CancelRequested {
+        reply: ReplyId,
+        id: JobId,
+        pid: Option<u32>,
+        start_ticks: Option<u64>,
+        boot_ns: u64,
+        host: String,
+        actor: u32,
+        now_ms: u64,
+        control_tx: mpsc::Sender<ControlAction>,
+    },
+    CancelSignaled {
+        reply: ReplyId,
+        id: JobId,
+        result: std::result::Result<(), String>,
+    },
+    ControlQuery {
+        reply: ReplyId,
+        query: QueryKind,
+        host: String,
+        actor: u32,
+        now_ms: u64,
+        control_tx: mpsc::Sender<ControlAction>,
+    },
+    WorkerDied(JobId),
+    SamplerDied(String),
+}
+
+pub(super) struct RuntimeHealth {
+    fatal_error: Mutex<Option<String>>,
+    shutdown_event: OwnedFd,
+}
+
+impl RuntimeHealth {
+    fn new() -> Result<Self> {
+        let shutdown_event = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+            .context("Cannot create the service shutdown notifier.")?;
+        Ok(Self {
+            fatal_error: Mutex::new(None),
+            shutdown_event,
+        })
+    }
+
+    pub(super) fn record_fatal(&self, message: String) {
+        let mut guard = self
+            .fatal_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(message);
+        }
+        drop(guard);
+        let _ = rustix::io::write(&self.shutdown_event, &1u64.to_ne_bytes());
+    }
+
+    pub(super) fn fatal_error(&self) -> Option<String> {
+        self.fatal_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn shutdown_fd(&self) -> &OwnedFd {
+        &self.shutdown_event
+    }
+}
+
+pub(super) fn boottime_nanos() -> u64 {
+    let ts = clock_gettime(ClockId::Boottime);
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
+}
+
+pub struct Runtime {
+    state_dir: PathBuf,
+    owner_tx: mpsc::Sender<OwnerMessage>,
+    health: Arc<RuntimeHealth>,
+    next_connection_id: AtomicU64,
+    next_reply_id: AtomicU64,
+}
+
+impl Runtime {
+    pub fn start(state_dir: PathBuf) -> Result<Self> {
+        let host = hostname()?;
+        let uid = getuid().as_raw();
+        let health = Arc::new(RuntimeHealth::new()?);
+        let (owner_tx, owner_rx) = mpsc::channel();
+        let (sampler_tx, sampler_rx) = mpsc::channel();
+        let sampler_owner_tx = owner_tx.clone();
+        let sampler_health = Arc::clone(&health);
+        let sampler_dir = state_dir.clone();
+        thread::Builder::new()
+            .name("cede-sampler".to_owned())
+            .spawn(move || {
+                sampler::sampler_loop(&sampler_dir, &sampler_rx, &sampler_owner_tx, sampler_health);
+            })
+            .context("Cannot start the sampler thread.")?;
+        let owner_health = Arc::clone(&health);
+        let owner_self_tx = owner_tx.clone();
+        thread::Builder::new()
+            .name("cede-owner".to_owned())
+            .spawn(move || {
+                owner::owner_loop(
+                    host,
+                    uid,
+                    &owner_rx,
+                    owner_self_tx,
+                    sampler_tx,
+                    owner_health,
+                );
+            })
+            .context("Cannot start the scheduler owner thread.")?;
+        Ok(Self {
+            state_dir,
+            owner_tx,
+            health,
+            next_connection_id: AtomicU64::new(0),
+            next_reply_id: AtomicU64::new(0),
+        })
+    }
+
+    pub fn shutdown_fd(&self) -> &OwnedFd {
+        self.health.shutdown_fd()
+    }
+
+    pub fn fatal_error(&self) -> Option<String> {
+        self.health.fatal_error()
+    }
+
+    fn stopped_error(&self) -> anyhow::Error {
+        self.fatal_error().map_or_else(
+            || anyhow::anyhow!("The service scheduler stopped."),
+            |message| anyhow::anyhow!("{message}"),
+        )
+    }
+
+    pub fn snapshot(
+        &self,
+        host: &str,
+        actor: u32,
+        now_ms: u64,
+    ) -> Result<(ReceiptReserved, Vec<WorkloadView>)> {
+        if let Some(error) = self.fatal_error() {
+            anyhow::bail!("{error}");
+        }
+        let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
+        let (control_tx, control_rx) = mpsc::channel();
+        self.owner_tx
+            .send(OwnerMessage::ControlQuery {
+                reply,
+                query: QueryKind::Status {
+                    include_queued: true,
+                },
+                host: host.to_owned(),
+                actor,
+                now_ms,
+                control_tx,
+            })
+            .map_err(|_| self.stopped_error())?;
+        let ControlAction::Status {
+            total_reserved,
+            mut workloads,
+        } = control_rx.recv().map_err(|_| self.stopped_error())?
+        else {
+            anyhow::bail!("Unexpected status reply from scheduler.");
+        };
+        for (view, needs_refresh) in &mut workloads {
+            if *needs_refresh {
+                refresh_view_limits(view);
+            }
+        }
+        Ok((
+            total_reserved,
+            workloads.into_iter().map(|(view, _)| view).collect(),
+        ))
+    }
+
+    pub fn find_active(
+        &self,
+        id: Uuid,
+        host: &str,
+        actor: u32,
+        now_ms: u64,
+    ) -> Result<Option<InspectReply>> {
+        if let Some(error) = self.fatal_error() {
+            anyhow::bail!("{error}");
+        }
+        let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
+        let (control_tx, control_rx) = mpsc::channel();
+        self.owner_tx
+            .send(OwnerMessage::ControlQuery {
+                reply,
+                query: QueryKind::Inspect(JobId(id.as_u128())),
+                host: host.to_owned(),
+                actor,
+                now_ms,
+                control_tx,
+            })
+            .map_err(|_| self.stopped_error())?;
+        let ControlAction::Inspect(found) = control_rx.recv().map_err(|_| self.stopped_error())?
+        else {
+            anyhow::bail!("Unexpected inspect reply from scheduler.");
+        };
+        Ok(found.map(|(mut inspect, needs_refresh)| {
+            if needs_refresh {
+                refresh_view_limits(&mut inspect.view);
+            }
+            *inspect
+        }))
+    }
+
+    pub fn cancel(
+        &self,
+        id: Uuid,
+        expected_pid: Option<u32>,
+        expected_start_ticks: Option<u64>,
+        host: &str,
+        actor: u32,
+        now_ms: u64,
+    ) -> Result<Option<CancelReport>> {
+        if let Some(error) = self.fatal_error() {
+            anyhow::bail!("{error}");
+        }
+        let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
+        let (control_tx, control_rx) = mpsc::channel();
+        let no_filter = expected_pid.is_none() && expected_start_ticks.is_none();
+        self.owner_tx
+            .send(OwnerMessage::CancelRequested {
+                reply,
+                id: JobId(id.as_u128()),
+                pid: expected_pid,
+                start_ticks: expected_start_ticks,
+                boot_ns: boottime_nanos(),
+                host: host.to_owned(),
+                actor,
+                now_ms,
+                control_tx,
+            })
+            .map_err(|_| self.stopped_error())?;
+        loop {
+            match control_rx.recv().map_err(|_| self.stopped_error())? {
+                ControlAction::SignalScope {
+                    job_id,
+                    uuid,
+                    live,
+                    cgroup,
+                    pidfd,
+                } => {
+                    let result =
+                        cleanup::signal_scope_once(uuid, &live, &cgroup, &pidfd, no_filter)
+                            .map_err(|error| format!("{error:#}"));
+                    self.owner_tx
+                        .send(OwnerMessage::CancelSignaled {
+                            reply,
+                            id: job_id,
+                            result,
+                        })
+                        .map_err(|_| self.stopped_error())?;
+                }
+                ControlAction::CancelDone(result) => {
+                    return Ok(result?.map(|(mut report, boundary)| {
+                        let (enforced_limits, live) =
+                            live_limits(boundary.as_ref(), &report.enforced_limits);
+                        report.enforced_limits = enforced_limits;
+                        report.stale = !live;
+                        report
+                    }));
+                }
+                _ => anyhow::bail!("Unexpected cancel reply from scheduler."),
+            }
+        }
+    }
+
+    pub fn run_job(
+        &self,
+        requested_bytes: NonZeroU64,
+        spec: LaunchSpec,
+        caller: &Caller,
+        announce: impl FnMut(RunNotice<'_>),
+    ) -> Result<u8> {
+        if let Some(error) = self.fatal_error() {
+            anyhow::bail!("{error}");
+        }
+        let connection_id = ConnId(self.next_connection_id.fetch_add(1, Ordering::Relaxed) + 1);
+        connection::run_job(
+            &self.state_dir,
+            &self.owner_tx,
+            &self.health,
+            connection_id,
+            requested_bytes,
+            spec,
+            caller,
+            announce,
+        )
+    }
+}
