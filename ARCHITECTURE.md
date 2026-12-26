@@ -125,11 +125,13 @@ other valid receipts.
 
 ## What the checks establish
 
-The Rust policy has no OS dependencies. The external test compares its decisions
-with an independent sum in wider integers and tests the bounded-wait and queue
-fairness rules. That test says nothing about the accuracy of a kernel reading or
-a race between processes. Linux tests exercise those boundaries with real
-commands.
+The Rust policy and scheduler rules in `src/lib.rs` and `src/scheduler.rs` have
+no OS dependencies. `tests/policy.rs` compares admission decisions with an
+independent sum in wider integers and checks the bounded-wait and queue fairness
+rules. `tests/scheduler.rs` runs random event traces against a reference model
+for reservations, queueing, cancellation, teardown, and worker death. Those
+tests say nothing about the accuracy of a kernel reading or a race between
+processes. Linux tests exercise those boundaries with real commands.
 
 ## Who collects the exit
 
@@ -169,14 +171,15 @@ requires the same user ID and the service's private `owner.token` verified in
 constant time. For running workloads, the service opens a Linux `pidfd`, records
 `/proc/<pid>/stat` start time, and pins open file descriptors to the job's
 cgroup directory, `cgroup.events`, and `cgroup.kill` before launch.
-Cancellation checks the target identity, reports `cancel_pending`, and tears
-down the job's cgroup by sending `SIGTERM` to every process in it through
-verified `pidfd`s, waiting a fixed 2 second grace period, and then writing to
-`cgroup.kill` if processes remain. Cancelling a job also stops running jobs it
-submitted in sibling scopes and cancels any queued jobs it submitted. The same
-cgroup teardown runs when a job's first process exits while other processes
-remain in its cgroup. A client disconnect does not stop a running job, and
-stopping the service leaves running scopes intact. The receipt records the first
+Cancellation checks the target identity, reports `cancel_pending`, and sends one
+`SIGTERM` round to every process in the job's cgroup through verified `pidfd`s.
+The job thread then waits a fixed 2 second grace period without sending another
+`SIGTERM` round, and writes to `cgroup.kill` if processes remain. Cancelling a
+job also stops running jobs it submitted in sibling scopes and cancels any
+queued jobs it submitted. The same cgroup teardown runs when a job's first
+process exits while other processes remain in its cgroup. A client disconnect
+does not stop a running job, and stopping the service leaves running scopes
+intact. The receipt records the first
 process's exit result, and Cede saves the final receipt and releases the
 reservation only once `cgroup.events` confirms `populated 0`. After
 `cgroup.kill`, Cede waits with no deadline, prints one diagnostic after five
@@ -194,6 +197,43 @@ and never replays a command. Cede cannot verify whether an unsupported schema
 file represents a command that is still running. It leaves the file untouched
 and tells the owner to check it and move it out of the state directory before
 restarting. The lock does not reserve bytes across users.
+
+## Service runtime threads
+
+Inside `cede serve`, one scheduler owner thread holds `SchedulerState` and reads
+events from a channel. No mutex or condition variable guards scheduling state.
+The owner thread never reads files, cgroup controls, or `/proc`, and it never
+launches or signals processes. Sending commands to connection and control
+threads never blocks the owner thread on a slow client. While a wait timer is
+armed, the owner thread wakes at least once a second and checks Linux boot time
+so system suspend does not delay wait deadlines.
+
+One sampler thread reads host memory, cgroup limits, and per-job private memory
+usage, and it coalesces overlapping sample requests into the latest generation.
+The sampler thread also holds the shared `foreground.lock` file lock while any
+service workload holds a reservation, and releases that lock once no workload
+holds a reservation. Stale samples from an earlier generation never admit work.
+
+Each socket connection runs on its own thread and carries out the I/O work that
+the owner thread requests: scope preparation, receipt saves, launch release,
+process watching, single-round cancel signaling, and cgroup teardown. Control
+queries such as `status`, `inspect`, and `cancel` read live cgroup limits on the
+calling connection thread instead of the owner thread.
+
+A connection thread stays alive until the owner thread removes its job and sends
+completion. If the first receipt save fails before launch, the connection thread
+still aborts the prepared scope, confirms the cgroup is empty, and releases the
+reservation and run slot. If a connection thread panics or returns early, a drop
+guard notifies the owner thread with `WorkerDied`. A thread that dies during
+scope preparation aborts and empties its scope before notifying the owner
+thread. When a live scope may still contain processes, a separate cleanup thread
+tears down the cgroup while the owner thread keeps the reservation until empty
+and records no fabricated outcome.
+
+If the owner thread or the sampler thread dies, the service records the fatal
+error, wakes the accept loop through an `eventfd`, closes pending job and
+control channels so active clients fail instead of hanging, refuses new
+requests, and exits with that error.
 
 ## What Cede does not decide
 
