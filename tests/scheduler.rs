@@ -80,8 +80,10 @@ fn rejected(fx: &[Effect], conn: u64, id: u128) -> bool {
     fx.iter().any(f)
 }
 fn teardown(fx: &[Effect], id: u128) -> bool {
-    fx.iter()
-        .any(|e| matches!(e, Effect::TeardownScope { id: j, .. } if j.0 == id))
+    let r = TeardownRunner::JobThread;
+    fx.iter().any(
+        |e| matches!(e, Effect::TeardownScope { id: j, runner, .. } if j.0 == id && *runner == r),
+    )
 }
 fn detached(fx: &[Effect], id: u128, sig: bool) -> bool {
     let r = TeardownRunner::DetachedCleanup;
@@ -508,7 +510,11 @@ impl RefModel {
                     }
                     _ => {
                         self.check_desc(st, ctx, *id, false);
-                        let sig = !matches!(p, JobPhase::Running { cancel: true, .. });
+                        let asked = matches!(
+                            p,
+                            JobPhase::Running { cancel: true, .. } | JobPhase::Draining(_)
+                        );
+                        let sig = !asked;
                         ctx.ok(detached(ctx.fx, id.0, sig), "missing detached teardown");
                         let pre = matches!(p, JobPhase::Persisting(..) | JobPhase::Releasing(_));
                         let _ = pre.then(|| self.never_start.insert(*id));
@@ -1105,7 +1111,7 @@ fn worker_died_ends_every_phase_without_leaks_or_false_outcomes() {
             let _ = matches!(case, 16 | 20).then(|| d.exited(case));
             let _ = matches!(case, 17 | 19 | 20).then(|| d.torn_down(case));
             let _ = matches!(case, 18 | 19).then(|| d.step(Event::JobExited(j, ExitOutcome::Lost)));
-            matches!(case, 14..=16 | 18).then_some(case != 15)
+            matches!(case, 14..=16 | 18).then_some(!matches!(case, 15 | 16))
         };
         let fx = die(&mut d, case);
         assert!(no_out(&fx, case) && (case != 21 || rej_msg(&fx, 77) == Some("worker died")));

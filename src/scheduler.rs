@@ -727,7 +727,9 @@ impl SchedulerState {
                 | JobPhase::Starting { live: l, .. },
             ) => (l.scope, true),
             Some(JobPhase::Running { live, cancel }) => (live.scope, !cancel),
-            Some(JobPhase::Draining(d)) => (d.scope, true),
+            // Teardown was already asked for, and a second round would kill the
+            // job's own cleanup commands. The kill after the grace period still runs.
+            Some(JobPhase::Draining(d)) => (d.scope, false),
             Some(JobPhase::Uncollected(Some(s))) => (s, true),
         };
         self.abort_descendants(id, true, fx);
