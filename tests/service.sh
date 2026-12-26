@@ -21,7 +21,7 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" 2>/dev/null || true
   if [[ -s "$state/trap-pid" ]]; then
     kill -KILL "$(<"$state/trap-pid")" 2>/dev/null || true
   fi
@@ -870,6 +870,41 @@ test -e td-handler.done
 test ! -e td-handler.broken
 wait_for service_idle
 echo 'PASS: cancel let a shutdown handler finish its own commands'
+
+# Repeated cancel during grace reports cancel_pending, checks filters, and sends no second SIGTERM.
+rm -f td-repeat.* td-repeat-*
+# shellcheck disable=SC2016 # The job shell expands these.
+start_td td-repeat.pid td-repeat.err --need-mib 40 -- sh -c '
+  trap '\''echo term >>"$4"; trap - TERM; sh -c "set -e; touch \"\$1\"; while ! test -f \"\$2\"; do sleep .02; done; echo clean >\"\$3\"" _ "$1" "$2" "$3"; exit 0'\'' TERM
+  echo "$$" >"$5"
+  while :; do sleep 25 & wait "$!" || true; done
+' _ "$state/td-repeat.cleaning" "$state/td-repeat-release" "$state/td-repeat.out" "$state/td-repeat.terms" "$state/td-repeat.pid"
+td_repeat_pid=$("$bin" status --json | jq -r --arg id "$td_id" '.workloads[] | select(.id == $id) | .pid')
+td_repeat_start=$("$bin" status --json | jq -r --arg id "$td_id" '.workloads[] | select(.id == $id) | .start_time_ticks')
+assert_cancel_pending() {
+  jq -e --arg id "$td_id" --argjson pid "$td_repeat_pid" --argjson start "$td_repeat_start" \
+    '.id == $id and .stale == false and .state == "cancel_pending" and .pid == $pid and .start_time_ticks == $start and (.permissions | index("cancel") != null)' "$1" >/dev/null
+}
+"$bin" cancel "$td_id" --expect-pid "$td_repeat_pid" --expect-start-ticks "$td_repeat_start" --json >td-repeat-1.json
+assert_cancel_pending td-repeat-1.json
+wait_for test -e td-repeat.cleaning
+if "$bin" cancel "$td_id" --expect-pid 1 2>td-repeat-wrong-pid.err; then exit 1; fi
+grep -F 'does not match' td-repeat-wrong-pid.err >/dev/null
+if "$bin" cancel "$td_id" --expect-pid "$td_repeat_pid" --expect-start-ticks "$((td_repeat_start + 1))" 2>td-repeat-wrong-ticks.err; then exit 1; fi
+grep -F 'does not match' td-repeat-wrong-ticks.err >/dev/null
+"$bin" cancel "$td_id" --expect-pid "$td_repeat_pid" --expect-start-ticks "$td_repeat_start" --json >td-repeat-2.json
+assert_cancel_pending td-repeat-2.json
+"$bin" cancel "$td_id" --json >td-repeat-3.json
+assert_cancel_pending td-repeat-3.json
+touch td-repeat-release
+rc=0
+wait "$client" || rc=$?
+client=''
+test "$rc" = 0
+printf 'clean\n' | cmp - td-repeat.out
+printf 'term\n' | cmp - td-repeat.terms
+wait_for service_idle
+echo 'PASS: repeated cancel reported cancel_pending without interrupting cleanup'
 
 # Cancel stops a job and its background child (with or without --limit-mib).
 for mode in plain scoped; do
