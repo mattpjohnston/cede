@@ -204,7 +204,14 @@ pub enum Event {
     CancelSignaled(ReplyId, JobId, Result<(), String>),
     ControlQuery(ReplyId, QueryKind),
     TimerFired(u64),
+    WorkerDied(JobId),
     ServiceStopRequested,
+}
+/// Worker that runs a scope teardown (`JobThread` or `DetachedCleanup` after worker death).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TeardownRunner {
+    JobThread,
+    DetachedCleanup,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
@@ -226,6 +233,7 @@ pub enum Effect {
         id: JobId,
         scope: String,
         sigterm: bool,
+        runner: TeardownRunner,
     },
     WatchPidfd(JobId),
     NotifyClient(ConnId, ClientNotice),
@@ -245,15 +253,15 @@ pub enum JobPhase {
     Running { live: ScopeInfo, cancel: bool },
     Draining(DrainingInfo),
     AwaitingExit,
-    Finalizing(Outcome, Option<ReplyId>),
-    Uncollected,
+    Finalizing(Outcome, Option<ReplyId>, bool),
+    Uncollected(Option<String>),
 }
 impl JobPhase {
     #[must_use]
     pub const fn holds_reservation(&self) -> bool {
         !matches!(
             self,
-            Self::Pending(_) | Self::Queued(_) | Self::AwaitingExit | Self::Finalizing(..)
+            Self::Pending(_) | Self::Queued(_) | Self::Finalizing(.., false)
         )
     }
     const fn is_active_parent(&self) -> bool {
@@ -280,8 +288,11 @@ impl JobPhase {
             Self::Running { cancel: false, .. } => JobView::Running,
             Self::Running { cancel: true, .. } => JobView::CancelPending,
             Self::Draining(d) if d.live.is_some() => JobView::CancelPending,
-            Self::Draining(_) | Self::AwaitingExit | Self::Uncollected => JobView::Unknown,
-            Self::Finalizing(out, _) => JobView::Final(*out),
+            Self::Draining(_)
+            | Self::AwaitingExit
+            | Self::Uncollected(_)
+            | Self::Finalizing(.., true) => JobView::Unknown,
+            Self::Finalizing(out, ..) => JobView::Final(*out),
             _ => JobView::Starting,
         }
     }
@@ -292,6 +303,8 @@ pub struct Job {
     pub req: RunRequest,
     pub conn: Option<ConnId>,
     pub announced: bool,
+    pub uncollected_saved: bool,
+    pub wait_reason: Option<WaitBlockReason>,
     pub reserved: Reserved,
     pub phase: JobPhase,
 }
@@ -416,6 +429,7 @@ impl SchedulerState {
                     self.request_sample(&mut fx);
                 }
             }
+            Event::WorkerDied(id) => self.on_worker_died(id, &mut fx),
             Event::ServiceStopRequested => {
                 self.stopping = true;
                 for id in self.jobs.keys().copied().collect::<Vec<_>>() {
@@ -424,7 +438,7 @@ impl SchedulerState {
             }
         }
         self.sync_timer(&mut fx);
-        let live = |j: &Job| matches!(j.phase, JobPhase::Running { .. } | JobPhase::Uncollected);
+        let live = |j: &Job| matches!(j.phase, JobPhase::Running { .. } | JobPhase::Uncollected(_));
         if self.stopping && !self.exited && self.jobs.values().all(live) {
             self.exited = true;
             fx.push(Effect::ExitService);
@@ -475,6 +489,8 @@ impl SchedulerState {
             req,
             conn: Some(conn),
             announced: false,
+            uncollected_saved: false,
+            wait_reason: None,
             reserved: Reserved::default(),
             phase,
         };
@@ -563,7 +579,7 @@ impl SchedulerState {
                     self.drain(id, sc, Some(out), false, fx);
                 } else {
                     self.abort_descendants(id, true, fx);
-                    self.release_res(id, fx);
+                    self.release_res(id, false, fx);
                     self.finalize(id, out, None, fx);
                 }
             }
@@ -577,7 +593,8 @@ impl SchedulerState {
         match (ph, self.phase_of(id)) {
             (SavePhase::Uncollected, Some(JobPhase::Persisting(live, abort))) => match (r, abort) {
                 (Ok(()), Some(out)) => {
-                    self.jobs.get_mut(&id).expect("pers").announced = true;
+                    let j = self.jobs.get_mut(&id).expect("pers");
+                    (j.announced, j.uncollected_saved) = (true, true);
                     self.drain(id, live.scope, Some(out), true, fx);
                 }
                 (Ok(()), None) => {
@@ -586,6 +603,7 @@ impl SchedulerState {
                         notify(j.conn, ClientNotice::Admitted(id), fx);
                     }
                     j.announced = true;
+                    j.uncollected_saved = true;
                     j.phase = JobPhase::Releasing(live);
                     // A sample already in flight may predate this point.
                     self.sample_gen = self.sample_gen.saturating_add(1);
@@ -596,8 +614,13 @@ impl SchedulerState {
                     self.drain(id, live.scope, None, true, fx);
                 }
             },
-            (SavePhase::Final, Some(JobPhase::Finalizing(out, reply))) => {
-                let conn = self.jobs.remove(&id).and_then(|j| j.conn);
+            (SavePhase::Final, Some(JobPhase::Finalizing(out, reply, holds_res))) => {
+                let conn = self.jobs.get(&id).and_then(|j| j.conn);
+                if holds_res {
+                    self.release_res(id, true, fx);
+                } else {
+                    self.jobs.remove(&id);
+                }
                 let (snap, note) = match r {
                     Ok(()) => (
                         ControlSnapshot::CancelAccepted(id, JobView::Final(out)),
@@ -629,7 +652,7 @@ impl SchedulerState {
                 let Some(o) = out else {
                     notify(self.jobs[&id].conn, lost(), fx);
                     self.last_usage.remove(&id);
-                    return self.set_phase(id, JobPhase::Uncollected);
+                    return self.set_phase(id, JobPhase::Uncollected(Some(live.scope)));
                 };
                 let scope = live.scope.clone();
                 if !cancel {
@@ -640,9 +663,12 @@ impl SchedulerState {
             }
             Some(JobPhase::AwaitingExit) => {
                 self.abort_descendants(id, true, fx);
-                match out {
-                    Some(o) => self.finalize(id, o, None, fx),
-                    None => notify(self.jobs.remove(&id).and_then(|j| j.conn), lost(), fx),
+                if let Some(o) = out {
+                    self.finalize(id, o, None, fx);
+                } else {
+                    notify(self.jobs[&id].conn, lost(), fx);
+                    self.last_usage.remove(&id);
+                    self.set_phase(id, JobPhase::Uncollected(None));
                 }
             }
             _ => {}
@@ -651,19 +677,67 @@ impl SchedulerState {
     fn on_torn_down(&mut self, id: JobId, fx: &mut Vec<Effect>) {
         match self.phase_of(id) {
             Some(JobPhase::Draining(d)) => {
-                self.release_res(id, fx);
                 if let Some(out) = d.next {
                     self.finalize(id, out, None, fx);
+                    if self.jobs.get(&id).is_some_and(|j| j.uncollected_saved) {
+                        self.last_usage.remove(&id);
+                    } else {
+                        self.release_res(id, false, fx);
+                    }
                 } else {
-                    self.jobs.remove(&id);
+                    self.release_res(id, true, fx);
                 }
             }
             Some(JobPhase::Running { cancel: true, .. }) => {
-                self.release_res(id, fx);
+                self.last_usage.remove(&id);
                 self.set_phase(id, JobPhase::AwaitingExit);
             }
+            Some(JobPhase::Uncollected(Some(_))) => self.set_phase(id, JobPhase::Uncollected(None)),
             _ => {}
         }
+    }
+    // WorkerDied(id): Pending/Queued drop (Queued resamples); Preparing,
+    // AwaitingExit and Uncollected(None) release and drop; Finalizing rejects
+    // any cancel reply, releases if held and drops; live-scope phases hold
+    // reservations until ScopeTornDown via DetachedCleanup with no outcome.
+    fn on_worker_died(&mut self, id: JobId, fx: &mut Vec<Effect>) {
+        let (scope, sigterm) = match self.phase_of(id) {
+            None => return,
+            Some(JobPhase::Pending(_)) => return drop(self.jobs.remove(&id)),
+            Some(JobPhase::Queued(_)) => {
+                self.queue.retain(|&x| x != id);
+                self.jobs.remove(&id);
+                self.sample_gen = self.sample_gen.saturating_add(1);
+                return self.request_sample(fx);
+            }
+            Some(JobPhase::Preparing(_) | JobPhase::AwaitingExit | JobPhase::Uncollected(None)) => {
+                self.abort_descendants(id, true, fx);
+                return self.release_res(id, true, fx);
+            }
+            Some(JobPhase::Finalizing(_, rep, holds)) => {
+                let _ = rep.map(|r| rej(r, id, "worker died", fx));
+                if holds {
+                    return self.release_res(id, true, fx);
+                }
+                return drop(self.jobs.remove(&id));
+            }
+            Some(
+                JobPhase::Persisting(l, _)
+                | JobPhase::Releasing(l)
+                | JobPhase::Starting { live: l, .. },
+            ) => (l.scope, true),
+            Some(JobPhase::Running { live, cancel }) => (live.scope, !cancel),
+            // Teardown was already asked for, and a second round would kill the
+            // job's own cleanup commands. The kill after the grace period still runs.
+            Some(JobPhase::Draining(d)) => (d.scope, false),
+            Some(JobPhase::Uncollected(Some(s))) => (s, true),
+        };
+        self.abort_descendants(id, true, fx);
+        let _ = self.jobs.get_mut(&id).map(|j| j.conn = None);
+        let run = TeardownRunner::DetachedCleanup;
+        fx.push(teardown_by(id, &scope, sigterm, run));
+        let (next, live) = (None, None);
+        self.set_phase(id, JobPhase::Draining(DrainingInfo { scope, next, live }));
     }
     fn on_cancel(
         &mut self,
@@ -679,6 +753,7 @@ impl SchedulerState {
         let (pid, ticks) = f;
         let flt = pid.is_some() || ticks.is_some();
         let (live, td) = match phase {
+            JobPhase::Pending(_) => return rej(r, id, "not found", fx),
             JobPhase::Queued(q) if is_deadline_reached(u128::from(t), q.deadline_ns) => {
                 self.end_queued(id, Outcome::Expired(q.reason), None, fx);
                 self.request_sample(fx);
@@ -691,10 +766,27 @@ impl SchedulerState {
                 return self.request_sample(fx);
             }
             JobPhase::Running { live, cancel } => (live, !cancel),
-            JobPhase::Draining(d) if d.live.is_some() => (d.live.expect("live"), false),
-            p if p.view() == JobView::Starting => {
-                return rej(r, id, if flt { "no pid yet" } else { "starting" }, fx);
+            JobPhase::Draining(d) if d.live.is_some() => {
+                let live = d.live.expect("live");
+                if flt {
+                    let ok = target_identity_matches(live.pid, live.start_ticks, pid, ticks);
+                    let msg = ["identity mismatch", "target process exited"][usize::from(ok)];
+                    return rej(r, id, msg, fx);
+                }
+                (live, false)
             }
+            p if p.view() == JobView::Starting => return rej(r, id, "starting", fx),
+            JobPhase::Finalizing(out, _, false) => {
+                let wait = self.jobs[&id].wait_reason.is_some();
+                let msg = match out {
+                    Outcome::Cancelled => "already cancelled",
+                    Outcome::Expired(_) => "already expired",
+                    Outcome::Deferred(_) | Outcome::Aborted if wait => "already stopped waiting",
+                    _ => "already finished",
+                };
+                return rej(r, id, msg, fx);
+            }
+            JobPhase::Uncollected(_) => return rej(r, id, "no live process handle", fx),
             _ => return rej(r, id, "already finished", fx),
         };
         if !target_identity_matches(live.pid, live.start_ticks, pid, ticks) {
@@ -851,6 +943,7 @@ impl SchedulerState {
                             } else {
                                 WaitBlockReason::Memory
                             };
+                            job.wait_reason = Some(qi.reason);
                             blk |= qi.bypasses >= self.config.max_bypasses;
                         }
                     }
@@ -906,6 +999,7 @@ impl SchedulerState {
                     let dl = u128::from(t).saturating_add(u128::from(req.wait_ms) * NS_PER_MS);
                     let job = self.jobs.get_mut(&id).expect("pending");
                     job.announced = true;
+                    job.wait_reason = Some(reason);
                     job.reserved = comp;
                     let note = ClientNotice::Queued {
                         id,
@@ -964,12 +1058,15 @@ impl SchedulerState {
     }
     fn finalize(&mut self, id: JobId, out: Outcome, r: Option<ReplyId>, fx: &mut Vec<Effect>) {
         if let Some(j) = self.jobs.get_mut(&id) {
-            j.phase = JobPhase::Finalizing(out, r);
+            j.phase = JobPhase::Finalizing(out, r, j.uncollected_saved);
             fx.push(Effect::SaveReceipt(id, SavePhase::Final, out, j.reserved));
         }
     }
-    fn release_res(&mut self, id: JobId, fx: &mut Vec<Effect>) {
+    fn release_res(&mut self, id: JobId, remove: bool, fx: &mut Vec<Effect>) {
         let parent = self.jobs.get(&id).and_then(|j| j.req.parent);
+        if remove {
+            self.jobs.remove(&id);
+        }
         self.last_usage.remove(&id);
         for j in self.jobs.values_mut() {
             if j.req.parent == Some(id) && !matches!(j.phase, JobPhase::Pending(_)) {
@@ -1118,8 +1215,16 @@ fn notify(conn: Option<ConnId>, notice: ClientNotice, fx: &mut Vec<Effect>) {
     }
 }
 fn teardown(id: JobId, scope: &str, sigterm: bool) -> Effect {
+    teardown_by(id, scope, sigterm, TeardownRunner::JobThread)
+}
+fn teardown_by(id: JobId, scope: &str, sigterm: bool, runner: TeardownRunner) -> Effect {
     let scope = String::from(scope);
-    Effect::TeardownScope { id, scope, sigterm }
+    Effect::TeardownScope {
+        id,
+        scope,
+        sigterm,
+        runner,
+    }
 }
 fn rej(r: ReplyId, id: JobId, msg: &str, fx: &mut Vec<Effect>) {
     let snap = ControlSnapshot::CancelRejected(id, String::from(msg));
