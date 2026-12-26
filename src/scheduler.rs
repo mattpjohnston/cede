@@ -1,0 +1,1127 @@
+//! Pure OS-independent scheduler core for the Cede service.
+//!
+//! All transitions run through [`SchedulerState::step`] with no OS calls,
+//! clock reads, threads, or I/O.
+
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::{string::String, vec, vec::Vec};
+use core::num::NonZeroU64;
+
+use crate::{
+    AdmissionAction, Budget, Decision, EffectiveLimits, GroupMemory, MAX_QUEUE_BYPASSES,
+    MAX_WAIT_MS, QueueAction, QueueCandidate, StaticLimits, WaitBlockReason,
+    arrival_can_bypass_queue, competing_reserved_bytes, decide_with_wait, effective_cgroup_limits,
+    is_deadline_reached, select_queued_to_admit, subtree_reserved_bytes, subtree_used_bytes,
+    target_identity_matches,
+};
+
+const NS_PER_MS: u128 = 1_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JobId(pub u128);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConnId(pub u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReplyId(pub u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PoolId(pub u32);
+impl PoolId {
+    pub const DEFAULT: Self = Self(0);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchedulerConfig {
+    pub max_runs: usize,
+    pub max_bypasses: u32,
+    pub recheck_interval_ns: u64,
+    pub poll_interval_ns: u64,
+}
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            max_runs: 4,
+            max_bypasses: MAX_QUEUE_BYPASSES,
+            recheck_interval_ns: 500_000_000,
+            poll_interval_ns: 50_000_000,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reserved {
+    pub bytes: u64,
+    pub used_bytes: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunRequest {
+    pub id: JobId,
+    pub pool: PoolId,
+    pub parent: Option<JobId>,
+    pub requested_bytes: NonZeroU64,
+    pub limit_bytes: Option<NonZeroU64>,
+    pub wait_ms: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sample {
+    pub cgroup: String,
+    pub total_memory_bytes: u64,
+    pub available_bytes: u64,
+    pub reserve_bytes: u64,
+    pub groups: Vec<GroupMemory>,
+    pub slot_free: bool,
+    pub scope_usage: BTreeMap<JobId, u64>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeInfo {
+    pub scope: String,
+    pub pid: u32,
+    pub start_ticks: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedInfo {
+    pub deadline_ns: u128,
+    pub bypasses: u32,
+    pub reason: WaitBlockReason,
+    pub cgroup: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrainingInfo {
+    pub scope: String,
+    pub next: Option<Outcome>,
+    pub live: Option<ScopeInfo>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopePlan {
+    Inherited,
+    CreatedScope(NonZeroU64),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavePhase {
+    Uncollected,
+    Final,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitOutcome {
+    Exited(u8),
+    Signaled(i32),
+    Lost,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryKind {
+    Status { include_queued: bool },
+    Inspect(JobId),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Uncollected,
+    Deferred(WaitBlockReason),
+    Expired(WaitBlockReason),
+    Aborted,
+    Cancelled,
+    LaunchFailed,
+    Exited(u8),
+    Signaled(i32),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobView {
+    Queued,
+    Starting,
+    Running,
+    CancelPending,
+    Final(Outcome),
+    Unknown,
+}
+impl JobView {
+    #[must_use]
+    pub const fn can_cancel(self) -> bool {
+        matches!(self, Self::Queued | Self::Running | Self::CancelPending)
+    }
+    #[must_use]
+    pub const fn is_stale(self) -> bool {
+        matches!(self, Self::Unknown | Self::Final(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientNotice {
+    Queued {
+        id: JobId,
+        reason: WaitBlockReason,
+        wait_ms: u64,
+    },
+    Admitted(JobId),
+    Finished(JobId, Outcome),
+    Rejected(JobId, &'static str),
+    Error(JobId, String),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlSnapshot {
+    Status {
+        stopping: bool,
+        total_reserved: u64,
+        total_used: u64,
+        jobs: Vec<(JobId, JobView)>,
+    },
+    Inspect(Option<JobView>),
+    CancelAccepted(JobId, JobView),
+    CancelRejected(JobId, String),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    RunSubmitted(ConnId, RunRequest),
+    ClientDisconnected(ConnId),
+    SampleReady {
+        sample_gen: u64,
+        sample: Sample,
+        boot_ns: u64,
+    },
+    SampleFailed {
+        sample_gen: u64,
+        error: String,
+    },
+    ScopePrepared {
+        id: JobId,
+        live: ScopeInfo,
+        sample: Sample,
+        created_scope: bool,
+    },
+    LaunchStarted(JobId),
+    LaunchFailed {
+        id: JobId,
+        scope: Option<String>,
+    },
+    ReceiptSaved(JobId, SavePhase, Result<(), String>),
+    JobExited(JobId, ExitOutcome),
+    ScopeTornDown(JobId),
+    CancelRequested {
+        reply: ReplyId,
+        id: JobId,
+        pid: Option<u32>,
+        start_ticks: Option<u64>,
+        boot_ns: u64,
+    },
+    CancelSignaled(ReplyId, JobId, Result<(), String>),
+    ControlQuery(ReplyId, QueryKind),
+    TimerFired(u64),
+    ServiceStopRequested,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    RequestSample {
+        sample_gen: u64,
+        scopes: Vec<(JobId, String)>,
+    },
+    ArmTimer(Option<u64>),
+    PrepareScope(JobId, PoolId, ScopePlan, Reserved),
+    ReleaseGo(JobId, Reserved),
+    AbortScope(JobId),
+    SaveReceipt(JobId, SavePhase, Outcome, Reserved),
+    /// Send the one SIGTERM round for an explicit cancel, then report the result.
+    SignalScope(ReplyId, JobId, ScopeInfo),
+    /// Wait out the grace period, kill what is left and report `ScopeTornDown`.
+    /// `sigterm` is false when `SignalScope` already sent the signal: a second
+    /// round would kill the job's own cleanup commands.
+    TeardownScope {
+        id: JobId,
+        scope: String,
+        sigterm: bool,
+    },
+    WatchPidfd(JobId),
+    NotifyClient(ConnId, ClientNotice),
+    ReplyControl(ReplyId, ControlSnapshot),
+    ExitService,
+}
+
+/// Exclusive lifecycle phase for a job inside [`SchedulerState`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobPhase {
+    Pending(u64),
+    Queued(QueuedInfo),
+    Preparing(Option<Outcome>),
+    Persisting(ScopeInfo, Option<Outcome>),
+    Releasing(ScopeInfo),
+    Starting { live: ScopeInfo, cancel: bool },
+    Running { live: ScopeInfo, cancel: bool },
+    Draining(DrainingInfo),
+    AwaitingExit,
+    Finalizing(Outcome, Option<ReplyId>),
+    Uncollected,
+}
+impl JobPhase {
+    #[must_use]
+    pub const fn holds_reservation(&self) -> bool {
+        !matches!(
+            self,
+            Self::Pending(_) | Self::Queued(_) | Self::AwaitingExit | Self::Finalizing(..)
+        )
+    }
+    const fn is_active_parent(&self) -> bool {
+        matches!(
+            self,
+            Self::Preparing(None)
+                | Self::Persisting(_, None)
+                | Self::Releasing(_)
+                | Self::Starting { cancel: false, .. }
+                | Self::Running { cancel: false, .. }
+        )
+    }
+    fn live_scope(&self) -> Option<&str> {
+        match self {
+            Self::Running { live, .. } => Some(&live.scope),
+            Self::Draining(d) => Some(&d.scope),
+            _ => None,
+        }
+    }
+    #[must_use]
+    pub const fn view(&self) -> JobView {
+        match self {
+            Self::Queued(_) => JobView::Queued,
+            Self::Running { cancel: false, .. } => JobView::Running,
+            Self::Running { cancel: true, .. } => JobView::CancelPending,
+            Self::Draining(d) if d.live.is_some() => JobView::CancelPending,
+            Self::Draining(_) | Self::AwaitingExit | Self::Uncollected => JobView::Unknown,
+            Self::Finalizing(out, _) => JobView::Final(*out),
+            _ => JobView::Starting,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub req: RunRequest,
+    pub conn: Option<ConnId>,
+    pub announced: bool,
+    pub reserved: Reserved,
+    pub phase: JobPhase,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SchedulerState {
+    config: SchedulerConfig,
+    jobs: BTreeMap<JobId, Job>,
+    queue: VecDeque<JobId>,
+    next_seq: u64,
+    sample_gen: u64,
+    sample_in_flight: Option<u64>,
+    last_sample_ns: Option<u64>,
+    last_usage: BTreeMap<JobId, u64>,
+    armed_timer: Option<u64>,
+    stopping: bool,
+    exited: bool,
+}
+
+impl SchedulerState {
+    #[must_use]
+    pub fn new(config: SchedulerConfig) -> Self {
+        Self {
+            config,
+            ..Self::default()
+        }
+    }
+    #[must_use]
+    pub const fn jobs(&self) -> &BTreeMap<JobId, Job> {
+        &self.jobs
+    }
+    #[must_use]
+    pub fn queue(&self, pool: PoolId) -> Option<&VecDeque<JobId>> {
+        (pool == PoolId::DEFAULT).then_some(&self.queue)
+    }
+    #[must_use]
+    pub const fn sample_gen(&self) -> u64 {
+        self.sample_gen
+    }
+    #[must_use]
+    pub const fn is_stopping(&self) -> bool {
+        self.stopping
+    }
+    #[must_use]
+    pub fn total_reserved_bytes(&self) -> u128 {
+        self.subtree(None, (None, 0), None, None).0
+    }
+    #[must_use]
+    pub fn total_used_bytes(&self) -> u128 {
+        let u = Some(&self.last_usage);
+        self.subtree(None, (None, 0), None, u).1
+    }
+
+    pub fn step(&mut self, event: Event) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        match event {
+            Event::RunSubmitted(c, r) => self.on_submit(c, r, &mut fx),
+            Event::ClientDisconnected(c) => {
+                for j in self.jobs.values_mut().filter(|j| j.conn == Some(c)) {
+                    j.conn = None;
+                }
+            }
+            Event::SampleReady {
+                sample_gen: g,
+                sample,
+                boot_ns,
+            } => self.on_sample(g, &sample, boot_ns, &mut fx),
+            Event::SampleFailed {
+                sample_gen: g,
+                error,
+            } => {
+                if self.sample_in_flight == Some(g) {
+                    self.sample_in_flight = None;
+                }
+                if !self.stopping && g == self.sample_gen {
+                    self.fail_waiting(&error, &mut fx);
+                } else if !self.stopping {
+                    self.request_sample(&mut fx);
+                }
+            }
+            Event::ScopePrepared {
+                id,
+                live,
+                sample,
+                created_scope,
+            } => self.on_prepared(id, live, &sample, created_scope, &mut fx),
+            Event::LaunchStarted(id) => {
+                if let Some(JobPhase::Starting { live, cancel }) = self.phase_of(id) {
+                    if cancel {
+                        fx.push(teardown(id, &live.scope, true));
+                    }
+                    self.set_phase(id, JobPhase::Running { live, cancel });
+                    fx.push(Effect::WatchPidfd(id));
+                }
+            }
+            Event::LaunchFailed { id, scope } => self.on_failed(id, scope, &mut fx),
+            Event::ReceiptSaved(id, ph, r) => self.on_saved(id, ph, r, &mut fx),
+            Event::JobExited(id, o) => self.on_exited(id, o, &mut fx),
+            Event::ScopeTornDown(id) => self.on_torn_down(id, &mut fx),
+            Event::CancelRequested {
+                reply,
+                id,
+                pid,
+                start_ticks,
+                boot_ns,
+            } => self.on_cancel(reply, id, (pid, start_ticks), boot_ns, &mut fx),
+            Event::CancelSignaled(r, id, res) => {
+                let ok = self.jobs.get(&id).is_some_and(|j| {
+                    matches!(j.phase.view(), JobView::Running | JobView::CancelPending)
+                });
+                let snap = match res {
+                    Err(m) => ControlSnapshot::CancelRejected(id, m),
+                    Ok(()) if ok => ControlSnapshot::CancelAccepted(id, JobView::CancelPending),
+                    Ok(()) => ControlSnapshot::CancelRejected(id, String::from("already finished")),
+                };
+                fx.push(Effect::ReplyControl(r, snap));
+            }
+            Event::ControlQuery(r, q) => self.on_query(r, q, &mut fx),
+            Event::TimerFired(b) => {
+                self.armed_timer = None;
+                if !self.stopping {
+                    self.expire_all(b, &mut fx);
+                    self.request_sample(&mut fx);
+                }
+            }
+            Event::ServiceStopRequested => {
+                self.stopping = true;
+                for id in self.jobs.keys().copied().collect::<Vec<_>>() {
+                    self.abort_job(id, Outcome::Aborted, false, &mut fx);
+                }
+            }
+        }
+        self.sync_timer(&mut fx);
+        let live = |j: &Job| matches!(j.phase, JobPhase::Running { .. } | JobPhase::Uncollected);
+        if self.stopping && !self.exited && self.jobs.values().all(live) {
+            self.exited = true;
+            fx.push(Effect::ExitService);
+        }
+        fx
+    }
+
+    fn phase_of(&self, id: JobId) -> Option<JobPhase> {
+        self.jobs.get(&id).map(|j| j.phase.clone())
+    }
+    fn set_phase(&mut self, id: JobId, phase: JobPhase) {
+        if let Some(j) = self.jobs.get_mut(&id) {
+            j.phase = phase;
+        }
+    }
+    fn reject_pending(&mut self, id: JobId, msg: &'static str, fx: &mut Vec<Effect>) {
+        let conn = self.jobs.remove(&id).and_then(|j| j.conn);
+        notify(conn, ClientNotice::Rejected(id, msg), fx);
+    }
+    fn ensure_parent_active(&self, mut parent: Option<JobId>) -> Option<&'static str> {
+        for _ in 0..=self.jobs.len() {
+            let id = parent?;
+            let Some(job) = self.jobs.get(&id) else {
+                return Some("parent exited");
+            };
+            if !job.phase.is_active_parent() {
+                return Some("parent stopping");
+            }
+            parent = job.req.parent;
+        }
+        Some("parent stopping")
+    }
+    fn on_submit(&mut self, conn: ConnId, req: RunRequest, fx: &mut Vec<Effect>) {
+        let checks = [
+            (self.stopping, "stopping"),
+            (req.pool != PoolId::DEFAULT, "unknown pool"),
+            (self.jobs.contains_key(&req.id), "duplicate id"),
+            (req.wait_ms > MAX_WAIT_MS, "invalid wait"),
+            (self.jobs.len() >= self.config.max_runs, "max runs"),
+        ];
+        let msg = checks.into_iter().find_map(|(b, m)| b.then_some(m));
+        if let Some(msg) = msg.or_else(|| self.ensure_parent_active(req.parent)) {
+            return notify(Some(conn), ClientNotice::Rejected(req.id, msg), fx);
+        }
+        let phase = JobPhase::Pending(self.next_seq);
+        self.next_seq = self.next_seq.saturating_add(1);
+        let job = Job {
+            req,
+            conn: Some(conn),
+            announced: false,
+            reserved: Reserved::default(),
+            phase,
+        };
+        self.jobs.insert(req.id, job);
+        self.request_sample(fx);
+    }
+    fn on_sample(&mut self, gen_id: u64, s: &Sample, boot: u64, fx: &mut Vec<Effect>) {
+        if self.sample_in_flight == Some(gen_id) {
+            self.sample_in_flight = None;
+        }
+        if self.stopping {
+            return;
+        }
+        self.expire_all(boot, fx);
+        if gen_id != self.sample_gen {
+            return self.request_sample(fx);
+        }
+        self.last_sample_ns = Some(boot);
+        self.last_usage.clear();
+        for (&id, &b) in &s.scope_usage {
+            if let Some(j) = self.jobs.get(&id)
+                && j.phase.live_scope().is_some()
+            {
+                self.last_usage.insert(id, b);
+            }
+        }
+        let Some(eff) = valid_limits(&s.groups) else {
+            return self.fail_waiting("No finite memory.max limit in sample.", fx);
+        };
+        for id in self.queue.clone() {
+            let r = self.jobs[&id].req;
+            if matches!(&self.jobs[&id].phase, JobPhase::Queued(q) if q.cgroup != s.cgroup) {
+                self.end_queued(id, Outcome::Aborted, None, fx);
+            } else if !static_limits(s, eff, r.limit_bytes).can_ever_fit(r.requested_bytes) {
+                self.jobs.get_mut(&id).expect("q").reserved = self.cand_info(r, &s.scope_usage).0;
+                self.end_queued(id, Outcome::Deferred(WaitBlockReason::Memory), None, fx);
+            }
+        }
+        let admitted = self.promote_queue(s, eff, fx) | self.admit_new(s, eff, boot, fx);
+        let cancel = false;
+        for id in self.jobs.keys().copied().collect::<Vec<_>>() {
+            if let JobPhase::Releasing(live) = self.jobs[&id].phase.clone() {
+                let comp = self.competing_self(id, &s.scope_usage);
+                let job = self.jobs.get_mut(&id).expect("rel");
+                job.reserved = comp;
+                job.phase = JobPhase::Starting { live, cancel };
+                fx.push(Effect::ReleaseGo(id, comp));
+            }
+        }
+        if admitted {
+            self.sample_gen = self.sample_gen.saturating_add(1);
+        }
+    }
+    fn on_prepared(&mut self, id: JobId, l: ScopeInfo, s: &Sample, c: bool, fx: &mut Vec<Effect>) {
+        let Some(JobPhase::Preparing(abort)) = self.phase_of(id) else {
+            return;
+        };
+        let req = self.jobs[&id].req.requested_bytes;
+        if let Some(out) = abort {
+            return self.drain(id, l.scope, Some(out), true, fx);
+        }
+        let comp = self.competing_self(id, &s.scope_usage);
+        self.jobs.get_mut(&id).expect("prep").reserved = comp;
+        let dec = valid_limits(&s.groups).map_or(Decision::InsufficientMemory, |eff| {
+            let tail = s.groups.get(1..).and_then(effective_cgroup_limits);
+            let sh = c.then(|| tail.map_or(u64::MAX, |e| e.free_bytes));
+            budget_for(s, eff, comp, sh).decide(req, s.slot_free)
+        });
+        if dec != Decision::Admit {
+            let w = if dec == Decision::Busy {
+                WaitBlockReason::Busy
+            } else {
+                WaitBlockReason::Memory
+            };
+            return self.drain(id, l.scope, Some(Outcome::Deferred(w)), true, fx);
+        }
+        self.set_phase(id, JobPhase::Persisting(l, None));
+        let u = Outcome::Uncollected;
+        fx.push(Effect::SaveReceipt(id, SavePhase::Uncollected, u, comp));
+    }
+    fn on_failed(&mut self, id: JobId, scope: Option<String>, fx: &mut Vec<Effect>) {
+        match self.phase_of(id) {
+            Some(JobPhase::Preparing(abort)) => {
+                let out = abort.unwrap_or(Outcome::LaunchFailed);
+                if let Some(sc) = scope {
+                    self.drain(id, sc, Some(out), false, fx);
+                } else {
+                    self.abort_descendants(id, true, fx);
+                    self.release_res(id, fx);
+                    self.finalize(id, out, None, fx);
+                }
+            }
+            Some(JobPhase::Starting { live, .. }) => {
+                self.drain(id, live.scope, Some(Outcome::LaunchFailed), false, fx);
+            }
+            _ => {}
+        }
+    }
+    fn on_saved(&mut self, id: JobId, ph: SavePhase, r: Result<(), String>, fx: &mut Vec<Effect>) {
+        match (ph, self.phase_of(id)) {
+            (SavePhase::Uncollected, Some(JobPhase::Persisting(live, abort))) => match (r, abort) {
+                (Ok(()), Some(out)) => {
+                    self.jobs.get_mut(&id).expect("pers").announced = true;
+                    self.drain(id, live.scope, Some(out), true, fx);
+                }
+                (Ok(()), None) => {
+                    let j = self.jobs.get_mut(&id).expect("pers");
+                    if !j.announced {
+                        notify(j.conn, ClientNotice::Admitted(id), fx);
+                    }
+                    j.announced = true;
+                    j.phase = JobPhase::Releasing(live);
+                    // A sample already in flight may predate this point.
+                    self.sample_gen = self.sample_gen.saturating_add(1);
+                    self.request_sample(fx);
+                }
+                (Err(e), _) => {
+                    notify(self.jobs[&id].conn, ClientNotice::Error(id, e), fx);
+                    self.drain(id, live.scope, None, true, fx);
+                }
+            },
+            (SavePhase::Final, Some(JobPhase::Finalizing(out, reply))) => {
+                let conn = self.jobs.remove(&id).and_then(|j| j.conn);
+                let (snap, note) = match r {
+                    Ok(()) => (
+                        ControlSnapshot::CancelAccepted(id, JobView::Final(out)),
+                        ClientNotice::Finished(id, out),
+                    ),
+                    Err(e) => (
+                        ControlSnapshot::CancelRejected(id, e.clone()),
+                        ClientNotice::Error(id, e),
+                    ),
+                };
+                if let Some(rep) = reply {
+                    fx.push(Effect::ReplyControl(rep, snap));
+                }
+                notify(conn, note, fx);
+            }
+            _ => {}
+        }
+    }
+    fn on_exited(&mut self, id: JobId, outcome: ExitOutcome, fx: &mut Vec<Effect>) {
+        let out = match outcome {
+            ExitOutcome::Exited(c) => Some(Outcome::Exited(c)),
+            ExitOutcome::Signaled(s) => Some(Outcome::Signaled(s)),
+            ExitOutcome::Lost => None,
+        };
+        let lost = || ClientNotice::Error(id, String::from("Exit status lost."));
+        match self.phase_of(id) {
+            Some(JobPhase::Running { live, cancel }) => {
+                self.abort_descendants(id, true, fx);
+                let Some(o) = out else {
+                    notify(self.jobs[&id].conn, lost(), fx);
+                    self.last_usage.remove(&id);
+                    return self.set_phase(id, JobPhase::Uncollected);
+                };
+                let scope = live.scope.clone();
+                if !cancel {
+                    fx.push(teardown(id, &scope, true));
+                }
+                let (next, live) = (Some(o), Some(live));
+                self.set_phase(id, JobPhase::Draining(DrainingInfo { scope, next, live }));
+            }
+            Some(JobPhase::AwaitingExit) => {
+                self.abort_descendants(id, true, fx);
+                match out {
+                    Some(o) => self.finalize(id, o, None, fx),
+                    None => notify(self.jobs.remove(&id).and_then(|j| j.conn), lost(), fx),
+                }
+            }
+            _ => {}
+        }
+    }
+    fn on_torn_down(&mut self, id: JobId, fx: &mut Vec<Effect>) {
+        match self.phase_of(id) {
+            Some(JobPhase::Draining(d)) => {
+                self.release_res(id, fx);
+                if let Some(out) = d.next {
+                    self.finalize(id, out, None, fx);
+                } else {
+                    self.jobs.remove(&id);
+                }
+            }
+            Some(JobPhase::Running { cancel: true, .. }) => {
+                self.release_res(id, fx);
+                self.set_phase(id, JobPhase::AwaitingExit);
+            }
+            _ => {}
+        }
+    }
+    fn on_cancel(
+        &mut self,
+        r: ReplyId,
+        id: JobId,
+        f: (Option<u32>, Option<u64>),
+        t: u64,
+        fx: &mut Vec<Effect>,
+    ) {
+        let Some(phase) = self.phase_of(id) else {
+            return rej(r, id, "not found", fx);
+        };
+        let (pid, ticks) = f;
+        let flt = pid.is_some() || ticks.is_some();
+        let (live, td) = match phase {
+            JobPhase::Queued(q) if is_deadline_reached(u128::from(t), q.deadline_ns) => {
+                self.end_queued(id, Outcome::Expired(q.reason), None, fx);
+                self.request_sample(fx);
+                return rej(r, id, "expired", fx);
+            }
+            JobPhase::Queued(_) if flt => return rej(r, id, "no pid yet", fx),
+            JobPhase::Queued(_) => {
+                self.end_queued(id, Outcome::Cancelled, Some(r), fx);
+                self.abort_descendants(id, false, fx);
+                return self.request_sample(fx);
+            }
+            JobPhase::Running { live, cancel } => (live, !cancel),
+            JobPhase::Draining(d) if d.live.is_some() => (d.live.expect("live"), false),
+            p if p.view() == JobView::Starting => {
+                return rej(r, id, if flt { "no pid yet" } else { "starting" }, fx);
+            }
+            _ => return rej(r, id, "already finished", fx),
+        };
+        if !target_identity_matches(live.pid, live.start_ticks, pid, ticks) {
+            return rej(r, id, "identity mismatch", fx);
+        }
+        if td {
+            let j = self.jobs.get_mut(&id).expect("r");
+            if let JobPhase::Running { cancel, .. } = &mut j.phase {
+                *cancel = true;
+            }
+        }
+        let scope = live.scope.clone();
+        fx.push(Effect::SignalScope(r, id, live));
+        if td {
+            fx.push(teardown(id, &scope, false));
+        }
+        self.abort_descendants(id, false, fx);
+    }
+    fn on_query(&self, r: ReplyId, query: QueryKind, fx: &mut Vec<Effect>) {
+        let vis = |j: &&Job| !matches!(j.phase, JobPhase::Pending(_));
+        let snap = match query {
+            QueryKind::Inspect(id) => {
+                ControlSnapshot::Inspect(self.jobs.get(&id).filter(vis).map(|j| j.phase.view()))
+            }
+            QueryKind::Status { include_queued } => {
+                let total_reserved = u64::try_from(self.total_reserved_bytes()).unwrap_or(u64::MAX);
+                let used = u64::try_from(self.total_used_bytes()).unwrap_or(u64::MAX);
+                let total_used = used.min(total_reserved);
+                let mut jobs = Vec::new();
+                for j in self.jobs.values() {
+                    if vis(&j) && (include_queued || !matches!(j.phase, JobPhase::Queued(_))) {
+                        jobs.push((j.req.id, j.phase.view()));
+                    }
+                }
+                ControlSnapshot::Status {
+                    stopping: self.stopping,
+                    total_reserved,
+                    total_used,
+                    jobs,
+                }
+            }
+        };
+        fx.push(Effect::ReplyControl(r, snap));
+    }
+    fn abort_descendants(&mut self, root: JobId, pending_only: bool, fx: &mut Vec<Effect>) {
+        let (mut stack, mut seen) = (vec![root], Vec::new());
+        while let Some(cur) = stack.pop() {
+            for j in self.jobs.values() {
+                if j.req.parent == Some(cur) && !seen.contains(&j.req.id) {
+                    seen.push(j.req.id);
+                    stack.push(j.req.id);
+                }
+            }
+        }
+        for id in seen {
+            if !pending_only {
+                self.abort_job(id, Outcome::Cancelled, true, fx);
+            } else if let Some(j) = self.jobs.get(&id)
+                && matches!(j.phase, JobPhase::Pending(_))
+            {
+                self.reject_pending(id, "parent exited", fx);
+            }
+        }
+    }
+    fn abort_job(&mut self, id: JobId, out: Outcome, live_ok: bool, fx: &mut Vec<Effect>) {
+        let Some(job) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        match &mut job.phase {
+            JobPhase::Pending(_) => {
+                let msg = if out == Outcome::Cancelled {
+                    "parent cancelling"
+                } else {
+                    "stopping"
+                };
+                self.reject_pending(id, msg, fx);
+            }
+            JobPhase::Queued(_) => self.end_queued(id, out, None, fx),
+            JobPhase::Preparing(a @ None) => {
+                *a = Some(out);
+                fx.push(Effect::AbortScope(id));
+            }
+            JobPhase::Persisting(_, a @ None) => *a = Some(out),
+            JobPhase::Releasing(live) => {
+                let sc = live.scope.clone();
+                self.drain(id, sc, Some(out), true, fx);
+            }
+            JobPhase::Starting { cancel, .. } if live_ok => *cancel = true,
+            JobPhase::Running { live, cancel } if live_ok && !*cancel => {
+                *cancel = true;
+                fx.push(teardown(id, &live.scope, true));
+            }
+            _ => {}
+        }
+    }
+    fn fail_waiting(&mut self, err: &str, fx: &mut Vec<Effect>) {
+        for id in self.jobs.keys().copied().collect::<Vec<_>>() {
+            let note = ClientNotice::Error(id, String::from(err));
+            match self.phase_of(id) {
+                Some(JobPhase::Pending(_)) => {
+                    notify(self.jobs.remove(&id).and_then(|j| j.conn), note, fx);
+                }
+                Some(JobPhase::Releasing(live)) => {
+                    // The receipt is already saved, so it needs a final outcome.
+                    let conn = self.jobs.get_mut(&id).and_then(|j| j.conn.take());
+                    notify(conn, note, fx);
+                    self.drain(id, live.scope, Some(Outcome::LaunchFailed), true, fx);
+                }
+                Some(JobPhase::Queued(_)) => self.end_queued(id, Outcome::Aborted, None, fx),
+                _ => {}
+            }
+        }
+    }
+    fn expire_all(&mut self, boot: u64, fx: &mut Vec<Effect>) {
+        for id in self.queue.clone() {
+            if let JobPhase::Queued(q) = &self.jobs[&id].phase
+                && is_deadline_reached(u128::from(boot), q.deadline_ns)
+            {
+                let reason = q.reason;
+                self.end_queued(id, Outcome::Expired(reason), None, fx);
+            }
+        }
+    }
+    fn promote_queue(&mut self, s: &Sample, eff: EffectiveLimits, fx: &mut Vec<Effect>) -> bool {
+        let mut promoted = false;
+        while !self.queue.is_empty() {
+            let (mut cands, mut res) = (Vec::with_capacity(self.queue.len()), Vec::new());
+            for &id in &self.queue {
+                let job = &self.jobs[&id];
+                let JobPhase::Queued(qi) = &job.phase else {
+                    continue;
+                };
+                let (comp, is_zero_delta_nested) = self.cand_info(job.req, &s.scope_usage);
+                let bdg = budget_for(s, eff, comp, None);
+                let fits = bdg.decide(job.req.requested_bytes, true) == Decision::Admit;
+                cands.push(QueueCandidate {
+                    fits,
+                    bypasses: qi.bypasses,
+                    is_zero_delta_nested,
+                });
+                res.push(comp);
+            }
+            match select_queued_to_admit(&cands, s.slot_free, self.config.max_bypasses) {
+                QueueAction::Wait => {
+                    let mut blk = false;
+                    for ((&id, &cand), &comp) in self.queue.iter().zip(&cands).zip(&res) {
+                        let job = self.jobs.get_mut(&id).expect("q");
+                        job.reserved = comp;
+                        if let JobPhase::Queued(qi) = &mut job.phase {
+                            qi.reason = if !s.slot_free {
+                                WaitBlockReason::Busy
+                            } else if cand.fits && blk && !cand.is_zero_delta_nested {
+                                WaitBlockReason::Queue
+                            } else {
+                                WaitBlockReason::Memory
+                            };
+                            blk |= qi.bypasses >= self.config.max_bypasses;
+                        }
+                    }
+                    break;
+                }
+                QueueAction::AdmitIndex(idx) => {
+                    if !cands[idx].is_zero_delta_nested {
+                        self.inc_bypasses(idx);
+                    }
+                    let id = self.queue.remove(idx).expect("idx");
+                    self.start_preparing(id, res[idx], fx);
+                    promoted = true;
+                }
+            }
+        }
+        promoted
+    }
+    fn admit_new(&mut self, s: &Sample, ef: EffectiveLimits, t: u64, fx: &mut Vec<Effect>) -> bool {
+        let mut pending = Vec::new();
+        for j in self.jobs.values() {
+            if let JobPhase::Pending(seq) = j.phase {
+                pending.push((seq, j.req.id));
+            }
+        }
+        pending.sort_unstable();
+        let mut admitted = false;
+        for (_, id) in pending {
+            let req = self.jobs[&id].req;
+            if let Some(msg) = self.ensure_parent_active(req.parent) {
+                self.reject_pending(id, msg, fx);
+                continue;
+            }
+            let (comp, zd) = self.cand_info(req, &s.scope_usage);
+            let mut byp = Vec::with_capacity(self.queue.len());
+            for qid in &self.queue {
+                if let JobPhase::Queued(qi) = &self.jobs[qid].phase {
+                    byp.push(qi.bypasses);
+                }
+            }
+            let q_ok = arrival_can_bypass_queue(&byp, zd, self.config.max_bypasses);
+            let bdg = budget_for(s, ef, comp, None);
+            let lim = static_limits(s, ef, req.limit_bytes);
+            let wait = req.wait_ms > 0;
+            match decide_with_wait(bdg, lim, req.requested_bytes, s.slot_free, q_ok, wait) {
+                AdmissionAction::Admit => {
+                    if !zd {
+                        self.inc_bypasses(self.queue.len());
+                    }
+                    self.start_preparing(id, comp, fx);
+                    admitted = true;
+                }
+                AdmissionAction::Queue(reason) => {
+                    let dl = u128::from(t).saturating_add(u128::from(req.wait_ms) * NS_PER_MS);
+                    let job = self.jobs.get_mut(&id).expect("pending");
+                    job.announced = true;
+                    job.reserved = comp;
+                    let note = ClientNotice::Queued {
+                        id,
+                        reason,
+                        wait_ms: req.wait_ms,
+                    };
+                    notify(job.conn, note, fx);
+                    let qi = QueuedInfo {
+                        deadline_ns: dl,
+                        bypasses: 0,
+                        reason,
+                        cgroup: s.cgroup.clone(),
+                    };
+                    job.phase = JobPhase::Queued(qi);
+                    self.queue.push_back(id);
+                }
+                AdmissionAction::Defer(reason) => {
+                    self.jobs.get_mut(&id).expect("pending").reserved = comp;
+                    self.finalize(id, Outcome::Deferred(reason), None, fx);
+                }
+            }
+        }
+        admitted
+    }
+    fn inc_bypasses(&mut self, count: usize) {
+        for &id in self.queue.iter().take(count) {
+            if let Some(JobPhase::Queued(q)) = self.jobs.get_mut(&id).map(|j| &mut j.phase) {
+                q.bypasses = q.bypasses.saturating_add(1);
+            }
+        }
+    }
+    fn start_preparing(&mut self, id: JobId, comp: Reserved, fx: &mut Vec<Effect>) {
+        let j = self.jobs.get_mut(&id).expect("job");
+        j.reserved = comp;
+        j.phase = JobPhase::Preparing(None);
+        let lb = j.req.limit_bytes;
+        let plan = lb.map_or(ScopePlan::Inherited, ScopePlan::CreatedScope);
+        fx.push(Effect::PrepareScope(id, j.req.pool, plan, comp));
+    }
+    fn end_queued(&mut self, id: JobId, out: Outcome, r: Option<ReplyId>, fx: &mut Vec<Effect>) {
+        self.queue.retain(|&x| x != id);
+        if let Some(j) = self.jobs.get(&id)
+            && matches!(j.phase, JobPhase::Queued(_))
+        {
+            self.finalize(id, out, r, fx);
+        }
+    }
+    fn drain(&mut self, id: JobId, s: String, o: Option<Outcome>, ab: bool, fx: &mut Vec<Effect>) {
+        if ab {
+            fx.push(Effect::AbortScope(id));
+        }
+        self.abort_descendants(id, true, fx);
+        fx.push(teardown(id, &s, true));
+        let (scope, next, live) = (s, o, None);
+        self.set_phase(id, JobPhase::Draining(DrainingInfo { scope, next, live }));
+    }
+    fn finalize(&mut self, id: JobId, out: Outcome, r: Option<ReplyId>, fx: &mut Vec<Effect>) {
+        if let Some(j) = self.jobs.get_mut(&id) {
+            j.phase = JobPhase::Finalizing(out, r);
+            fx.push(Effect::SaveReceipt(id, SavePhase::Final, out, j.reserved));
+        }
+    }
+    fn release_res(&mut self, id: JobId, fx: &mut Vec<Effect>) {
+        let parent = self.jobs.get(&id).and_then(|j| j.req.parent);
+        self.last_usage.remove(&id);
+        for j in self.jobs.values_mut() {
+            if j.req.parent == Some(id) && !matches!(j.phase, JobPhase::Pending(_)) {
+                j.req.parent = parent;
+            }
+        }
+        self.sample_gen = self.sample_gen.saturating_add(1);
+        self.request_sample(fx);
+    }
+    fn request_sample(&mut self, fx: &mut Vec<Effect>) {
+        let wait = self.jobs.values().any(|j| {
+            matches!(
+                j.phase,
+                JobPhase::Pending(_) | JobPhase::Queued(_) | JobPhase::Releasing(_)
+            )
+        });
+        if self.stopping || self.sample_in_flight == Some(self.sample_gen) || !wait {
+            return;
+        }
+        let mut scopes = Vec::new();
+        for j in self.jobs.values() {
+            if let Some(sc) = j.phase.live_scope() {
+                scopes.push((j.req.id, String::from(sc)));
+            }
+        }
+        let sample_gen = self.sample_gen;
+        self.sample_in_flight = Some(sample_gen);
+        fx.push(Effect::RequestSample { sample_gen, scopes });
+    }
+    fn sync_timer(&mut self, fx: &mut Vec<Effect>) {
+        let mut min_dl = None::<u128>;
+        for id in &self.queue {
+            if let JobPhase::Queued(q) = &self.jobs[id].phase {
+                min_dl = Some(min_dl.map_or(q.deadline_ns, |m| m.min(q.deadline_ns)));
+            }
+        }
+        let desired = (!self.stopping).then_some(min_dl).flatten().map(|ns| {
+            let dl = u64::try_from(ns).unwrap_or(u64::MAX);
+            let pre = dl.saturating_sub(self.config.poll_interval_ns);
+            let rec = self.config.recheck_interval_ns;
+            match (self.sample_in_flight, self.last_sample_ns) {
+                (Some(_), _) => dl,
+                (None, None) => pre,
+                (None, Some(last)) => {
+                    let next = (rec > 0)
+                        .then(|| last.saturating_add(rec))
+                        .map_or(dl, |t| dl.min(t));
+                    if last < pre { next.min(pre) } else { next }
+                }
+            }
+        });
+        if desired != self.armed_timer {
+            self.armed_timer = desired;
+            fx.push(Effect::ArmTimer(desired));
+        }
+    }
+    fn cand_info(&self, r: RunRequest, usage: &BTreeMap<JobId, u64>) -> (Reserved, bool) {
+        let (before, _) = self.subtree(None, (None, 0), None, None);
+        // Include the candidate so a parent's own use never credits its share.
+        let add = (r.parent, r.requested_bytes.get());
+        let (after, used) = self.subtree(None, add, None, Some(usage));
+        let res = reserved_for(before, after, r.requested_bytes.get(), used);
+        (res, r.parent.is_some() && after == before)
+    }
+    fn competing_self(&self, id: JobId, usage: &BTreeMap<JobId, u64>) -> Reserved {
+        let Some(j) = self.jobs.get(&id) else {
+            return Reserved::default();
+        };
+        let (with_s, used) = self.subtree(None, (None, 0), None, Some(usage));
+        let (without_s, _) = self.subtree(None, (None, 0), Some(id), None);
+        reserved_for(without_s, with_s, j.req.requested_bytes.get(), used)
+    }
+    fn subtree(
+        &self,
+        root: Option<JobId>,
+        add: (Option<JobId>, u64),
+        skip: Option<JobId>,
+        usage: Option<&BTreeMap<JobId, u64>>,
+    ) -> (u128, u128) {
+        let skip_p = skip.and_then(|s| self.jobs.get(&s).and_then(|j| j.req.parent));
+        let (mut c_res, mut c_used) = (0u128, 0u128);
+        for ch in self.jobs.values() {
+            let mut p = ch.req.parent;
+            if p == skip {
+                p = skip_p;
+            }
+            if Some(ch.req.id) != skip && ch.phase.holds_reservation() && p == root {
+                let (cr, cu) = self.subtree(Some(ch.req.id), add, skip, usage);
+                c_res = c_res.saturating_add(cr);
+                c_used = c_used.saturating_add(cu);
+            }
+        }
+        if add.0 == root {
+            c_res = c_res.saturating_add(u128::from(add.1));
+        }
+        let Some(id) = root else {
+            return (c_res, c_used);
+        };
+        let node = &self.jobs[&id];
+        let res = subtree_reserved_bytes(node.req.requested_bytes.get(), c_res);
+        let used = usage.map_or(0, |map| {
+            let own = node
+                .phase
+                .live_scope()
+                .map_or(0, |_| map.get(&id).copied().unwrap_or(0));
+            subtree_used_bytes(node.req.requested_bytes.get(), c_res, own, c_used)
+        });
+        (res, used)
+    }
+}
+
+fn reserved_for(before: u128, after: u128, req: u64, used: u128) -> Reserved {
+    let bytes = competing_reserved_bytes(before, req, after.saturating_sub(before));
+    let rem = after.saturating_sub(u128::from(req)).saturating_sub(used);
+    let used_bytes = bytes.saturating_sub(u64::try_from(rem).unwrap_or(u64::MAX));
+    Reserved { bytes, used_bytes }
+}
+fn valid_limits(groups: &[GroupMemory]) -> Option<EffectiveLimits> {
+    if groups.iter().any(|g| g.max_bytes.is_some()) {
+        effective_cgroup_limits(groups)
+    } else {
+        None
+    }
+}
+fn static_limits(s: &Sample, eff: EffectiveLimits, limit: Option<NonZeroU64>) -> StaticLimits {
+    let ceiling_bytes = limit.map_or(eff.ceiling_bytes, |l| eff.ceiling_bytes.min(l.get()));
+    StaticLimits {
+        total_memory_bytes: s.total_memory_bytes,
+        reserve_bytes: s.reserve_bytes,
+        ceiling_bytes,
+    }
+}
+fn budget_for(s: &Sample, eff: EffectiveLimits, comp: Reserved, shared: Option<u64>) -> Budget {
+    Budget {
+        available_bytes: s.available_bytes,
+        reserve_bytes: s.reserve_bytes,
+        cgroup_free_bytes: eff.free_bytes,
+        shared_free_bytes: shared,
+        reserved_bytes: comp.bytes,
+        reserved_used_bytes: comp.used_bytes,
+    }
+}
+fn notify(conn: Option<ConnId>, notice: ClientNotice, fx: &mut Vec<Effect>) {
+    if let Some(c) = conn {
+        fx.push(Effect::NotifyClient(c, notice));
+    }
+}
+fn teardown(id: JobId, scope: &str, sigterm: bool) -> Effect {
+    let scope = String::from(scope);
+    Effect::TeardownScope { id, scope, sigterm }
+}
+fn rej(r: ReplyId, id: JobId, msg: &str, fx: &mut Vec<Effect>) {
+    let snap = ControlSnapshot::CancelRejected(id, String::from(msg));
+    fx.push(Effect::ReplyControl(r, snap));
+}

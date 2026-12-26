@@ -1,0 +1,970 @@
+use cede::scheduler::{
+    ClientNotice, ConnId, ControlSnapshot, Effect, Event, ExitOutcome, Job, JobId, JobPhase,
+    JobView, Outcome, PoolId, QueryKind, ReplyId, Reserved, RunRequest, Sample, SavePhase,
+    SchedulerConfig, SchedulerState, ScopeInfo,
+};
+use cede::{GroupMemory, MAX_QUEUE_BYPASSES, WaitBlockReason};
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
+
+const MIB: u64 = 1024 * 1024;
+const NS_PER_MS: u128 = 1_000_000;
+
+fn pool(max: u64, cur: u64) -> Sample {
+    let g = GroupMemory {
+        max_bytes: Some(max),
+        high_bytes: None,
+        current_bytes: cur,
+        reclaimable_bytes: 0,
+    };
+    Sample {
+        cgroup: String::from("/pool"),
+        total_memory_bytes: 200 * MIB,
+        available_bytes: 200 * MIB,
+        reserve_bytes: 0,
+        groups: vec![g],
+        slot_free: true,
+        scope_usage: BTreeMap::new(),
+    }
+}
+fn req(id: u128, parent: Option<u128>, bytes: u64, wait_ms: u64) -> RunRequest {
+    RunRequest {
+        id: JobId(id),
+        pool: PoolId::DEFAULT,
+        parent: parent.map(JobId),
+        requested_bytes: NonZeroU64::new(bytes).expect("nonzero"),
+        limit_bytes: None,
+        wait_ms,
+    }
+}
+fn ev_sample(sample_gen: u64, sample: Sample, boot_ns: u64) -> Event {
+    Event::SampleReady {
+        sample_gen,
+        sample,
+        boot_ns,
+    }
+}
+fn ev_prep(id: JobId, pid: u32, sample: Sample) -> Event {
+    let (scope, start_ticks) = (format!("/pool/j-{}.scope", id.0), u64::from(pid) * 10);
+    let live = ScopeInfo {
+        scope,
+        pid,
+        start_ticks,
+    };
+    Event::ScopePrepared {
+        id,
+        live,
+        sample,
+        created_scope: false,
+    }
+}
+fn ev_cancel(r: u64, id: JobId, pid: Option<u32>, start_ticks: Option<u64>, boot_ns: u64) -> Event {
+    Event::CancelRequested {
+        reply: ReplyId(r),
+        id,
+        pid,
+        start_ticks,
+        boot_ns,
+    }
+}
+fn prepared(fx: &[Effect], id: u128) -> bool {
+    fx.iter()
+        .any(|e| matches!(e, Effect::PrepareScope(j, ..) if j.0 == id))
+}
+fn saved(fx: &[Effect], id: u128, out: Outcome) -> bool {
+    let f = |e: &Effect| matches!(e, Effect::SaveReceipt(j, SavePhase::Final, o, _) if j.0 == id && *o == out);
+    fx.iter().any(f)
+}
+fn rejected(fx: &[Effect], conn: u64, id: u128) -> bool {
+    let f = |e: &Effect| matches!(e, Effect::NotifyClient(c, ClientNotice::Rejected(j, _)) if c.0 == conn && j.0 == id);
+    fx.iter().any(f)
+}
+fn teardown(fx: &[Effect], id: u128) -> bool {
+    fx.iter()
+        .any(|e| matches!(e, Effect::TeardownScope { id: j, .. } if j.0 == id))
+}
+fn has_sig(fx: &[Effect], id: JobId) -> bool {
+    fx.iter()
+        .any(|e| matches!(e, Effect::SignalScope(_, j, _) if *j == id))
+}
+fn sampled(fx: &[Effect]) -> bool {
+    fx.iter().any(|e| matches!(e, Effect::RequestSample { .. }))
+}
+
+#[derive(Default)]
+struct Driver {
+    st: SchedulerState,
+    samples: Vec<u64>,
+    timer: Option<u64>,
+    sigs: Vec<(ReplyId, JobId)>,
+}
+impl Driver {
+    fn phase(&self, id: u128) -> &JobPhase {
+        &self.st.jobs()[&JobId(id)].phase
+    }
+    fn step(&mut self, ev: Event) -> Vec<Effect> {
+        let fx = self.st.step(ev);
+        for e in &fx {
+            match e {
+                Effect::RequestSample { sample_gen, .. } if !self.samples.contains(sample_gen) => {
+                    self.samples.push(*sample_gen);
+                }
+                Effect::ArmTimer(at) => self.timer = *at,
+                Effect::SignalScope(r, id, _) => self.sigs.push((*r, *id)),
+                _ => {}
+            }
+        }
+        fx
+    }
+    fn submit(&mut self, c: u64, r: RunRequest) -> Vec<Effect> {
+        self.step(Event::RunSubmitted(ConnId(c), r))
+    }
+    fn reply(&mut self, s: Sample, boot: u64) -> Vec<Effect> {
+        let g = self.samples.pop().expect("no RequestSample in flight");
+        self.step(ev_sample(g, s, boot))
+    }
+    fn cancel(&mut self, r: u64, id: u128, boot: u64) -> Vec<Effect> {
+        self.step(ev_cancel(r, JobId(id), None, None, boot))
+    }
+    fn sig_ok(&mut self, r: u64, id: u128) -> bool {
+        let fx = self.step(Event::CancelSignaled(ReplyId(r), JobId(id), Ok(())));
+        let snap = ControlSnapshot::CancelAccepted(JobId(id), JobView::CancelPending);
+        fx.contains(&Effect::ReplyControl(ReplyId(r), snap))
+    }
+    fn exited(&mut self, id: u128) -> Vec<Effect> {
+        self.step(Event::JobExited(JobId(id), ExitOutcome::Exited(0)))
+    }
+    fn torn_down(&mut self, id: u128) -> Vec<Effect> {
+        self.step(Event::ScopeTornDown(JobId(id)))
+    }
+    fn save_ok(&mut self, id: u128, phase: SavePhase) -> Vec<Effect> {
+        self.step(Event::ReceiptSaved(JobId(id), phase, Ok(())))
+    }
+    fn start(&mut self, id: u128, p: Option<u128>, bytes: u64, pid: u32, s: &Sample, boot: u64) {
+        let j = JobId(id);
+        self.submit(u64::try_from(id).expect("c"), req(id, p, bytes, 0));
+        assert!(prepared(&self.reply(s.clone(), boot), id));
+        self.step(ev_prep(j, pid, s.clone()));
+        self.save_ok(id, SavePhase::Uncollected);
+        self.reply(s.clone(), boot);
+        self.step(Event::LaunchStarted(j));
+        assert!(matches!(self.phase(id), JobPhase::Running { .. }));
+    }
+}
+
+struct TraceGen(u64, u128, u64, u64);
+impl TraceGen {
+    fn range(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[usize::try_from(self.range(items.len() as u64)).expect("idx")]
+    }
+    fn sample(&mut self, st: &SchedulerState, tight: bool) -> Sample {
+        let mut max = 128 * MIB;
+        if tight && self.range(8) == 0 {
+            max = (self.range(4) + 1) * 16 * MIB;
+        }
+        let cur = self.range(4) * 8 * MIB;
+        let mut s = pool(max, cur);
+        (s.total_memory_bytes, s.reserve_bytes) = (256 * MIB, 32 * MIB);
+        s.groups[0].high_bytes =
+            (self.range(3) == 0).then(|| max.saturating_sub(self.range(3) * 16 * MIB));
+        s.groups[0].reclaimable_bytes = (self.range(2) * 4 * MIB).min(cur);
+        s.cgroup = String::from(if self.range(40) == 0 {
+            "/other"
+        } else {
+            "/pool"
+        });
+        s.slot_free = self.range(5) != 0;
+        for (&id, j) in st.jobs() {
+            if matches!(j.phase, JobPhase::Running { .. } | JobPhase::Draining(_)) {
+                s.scope_usage.insert(id, self.range(5) * 12 * MIB);
+            }
+        }
+        s
+    }
+    fn effect_ev(&mut self, d: &mut Driver, tight: bool) -> Event {
+        if !d.samples.is_empty() {
+            let idx = usize::try_from(self.range(d.samples.len() as u64)).expect("idx");
+            let sample_gen = d.samples.remove(idx);
+            if tight && self.range(10) == 0 {
+                let error = String::from("proc error");
+                Event::SampleFailed { sample_gen, error }
+            } else {
+                ev_sample(sample_gen, self.sample(&d.st, tight), self.2)
+            }
+        } else if let Some(at) = d.timer {
+            self.2 = self.2.max(at);
+            Event::TimerFired(self.2)
+        } else {
+            Event::ClientDisconnected(ConnId(self.range(8) + 1))
+        }
+    }
+    fn progress(st: &SchedulerState, id: JobId, s: Sample, g: Option<&mut Self>) -> Option<Event> {
+        let mut g = g;
+        let mut hit = |n: u64| g.as_deref_mut().is_some_and(|x| x.range(n) == 0);
+        let pid = u32::try_from(id.0 + 100).expect("pid");
+        let io = |h: bool| if h { Err(String::from("io")) } else { Ok(()) };
+        Some(match &st.jobs()[&id].phase {
+            JobPhase::Preparing(_) if hit(6) => {
+                let scope = hit(2).then(|| format!("/j-{}", id.0));
+                Event::LaunchFailed { id, scope }
+            }
+            JobPhase::Preparing(_) => ev_prep(id, pid, s),
+            JobPhase::Persisting(..) => Event::ReceiptSaved(id, SavePhase::Uncollected, io(hit(8))),
+            JobPhase::Starting { .. } if hit(6) => Event::LaunchFailed { id, scope: None },
+            JobPhase::Starting { .. } => Event::LaunchStarted(id),
+            JobPhase::Running { cancel: true, .. } if hit(3) => Event::ScopeTornDown(id),
+            JobPhase::Running { .. } | JobPhase::AwaitingExit => {
+                Event::JobExited(id, ExitOutcome::Exited(0))
+            }
+            JobPhase::Draining(_) => Event::ScopeTornDown(id),
+            JobPhase::Finalizing(..) => Event::ReceiptSaved(id, SavePhase::Final, io(hit(10))),
+            _ => return None,
+        })
+    }
+    fn next_event(&mut self, d: &mut Driver) -> Event {
+        self.2 = self.2.saturating_add(self.range(300) * 1_000_000);
+        if !d.sigs.is_empty() && self.range(2) == 0 {
+            let (r, id) = d.sigs.remove(0);
+            let out = if self.range(5) == 0 {
+                Err(String::from("exited"))
+            } else {
+                Ok(())
+            };
+            return Event::CancelSignaled(r, id, out);
+        }
+        let ids: Vec<JobId> = d.st.jobs().keys().copied().collect();
+        match self.range(12) {
+            0..=2 => {
+                self.1 += 1;
+                let p = (!ids.is_empty() && self.range(2) == 0)
+                    .then(|| self.pick(&ids))
+                    .filter(|c| matches!(d.st.jobs()[c].phase, JobPhase::Running { .. }))
+                    .map(|c| c.0);
+                let wait = u64::from(self.range(3) != 0) * (self.range(5) + 1) * 200;
+                let mut r = req(self.1, p, (self.range(6) + 1) * 16 * MIB, wait);
+                if self.range(4) == 0 {
+                    r.limit_bytes = NonZeroU64::new((self.range(6) + 2) * 16 * MIB);
+                }
+                Event::RunSubmitted(ConnId(self.range(8) + 1), r)
+            }
+            3..=5 => self.effect_ev(d, true),
+            6 => Event::ClientDisconnected(ConnId(self.range(8) + 1)),
+            7 if !ids.is_empty() => {
+                self.3 += 1;
+                ev_cancel(self.3, self.pick(&ids), None, None, self.2)
+            }
+            8..=9 if !ids.is_empty() => {
+                let (id, s) = (self.pick(&ids), self.sample(&d.st, false));
+                Self::progress(&d.st, id, s, Some(self)).unwrap_or_else(|| self.effect_ev(d, false))
+            }
+            10 if d.timer.is_some() => {
+                let jump = self.range(2) * 10_000_000_000;
+                self.2 = self.2.max(d.timer.expect("t")).saturating_add(jump);
+                Event::TimerFired(self.2)
+            }
+            _ => self.effect_ev(d, false),
+        }
+    }
+}
+
+fn static_ok(sm: &Sample, r: RunRequest) -> bool {
+    let b = r.requested_bytes.get();
+    let host = u128::from(b) + u128::from(sm.reserve_bytes) <= u128::from(sm.total_memory_bytes);
+    let ok_g =
+        |g: &GroupMemory| g.max_bytes.is_none_or(|m| b <= m) && g.high_bytes.is_none_or(|h| b <= h);
+    let has_max = sm.groups.iter().any(|g| g.max_bytes.is_some());
+    has_max && host && r.limit_bytes.is_none_or(|l| b <= l.get()) && sm.groups.iter().all(ok_g)
+}
+fn sample_usage(sm: &Sample, jobs: &BTreeMap<JobId, Job>) -> BTreeMap<JobId, u64> {
+    let mut out = BTreeMap::new();
+    for (&k, &v) in &sm.scope_usage {
+        if let Some(j) = jobs.get(&k)
+            && matches!(j.phase, JobPhase::Running { .. } | JobPhase::Draining(_))
+        {
+            out.insert(k, v);
+        }
+    }
+    out
+}
+fn is_desc(jobs: &BTreeMap<JobId, Job>, id: JobId, anc: JobId) -> bool {
+    let mut cur = jobs.get(&id).and_then(|j| j.req.parent);
+    for _ in 0..=jobs.len() {
+        let Some(p) = cur else { return false };
+        if p == anc {
+            return true;
+        }
+        cur = jobs.get(&p).and_then(|j| j.req.parent);
+    }
+    false
+}
+
+type Nodes = BTreeMap<JobId, (Option<JobId>, u64)>;
+
+fn ref_tree(nodes: &Nodes, root: Option<JobId>, usage: &BTreeMap<JobId, u64>) -> (u128, u128) {
+    let (mut cr, mut cu) = (0u128, 0u128);
+    for (&id, &(p, _)) in nodes {
+        if p == root {
+            let (r, u) = ref_tree(nodes, Some(id), usage);
+            (cr, cu) = (cr + r, cu + u);
+        }
+    }
+    let Some(id) = root else { return (cr, cu) };
+    let bytes = u128::from(nodes[&id].1);
+    let res_b = bytes.max(cr);
+    let own = u128::from(usage.get(&id).copied().unwrap_or(0));
+    let used = own.min(bytes.saturating_sub(cr)) + cu;
+    assert!(used <= res_b && res_b - used >= cr - cu, "ref tree");
+    (res_b, used)
+}
+
+struct StepCtx<'a> {
+    pre: &'a SchedulerState,
+    fresh: Option<(&'a Sample, u64)>,
+    fx: &'a [Effect],
+    seed: u64,
+    trace: &'a [Event],
+}
+impl StepCtx<'_> {
+    fn ok(&self, cond: bool, msg: &str) {
+        let (s, t, f) = (self.seed, self.trace, self.fx);
+        assert!(cond, "{msg}\nseed={s} trace={t:#?}\nfx={f:#?}");
+    }
+}
+
+#[derive(Default)]
+struct RefModel {
+    reserving: Nodes,
+    admit_gen: BTreeMap<JobId, u64>,
+    uncollected: BTreeSet<JobId>,
+    started: BTreeSet<JobId>,
+    never_start: BTreeSet<JobId>,
+    announced: BTreeSet<JobId>,
+    done: BTreeSet<JobId>,
+    stopped: bool,
+    exited: bool,
+}
+impl RefModel {
+    fn without(&self, skip: JobId) -> Nodes {
+        let mut copy = self.reserving.clone();
+        if let Some((parent, _)) = copy.remove(&skip) {
+            for (p, _) in copy.values_mut().filter(|(p, _)| *p == Some(skip)) {
+                *p = parent;
+            }
+        }
+        copy
+    }
+    fn competing(&self, id: JobId, usage: &BTreeMap<JobId, u64>) -> Reserved {
+        let req_b = self.reserving[&id].1;
+        let (with_s, used) = ref_tree(&self.reserving, None, usage);
+        let without_s = ref_tree(&self.without(id), None, &BTreeMap::new()).0;
+        let cov = u128::from(req_b).saturating_sub(with_s.saturating_sub(without_s));
+        let bytes = u64::try_from(without_s.saturating_sub(cov)).unwrap_or(u64::MAX);
+        let rem = with_s
+            .saturating_sub(u128::from(req_b))
+            .saturating_sub(used);
+        let used_bytes = bytes.saturating_sub(u64::try_from(rem).unwrap_or(u64::MAX));
+        Reserved { bytes, used_bytes }
+    }
+    fn fits_with(&self, sm: &Sample, usage: &BTreeMap<JobId, u64>, r: RunRequest) -> (bool, bool) {
+        let before = ref_tree(&self.reserving, None, &BTreeMap::new()).0;
+        let mut copy = self.reserving.clone();
+        let p = r.parent.filter(|k| copy.contains_key(k));
+        copy.insert(JobId(u128::MAX), (p, r.requested_bytes.get()));
+        let (tot_r, tot_u) = ref_tree(&copy, None, usage);
+        let unused = tot_r - tot_u;
+        let mut ok = static_ok(sm, r)
+            && unused + u128::from(sm.reserve_bytes) <= u128::from(sm.available_bytes);
+        for g in &sm.groups {
+            let gu = u128::from(g.current_bytes).saturating_sub(u128::from(g.reclaimable_bytes));
+            ok &= g.max_bytes.is_none_or(|m| unused + gu <= u128::from(m))
+                && g.high_bytes.is_none_or(|h| unused + gu <= u128::from(h));
+        }
+        (ok, p.is_some() && tot_r == before)
+    }
+    fn check_desc(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>, root: JobId, cancel: bool) {
+        let pre = ctx.pre.jobs();
+        for (&cid, cj) in pre {
+            if !is_desc(pre, cid, root) {
+                continue;
+            }
+            let cur = st.jobs().get(&cid).map(|j| &j.phase);
+            let fin = saved(ctx.fx, cid.0, Outcome::Cancelled);
+            let ok = match cj.phase {
+                JobPhase::Pending(_) => {
+                    self.never_start.insert(cid);
+                    cur.is_none()
+                }
+                JobPhase::Queued(_) if cancel => fin,
+                JobPhase::Queued(_) => !fin && matches!(cur, Some(JobPhase::Queued(_))),
+                JobPhase::Starting { .. } if cancel => {
+                    matches!(cur, Some(JobPhase::Starting { cancel: true, .. }))
+                }
+                JobPhase::Running { .. } if cancel => {
+                    matches!(cur, Some(JobPhase::Running { cancel: true, .. }))
+                }
+                _ => true,
+            };
+            ctx.ok(ok, "descendant phase mismatch");
+        }
+    }
+    fn on_event(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>) {
+        let pre = ctx.pre.jobs();
+        let ph = |id| pre.get(id).map(|j| &j.phase);
+        match ctx.trace.last().expect("ev") {
+            Event::ClientDisconnected(_) => {
+                let same = ctx.fx.is_empty()
+                    && st.sample_gen() == ctx.pre.sample_gen()
+                    && st.queue(PoolId::DEFAULT) == ctx.pre.queue(PoolId::DEFAULT)
+                    && pre.iter().all(|(id, pj)| st.jobs()[id].phase == pj.phase);
+                ctx.ok(same, "disconnect changed state");
+            }
+            Event::ScopeTornDown(id) => match ph(id) {
+                Some(JobPhase::Draining(d)) => {
+                    self.reserving = self.without(*id);
+                    if d.next.is_none() {
+                        self.done.insert(*id);
+                    }
+                }
+                Some(JobPhase::Running { cancel: true, .. }) => self.reserving = self.without(*id),
+                _ => {}
+            },
+            Event::LaunchFailed { id, scope: None } => {
+                if matches!(ph(id), Some(JobPhase::Preparing(_))) {
+                    self.reserving = self.without(*id);
+                }
+            }
+            Event::ReceiptSaved(id, sp, res) => match (sp, ph(id), res) {
+                (SavePhase::Uncollected, Some(JobPhase::Persisting(..)), Ok(())) => {
+                    self.uncollected.insert(*id);
+                    self.announced.insert(*id);
+                }
+                (SavePhase::Final, Some(JobPhase::Finalizing(..)), _) => {
+                    self.done.insert(*id);
+                }
+                _ => {}
+            },
+            Event::CancelRequested { id, .. } if has_sig(ctx.fx, *id) => {
+                self.check_desc(st, ctx, *id, true);
+            }
+            Event::JobExited(id, out) => {
+                if *out == ExitOutcome::Lost && matches!(ph(id), Some(JobPhase::AwaitingExit)) {
+                    self.done.insert(*id);
+                }
+                if matches!(ph(id), Some(JobPhase::Running { cancel: false, .. })) {
+                    self.check_desc(st, ctx, *id, false);
+                }
+            }
+            Event::ServiceStopRequested => {
+                self.stopped = true;
+                let ok = pre.iter().all(|(id, j)| {
+                    !matches!(j.phase, JobPhase::Running { .. })
+                        || (!teardown(ctx.fx, id.0) && !has_sig(ctx.fx, *id))
+                });
+                let empty = st.queue(PoolId::DEFAULT).expect("q").is_empty();
+                ctx.ok(ok && empty, "stop touched running or left queued");
+            }
+            _ => {}
+        }
+    }
+    fn check_admit(&mut self, ctx: &StepCtx<'_>, id: JobId, p: PoolId, q: &mut Vec<(JobId, u32)>) {
+        let fresh_id = self.started.insert(id) && !self.never_start.contains(&id);
+        let ok = p == PoolId::DEFAULT && !ctx.pre.is_stopping() && fresh_id;
+        ctx.ok(ok, "admit precondition");
+        let Some((sm, boot_ns)) = ctx.fresh else {
+            return ctx.ok(false, "stale admit");
+        };
+        ctx.ok(sm.slot_free, "busy slot");
+        let (pre, pj) = (ctx.pre.jobs(), &ctx.pre.jobs()[&id]);
+        let usage = sample_usage(sm, pre);
+        let (fits, zd) = self.fits_with(sm, &usage, pj.req);
+        ctx.ok(fits, "over capacity");
+        let q_pos = if let JobPhase::Queued(qi) = &pj.phase {
+            ctx.ok(u128::from(boot_ns) < qi.deadline_ns, "expired waiter");
+            Some(q.iter().position(|(x, _)| *x == id).expect("in live_q"))
+        } else {
+            None
+        };
+        let end = q_pos.unwrap_or(q.len());
+        let mut capped = false;
+        for &(eid, ebyp) in &q[..end] {
+            ctx.ok(zd || ebyp < MAX_QUEUE_BYPASSES, "bypassed capped");
+            let ok = capped || !self.fits_with(sm, &usage, pre[&eid].req).0;
+            ctx.ok(ok, "overtook fitting");
+            capped |= ebyp >= MAX_QUEUE_BYPASSES;
+        }
+        if !zd {
+            for (_, b) in &mut q[..end] {
+                *b += 1;
+            }
+        }
+        if let Some(pos) = q_pos {
+            q.remove(pos);
+        }
+        let parent = pj.req.parent.filter(|k| self.reserving.contains_key(k));
+        let bytes = pj.req.requested_bytes.get();
+        self.reserving.insert(id, (parent, bytes));
+        self.admit_gen.insert(id, ctx.pre.sample_gen());
+    }
+    fn check_fx(&mut self, ctx: &StepCtx<'_>) {
+        let pre = ctx.pre.jobs();
+        let mut live_q = Vec::new();
+        if let Some((sm, boot_ns)) = ctx.fresh {
+            for &id in ctx.pre.queue(PoolId::DEFAULT).expect("pool") {
+                if let JobPhase::Queued(q) = &pre[&id].phase
+                    && u128::from(boot_ns) < q.deadline_ns
+                    && q.cgroup == sm.cgroup
+                    && static_ok(sm, pre[&id].req)
+                {
+                    live_q.push((id, q.bypasses));
+                }
+            }
+        }
+        for e in ctx.fx {
+            match e {
+                Effect::PrepareScope(id, p, ..) => self.check_admit(ctx, *id, *p, &mut live_q),
+                Effect::ReleaseGo(id, comp) => {
+                    let ok = !ctx.pre.is_stopping()
+                        && self.uncollected.contains(id)
+                        && !self.never_start.contains(id);
+                    ctx.ok(ok, "invalid ReleaseGo state");
+                    let Some((sm, _)) = ctx.fresh else {
+                        return ctx.ok(false, "no sample");
+                    };
+                    let ok = ctx.pre.sample_gen() > self.admit_gen[id]
+                        && *comp == self.competing(*id, &sample_usage(sm, pre));
+                    ctx.ok(ok, "stale or wrong ReleaseGo");
+                }
+                Effect::SaveReceipt(id, SavePhase::Final, o, _) => {
+                    let run_end = matches!(
+                        o,
+                        Outcome::LaunchFailed | Outcome::Exited(_) | Outcome::Signaled(_)
+                    );
+                    if !run_end {
+                        self.never_start.insert(*id);
+                    }
+                }
+                Effect::NotifyClient(_, ClientNotice::Queued { id, .. }) => {
+                    self.announced.insert(*id);
+                    live_q.push((*id, 0));
+                }
+                Effect::ExitService => {
+                    ctx.ok(self.stopped && !self.exited, "invalid ExitService");
+                    self.exited = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    fn check_step(&mut self, d: &mut Driver, seed: u64, trace: &[Event]) {
+        let (pre, ev) = (d.st.clone(), trace.last().expect("ev"));
+        let fresh = match ev {
+            Event::SampleReady {
+                sample_gen: g,
+                sample,
+                boot_ns,
+            } if *g == pre.sample_gen() && !pre.is_stopping() => Some((sample, *boot_ns)),
+            _ => None,
+        };
+        let fx = d.step(ev.clone());
+        let ctx = StepCtx {
+            pre: &pre,
+            fresh,
+            fx: &fx,
+            seed,
+            trace,
+        };
+        self.on_event(&d.st, &ctx);
+        self.check_fx(&ctx);
+        let want_res = ref_tree(&self.reserving, None, &BTreeMap::new()).0;
+        let acct = d.st.total_reserved_bytes() == want_res && d.st.total_used_bytes() <= want_res;
+        ctx.ok(acct, "accounting");
+        let mut min_dl = None::<u128>;
+        for &qid in d.st.queue(PoolId::DEFAULT).expect("pool") {
+            ctx.ok(!self.reserving.contains_key(&qid), "queued reserved");
+            let JobPhase::Queued(q) = &d.st.jobs()[&qid].phase else {
+                return ctx.ok(false, "non-queued");
+            };
+            min_dl = Some(min_dl.map_or(q.deadline_ns, |m| m.min(q.deadline_ns)));
+            ctx.ok(q.bypasses <= MAX_QUEUE_BYPASSES, "bypasses cap");
+            if let Some((sm, boot_ns)) = fresh {
+                let ok = u128::from(boot_ns) < q.deadline_ns && q.cgroup == sm.cgroup;
+                ctx.ok(ok, "stale waiter");
+            }
+        }
+        if let (Some((_, boot_ns)), Some(dl_ns)) = (fresh, min_dl) {
+            let poll = SchedulerConfig::default().poll_interval_ns;
+            let wake = u64::try_from(dl_ns)
+                .unwrap_or(u64::MAX)
+                .saturating_sub(poll);
+            let ok = boot_ns >= wake || d.timer.is_some_and(|at| at <= wake);
+            ctx.ok(ok, "timer wake");
+        }
+        let q = QueryKind::Status {
+            include_queued: true,
+        };
+        let reply = d.st.step(Event::ControlQuery(ReplyId(u64::MAX), q)).pop();
+        let Some(Effect::ReplyControl(
+            _,
+            ControlSnapshot::Status {
+                total_reserved: rb,
+                total_used: ub,
+                jobs,
+                ..
+            },
+        )) = reply
+        else {
+            return ctx.ok(false, "missing status");
+        };
+        let st_ok = rb == u64::try_from(want_res).unwrap_or(u64::MAX) && ub <= rb;
+        ctx.ok(st_ok, "status");
+        for id in self.announced.difference(&self.done) {
+            ctx.ok(jobs.iter().any(|(jid, _)| jid == id), "announced missing");
+        }
+        for (jid, view) in jobs {
+            let ok = match &d.st.jobs()[&jid].phase {
+                JobPhase::Draining(dr) if dr.live.is_some() => view == JobView::CancelPending,
+                JobPhase::Finalizing(..) | JobPhase::Draining(_) | JobPhase::AwaitingExit => {
+                    !view.can_cancel() && view.is_stale()
+                }
+                _ => true,
+            };
+            ctx.ok(ok, "job view mismatch");
+        }
+    }
+}
+
+#[test]
+fn random_traces_match_reference_model() {
+    let cfg = SchedulerConfig {
+        max_runs: 12,
+        ..SchedulerConfig::default()
+    };
+    let mut roomy = pool(256 * MIB, 0);
+    (roomy.total_memory_bytes, roomy.reserve_bytes) = (216 * MIB, 16 * MIB);
+    for seed in 1..=150u64 {
+        let rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        let mut tg = TraceGen(rng, 0, 1_000_000, 1);
+        let mut drv = Driver {
+            st: SchedulerState::new(cfg),
+            ..Driver::default()
+        };
+        let (mut model, mut trace, stop_seed) = (RefModel::default(), Vec::new(), seed % 10 == 0);
+        for step_idx in 0..300 {
+            let ev = if stop_seed && step_idx == 70 {
+                Event::ServiceStopRequested
+            } else if step_idx < 100 {
+                tg.next_event(&mut drv)
+            } else {
+                let live =
+                    |j: &Job| matches!(j.phase, JobPhase::Running { .. } | JobPhase::Uncollected);
+                let Some((&id, j)) = drv.st.jobs().iter().find(|(_, j)| !stop_seed || !live(j))
+                else {
+                    break;
+                };
+                if matches!(j.phase, JobPhase::Uncollected) {
+                    break;
+                }
+                if let Some(ev) = TraceGen::progress(&drv.st, id, roomy.clone(), None) {
+                    ev
+                } else if let Some(g) = drv.samples.pop() {
+                    tg.2 = tg.2.saturating_add(1_000_000);
+                    ev_sample(g, roomy.clone(), tg.2)
+                } else if let Some(at) = drv.timer {
+                    tg.2 = tg.2.max(at);
+                    Event::TimerFired(tg.2)
+                } else {
+                    panic!("seed={seed} stuck: {:?}", drv.st.jobs());
+                }
+            };
+            trace.push(ev);
+            model.check_step(&mut drv, seed, &trace);
+        }
+        if stop_seed {
+            assert!(model.exited, "seed={seed} missing ExitService");
+        } else {
+            let zero = drv.st.total_reserved_bytes() + drv.st.total_used_bytes() == 0;
+            assert!(drv.st.jobs().is_empty() && zero);
+        }
+    }
+}
+
+#[test]
+fn stale_sample_admits_nothing() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    d.start(1, None, 80 * MIB, 10, &s, 1_000);
+    d.exited(1);
+    d.submit(2, req(2, None, 60 * MIB, 5_000));
+    let stale_gen = d.samples.remove(0);
+    d.torn_down(1);
+    assert_eq!(d.st.sample_gen(), stale_gen + 1);
+    let fx = d.step(ev_sample(stale_gen, s.clone(), 2_000));
+    assert!(!prepared(&fx, 2) && prepared(&d.reply(s, 3_000), 2));
+}
+
+#[test]
+fn reservation_held_until_scope_torn_down() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    d.start(1, None, 80 * MIB, 100, &s, 1_000);
+    assert!(teardown(&d.exited(1), 1) && d.st.total_reserved_bytes() == u128::from(80 * MIB));
+    d.submit(2, req(2, None, 60 * MIB, 5_000));
+    assert!(!prepared(&d.reply(s.clone(), 2_000), 2));
+    assert!(sampled(&d.torn_down(1)) && d.st.total_reserved_bytes() == 0);
+    assert!(prepared(&d.reply(s, 3_000), 2));
+}
+
+#[test]
+fn bypass_limit_stops_at_exact_cap_and_allows_nested_child() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    d.start(1, None, 50 * MIB, 10, &s, 1_000);
+    d.submit(2, req(2, None, 80 * MIB, 10_000));
+    d.reply(s.clone(), 2_000);
+    d.submit(3, req(3, None, 20 * MIB, 0));
+    assert!(prepared(&d.reply(s.clone(), 3_000), 3));
+    d.submit(4, req(4, None, 10 * MIB, 0));
+    let fx = d.reply(s.clone(), 4_000);
+    assert!(!prepared(&fx, 4) && saved(&fx, 4, Outcome::Deferred(WaitBlockReason::Queue)));
+    d.save_ok(4, SavePhase::Final);
+    d.submit(5, req(5, Some(1), 20 * MIB, 0));
+    assert!(prepared(&d.reply(s, 5_000), 5));
+}
+
+#[test]
+fn expired_job_never_admitted_even_at_exact_deadline() {
+    let mut d = Driver::default();
+    d.submit(1, req(1, None, 50 * MIB, 500));
+    d.reply(pool(100 * MIB, 80 * MIB), 1_000_000);
+    let dl = 1_000_000u64 + u64::try_from(500 * NS_PER_MS).expect("ns");
+    d.step(Event::TimerFired(d.timer.expect("timer")));
+    let fx = d.reply(pool(100 * MIB, 0), dl);
+    assert!(!prepared(&fx, 1) && saved(&fx, 1, Outcome::Expired(WaitBlockReason::Memory)));
+}
+
+#[test]
+fn parent_own_use_never_credits_child_share() {
+    let (mut d, base) = (Driver::default(), pool(100 * MIB, 0));
+    d.start(1, None, 50 * MIB, 10, &base, 1_000);
+    d.start(2, Some(1), 20 * MIB, 11, &base, 2_000);
+    let mut used = pool(100 * MIB, 75 * MIB);
+    used.scope_usage.insert(JobId(1), 45 * MIB);
+    used.scope_usage.insert(JobId(2), 0);
+    d.submit(3, req(3, None, 10 * MIB, 0));
+    let fx = d.reply(used, 3_000);
+    let (bytes, used_bytes) = (50 * MIB, 30 * MIB);
+    let (out, res) = (
+        Outcome::Deferred(WaitBlockReason::Memory),
+        Reserved { bytes, used_bytes },
+    );
+    let want = Effect::SaveReceipt(JobId(3), SavePhase::Final, out, res);
+    assert!(!prepared(&fx, 3) && fx.contains(&want));
+}
+
+#[test]
+fn cancelled_job_after_first_exit_stays_cancel_pending_until_empty() {
+    let mut d = Driver::default();
+    d.start(1, None, 50 * MIB, 10, &pool(100 * MIB, 0), 1_000);
+    d.cancel(1, 1, 2_000);
+    assert!(d.sig_ok(1, 1));
+    d.exited(1);
+    let q = Event::ControlQuery(ReplyId(2), QueryKind::Inspect(JobId(1)));
+    let want = ControlSnapshot::Inspect(Some(JobView::CancelPending));
+    assert!(JobView::CancelPending.can_cancel() && !JobView::CancelPending.is_stale());
+    assert!(d.step(q).contains(&Effect::ReplyControl(ReplyId(2), want)));
+    assert!(has_sig(&d.cancel(3, 1, 3_000), JobId(1)) && d.sig_ok(3, 1));
+}
+
+#[test]
+fn cancel_requested_marks_descendants_before_signal_result() {
+    let (mut d, s) = (Driver::default(), pool(200 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, Some(1), 40 * MIB, 11, &s, 2_000);
+    d.start(3, Some(2), 40 * MIB, 12, &s, 3_000);
+    d.submit(4, req(4, Some(1), 150 * MIB, 5_000));
+    d.reply(pool(200 * MIB, 120 * MIB), 4_000);
+    let f1 = d.step(ev_cancel(1, JobId(1), Some(999), None, 5_000));
+    let rej = |e: &Effect| {
+        matches!(
+            e,
+            Effect::ReplyControl(ReplyId(1), ControlSnapshot::CancelRejected(..))
+        )
+    };
+    assert!(f1.iter().any(rej));
+    let fx = d.step(ev_cancel(2, JobId(1), Some(10), Some(100), 5_000));
+    assert!(has_sig(&fx, JobId(1)) && teardown(&fx, 1) && teardown(&fx, 2) && teardown(&fx, 3));
+    assert!(saved(&fx, 4, Outcome::Cancelled));
+    d.exited(1);
+    assert!(d.sig_ok(2, 1));
+}
+
+#[test]
+fn explicit_cancel_sends_each_scope_one_sigterm_round() {
+    let (mut d, s) = (Driver::default(), pool(200 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, Some(1), 40 * MIB, 11, &s, 2_000);
+    let rounds = |fx: &[Effect], id: u128| {
+        let hit = |e: &&Effect| match e {
+            Effect::SignalScope(_, j, _) => j.0 == id,
+            Effect::TeardownScope { id: j, sigterm, .. } => j.0 == id && *sigterm,
+            _ => false,
+        };
+        fx.iter().filter(hit).count()
+    };
+    let fx = d.cancel(1, 1, 3_000);
+    assert_eq!((rounds(&fx, 1), rounds(&fx, 2)), (1, 1));
+    let at = |f: fn(&Effect) -> bool| fx.iter().position(f).expect("effect");
+    let sig = at(|e| matches!(e, Effect::SignalScope(..)));
+    let down = at(|e| matches!(e, Effect::TeardownScope { id: JobId(1), .. }));
+    assert!(sig < down);
+    assert_eq!(rounds(&d.exited(1), 1), 0);
+    assert!(!teardown(&d.cancel(2, 1, 4_000), 1));
+}
+
+#[test]
+fn failed_measurement_before_go_ends_as_launch_failed() {
+    let mut no_max = pool(100 * MIB, 0);
+    no_max.groups[0].max_bytes = None;
+    for bad in [None, Some(no_max)] {
+        let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+        d.submit(1, req(1, None, 20 * MIB, 0));
+        d.reply(s.clone(), 1_000);
+        d.step(ev_prep(JobId(1), 10, s));
+        d.save_ok(1, SavePhase::Uncollected);
+        let sample_gen = d.samples.pop().expect("sample");
+        let error = String::from("proc error");
+        let fx = d.step(match bad {
+            None => Event::SampleFailed { sample_gen, error },
+            Some(s) => ev_sample(sample_gen, s, 2_000),
+        });
+        assert!(teardown(&fx, 1));
+        assert!(saved(&d.torn_down(1), 1, Outcome::LaunchFailed));
+    }
+}
+
+#[test]
+fn release_go_ignores_sample_requested_before_receipt_was_saved() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    d.submit(1, req(1, None, 20 * MIB, 0));
+    d.reply(s.clone(), 1_000);
+    d.step(ev_prep(JobId(1), 10, s.clone()));
+    d.submit(2, req(2, None, 20 * MIB, 0));
+    let early = d.samples.pop().expect("sample");
+    d.save_ok(1, SavePhase::Uncollected);
+    let go = |fx: &[Effect]| fx.iter().any(|e| matches!(e, Effect::ReleaseGo(..)));
+    assert!(!go(&d.step(ev_sample(early, s.clone(), 2_000))));
+    assert!(go(&d.reply(s, 3_000)));
+}
+
+#[test]
+fn pending_child_refused_when_parent_exits_or_cancels() {
+    let (mut d, s) = (Driver::default(), pool(200 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.submit(2, req(2, Some(1), 20 * MIB, 5_000));
+    assert!(rejected(&d.exited(1), 2, 2) && !d.st.jobs().contains_key(&JobId(2)));
+    d.torn_down(1);
+    d.save_ok(1, SavePhase::Final);
+    assert!(rejected(&d.submit(3, req(3, Some(1), 20 * MIB, 0)), 3, 3));
+    d.start(4, None, 40 * MIB, 14, &s, 2_000);
+    d.submit(5, req(5, Some(4), 20 * MIB, 5_000));
+    assert!(rejected(&d.cancel(1, 4, 3_000), 5, 5) && !d.st.jobs().contains_key(&JobId(5)));
+}
+
+#[test]
+fn queued_child_survives_normal_parent_exit_and_starts() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    d.start(1, None, 80 * MIB, 10, &s, 1_000);
+    d.submit(2, req(2, Some(1), 90 * MIB, 5_000));
+    d.reply(pool(100 * MIB, 20 * MIB), 2_000);
+    assert!(matches!(d.phase(2), JobPhase::Queued(_)));
+    let fx = d.exited(1);
+    assert!(!saved(&fx, 2, Outcome::Cancelled) && matches!(d.phase(2), JobPhase::Queued(_)));
+    d.torn_down(1);
+    d.save_ok(1, SavePhase::Final);
+    assert!(prepared(&d.reply(s, 3_000), 2));
+}
+
+#[test]
+fn timer_wakes_one_poll_interval_before_deadline_for_fresh_sample() {
+    let mut d = Driver::default();
+    d.submit(1, req(1, None, 50 * MIB, 200));
+    let fx = d.reply(pool(100 * MIB, 80 * MIB), 1_000_000);
+    assert!(fx.contains(&Effect::ArmTimer(Some(151_000_000))));
+    assert!(sampled(&d.step(Event::TimerFired(151_000_000))));
+    assert!(prepared(&d.reply(pool(100 * MIB, 0), 151_000_000), 1));
+}
+
+#[test]
+fn release_go_uses_measurement_taken_after_admission() {
+    let mut d = Driver::default();
+    d.start(1, None, 60 * MIB, 10, &pool(100 * MIB, 0), 1_000);
+    let mut s_admit = pool(100 * MIB, 40 * MIB);
+    s_admit.scope_usage.insert(JobId(1), 40 * MIB);
+    d.submit(2, req(2, None, 20 * MIB, 0));
+    assert!(prepared(&d.reply(s_admit.clone(), 2_000), 2));
+    d.step(ev_prep(JobId(2), 11, s_admit));
+    let fx = d.save_ok(2, SavePhase::Uncollected);
+    let go = |e: &Effect| matches!(e, Effect::ReleaseGo(JobId(2), _));
+    assert!(!fx.iter().any(go) && sampled(&fx));
+    let mut s_freed = pool(100 * MIB, 0);
+    s_freed.scope_usage.insert(JobId(1), 0);
+    let (bytes, used_bytes) = (60 * MIB, 0);
+    let want = Effect::ReleaseGo(JobId(2), Reserved { bytes, used_bytes });
+    assert!(d.reply(s_freed, 3_000).contains(&want));
+}
+
+#[test]
+fn disconnect_stop_and_boundaries() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    let mut bad = req(99, None, 10 * MIB, 0);
+    bad.pool = PoolId(7);
+    assert!(rejected(&d.submit(1, bad), 1, 99));
+    let mut no_max = pool(100 * MIB, 0);
+    (no_max.groups[0].max_bytes, no_max.groups[0].high_bytes) = (None, Some(80 * MIB));
+    d.submit(1, req(98, None, 1, 0));
+    let is_err = |e: &Effect| {
+        matches!(
+            e,
+            Effect::NotifyClient(ConnId(1), ClientNotice::Error(JobId(98), _))
+        )
+    };
+    assert!(d.reply(no_max, 0).iter().any(is_err));
+    d.submit(1, req(97, None, u64::MAX, 5_000));
+    let def_m = Outcome::Deferred(WaitBlockReason::Memory);
+    let f_big = d.reply(s.clone(), 0);
+    assert!(saved(&f_big, 97, def_m) && d.st.queue(PoolId::DEFAULT).expect("q").is_empty());
+    d.save_ok(97, SavePhase::Final);
+    d.start(1, None, 60 * MIB, 10, &s, u64::MAX - 10);
+    d.submit(2, req(2, None, 50 * MIB, 5_000));
+    d.reply(s.clone(), u64::MAX);
+    d.step(Event::TimerFired(d.timer.expect("timer")));
+    let mut low = pool(100 * MIB, 0);
+    low.groups[0].high_bytes = Some(40 * MIB);
+    assert!(saved(&d.reply(low, u64::MAX), 2, def_m));
+    d.save_ok(2, SavePhase::Final);
+    d.submit(3, req(3, None, 20 * MIB, 0));
+    assert!(prepared(&d.reply(s.clone(), u64::MAX), 3));
+    let f_ab = d.step(ev_prep(JobId(3), 13, pool(100 * MIB, 95 * MIB)));
+    assert!(f_ab.contains(&Effect::AbortScope(JobId(3))) && teardown(&f_ab, 3));
+    d.torn_down(3);
+    d.save_ok(3, SavePhase::Final);
+    d.submit(4, req(4, None, 60 * MIB, 5_000));
+    d.reply(s, u64::MAX);
+    assert_eq!(d.step(Event::ClientDisconnected(ConnId(1))), vec![]);
+    assert_eq!(d.step(Event::ClientDisconnected(ConnId(4))), vec![]);
+    let fx = d.step(Event::ServiceStopRequested);
+    assert!(!teardown(&fx, 1) && !has_sig(&fx, JobId(1)));
+    assert!(saved(&fx, 4, Outcome::Aborted) && !fx.contains(&Effect::ExitService));
+    assert!(
+        d.save_ok(4, SavePhase::Final)
+            .contains(&Effect::ExitService)
+    );
+    assert!(matches!(d.phase(1), JobPhase::Running { .. }));
+    assert!(rejected(&d.submit(5, req(5, None, 1, 0)), 5, 5));
+    d.step(Event::JobExited(JobId(1), ExitOutcome::Lost));
+    assert!(matches!(d.phase(1), JobPhase::Uncollected));
+    assert_eq!(d.st.total_reserved_bytes(), u128::from(60 * MIB));
+}
