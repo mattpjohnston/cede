@@ -1745,6 +1745,7 @@ finally:
 PYEOF
 locker=$!
 wait_for test -e qfin-lock-held
+can_start=$EPOCHREALTIME
 "$bin" cancel "$qfin_can_id" --json >qfin-can-reply.json 2>qfin-can-cmd.err &
 can_pid=$!
 qfin_can_visible() {
@@ -1766,9 +1767,12 @@ if "$bin" inspect "$qfin_can_id" | grep -F 'could not refresh live cgroup limits
 ' >/dev/null
 if "$bin" cancel "$qfin_can_id" 2>qfin-can2.err; then exit 1; fi
 grep -F 'already cancelled' qfin-can2.err >/dev/null
+# A slow disk can hold up the save for longer than other requests may take.
+while (((${EPOCHREALTIME/./} - ${can_start/./}) < 5500000)); do sleep .05; done
 touch qfin-lock-release
 wait "$locker"; locker=''
 wait "$can_pid"
+jq -e '.state == "cancelled"' qfin-can-reply.json >/dev/null
 rc=0; wait "$r2" || rc=$?
 r2=''
 test "$rc" = 1

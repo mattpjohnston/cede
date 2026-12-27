@@ -362,6 +362,9 @@ mod client_tests {
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+// The service confirms the cancel of a waiting job only after it has saved the
+// receipt, and a busy disk can take many seconds to do that.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn connect_control(state: &Path) -> Result<Option<OwnedFd>> {
     let sock_path = state.join(SOCKET);
@@ -398,7 +401,21 @@ fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Optio
     let Some(client) = connect_control(state)? else {
         return Ok(None);
     };
-    let deadline = Instant::now() + CONTROL_TIMEOUT;
+    let limit = match request {
+        ControlRequest::Cancel { .. } => CANCEL_TIMEOUT,
+        _ => CONTROL_TIMEOUT,
+    };
+    let no_answer = || match request {
+        ControlRequest::Cancel { id, .. } => format!(
+            "The service did not confirm the cancel within {} seconds. The job may still be cancelled. Run cede inspect {id} to check.",
+            limit.as_secs()
+        ),
+        _ => format!(
+            "The service did not answer within {} seconds. The PC may be too busy. Try again.",
+            limit.as_secs()
+        ),
+    };
+    let deadline = Instant::now() + limit;
     let _ = peer_uid(&client)?;
     let mut packet = vec![VERSION_CONTROL];
     packet.extend_from_slice(&serde_json::to_vec(request)?);
@@ -412,13 +429,13 @@ fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Optio
     let mut chunk = vec![0u8; MAX_PACKET];
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        ensure!(
-            !remaining.is_zero(),
-            "Cede timed out waiting for the service."
-        );
+        ensure!(!remaining.is_zero(), no_answer());
         set_socket_timeout(&client, Timeout::Recv, Some(remaining))?;
-        let count = rustix::io::read(&client, &mut chunk[..])
-            .context("Cede lost contact with the service.")?;
+        let count = match rustix::io::read(&client, &mut chunk[..]) {
+            Ok(count) => count,
+            Err(rustix::io::Errno::AGAIN) => anyhow::bail!(no_answer()),
+            Err(error) => return Err(error).context("Cede lost contact with the service."),
+        };
         if count == 0 {
             break;
         }
