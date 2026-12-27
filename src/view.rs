@@ -495,7 +495,7 @@ fn fmt_workload_outcome(
             } else {
                 write!(
                     f,
-                    "\nOutcome is deferred because no running slot was free. The command did not start."
+                    "\nOutcome is deferred because Cede had no free place to run it. The command did not start."
                 )
             }
         }
@@ -897,7 +897,7 @@ fn explain_queued(
                 }
             }
             WaitReason::Busy => format!(
-                "The command has not started. It is queued at position {} waiting for a free running slot. You requested {req}. Headroom at the last check was {headroom}.",
+                "The command has not started. It is queued at position {} waiting for a free place to run. You requested {req}. Headroom at the last check was {headroom}.",
                 q.queue_position
             ),
             WaitReason::Queue => format!(
@@ -1210,12 +1210,12 @@ fn explain_deferred(receipt: &Receipt, reason: Reason) -> (String, String) {
                 )
             } else if receipt.static_refusal().is_some() {
                 (
-                    "The command did not start. No running slot was free.".to_owned(),
+                    "The command did not start. Cede had no free place to run it.".to_owned(),
                     memory_refusal_next_step(receipt, false),
                 )
             } else {
                 (
-                    "The command did not start. No running slot was free.".to_owned(),
+                    "The command did not start. Cede had no free place to run it.".to_owned(),
                     "Wait for active work to finish, then run the command again. Cede did not queue this request.".to_owned(),
                 )
             }

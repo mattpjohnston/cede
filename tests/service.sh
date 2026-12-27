@@ -21,7 +21,7 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" 2>/dev/null || true
   if [[ -s "$state/trap-pid" ]]; then
     kill -KILL "$(<"$state/trap-pid")" 2>/dev/null || true
   fi
@@ -1064,7 +1064,7 @@ test "$rc" = 75
 test ! -e unexpected
 cap_nowait_id=$(awk '/^cede: receipt / {print $3}' cap-nowait.err)
 "$bin" inspect "$cap_nowait_id" --json | jq -e '.outcome == {kind:"deferred", reason:"busy"} and .wait == null' >/dev/null
-"$bin" inspect "$cap_nowait_id" | grep -F 'No running slot was free.' >/dev/null
+"$bin" inspect "$cap_nowait_id" | grep -F 'Cede had no free place to run it.' >/dev/null
 "$bin" run --service --need-mib 1 --wait 25s -- touch cap-w1-ran 2>cap-wait.1.err &
 r1=$!
 wait_for grep -q '^cede: queued ' cap-wait.1.err
@@ -1072,7 +1072,7 @@ cap_w1_id=$(awk '/^cede: receipt / {print $3}' cap-wait.1.err)
 queue_detached cap-wait 2 64 1
 "$bin" status --json | jq -e '.service_state == "running" and ([.workloads[] | select(.state == "running")] | length) == 16 and ([.workloads[] | select(.state == "queued")] | length) == 64 and all(.workloads[] | select(.state == "queued"); .queue.reason == "busy")' >/dev/null
 "$bin" inspect "$cap_w1_id" --json | jq -e '.outcome == {kind:"queued", reason:"busy"} and .view.queue.reason == "busy"' >/dev/null
-"$bin" explain "$cap_w1_id" | grep -F 'waiting for a free running slot' >/dev/null
+"$bin" explain "$cap_w1_id" | grep -F 'waiting for a free place to run' >/dev/null
 rc=0
 "$bin" run --service --need-mib 1 --wait 10s -- touch unexpected 2>cap-65.err || rc=$?
 test "$rc" = 1
@@ -1147,8 +1147,119 @@ wait_for service_idle
 kill "$owner"
 wait "$owner" 2>/dev/null || true
 owner=''
+start --max-running 1
+rm -f nc-parent-ready nc-step1 nc-step1-done nc-c1-done nc-c2-done nc-step2 nc-step2-done nc-step3 nc-step3-done nc-c33.rc nc-c33.err nc-c34.rc nc-c34.err nc-step4 nc-step4-done nc-c35.err nc-c35-done nc-release nc-wait.*.err nc-c.*.err nc-parent.err
+cat >nc-parent.sh <<'SH'
+#!/bin/sh
+set -eu
+bin=$1
+state=$2
+touch "$state/nc-parent-ready"
+until test -f "$state/nc-step1" || test -f "$state/nc-release"; do sleep .01; done
+if test -f "$state/nc-step1"; then
+  "$bin" run --service --need-mib 8 --wait 5s -- touch "$state/nc-c1-done" 2>"$state/nc-c1.err"
+  "$bin" run --service --need-mib 8 --wait 5s -- touch "$state/nc-c2-done" 2>"$state/nc-c2.err"
+  touch "$state/nc-step1-done"
+fi
+until test -f "$state/nc-step2" || test -f "$state/nc-release"; do sleep .01; done
+if test -f "$state/nc-step2"; then
+  i=1
+  while test "$i" -le 32; do
+    start_i=$i
+    pids=""
+    j=0
+    while test "$j" -lt 8 && test "$i" -le 32; do
+      "$bin" run --service --need-mib 1 -- sleep 30 2>"$state/nc-c.$i.err" &
+      pids="$pids $!"
+      i=$((i + 1))
+      j=$((j + 1))
+    done
+    for _ in $(seq 1 400); do
+      cur=$("$bin" status --json | jq '[.workloads[] | select(.state == "running")] | length')
+      if test "$cur" -ge "$i"; then break; fi
+      sleep .01
+    done
+    k=$start_i
+    while test "$k" -lt "$i"; do
+      for _ in $(seq 1 400); do
+        if grep -q '^cede: receipt ' "$state/nc-c.$k.err" 2>/dev/null; then break; fi
+        sleep .01
+      done
+      k=$((k + 1))
+    done
+    for p in $pids; do
+      kill -KILL "$p" 2>/dev/null || true
+    done
+    for p in $pids; do
+      wait "$p" 2>/dev/null || true
+    done
+  done
+  touch "$state/nc-step2-done"
+fi
+until test -f "$state/nc-step3" || test -f "$state/nc-release"; do sleep .01; done
+if test -f "$state/nc-step3"; then
+  rc=0
+  "$bin" run --service --need-mib 1 -- touch "$state/unexpected" 2>"$state/nc-c33.err" || rc=$?
+  printf '%s\n' "$rc" >"$state/nc-c33.rc"
+  rc=0
+  "$bin" run --service --need-mib 1 --wait 5s -- touch "$state/unexpected" 2>"$state/nc-c34.err" || rc=$?
+  printf '%s\n' "$rc" >"$state/nc-c34.rc"
+  touch "$state/nc-step3-done"
+fi
+until test -f "$state/nc-step4" || test -f "$state/nc-release"; do sleep .01; done
+if test -f "$state/nc-step4"; then
+  "$bin" run --service --need-mib 1 --wait 10s -- touch "$state/nc-c35-done" 2>"$state/nc-c35.err"
+  touch "$state/nc-step4-done"
+fi
+until test -f "$state/nc-release"; do sleep .01; done
+SH
+"$bin" run --service --need-mib 4 -- sh nc-parent.sh "$bin" "$state" 2>nc-parent.err &
+r1=$!
+wait_for test -e nc-parent-ready
+wait_for grep -q '^cede: receipt ' nc-parent.err
+nc_parent_id=$(awk '/^cede: receipt / {print $3}' nc-parent.err)
+queue_detached nc-wait 1 1 1
+touch nc-step1
+wait_for test -e nc-step1-done
+test -e nc-c1-done
+test -e nc-c2-done
+queue_detached nc-wait 2 64 1
+touch nc-step2
+wait_for test -e nc-step2-done
+"$bin" status --json | jq -e '.service_state == "running" and ([.workloads[] | select(.state == "running")] | length) == 33 and ([.workloads[] | select(.state == "queued")] | length) == 64 and all(.workloads[] | select(.state == "queued"); .queue.reason == "busy")' >/dev/null
+touch nc-step3
+wait_for test -e nc-step3-done
+test "$(<nc-c33.rc)" = 75
+test ! -e unexpected
+nc_c33_id=$(awk '/^cede: receipt / {print $3}' nc-c33.err)
+"$bin" inspect "$nc_c33_id" --json | jq -e '.outcome == {kind:"deferred", reason:"busy"} and .wait == null' >/dev/null
+"$bin" inspect "$nc_c33_id" | grep -F 'Cede had no free place to run it.' >/dev/null
+test "$(<nc-c34.rc)" = 1
+grep -F '64 requests waiting' nc-c34.err >/dev/null
+grep -F 'Nothing started.' nc-c34.err >/dev/null
+test ! -e unexpected
+"$bin" cancel "$(awk '/^cede: receipt / {print $3}' nc-wait.64.err)" >/dev/null
+: >nc-c35.err
+touch nc-step4
+wait_for grep -q '^cede: queued ' nc-c35.err
+nc_c35_id=$(awk '/^cede: receipt / {print $3}' nc-c35.err)
+"$bin" inspect "$nc_c35_id" --json | jq -e '.outcome == {kind:"queued", reason:"busy"} and .view.queue.reason == "busy"' >/dev/null
+"$bin" cancel "$(awk '/^cede: receipt / {print $3}' nc-c.1.err)" >/dev/null
+wait_for test -e nc-step4-done
+test -e nc-c35-done
+"$bin" inspect "$nc_c35_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .wait.reason == "busy" and .wait.resolution == "admitted"' >/dev/null
+"$bin" status --json | jq -e --arg id "$(awk '/^cede: receipt / {print $3}' nc-wait.1.err)" 'any(.workloads[]; .id == $id and .state == "queued" and .queue.reason == "busy")' >/dev/null
+cancel_err_range nc-wait 1 63
+"$bin" cancel "$nc_parent_id" >/dev/null
+rc=0
+wait "$r1" || rc=$?
+r1=''
+wait_for service_idle
+kill "$owner"
+wait "$owner" 2>/dev/null || true
+owner=''
 start
-echo 'PASS: serve --max-running 2 and full-queue fairness with 64 waiting passed'
+echo 'PASS: serve --max-running 2, nested +32 cap with 64 waiting, and running-place non-deadlock passed'
 
 # M2: Upfront refusal of requests that can never fit the cgroup limit even when
 # idle must exit immediately without waiting for --wait, and must keep the
@@ -1499,7 +1610,7 @@ fair_s2_id=$(awk '/^cede: receipt / {print $3}' fair-s2.err)
 "$bin" inspect "$fair_s2_id" --json |
   jq -e '.outcome == {kind:"deferred", reason:"queue"}' >/dev/null
 "$bin" explain "$fair_s2_id" | grep -F 'An earlier queued request has priority in the queue.' >/dev/null
-if "$bin" explain "$fair_s2_id" | grep -F 'No running slot was free.'; then exit 1; fi
+if "$bin" explain "$fair_s2_id" | grep -F 'Cede had no free place to run it.'; then exit 1; fi
 
 # S3 fits alongside R1 (fair_r1 + fair_s3 <= 3/4 of effective capacity) but
 # waits behind L1 due to the bypass barrier, and cannot overlap with L1.
@@ -1731,7 +1842,7 @@ try:
         assert time.monotonic() < deadline, "timed out waiting for idle service threads"
         time.sleep(0.005)
     while True:
-        while len(socks) < 112:
+        while len(socks) < 128:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             s.connect(sock_path)
             socks.append(s)
@@ -1740,9 +1851,9 @@ try:
             for s in ready:
                 socks.remove(s)
                 s.close()
-        elif len(os.listdir(task_dir)) >= 115:
+        elif len(os.listdir(task_dir)) >= 131:
             break
-        assert time.monotonic() < deadline, "timed out holding 112 handler slots"
+        assert time.monotonic() < deadline, "timed out holding 128 handler slots"
     proc = subprocess.run(
         [bin_path, "run", "--service", "--need-mib", "1", "--", "touch", "unexpected"],
         capture_output=True,

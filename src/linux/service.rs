@@ -15,7 +15,10 @@ use crate::{
     view::{ActionPermission, CancelReport, ServiceHealth, StatusReport, WorkloadView},
 };
 use anyhow::{Context, Result, ensure};
-use cede::{MAX_WAIT_MS, constant_time_eq, is_same_or_descendant, scheduler::MAX_WAITING};
+use cede::{
+    MAX_WAIT_MS, constant_time_eq, is_same_or_descendant,
+    scheduler::{MAX_NESTED_EXTRA, MAX_WAITING},
+};
 use rustix::{
     event::{PollFd, PollFlags, poll},
     net::{
@@ -60,7 +63,7 @@ const UNSUPPORTED_VERSION_PREFIX: &str = "The service request version is unsuppo
 const CONTROL_SLOTS: usize = 8;
 const EXTRA_RUN_HANDLERS: usize = 8;
 const fn max_run_handlers(max_running: usize) -> usize {
-    max_running * 2 + MAX_WAITING + EXTRA_RUN_HANDLERS
+    max_running + MAX_NESTED_EXTRA + MAX_WAITING + EXTRA_RUN_HANDLERS
 }
 const fn max_handlers(max_running: usize) -> usize {
     max_run_handlers(max_running) + CONTROL_SLOTS

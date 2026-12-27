@@ -113,14 +113,13 @@ their deadline expires, a tightened limit makes them unable to fit when idle, or
 an authorised `cede cancel <id>` removes them. When 64 requests are already
 waiting, Cede refuses another request that would wait with exit code 1 without
 starting anything. `cede serve --max-running N` sets the running bound from 1 to
-64 (default 16); memory still decides first. Early deferral from a tightened limit or post-wait scope check
-records `wait.resolution: "deferred"` instead of `"expired"`. Cede refuses
-requests upfront when they exceed the tightest `memory.high` throttle,
-`memory.max` hard limit, or host usable memory even when idle. `--need-mib` is
-an estimate. With
-`--limit-mib`, Cede asks systemd to enforce a memory ceiling on a new scope.
-Cede refuses to run if it cannot verify that ceiling or if the new scope would
-leave a bounded caller cgroup behind.
+64 (default 16); memory still decides first. Early deferral from a tightened
+limit or post-wait scope check records `wait.resolution: "deferred"` instead of
+`"expired"`. Cede refuses requests upfront when they exceed the tightest
+`memory.high` throttle, `memory.max` hard limit, or host usable memory even when
+idle. `--need-mib` is an estimate. With `--limit-mib`, Cede asks systemd to
+enforce a memory ceiling on a new scope. Cede refuses to run if it cannot verify
+that ceiling or if the new scope would leave a bounded caller cgroup behind.
 
 Cede keeps up to 256 receipts in `$XDG_STATE_HOME/cede` or `~/.local/state/cede`.
 It keeps unresolved attempts even when newer receipts arrive.
