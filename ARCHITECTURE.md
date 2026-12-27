@@ -147,9 +147,9 @@ other valid receipts.
 
 The Rust policy and scheduler rules in `src/lib.rs` and `src/scheduler.rs` have
 no OS dependencies. `tests/policy.rs` compares admission decisions with an
-independent sum in wider integers and checks the bounded-wait and queue fairness
-rules. `tests/scheduler.rs` runs random event traces against a reference model
-for reservations, queueing, cancellation, teardown, and worker death. Those
+independent sum in wider integers and checks the bounded-wait rules.
+`tests/scheduler.rs` runs random event traces against a reference model for
+reservations, queueing, fairness, cancellation, teardown, and worker death. Those
 tests say nothing about the accuracy of a kernel reading or a race between
 processes. Linux tests exercise those boundaries with real commands.
 

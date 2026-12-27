@@ -1074,6 +1074,43 @@ fn bypass_limit_stops_at_exact_cap_and_allows_nested_child() {
 }
 
 #[test]
+fn freed_memory_goes_to_the_bypassed_waiter_before_later_waiters() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.wait_as(2, 80, 60_000, &s, 2_000, WaitBlockReason::Memory);
+    // Job 3 uses up the one bypass that waiter 2 allows.
+    d.start(3, None, 20 * MIB, 11, &s, 3_000);
+    d.wait_as(4, 20, 60_000, &s, 4_000, WaitBlockReason::Queue);
+    d.start(5, Some(1), 40 * MIB, 12, &s, 5_000);
+    d.submit(6, req(6, Some(1), 40 * MIB, 60_000));
+    assert!(queued_as(
+        &d.reply(s.clone(), 6_000),
+        6,
+        WaitBlockReason::Queue
+    ));
+
+    // Child 6 now fits inside its parent's reservation, so it can start.
+    // Waiter 4 also fits, but must stay behind waiter 2.
+    d.finish(5);
+    let fx = d.reply(s.clone(), 7_000);
+    assert!(prepared(&fx, 6) && !prepared(&fx, 4));
+    assert!(matches!(d.phase(4), JobPhase::Queued(_)));
+
+    d.step(ev_prep(JobId(6), 13, s.clone()));
+    d.save_ok(6, SavePhase::Uncollected);
+    d.reply(s.clone(), 7_000);
+    d.step(Event::LaunchStarted(JobId(6)));
+    for id in [6, 3] {
+        d.finish(id);
+        let fx = d.reply(s.clone(), 8_000);
+        assert!(!prepared(&fx, 2) && !prepared(&fx, 4));
+    }
+    d.finish(1);
+    let fx = d.reply(s, 9_000);
+    assert!(prepared(&fx, 2) && prepared(&fx, 4));
+}
+
+#[test]
 fn expired_job_never_admitted_even_at_exact_deadline() {
     let mut d = Driver::default();
     d.submit(1, req(1, None, 50 * MIB, 500));

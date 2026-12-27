@@ -396,58 +396,6 @@ pub fn decide_with_wait(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QueueCandidate {
-    pub fits: bool,
-    pub bypasses: u32,
-    pub is_zero_delta_nested: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueueAction {
-    AdmitIndex(usize),
-    Wait,
-}
-
-/// Pick the next queued request in arrival order with bounded backfilling.
-///
-/// An entry at index `idx` can start only if the slot is free, the entry fits
-/// current headroom, and either it is a zero-delta nested child of an active
-/// workload or every earlier waiting entry has fewer than `max_bypasses`
-/// bypasses.
-#[must_use]
-pub fn select_queued_to_admit(
-    candidates: &[QueueCandidate],
-    slot_free: bool,
-    max_bypasses: u32,
-) -> QueueAction {
-    if slot_free {
-        let mut bypass_blocked = false;
-        for (idx, candidate) in candidates.iter().enumerate() {
-            if candidate.fits && (!bypass_blocked || candidate.is_zero_delta_nested) {
-                return QueueAction::AdmitIndex(idx);
-            }
-            if candidate.bypasses >= max_bypasses {
-                bypass_blocked = true;
-            }
-        }
-    }
-    QueueAction::Wait
-}
-
-/// Decide whether a newly arriving request may bypass currently queued waiters.
-#[must_use]
-pub fn arrival_can_bypass_queue(
-    queued_bypasses: &[u32],
-    is_zero_delta_nested: bool,
-    max_bypasses: u32,
-) -> bool {
-    is_zero_delta_nested
-        || queued_bypasses
-            .iter()
-            .all(|&bypasses| bypasses < max_bypasses)
-}
-
 /// Parse a bounded wait duration into milliseconds.
 ///
 /// Accepts `0` or one or more `<digits><unit>` segments using `ms`, `s`, `m`
