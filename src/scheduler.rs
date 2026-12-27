@@ -1144,7 +1144,6 @@ impl SchedulerState {
         for j in self.jobs.values() {
             let r = j.req;
             let pend = matches!(j.phase, JobPhase::Pending(_))
-                && s.job_disks.contains_key(&r.id)
                 && self.ensure_parent_active(r.parent).is_none()
                 && static_limits(s, eff, r.limit_bytes).can_ever_fit(r.requested_bytes);
             if matches!(j.phase, JobPhase::Queued(_)) || pend {

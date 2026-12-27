@@ -989,9 +989,7 @@ impl RefModel {
         let mut w: Vec<JobId> = q.iter().map(|&(qid, _)| qid).collect();
         w.extend(pre.iter().filter_map(|(&pid, j)| match j.phase {
             JobPhase::Pending(s)
-                if sm.job_disks.contains_key(&pid)
-                    && static_ok(sm, j.req)
-                    && (cur.is_none_or(|c| s >= c) || st_q.contains(&pid)) =>
+                if static_ok(sm, j.req) && (cur.is_none_or(|c| s >= c) || st_q.contains(&pid)) =>
             {
                 Some(pid)
             }
@@ -2884,6 +2882,24 @@ fn ancestor_group_fairness_and_edge_cases() {
     assert!(queued_as(&d.sub(6, 2, 50, &s, 2_500), 6, que));
     d.finish(3);
     assert!(prepared(&d.reply(s, 3_000), 4));
+}
+
+#[test]
+fn parent_counts_while_its_arriving_child_has_no_disk_reading() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, None, 40 * MIB, 11, &s, 1_500);
+    d.wait_as(3, 50, 60_000, &s, 2_000, WaitBlockReason::Memory);
+    d.submit(4, req(4, Some(1), 50 * MIB, 60_000));
+    // Job 5 arrives while the sample for job 4 is already in flight.
+    d.submit(5, req(5, Some(2), 50 * MIB, 60_000));
+    let mut only4 = s;
+    for id in [3, 4] {
+        only4.job_disks.insert(JobId(id), ok_disk());
+    }
+    let fx = d.reply_raw(only4, 3_000);
+    assert!(prepared(&fx, 4) && matches!(d.phase(5), JobPhase::Pending(_)));
+    assert!(matches!(d.phase(3), JobPhase::Queued(q) if q.bypasses == 0));
 }
 
 #[test]
