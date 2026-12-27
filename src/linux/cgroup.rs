@@ -28,6 +28,9 @@ pub const SLOW_KILL_NOTICE: Duration = Duration::from_secs(5);
 /// journald can write a kill some time after the process ends.
 const JOURNAL_TIMEOUT: Duration = Duration::from_secs(2);
 const JOURNAL_RETRY: Duration = Duration::from_millis(50);
+/// A shorter wait when the main process was not killed. The kill may belong to
+/// another job in the same slice, and this job should not end late because of it.
+const JOURNAL_WAIT_OTHER_EXIT: Duration = Duration::from_millis(500);
 const MAX_JOURNAL_BYTES: usize = 64 * 1024;
 const MSG_KERNEL_OOM: &str = "fe6faa94e7774663a0da52717891d8ef";
 const MSG_OOMD_KILL: &str = "d989611b15e44c9dbf31e3c81256e4ed";
@@ -221,10 +224,11 @@ impl JobCgroup {
         cause: TerminationCause,
         parent_delta: Option<MemoryEventCounts>,
     ) -> Termination {
-        // Parent delta (1, 1) proves zero siblings had an oom_kill under the parent.
+        // One kill under the parent, plus this unit's journal entry, proves the kill
+        // was here. `oom` can be higher: the kernel may count several for one kill.
         if cause == TerminationCause::Memory
             && self.leaf_max_bytes.is_some()
-            && parent_delta.is_some_and(|delta| delta.oom == 1 && delta.oom_kill == 1)
+            && parent_delta.is_some_and(|delta| delta.oom >= 1 && delta.oom_kill == 1)
             && self.ancestor_oom_hits().is_some_and(|hits| hits.is_empty())
         {
             return Termination::limit(
@@ -247,9 +251,10 @@ impl JobCgroup {
         if events_oom_rose && !shared_hits.is_empty() {
             return Termination::new(TerminationCause::Memory);
         }
-        if local_oom_rose
-            || (self.memory_events[1].is_none() && events_oom_rose && self.leaf_max_bytes.is_some())
-        {
+        // systemd can remove the scope after the first file is read and before the
+        // second, so a missing local count proves nothing.
+        let local_unknown = self.memory_events[1].is_none() || !watch.alive[1];
+        if local_oom_rose || (local_unknown && events_oom_rose && self.leaf_max_bytes.is_some()) {
             return Termination::limit(
                 TerminationCause::JobLimit,
                 Some(self.path.clone()),
@@ -312,8 +317,12 @@ impl JobCgroup {
             .rsplit('/')
             .next()
             .filter(|name| name.strip_suffix(".scope").is_some())?;
-        let retry = matches!(outcome, Outcome::Signaled { signal: 9 });
-        let cause = query_user_journal_termination(unit, retry)?;
+        let wait = if matches!(outcome, Outcome::Signaled { signal: 9 }) {
+            JOURNAL_TIMEOUT
+        } else {
+            JOURNAL_WAIT_OTHER_EXIT
+        };
+        let cause = query_user_journal_termination(unit, wait)?;
         Some(self.refine_vanished_cause(cause, parent_delta))
     }
 
@@ -612,12 +621,13 @@ fn run_journalctl_once(unit: &str, deadline: Instant) -> Option<Vec<u8>> {
     None
 }
 
-fn query_user_journal_termination(unit: &str, retry: bool) -> Option<TerminationCause> {
-    let deadline = Instant::now() + JOURNAL_TIMEOUT;
+fn query_user_journal_termination(unit: &str, wait: Duration) -> Option<TerminationCause> {
+    let started = Instant::now();
+    let deadline = started + JOURNAL_TIMEOUT;
     loop {
         let output = run_journalctl_once(unit, deadline)?;
         let cause = parse_journal_termination(&output, unit);
-        if cause.is_some() || !retry || Instant::now() + JOURNAL_RETRY >= deadline {
+        if cause.is_some() || started.elapsed() + JOURNAL_RETRY >= wait {
             return cause;
         }
         std::thread::sleep(JOURNAL_RETRY);
@@ -710,18 +720,16 @@ mod tests {
             cgroup.classify_memory_termination(&mut watch, &sig9),
             Some(memory.clone())
         );
-        let unique = Some(MemoryEventCounts {
-            oom: 1,
-            oom_kill: 1,
-        });
-        let sibling = Some(MemoryEventCounts {
-            oom: 2,
-            oom_kill: 2,
-        });
+        let delta = |oom, oom_kill| Some(MemoryEventCounts { oom, oom_kill });
+        let (unique, sibling, counted_twice) = (delta(1, 1), delta(2, 2), delta(2, 1));
         let job_limit =
             Termination::limit(TerminationCause::JobLimit, Some(path), Some(16_777_216));
         assert_eq!(
             cgroup.refine_vanished_cause(TerminationCause::Memory, unique),
+            job_limit
+        );
+        assert_eq!(
+            cgroup.refine_vanished_cause(TerminationCause::Memory, counted_twice),
             job_limit
         );
         assert_eq!(
@@ -748,6 +756,13 @@ mod tests {
         );
         let shared_events = root.path().join("s.slice/memory.events.local");
         fs::write(&shared_events, zero).unwrap();
+        // The scope vanished after memory.events was read, before the local file.
+        let mut half_read = MemoryWatch::new(&cgroup);
+        half_read.alive[1] = false;
+        assert_eq!(
+            cgroup.classify_memory_termination(&mut half_read, &sig9),
+            Some(job_limit.clone())
+        );
         assert_eq!(
             cgroup.classify_memory_termination(&mut watch, &sig9),
             Some(job_limit)
