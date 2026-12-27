@@ -59,8 +59,8 @@ Build these parts in order:
 7. **Accept more requests** ([#42](https://github.com/mattpjohnston/cede/issues/42)). Done. Running and waiting
    have separate bounds: 16 running by default (`--max-running`, 1 to 64) and up
    to 64 waiting.
-8. **Wait for capacity** ([#8](https://github.com/mattpjohnston/cede/issues/8)). The queue is done. The pressure holds and
-   pause control below are in [#36](https://github.com/mattpjohnston/cede/issues/36).
+8. **Wait for capacity** ([#8](https://github.com/mattpjohnston/cede/issues/8)). The queue and the pressure holds are done. Pause
+   control is in [#36](https://github.com/mattpjohnston/cede/issues/36).
 9. **Name a pressure kill** ([#26](https://github.com/mattpjohnston/cede/issues/26)). Record it only when the host reports it, so an
    agent does not repeat the same command without a change.
 10. **Move the scripts** ([#28](https://github.com/mattpjohnston/cede/issues/28)). Keep low CPU and disk priority, private scratch space
@@ -82,10 +82,11 @@ and cancellation permission. The request survives a client disconnect.
 Cancelled and expired requests never start. Cede holds back the memory each
 running job asked for until the job uses it.
 
-Still to build: hold new work while disk or memory pressure is high, or while
-free disk space is below a set floor. Use CPU priority instead of a CPU
-admission check. Let the owner pause and resume new launches without stopping
-running work.
+Cede holds new work while disk or memory pressure is high, or while free disk
+space is below a set floor. Running work carries on.
+
+Still to build: use CPU priority instead of a CPU admission check. Let the owner
+pause and resume new launches without stopping running work.
 
 Cede lets one later request that fits pass a waiting request. A child job whose
 parent has already reserved its memory can also pass, and does not count
