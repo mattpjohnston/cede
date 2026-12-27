@@ -1328,7 +1328,10 @@ if "$bin" explain "$oomd_id" | grep -F -- '--limit-mib'; then exit 1; fi
 # 4. Vanished files: skip journal on ordinary exit, recover unique job_limit, keep memory with sibling OOM, or record nothing when journal fails.
 printf '#!/bin/sh\nexit 1\n' >"$tdir/no-journal/journalctl"
 printf '#!/bin/sh\ntouch "%s/journal-hit"\nexit 0\n' "$tdir" >"$tdir/spy-journal/journalctl"
-chmod +x "$tdir/no-journal/journalctl" "$tdir/spy-journal/journalctl"
+# journald can write the entry some time after the kill, so answer nothing at first.
+mkdir -p "$tdir/late-journal"
+printf '#!/bin/sh\necho x >>"%s/late-calls"\nif test "$(wc -l <"%s/late-calls")" -le 8; then exit 0; fi\nPATH="${PATH#*:}"\nexec journalctl "$@"\n' "$tdir" "$tdir" >"$tdir/late-journal/journalctl"
+chmod +x "$tdir/no-journal/journalctl" "$tdir/spy-journal/journalctl" "$tdir/late-journal/journalctl"
 vanish_case() {
   local name=$1 path_prefix=$2 body=$3 sib=$4 want=$5 expect_rc=$6
   rm -f "$tdir/$name.cg" "$tdir/$name.go" "$tdir/journal-hit"
@@ -1361,6 +1364,7 @@ vanish_case() {
 vanish_case vanish-ordinary "$tdir/spy-journal:" "pass" none none 0
 test ! -e "$tdir/journal-hit"
 vanish_case vanish-ok "" "$oom_py" none job_limit 137
+vanish_case vanish-late "$tdir/late-journal:" "$oom_py" none job_limit 137
 vanish_case vanish-sibling "" "$oom_py" sibling memory 137
 vanish_case vanish-nojournal "$tdir/no-journal:" "$oom_py" none none 137
 

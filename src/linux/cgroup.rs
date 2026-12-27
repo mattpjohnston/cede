@@ -25,7 +25,9 @@ use std::{
 pub const TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 /// Delay after cgroup.kill before printing one diagnostic while continuing to wait.
 pub const SLOW_KILL_NOTICE: Duration = Duration::from_secs(5);
-const JOURNAL_TIMEOUT: Duration = Duration::from_millis(500);
+/// journald can write a kill some time after the process ends.
+const JOURNAL_TIMEOUT: Duration = Duration::from_secs(2);
+const JOURNAL_RETRY: Duration = Duration::from_millis(50);
 const MAX_JOURNAL_BYTES: usize = 64 * 1024;
 const MSG_KERNEL_OOM: &str = "fe6faa94e7774663a0da52717891d8ef";
 const MSG_OOMD_KILL: &str = "d989611b15e44c9dbf31e3c81256e4ed";
@@ -310,8 +312,8 @@ impl JobCgroup {
             .rsplit('/')
             .next()
             .filter(|name| name.strip_suffix(".scope").is_some())?;
-        let retry_briefly = matches!(outcome, Outcome::Signaled { signal: 9 });
-        let cause = query_user_journal_termination(unit, retry_briefly)?;
+        let retry = matches!(outcome, Outcome::Signaled { signal: 9 });
+        let cause = query_user_journal_termination(unit, retry)?;
         Some(self.refine_vanished_cause(cause, parent_delta))
     }
 
@@ -610,21 +612,16 @@ fn run_journalctl_once(unit: &str, deadline: Instant) -> Option<Vec<u8>> {
     None
 }
 
-fn query_user_journal_termination(unit: &str, retry_briefly: bool) -> Option<TerminationCause> {
+fn query_user_journal_termination(unit: &str, retry: bool) -> Option<TerminationCause> {
     let deadline = Instant::now() + JOURNAL_TIMEOUT;
-    let attempts = if retry_briefly { 3 } else { 1 };
-    for attempt in 0..attempts {
+    loop {
         let output = run_journalctl_once(unit, deadline)?;
-        if let Some(cause) = parse_journal_termination(&output, unit) {
-            return Some(cause);
+        let cause = parse_journal_termination(&output, unit);
+        if cause.is_some() || !retry || Instant::now() + JOURNAL_RETRY >= deadline {
+            return cause;
         }
-        if attempt + 1 < attempts
-            && deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(40)
-        {
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        std::thread::sleep(JOURNAL_RETRY);
     }
-    None
 }
 
 #[cfg(test)]
