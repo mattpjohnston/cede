@@ -286,8 +286,174 @@ impl From<WaitBlockReason> for WaitReason {
     fn from(reason: WaitBlockReason) -> Self {
         match reason {
             WaitBlockReason::Memory => Self::Memory,
-            WaitBlockReason::Busy => Self::Busy,
+            WaitBlockReason::Busy | WaitBlockReason::Hold(_) => Self::Busy,
             WaitBlockReason::Queue => Self::Queue,
+        }
+    }
+}
+
+/// Percentage in hundredths (`0..=10_000`), serialized as `0.0..=100.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PressurePct(pub u16);
+
+impl fmt::Display for PressurePct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{:02}%", self.0 / 100, self.0 % 100)
+    }
+}
+impl Serialize for PressurePct {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_f64(f64::from(self.0) / 100.0)
+    }
+}
+impl<'de> Deserialize<'de> for PressurePct {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let v = f64::deserialize(d)?;
+        if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+            return Err(serde::de::Error::custom("pressure must be from 0 to 100"));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let bps = (v * 100.0).round() as u16;
+        if ((f64::from(bps) / 100.0) - v).abs() > 1e-6 {
+            return Err(serde::de::Error::custom(
+                "pressure takes at most two decimals",
+            ));
+        }
+        Ok(Self(bps))
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskTarget {
+    StateDir,
+    WorkingDir,
+}
+impl DiskTarget {
+    fn label(self) -> &'static str {
+        match self {
+            Self::StateDir => "the state directory filesystem",
+            Self::WorkingDir => "the working directory filesystem",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PressureReading {
+    #[serde(rename = "avg10_percent")]
+    pub avg10: PressurePct,
+    #[serde(rename = "hold_above_percent")]
+    pub hold_above: PressurePct,
+    #[serde(rename = "resume_below_percent")]
+    pub resume_below: PressurePct,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HoldRecord {
+    MemoryPressure(PressureReading),
+    DiskPressure(PressureReading),
+    DiskSpace {
+        target: DiskTarget,
+        available_bytes: u64,
+        total_bytes: u64,
+        floor_bytes: u64,
+    },
+}
+
+impl From<cede::ActiveHold> for HoldRecord {
+    fn from(hold: cede::ActiveHold) -> Self {
+        let pr = |a, h, r| PressureReading {
+            avg10: PressurePct(a),
+            hold_above: PressurePct(h),
+            resume_below: PressurePct(r),
+        };
+        match hold {
+            cede::ActiveHold::MemoryPressure(a) => {
+                Self::MemoryPressure(pr(a, cede::MEM_HOLD_BPS, cede::MEM_RESUME_BPS))
+            }
+            cede::ActiveHold::DiskPressure(a) => {
+                Self::DiskPressure(pr(a, cede::IO_HOLD_BPS, cede::IO_RESUME_BPS))
+            }
+            cede::ActiveHold::DiskSpace { target, disk } => Self::DiskSpace {
+                target: match target {
+                    cede::DiskTarget::StateDir => DiskTarget::StateDir,
+                    cede::DiskTarget::WorkingDir => DiskTarget::WorkingDir,
+                },
+                available_bytes: disk.available_bytes,
+                total_bytes: disk.total_bytes,
+                floor_bytes: disk.floor_bytes(),
+            },
+        }
+    }
+}
+
+impl HoldRecord {
+    #[cfg(target_os = "linux")]
+    pub fn from_wait_block(reason: WaitBlockReason) -> Option<Self> {
+        match reason {
+            WaitBlockReason::Hold(h) => Some(Self::from(h)),
+            _ => None,
+        }
+    }
+    pub fn phrase(&self) -> &'static str {
+        match self {
+            Self::MemoryPressure(_) => "host memory pressure to fall",
+            Self::DiskPressure(_) => "host disk pressure to fall",
+            Self::DiskSpace {
+                target: DiskTarget::StateDir,
+                ..
+            } => "free disk space on the state directory filesystem",
+            Self::DiskSpace {
+                target: DiskTarget::WorkingDir,
+                ..
+            } => "free disk space on the working directory filesystem",
+        }
+    }
+    pub fn sentence(&self, live: bool) -> String {
+        let verb = if live { "is" } else { "was" };
+        match self {
+            Self::MemoryPressure(r) | Self::DiskPressure(r) => {
+                let kind = if matches!(self, Self::MemoryPressure(_)) {
+                    "memory"
+                } else {
+                    "disk"
+                };
+                format!(
+                    "Host {kind} pressure {verb} {} full avg10. Cede holds new work above {} and resumes below {}.",
+                    r.avg10, r.hold_above, r.resume_below
+                )
+            }
+            Self::DiskSpace {
+                target,
+                available_bytes,
+                total_bytes,
+                floor_bytes,
+            } => format!(
+                "Free disk space on {} {verb} {} of {}, below the {} floor.",
+                target.label(),
+                format_bytes(*available_bytes),
+                format_bytes(*total_bytes),
+                format_bytes(*floor_bytes)
+            ),
+        }
+    }
+    pub fn advice(&self) -> &'static str {
+        match self {
+            Self::MemoryPressure(_) => {
+                "Wait for host memory pressure to fall, then submit a new request."
+            }
+            Self::DiskPressure(_) => {
+                "Wait for host disk pressure to fall, then submit a new request."
+            }
+            Self::DiskSpace {
+                target: DiskTarget::StateDir,
+                ..
+            } => "Free disk space on the state directory filesystem, then submit a new request.",
+            Self::DiskSpace {
+                target: DiskTarget::WorkingDir,
+                ..
+            } => "Free disk space on the working directory filesystem, then submit a new request.",
         }
     }
 }
@@ -412,6 +578,8 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitRecord>,
     pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<HoldRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<Termination>,
 }
@@ -732,7 +900,7 @@ impl From<WaitBlockReason> for Reason {
     fn from(reason: WaitBlockReason) -> Self {
         match reason {
             WaitBlockReason::Memory => Self::Memory,
-            WaitBlockReason::Busy => Self::Busy,
+            WaitBlockReason::Busy | WaitBlockReason::Hold(_) => Self::Busy,
             WaitBlockReason::Queue => Self::Queue,
         }
     }
@@ -1155,6 +1323,50 @@ impl Receipt {
         Ok(())
     }
 
+    fn validate_hold(&self) -> Result<()> {
+        let Some(ref hold) = self.hold else {
+            return Ok(());
+        };
+        let readings_ok = match hold {
+            HoldRecord::MemoryPressure(r) | HoldRecord::DiskPressure(r) => {
+                r.avg10.0 <= 10_000
+                    && r.hold_above.0 <= 10_000
+                    && r.resume_below.0 < r.hold_above.0
+                    && r.avg10.0 >= r.resume_below.0
+            }
+            HoldRecord::DiskSpace {
+                available_bytes,
+                total_bytes,
+                floor_bytes,
+                ..
+            } => {
+                *total_bytes > 0
+                    && *floor_bytes > 0
+                    && *available_bytes < *floor_bytes
+                    && *available_bytes <= *total_bytes
+                    && *floor_bytes <= *total_bytes
+            }
+        };
+        let outcome_ok = matches!(
+            self.outcome,
+            Outcome::Deferred {
+                reason: Reason::Busy
+            }
+        ) || (self.wait.is_some()
+            && matches!(
+                self.outcome,
+                Outcome::Cancelled
+                    | Outcome::Deferred {
+                        reason: Reason::Aborted
+                    }
+            ));
+        ensure!(
+            readings_ok && outcome_ok,
+            "The hold details disagree with the receipt."
+        );
+        Ok(())
+    }
+
     pub fn validate(&self, id: Uuid) -> Result<()> {
         ensure!(
             self.id == id && self.schema == CURRENT_SCHEMA,
@@ -1165,6 +1377,7 @@ impl Receipt {
         let budget = Self::validate_memory_budget(&self.memory, self.boundary.as_ref())?;
         self.validate_wait()?;
         self.validate_recheck_memory()?;
+        self.validate_hold()?;
         self.validate_termination()?;
         // A busy slot takes precedence over headroom.
         let fits = budget.decide(self.requested_bytes, true) == Decision::Admit;
@@ -1416,7 +1629,22 @@ impl Receipt {
         match reason {
             Reason::Memory => self.fmt_deferred_memory(f),
             Reason::Busy => {
-                if let Some(wait) = expired {
+                if let Some(hold) = &self.hold {
+                    if expired.is_some() {
+                        writeln!(
+                            f,
+                            "The command did not start. The wait deadline expired while waiting for {}. {} Cede removed it from the queue.",
+                            hold.phrase(),
+                            hold.sentence(false)
+                        )
+                    } else {
+                        writeln!(
+                            f,
+                            "The command did not start. {} Cede did not queue this request.",
+                            hold.sentence(false)
+                        )
+                    }
+                } else if let Some(wait) = expired {
                     writeln!(
                         f,
                         "The command did not start. The wait deadline expired while waiting for {}. Cede removed it from the queue.",
@@ -1481,11 +1709,22 @@ impl Receipt {
             return writeln!(f, "{summary}");
         }
         match self.outcome {
-            Outcome::Queued { reason } => writeln!(
-                f,
-                "The command has not started. It is queued waiting for {}.",
-                reason.phrase()
-            ),
+            Outcome::Queued { reason } => {
+                if let Some(hold) = &self.hold {
+                    writeln!(
+                        f,
+                        "The command has not started. It is queued waiting for {}. {}",
+                        hold.phrase(),
+                        hold.sentence(true)
+                    )
+                } else {
+                    writeln!(
+                        f,
+                        "The command has not started. It is queued waiting for {}.",
+                        reason.phrase()
+                    )
+                }
+            }
             Outcome::Deferred { reason } => self.fmt_deferred(f, reason),
             Outcome::Cancelled => writeln!(
                 f,
@@ -1614,6 +1853,10 @@ impl Receipt {
                 WaitResolution::Cancelled => "cancelled",
                 WaitResolution::Aborted => "aborted",
             };
+            let wait_for = self
+                .hold
+                .as_ref()
+                .map_or(wait.reason.phrase(), HoldRecord::phrase);
             write!(
                 f,
                 "\nCede queued this request at {} with a deadline of {} (wait budget {}). The wait ended as {} after {} waiting for {}.",
@@ -1622,7 +1865,7 @@ impl Receipt {
                 format_wait_ms(wait.wait_ms),
                 resolution,
                 format_wait_ms(waited_ms),
-                wait.reason.phrase()
+                wait_for
             )?;
         }
         if self.memory.reserved_bytes > 0 {

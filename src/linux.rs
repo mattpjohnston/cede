@@ -1,5 +1,6 @@
 pub mod caller;
 pub mod cgroup;
+pub mod host;
 mod process;
 mod runtime;
 pub mod scope;
@@ -9,11 +10,11 @@ pub mod workload;
 
 use crate::{
     receipt::{
-        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, MAX_RECEIPTS, Memory, Outcome, Reason,
-        Receipt, Reserved, UnsupportedSchema, effective_limits, now_unix_ms, read_receipt_file,
-        receipt_files, scan_receipts,
+        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, HoldRecord, MAX_RECEIPTS, Memory,
+        Outcome, Reason, Receipt, Reserved, UnsupportedSchema, effective_limits, now_unix_ms,
+        read_receipt_file, receipt_files, scan_receipts,
     },
-    view::{ActionPermission, DoctorReport, ServiceHealth, StatusReport},
+    view::{ActionPermission, DoctorReport, HostChecks, ServiceHealth, StatusReport},
 };
 use anyhow::{Context, Result, ensure};
 use caller::CallerEnv;
@@ -74,14 +75,14 @@ impl PinnedDir {
         Ok(())
     }
 
-    fn proc_fd_path(&self) -> PathBuf {
+    pub fn proc_fd_path(&self) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.handle.as_raw_fd()))
     }
 }
 
 pub struct LaunchSpec {
     pub dir: Option<PathBuf>,
-    pub dir_pin: Option<PinnedDir>,
+    pub dir_pin: Option<std::sync::Arc<PinnedDir>>,
     pub program: OsString,
     pub args: Vec<OsString>,
     // Without a value the command inherits this process's environment.
@@ -524,18 +525,6 @@ fn outcome_from_status(status: ExitStatus) -> Result<(Outcome, u8)> {
     }
 }
 
-fn decision_outcome(decision: Decision) -> Outcome {
-    match decision {
-        Decision::Busy => Outcome::Deferred {
-            reason: Reason::Busy,
-        },
-        Decision::InsufficientMemory => Outcome::Deferred {
-            reason: Reason::Memory,
-        },
-        Decision::Admit => Outcome::Uncollected,
-    }
-}
-
 fn finish_receipt(
     state: &Path,
     receipt: &mut Receipt,
@@ -593,8 +582,47 @@ fn build_receipt_at(
         boundary: Some(boundary),
         wait: None,
         outcome,
+        hold: None,
         termination: None,
     })
+}
+
+fn direct_outcome(
+    state: &Path,
+    work_dir: &Path,
+    memory: &Memory,
+    boundary: &Boundary,
+    requested_bytes: NonZeroU64,
+    slot_free: bool,
+) -> (Outcome, Option<HoldRecord>) {
+    let hold = slot_free
+        .then(|| host::check_direct_hold(state, work_dir))
+        .flatten();
+    let max = memory
+        .expected_static_limit(Some(boundary))
+        .map_or(u64::MAX, |l| l.limit_bytes);
+    let static_lim = cede::StaticLimits {
+        total_memory_bytes: max,
+        reserve_bytes: 0,
+        ceiling_bytes: max,
+    };
+    match cede::decide_with_hold(
+        memory.budget(Some(boundary)),
+        static_lim,
+        requested_bytes,
+        slot_free,
+        hold,
+        true,
+        false,
+    ) {
+        cede::AdmissionAction::Admit => (Outcome::Uncollected, None),
+        cede::AdmissionAction::Defer(r) | cede::AdmissionAction::Queue(r) => (
+            Outcome::Deferred {
+                reason: Reason::from(r),
+            },
+            HoldRecord::from_wait_block(r),
+        ),
+    }
 }
 
 fn watch_direct_scoped_child(
@@ -639,19 +667,28 @@ fn supervise_direct_scoped(
 ) -> Result<u8> {
     let _ = scope::check_can_create_scope(requested_bytes, Some(limit_bytes), &spec)?;
     let id = Uuid::new_v4();
+    let work_dir = match &spec.dir {
+        Some(dir) => dir.clone(),
+        None => std::env::current_dir()?,
+    };
     let prepared = scope::prepare(state, id, requested_bytes, Some(limit_bytes), spec)?;
-    let final_decision = prepared
-        .memory
-        .budget(Some(&prepared.boundary))
-        .decide(requested_bytes, slot.free);
+    let (outcome, hold) = direct_outcome(
+        state,
+        &work_dir,
+        &prepared.memory,
+        &prepared.boundary,
+        requested_bytes,
+        slot.free,
+    );
     let mut receipt = build_receipt_at(
         id,
         requested_bytes,
         prepared.memory.clone(),
         prepared.boundary.clone(),
-        decision_outcome(final_decision),
+        outcome,
         now_unix_ms()?,
     )?;
+    receipt.hold = hold;
     if let Outcome::Deferred { .. } = receipt.outcome {
         prepared.abort();
         save(state, &receipt)
@@ -723,17 +760,27 @@ fn supervise_direct(
     let leaf_limited = memory.limits.first().is_some_and(|g| g.path == cgroup);
     let expected_cgroup = cgroup.clone();
     let boundary = Boundary::inherited(cgroup, leaf_limited);
-    let decision = memory
-        .budget(Some(&boundary))
-        .decide(requested_bytes, slot.free);
+    let work_dir = match &spec.dir {
+        Some(dir) => dir.clone(),
+        None => std::env::current_dir()?,
+    };
+    let (outcome, hold) = direct_outcome(
+        state,
+        &work_dir,
+        &memory,
+        &boundary,
+        requested_bytes,
+        slot.free,
+    );
     let mut receipt = build_receipt_at(
         id,
         requested_bytes,
         memory,
         boundary,
-        decision_outcome(decision),
+        outcome,
         sampled_at_unix_ms,
     )?;
+    receipt.hold = hold;
     save(state, &receipt).context("Cede could not save the receipt. The command did not start.")?;
     announce(&receipt);
     if let Outcome::Deferred { .. } = receipt.outcome {
@@ -855,6 +902,8 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
             .output()
             .is_ok_and(|out| out.status.success());
     let (service_state, cancel_authorized) = service::ping_service(state)?;
+    let obs = host::read_host_observation(state, &host::DiskProber::new());
+    let host_checks = HostChecks::from_observation(&obs);
     let scan = scan_receipts(state);
     let mut permissions = vec![
         ActionPermission::Doctor,
@@ -879,6 +928,7 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
         systemd_user_ok,
         service_state,
         enforced_limits,
+        host_checks: Some(host_checks),
         receipt_scan_ok: scan.ok,
         receipt_scan_error: scan.error,
         unresolved_receipts: scan.unresolved.into_iter().map(|r| r.id).collect(),

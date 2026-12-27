@@ -301,6 +301,123 @@ pub const MAX_WAIT_MS: u64 = 24 * 60 * 60 * 1_000;
 /// request before a fairness barrier stops further bypassing.
 pub const MAX_QUEUE_BYPASSES: u32 = 1;
 
+/// Default host PSI full avg10 thresholds (hundredths of a percent) and disk floor.
+pub const MEM_HOLD_BPS: u16 = 2_000;
+pub const MEM_RESUME_BPS: u16 = 1_000;
+pub const IO_HOLD_BPS: u16 = 3_000;
+pub const IO_RESUME_BPS: u16 = 1_500;
+pub const DISK_FLOOR_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+pub const DISK_FLOOR_PCT: u64 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+}
+impl DiskSpace {
+    #[must_use]
+    pub fn floor_bytes(self) -> u64 {
+        let pct = u128::from(self.total_bytes).saturating_mul(u128::from(DISK_FLOOR_PCT)) / 100;
+        DISK_FLOOR_BYTES.min(u64::try_from(pct).unwrap_or(u64::MAX))
+    }
+    #[must_use]
+    pub fn below_floor(self) -> bool {
+        self.total_bytes > 0 && self.available_bytes < self.floor_bytes()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskTarget {
+    StateDir,
+    WorkingDir,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveHold {
+    MemoryPressure(u16),
+    DiskPressure(u16),
+    DiskSpace { target: DiskTarget, disk: DiskSpace },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostReadings {
+    pub mem_pressure_bps: Option<u16>,
+    pub io_pressure_bps: Option<u16>,
+    pub state_disk: Option<DiskSpace>,
+}
+
+/// Start holding strictly above `hold_above_bps`, stop strictly below `resume_below_bps`.
+#[must_use]
+pub const fn next_pressure_hold(
+    was_held: bool,
+    reading_bps: Option<u16>,
+    hold_above_bps: u16,
+    resume_below_bps: u16,
+) -> bool {
+    match reading_bps {
+        None => false,
+        Some(v) if was_held => v >= resume_below_bps,
+        Some(v) => v > hold_above_bps,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HoldState {
+    pub mem_held: bool,
+    pub io_held: bool,
+    pub state_disk_held: bool,
+    pub last: HostReadings,
+}
+impl HoldState {
+    pub fn update(&mut self, r: HostReadings) {
+        self.mem_held = next_pressure_hold(
+            self.mem_held,
+            r.mem_pressure_bps,
+            MEM_HOLD_BPS,
+            MEM_RESUME_BPS,
+        );
+        self.io_held =
+            next_pressure_hold(self.io_held, r.io_pressure_bps, IO_HOLD_BPS, IO_RESUME_BPS);
+        self.state_disk_held = r.state_disk.is_some_and(DiskSpace::below_floor);
+        self.last = r;
+    }
+    #[must_use]
+    pub const fn any_host_hold(self) -> bool {
+        self.mem_held || self.io_held || self.state_disk_held
+    }
+    #[must_use]
+    pub fn host_holds(self) -> [Option<ActiveHold>; 3] {
+        [
+            self.mem_held
+                .then_some(self.last.mem_pressure_bps)
+                .flatten()
+                .map(ActiveHold::MemoryPressure),
+            self.io_held
+                .then_some(self.last.io_pressure_bps)
+                .flatten()
+                .map(ActiveHold::DiskPressure),
+            self.last
+                .state_disk
+                .filter(|d| d.below_floor())
+                .map(|disk| ActiveHold::DiskSpace {
+                    target: DiskTarget::StateDir,
+                    disk,
+                }),
+        ]
+    }
+    #[must_use]
+    pub fn job_hold(self, work_disk: Option<DiskSpace>) -> Option<ActiveHold> {
+        self.host_holds().into_iter().flatten().next().or_else(|| {
+            work_disk
+                .filter(|d| d.below_floor())
+                .map(|disk| ActiveHold::DiskSpace {
+                    target: DiskTarget::WorkingDir,
+                    disk,
+                })
+        })
+    }
+}
+
 /// Which source constrained `StaticLimits::max_admissible_bytes()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StaticBound {
@@ -345,6 +462,7 @@ pub enum WaitBlockReason {
     Memory,
     Busy,
     Queue,
+    Hold(ActiveHold),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -394,6 +512,43 @@ pub fn decide_with_wait(
             }
         }
     }
+}
+
+/// Apply host and disk holds after busy-slot and static-limit checks, before dynamic headroom.
+#[must_use]
+pub fn decide_with_hold(
+    budget: Budget,
+    static_limits: StaticLimits,
+    request: NonZeroU64,
+    slot_free: bool,
+    hold: Option<ActiveHold>,
+    queue_allows_now: bool,
+    can_wait: bool,
+) -> AdmissionAction {
+    if !can_wait && !slot_free {
+        return AdmissionAction::Defer(WaitBlockReason::Busy);
+    }
+    if !static_limits.can_ever_fit(request) {
+        return AdmissionAction::Defer(WaitBlockReason::Memory);
+    }
+    if !slot_free {
+        return AdmissionAction::Queue(WaitBlockReason::Busy);
+    }
+    if let Some(h) = hold {
+        return if can_wait {
+            AdmissionAction::Queue(WaitBlockReason::Hold(h))
+        } else {
+            AdmissionAction::Defer(WaitBlockReason::Hold(h))
+        };
+    }
+    decide_with_wait(
+        budget,
+        static_limits,
+        request,
+        true,
+        queue_allows_now,
+        can_wait,
+    )
 }
 
 /// Parse a bounded wait duration into milliseconds.

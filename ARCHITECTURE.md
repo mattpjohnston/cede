@@ -40,8 +40,7 @@ pages and pages being written. Active cache and memory-backed files count as
 used. If Cede cannot read the breakdown, it counts all of `memory.current` as
 used and says so in the receipt. Linux may keep a file on the inactive list
 even when builds read it often. Dropping it costs a disk read, not data.
-Holding new work while disk pressure is high is planned in
-[#36](https://github.com/mattpjohnston/cede/issues/36). Cede uses the smallest
+Cede holds new work while host disk pressure is high. Cede uses the smallest
 remaining allowance across both `memory.max` and `memory.high` on every visible
 group, or the host's available memory after a 15% reserve, whichever is lower.
 The reserve is a starting estimate, not a guarantee. Cede records the binding
@@ -284,6 +283,35 @@ loop through an `eventfd`, closes pending job and control channels so active
 clients fail instead of hanging, refuses new requests, and exits with that
 error. Connection threads also check service health immediately before releasing
 `GO` so a buffered command from a dead owner never starts a command.
+
+## Host pressure and disk space holds
+
+Cede holds new work under three conditions. Running jobs carry on untouched.
+
+- Host memory pressure in `/proc/pressure/memory` (`full avg10`) rises above
+  20.00%, and stays held until it falls below 10.00%.
+- Host disk pressure in `/proc/pressure/io` (`full avg10`) rises above 30.00%,
+  and stays held until it falls below 15.00%.
+- Free disk space on the state directory filesystem or the job's working
+  directory filesystem falls below 5 GiB or 5% of total space, whichever is
+  smaller.
+
+Full swap alone never holds work. A request with `--wait` enters the queue with
+the hold detail. A request without `--wait` exits 75 with `outcome.reason` set
+to `busy` and the hold detail in the optional `hold` field so schema 3 stays
+readable by older Cede binaries. Direct `cede run` without `--service` runs the
+same hold check once. A child submitted by a running job is held too. A parent
+that waits synchronously for that child stays running and holds its memory until
+the hold lifts or the child's wait deadline expires.
+
+After a hold ends, the scheduler rechecks all limits and starts waiting jobs one
+at a time with a fresh sample after each launch. If a reading cannot be read,
+`status` and `doctor` say so and Cede carries on without that hold. Kernels
+without PSI still work. Filesystem probes run off the owner thread on a bounded
+short-lived thread with a 500 ms timeout and a cap of 8 stuck workers. Timed-out
+mounts return an error right away until the stuck probe finishes so a hung
+network mount cannot block the service or healthy mounts. `status` reports any
+active hold, its reading, and its level even when nothing is waiting.
 
 ## What Cede does not decide
 

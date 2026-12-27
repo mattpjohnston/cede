@@ -1,9 +1,13 @@
 //! Coalescing sampler thread that measures memory, per-job usage, and the shared slot lock.
-use super::{OwnerMessage, RuntimeHealth, SamplerMessage, ScopeTarget, boottime_nanos};
+use super::{DiskTarget, OwnerMessage, RuntimeHealth, SamplerMessage, ScopeTarget, boottime_nanos};
 use crate::{
     linux::{
-        MemorySample, memory_with_cgroup_for_service, process::process_identity,
-        read_cgroup_limits, try_acquire_shared_slot, usage::job_bytes,
+        MemorySample,
+        host::{DiskProber, HostObservation, read_host_observation, read_job_disks},
+        memory_with_cgroup_for_service,
+        process::process_identity,
+        read_cgroup_limits, try_acquire_shared_slot,
+        usage::job_bytes,
     },
     receipt::now_unix_ms,
 };
@@ -59,6 +63,8 @@ pub(super) fn to_scheduler_sample(
             .collect(),
         slot_free,
         scope_usage,
+        host: cede::HostReadings::default(),
+        job_disks: BTreeMap::new(),
     }
 }
 
@@ -83,22 +89,36 @@ pub(super) fn sampler_loop(
     sampler_rx: &mpsc::Receiver<SamplerMessage>,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: Arc<RuntimeHealth>,
+    disk_prober: &DiskProber,
 ) {
-    sampler_loop_with(
+    sampler_loop_inner(
         state_dir,
         sampler_rx,
         owner_tx,
         health,
         memory_with_cgroup_for_service,
+        Some(disk_prober),
     );
 }
 
+#[cfg(test)]
 pub(super) fn sampler_loop_with(
     state_dir: &Path,
     sampler_rx: &mpsc::Receiver<SamplerMessage>,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: Arc<RuntimeHealth>,
+    sample_memory: impl FnMut() -> anyhow::Result<MemorySample>,
+) {
+    sampler_loop_inner(state_dir, sampler_rx, owner_tx, health, sample_memory, None);
+}
+
+fn sampler_loop_inner(
+    state_dir: &Path,
+    sampler_rx: &mpsc::Receiver<SamplerMessage>,
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    health: Arc<RuntimeHealth>,
     mut sample_memory: impl FnMut() -> anyhow::Result<MemorySample>,
+    disk_prober: Option<&DiskProber>,
 ) {
     let mut death_guard = SamplerDeathGuard {
         owner_tx: owner_tx.clone(),
@@ -109,7 +129,7 @@ pub(super) fn sampler_loop_with(
     let mut held_slot: Option<(u64, File)> = None;
 
     while let Ok(mut message) = sampler_rx.recv() {
-        let mut latest_read: Option<(u64, Vec<ScopeTarget>)> = None;
+        let mut latest_read: Option<(u64, Vec<ScopeTarget>, Vec<DiskTarget>)> = None;
         loop {
             match message {
                 SamplerMessage::AdoptSlot(file) => {
@@ -119,8 +139,9 @@ pub(super) fn sampler_loop_with(
                 SamplerMessage::Read {
                     sample_gen,
                     targets,
+                    disk_targets,
                 } => {
-                    latest_read = Some((sample_gen, targets));
+                    latest_read = Some((sample_gen, targets, disk_targets));
                 }
                 SamplerMessage::ReleaseSlot { hold_id } => {
                     if held_slot
@@ -140,12 +161,22 @@ pub(super) fn sampler_loop_with(
                 Err(_) => break,
             }
         }
-        let Some((sample_gen, targets)) = latest_read else {
+        let Some((sample_gen, targets, disk_targets)) = latest_read else {
             continue;
         };
         // Measure running jobs before reading free memory so memory allocated
         // between the two readings cannot count as free twice.
         let scope_usage = measure_targets(&targets);
+        let (host_obs, job_disks) = if let Some(prober) = disk_prober {
+            let obs = read_host_observation(state_dir, prober);
+            let disks = read_job_disks(&obs, &disk_targets, prober);
+            (Some(Box::new(obs)), disks)
+        } else {
+            (None, BTreeMap::new())
+        };
+        let readings = host_obs
+            .as_deref()
+            .map_or_default(HostObservation::readings);
         let sampled = sample_memory().and_then(|memory_sample| {
             let slot_hold = if let Some((hold_id, _)) = &held_slot {
                 Some(*hold_id)
@@ -158,7 +189,9 @@ pub(super) fn sampler_loop_with(
             };
             let sampled_at_unix_ms = now_unix_ms()?;
             let boot_ns = boottime_nanos();
-            let sample = to_scheduler_sample(&memory_sample, slot_hold.is_some(), scope_usage);
+            let mut sample = to_scheduler_sample(&memory_sample, slot_hold.is_some(), scope_usage);
+            sample.host = readings;
+            sample.job_disks = job_disks;
             Ok((
                 memory_sample,
                 sample,
@@ -174,6 +207,7 @@ pub(super) fn sampler_loop_with(
                     sample,
                     slot_hold,
                     memory_sample: Box::new(memory_sample),
+                    host_obs,
                     sampled_at_unix_ms,
                     boot_ns,
                 }

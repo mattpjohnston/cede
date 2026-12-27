@@ -2949,3 +2949,101 @@ fn run_service_refusals_keep_message_and_exit_code_without_fallback() {
     assert!(!err.contains("unknown"), "{err}");
     server.join().unwrap();
 }
+
+#[test]
+fn hold_receipts_validate_and_render_across_views() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let mut base = termination_base_receipt();
+    base["outcome"] = serde_json::json!({"kind": "deferred", "reason": "busy"});
+    for (hold_json, phrase) in [
+        (
+            r#"{"kind":"memory_pressure","avg10_percent":25.5,"hold_above_percent":20.0,"resume_below_percent":10.0}"#,
+            "25.50%",
+        ),
+        (
+            r#"{"kind":"disk_pressure","avg10_percent":32.0,"hold_above_percent":30.0,"resume_below_percent":15.0}"#,
+            "32.00%",
+        ),
+        (
+            r#"{"kind":"disk_space","target":"working_dir","available_bytes":100,"total_bytes":10000,"floor_bytes":500}"#,
+            "working directory filesystem",
+        ),
+    ] {
+        let mut r = base.clone();
+        r["hold"] = serde_json::from_str(hold_json).unwrap();
+        std::fs::write(&file, r.to_string()).unwrap();
+        let ins = run_cede(state.path(), &["inspect", ID]);
+        assert!(
+            ins.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ins.stderr)
+        );
+        assert!(String::from_utf8_lossy(&ins.stdout).contains(phrase));
+        let exp = run_cede(state.path(), &["explain", ID]);
+        assert!(exp.status.success());
+        assert!(String::from_utf8_lossy(&exp.stdout).contains(phrase));
+    }
+    for (outcome_json, hold_json) in [
+        (
+            r#"{"kind":"exited","code":0}"#,
+            r#"{"kind":"memory_pressure","avg10_percent":25.0,"hold_above_percent":20.0,"resume_below_percent":10.0}"#,
+        ),
+        (
+            r#"{"kind":"deferred","reason":"busy"}"#,
+            r#"{"kind":"memory_pressure","avg10_percent":5.0,"hold_above_percent":20.0,"resume_below_percent":10.0}"#,
+        ),
+        (
+            r#"{"kind":"deferred","reason":"busy"}"#,
+            r#"{"kind":"disk_space","target":"state_dir","available_bytes":500,"total_bytes":10000,"floor_bytes":500}"#,
+        ),
+    ] {
+        let mut r = base.clone();
+        r["outcome"] = serde_json::from_str(outcome_json).unwrap();
+        r["hold"] = serde_json::from_str(hold_json).unwrap();
+        std::fs::write(&file, r.to_string()).unwrap();
+        assert!(
+            !run_cede(state.path(), &["inspect", ID, "--json"])
+                .status
+                .success()
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_reports_unreadable_host_readings_without_low_false_positive() {
+    let state = tempdir().unwrap();
+    let readings = state.path().join("host.json");
+    std::fs::write(
+        &readings,
+        r#"{"memory_pressure":{"error":"PSI unavailable"},"disk_pressure":{"error":"PSI unavailable"},"state_disk":{"error":"mount timed out"}}"#,
+    )
+    .unwrap();
+    let out = Command::new(BIN)
+        .env("XDG_STATE_HOME", state.path())
+        .env("CEDE_TEST_HOST_READINGS", &readings)
+        .args(["doctor"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("Host memory pressure could not be read."),
+        "{text}"
+    );
+    assert!(text.contains("PSI unavailable"), "{text}");
+    assert!(text.contains("mount timed out"), "{text}");
+    assert!(!text.contains("0.00%"), "{text}");
+    let json_out = Command::new(BIN)
+        .env("XDG_STATE_HOME", state.path())
+        .env("CEDE_TEST_HOST_READINGS", &readings)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert!(v["host_checks"]["memory_pressure_avg10"].is_null());
+    assert!(v["host_checks"]["disk_pressure_avg10"].is_null());
+    assert!(v["host_checks"]["state_disk_available_bytes"].is_null());
+}

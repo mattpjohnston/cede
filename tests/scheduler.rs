@@ -4,11 +4,15 @@ use cede::scheduler::{
     Reserved, RunRequest, Sample, SavePhase, SchedulerConfig, SchedulerState, ScopeInfo,
     TeardownRunner,
 };
-use cede::{GroupMemory, MAX_QUEUE_BYPASSES, WaitBlockReason};
+use cede::{
+    DISK_FLOOR_BYTES, DISK_FLOOR_PCT, DiskSpace, GroupMemory, HostReadings, IO_HOLD_BPS,
+    IO_RESUME_BPS, MAX_QUEUE_BYPASSES, MEM_HOLD_BPS, MEM_RESUME_BPS, WaitBlockReason,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
 const NS_PER_MS: u128 = 1_000_000;
 
 fn pool(max: u64, cur: u64) -> Sample {
@@ -26,6 +30,15 @@ fn pool(max: u64, cur: u64) -> Sample {
         groups: vec![g],
         slot_free: true,
         scope_usage: BTreeMap::new(),
+        host: HostReadings {
+            mem_pressure_bps: Some(0),
+            io_pressure_bps: Some(0),
+            state_disk: Some(DiskSpace {
+                available_bytes: 50 * GIB,
+                total_bytes: 100 * GIB,
+            }),
+        },
+        job_disks: BTreeMap::new(),
     }
 }
 fn req(id: u128, parent: Option<u128>, bytes: u64, wait_ms: u64) -> RunRequest {
@@ -257,11 +270,57 @@ impl TraceGen {
             "/pool"
         });
         s.slot_free = self.range(5) != 0;
+        let mem_vals = [
+            None,
+            Some(0),
+            Some(1_000),
+            Some(1_500),
+            Some(2_000),
+            Some(2_500),
+        ];
+        let io_vals = [
+            None,
+            Some(0),
+            Some(1_500),
+            Some(2_000),
+            Some(3_000),
+            Some(3_500),
+        ];
+        let disk_vals = [
+            None,
+            Some(DiskSpace {
+                available_bytes: 2 * GIB,
+                total_bytes: 100 * GIB,
+            }),
+            Some(DiskSpace {
+                available_bytes: 50 * GIB,
+                total_bytes: 100 * GIB,
+            }),
+        ];
+        if tight {
+            s.host = HostReadings {
+                mem_pressure_bps: self.pick(&mem_vals),
+                io_pressure_bps: self.pick(&io_vals),
+                state_disk: self.pick(&disk_vals),
+            };
+        }
         for (&id, j) in st.jobs() {
             if matches!(j.phase, JobPhase::Running { .. } | JobPhase::Draining(_))
                 || is_adopted(&j.phase)
             {
                 s.scope_usage.insert(id, self.range(5) * 12 * MIB);
+            }
+            if tight
+                && matches!(j.phase, JobPhase::Pending(_) | JobPhase::Queued(_))
+                && self.range(6) == 0
+            {
+                s.job_disks.insert(
+                    id,
+                    Some(DiskSpace {
+                        available_bytes: 100 * MIB,
+                        total_bytes: 10 * GIB,
+                    }),
+                );
             }
         }
         s
@@ -315,7 +374,7 @@ impl TraceGen {
             return Event::CancelSignaled(r, id);
         }
         let ids: Vec<JobId> = d.st.jobs().keys().copied().collect();
-        match self.range(13) {
+        match self.range(14) {
             0..=2 => {
                 self.1 += 1;
                 let parents: Vec<JobId> = ids
@@ -364,6 +423,7 @@ impl TraceGen {
                 Event::TimerFired(self.2)
             }
             11 if !ids.is_empty() => Event::WorkerDied(self.pick(&ids)),
+            12 => Event::HostReadingsUpdated(self.sample(&d.st, true).host),
             _ => self.effect_ev(d, false),
         }
     }
@@ -448,10 +508,43 @@ struct RefModel {
     done: BTreeSet<JobId>,
     accepted_cancels: BTreeMap<ReplyId, JobId>,
     sigterm_sent: BTreeSet<JobId>,
+    // [mem_held, io_held, state_disk_held]
+    holds: [bool; 3],
+    pace_release: bool,
+    paced_starting: Option<JobId>,
     stopped: bool,
     exited: bool,
 }
+fn ref_disk_below_floor(d: DiskSpace) -> bool {
+    let pct = u128::from(d.total_bytes) * u128::from(DISK_FLOOR_PCT) / 100;
+    d.total_bytes > 0 && u128::from(d.available_bytes) < u128::from(DISK_FLOOR_BYTES).min(pct)
+}
 impl RefModel {
+    fn update_holds(&mut self, h: HostReadings) {
+        self.holds[0] = match h.mem_pressure_bps {
+            None => false,
+            Some(v) if self.holds[0] => v >= MEM_RESUME_BPS,
+            Some(v) => v > MEM_HOLD_BPS,
+        };
+        self.holds[1] = match h.io_pressure_bps {
+            None => false,
+            Some(v) if self.holds[1] => v >= IO_RESUME_BPS,
+            Some(v) => v > IO_HOLD_BPS,
+        };
+        self.holds[2] = h.state_disk.is_some_and(ref_disk_below_floor);
+    }
+    fn any_host_hold(&self) -> bool {
+        self.holds.iter().any(|&b| b)
+    }
+    fn job_held(&self, sm: &Sample, id: JobId) -> bool {
+        self.any_host_hold()
+            || sm
+                .job_disks
+                .get(&id)
+                .copied()
+                .flatten()
+                .is_some_and(ref_disk_below_floor)
+    }
     fn without(&self, skip: JobId) -> Nodes {
         let mut copy = self.reserving.clone();
         if let Some((parent, _)) = copy.remove(&skip) {
@@ -606,7 +699,64 @@ impl RefModel {
             _ => {}
         }
     }
+    fn clear_paced(&mut self, id: JobId) {
+        if self.paced_starting == Some(id) {
+            self.paced_starting = None;
+        }
+    }
+    fn on_hold_event(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>) -> bool {
+        let pre = ctx.pre.jobs();
+        match ctx.trace.last().expect("ev") {
+            Event::HostReadingsUpdated(h) if !ctx.pre.is_stopping() => {
+                self.update_holds(*h);
+                if self.any_host_hold() && !ctx.pre.queue(PoolId::DEFAULT).expect("q").is_empty() {
+                    self.pace_release = true;
+                }
+                let ok = pre.iter().all(|(id, j)| {
+                    !matches!(j.phase, JobPhase::Running { .. } | JobPhase::Adopted { .. })
+                        || (no_teardown(ctx.fx, id.0) && !has_sig(ctx.fx, *id))
+                });
+                ctx.ok(ok, "host reading touched running jobs");
+                true
+            }
+            Event::HostReadingsUpdated(_) => true,
+            Event::LaunchStarted(id) => {
+                if self.paced_starting == Some(*id) {
+                    self.paced_starting = None;
+                    if !ctx.pre.is_stopping()
+                        && st.queue(PoolId::DEFAULT).expect("q").is_empty()
+                        && !self.any_host_hold()
+                    {
+                        self.pace_release = false;
+                    }
+                }
+                true
+            }
+            Event::ScopeTornDown(id)
+            | Event::LaunchFailed { id, .. }
+            | Event::WorkerDied(id)
+            | Event::ReceiptSaved(id, ..) => {
+                if matches!(
+                    ctx.trace.last(),
+                    Some(
+                        Event::ScopeTornDown(_)
+                            | Event::LaunchFailed { .. }
+                            | Event::WorkerDied(_)
+                            | Event::ReceiptSaved(_, SavePhase::Final, _)
+                            | Event::ReceiptSaved(_, SavePhase::Uncollected, Err(_))
+                    )
+                ) {
+                    self.clear_paced(*id);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
     fn on_event(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>) {
+        if self.on_hold_event(st, ctx) {
+            return;
+        }
         let pre = ctx.pre.jobs();
         let ph = |id| pre.get(id).map(|j| &j.phase);
         match ctx.trace.last().expect("ev") {
@@ -627,8 +777,12 @@ impl RefModel {
                     }
                 }
             }
-            Event::LaunchFailed { id, scope: None } => {
-                if matches!(ph(id), Some(JobPhase::Preparing(_))) {
+            Event::LaunchFailed { id, .. } => {
+                if matches!(
+                    ctx.trace.last(),
+                    Some(Event::LaunchFailed { scope: None, .. })
+                ) && matches!(ph(id), Some(JobPhase::Preparing(_)))
+                {
                     self.reserving = self.without(*id);
                 }
             }
@@ -727,6 +881,11 @@ impl RefModel {
             return ctx.ok(false, "stale admit");
         };
         ctx.ok(sm.slot_free, "busy slot");
+        ctx.ok(!self.job_held(sm, id), "admitted while held");
+        ctx.ok(
+            self.paced_starting.is_none(),
+            "admitted while paced starting",
+        );
         let (pre, pj) = (ctx.pre.jobs(), &ctx.pre.jobs()[&id]);
         let usage = sample_usage(sm, pre);
         let (fits, zd) = self.fits_with(sm, &usage, pj.req);
@@ -744,20 +903,23 @@ impl RefModel {
         for &(eid, ebyp) in &q[..end] {
             let e_req = pre[&eid].req;
             let e_nested = self.has_reserving_ancestor(pre, e_req);
+            let e_held = self.job_held(sm, eid);
             let (e_mem, e_zd) = self.fits_with(sm, &usage, e_req);
             let e_slot = self.slot_ok(pre, e_req);
-            let e_slot_only = e_mem && !e_slot;
+            let e_slot_only = !e_held && e_mem && !e_slot;
             let exempt = zd || (nested && e_slot_only);
             ctx.ok(exempt || ebyp < MAX_QUEUE_BYPASSES, "bypassed capped");
             let e_blocked = !e_zd && if e_nested { mem_capped } else { any_capped };
-            ctx.ok(!(e_mem && e_slot && !e_blocked), "overtook fitting");
+            ctx.ok(e_held || !e_mem || !e_slot || e_blocked, "overtook fitting");
             any_capped |= ebyp >= MAX_QUEUE_BYPASSES;
             mem_capped |= !e_slot_only && ebyp >= MAX_QUEUE_BYPASSES;
         }
         if !zd {
             for (eid, b) in &mut q[..end] {
                 let e_req = pre[eid].req;
-                let e_slot_only = self.fits_with(sm, &usage, e_req).0 && !self.slot_ok(pre, e_req);
+                let e_held = self.job_held(sm, *eid);
+                let e_slot_only =
+                    !e_held && self.fits_with(sm, &usage, e_req).0 && !self.slot_ok(pre, e_req);
                 if !(nested && e_slot_only) {
                     *b += 1;
                 }
@@ -765,30 +927,65 @@ impl RefModel {
         }
         if let Some(pos) = q_pos {
             q.remove(pos);
+            if self.pace_release {
+                self.paced_starting = Some(id);
+            }
         }
         let parent = pj.req.parent.filter(|k| self.reserving.contains_key(k));
         let bytes = pj.req.requested_bytes.get();
         self.reserving.insert(id, (parent, bytes));
         self.admit_gen.insert(id, ctx.pre.sample_gen());
     }
-    fn check_fx(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>) {
+    fn prepare_live_q(&mut self, ctx: &StepCtx<'_>) -> (Vec<(JobId, u32)>, bool) {
         let pre = ctx.pre.jobs();
-        let mut live_q = Vec::new();
-        if let Some((sm, boot_ns)) = ctx.fresh {
-            for &id in ctx.pre.queue(PoolId::DEFAULT).expect("pool") {
-                if let JobPhase::Queued(q) = &pre[&id].phase
-                    && u128::from(boot_ns) < q.deadline_ns
-                    && q.cgroup == sm.cgroup
-                    && static_ok(sm, pre[&id].req)
-                {
-                    live_q.push((id, q.bypasses));
+        let (mut live_q, mut any_queued_held) = (Vec::new(), false);
+        let Some((sm, boot_ns)) = ctx.fresh else {
+            return (live_q, false);
+        };
+        self.update_holds(sm.host);
+        if self.any_host_hold() && !ctx.pre.queue(PoolId::DEFAULT).expect("pool").is_empty() {
+            self.pace_release = true;
+        }
+        if let Some(pid) = self.paced_starting
+            && !pre.get(&pid).is_some_and(|j| {
+                matches!(
+                    j.phase,
+                    JobPhase::Preparing(_)
+                        | JobPhase::Persisting(..)
+                        | JobPhase::Releasing(_)
+                        | JobPhase::Starting { .. }
+                )
+            })
+        {
+            self.paced_starting = None;
+        }
+        for &id in ctx.pre.queue(PoolId::DEFAULT).expect("pool") {
+            if let JobPhase::Queued(q) = &pre[&id].phase
+                && u128::from(boot_ns) < q.deadline_ns
+                && q.cgroup == sm.cgroup
+                && static_ok(sm, pre[&id].req)
+            {
+                if self.job_held(sm, id) {
+                    any_queued_held = true;
+                    self.pace_release = true;
                 }
+                live_q.push((id, q.bypasses));
             }
         }
+        (live_q, any_queued_held)
+    }
+    fn check_fx(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>) {
+        let pre = ctx.pre.jobs();
+        let (mut live_q, any_queued_held) = self.prepare_live_q(ctx);
+        let mut promoted_q = 0usize;
+        let pace_before = self.pace_release;
         for e in ctx.fx {
             match e {
                 Effect::PrepareScope(id, p, ..) => {
                     ctx.ok(!self.adopted.contains(id), "adopted re-prepared");
+                    if matches!(pre.get(id).map(|j| &j.phase), Some(JobPhase::Queued(_))) {
+                        promoted_q += 1;
+                    }
                     self.check_admit(ctx, *id, *p, &mut live_q);
                 }
                 Effect::ReleaseGo(id, comp) => {
@@ -816,8 +1013,11 @@ impl RefModel {
                         self.never_start.insert(*id);
                     }
                 }
-                Effect::NotifyClient(_, ClientNotice::Queued { id, .. }) => {
+                Effect::NotifyClient(_, ClientNotice::Queued { id, reason, .. }) => {
                     self.announced.insert(*id);
+                    if matches!(reason, WaitBlockReason::Hold(_)) {
+                        self.pace_release = true;
+                    }
                     live_q.push((*id, 0));
                 }
                 Effect::NotifyClient(_, ClientNotice::Rejected(id, "queue full")) => {
@@ -840,6 +1040,29 @@ impl RefModel {
             }
         }
         if ctx.fresh.is_some() {
+            if pace_before {
+                ctx.ok(
+                    promoted_q <= 1,
+                    "promoted more than one waiter while pacing",
+                );
+            }
+            let any_post_held = st.queue(PoolId::DEFAULT).expect("pool").iter().any(|qid| {
+                matches!(
+                    st.jobs().get(qid).map(|j| &j.phase),
+                    Some(JobPhase::Queued(q)) if matches!(q.reason, WaitBlockReason::Hold(_))
+                )
+            });
+            if any_post_held {
+                self.pace_release = true;
+            }
+            if promoted_q == 0
+                && self.paced_starting.is_none()
+                && !self.any_host_hold()
+                && !any_queued_held
+                && !any_post_held
+            {
+                self.pace_release = false;
+            }
             for &(qid, want_byp) in &live_q {
                 if let Some(JobPhase::Queued(q)) = st.jobs().get(&qid).map(|j| &j.phase) {
                     ctx.ok(q.bypasses == want_byp, "bypasses mismatch");
@@ -848,7 +1071,10 @@ impl RefModel {
         }
     }
     fn check_no_runnable_waiter(&self, st: &SchedulerState, ctx: &StepCtx<'_>, sm: &Sample) {
-        if !sm.slot_free || !sm.groups.iter().any(|g| g.max_bytes.is_some()) {
+        if !sm.slot_free
+            || !sm.groups.iter().any(|g| g.max_bytes.is_some())
+            || self.paced_starting.is_some()
+        {
             return;
         }
         let usage = sample_usage(sm, st.jobs());
@@ -858,12 +1084,16 @@ impl RefModel {
             let JobPhase::Queued(q) = &job.phase else {
                 continue;
             };
+            let held = self.job_held(sm, qid);
             let nested = self.has_reserving_ancestor(st.jobs(), job.req);
             let (mem, zd) = self.fits_with(sm, &usage, job.req);
             let slot = self.slot_ok(st.jobs(), job.req);
-            let slot_only = mem && !slot;
+            let slot_only = !held && mem && !slot;
             let blocked = !zd && if nested { mem_capped } else { any_capped };
-            ctx.ok(!(mem && slot && !blocked), "runnable waiter left queued");
+            ctx.ok(
+                held || !mem || !slot || blocked,
+                "runnable waiter left queued",
+            );
             any_capped |= q.bypasses >= MAX_QUEUE_BYPASSES;
             mem_capped |= !slot_only && q.bypasses >= MAX_QUEUE_BYPASSES;
         }
@@ -931,13 +1161,17 @@ impl RefModel {
                 total_reserved: rb,
                 total_used: ub,
                 jobs,
+                holds,
                 ..
             },
         )) = reply
         else {
             return ctx.ok(false, "missing status");
         };
-        let st_ok = rb == u64::try_from(want_res).unwrap_or(u64::MAX) && ub <= rb;
+        let want_holds = self.holds.iter().filter(|&&b| b).count();
+        let st_ok = rb == u64::try_from(want_res).unwrap_or(u64::MAX)
+            && ub <= rb
+            && holds.len() == want_holds;
         ctx.ok(st_ok, "status");
         for id in self.announced.difference(&self.done) {
             ctx.ok(jobs.iter().any(|(jid, _)| jid == id), "announced missing");
@@ -2096,4 +2330,75 @@ fn nested_cancel_gives_each_job_at_most_one_sigterm_round() {
     assert!(repeat_ok(&d.cancel(8, 6, 3_300), 8, 6));
     d.step(Event::JobExited(JobId(6), ExitOutcome::Lost));
     assert!(detached(&d.step(Event::WorkerDied(JobId(6))), 6, false));
+}
+
+#[test]
+fn holds_hysteresis_child_and_paced_release() {
+    let (mut d, ok) = (Driver::default(), pool(200 * MIB, 0));
+    // Running parent carries on when a hold starts; its zero-delta child is held too.
+    d.start(1, None, 40 * MIB, 10, &ok, 1_000);
+    let mut mem_hi = ok.clone();
+    mem_hi.host.mem_pressure_bps = Some(2_500);
+    let fx = d.step(Event::HostReadingsUpdated(mem_hi.host));
+    assert!(no_teardown(&fx, 1) && !has_sig(&fx, JobId(1)));
+    let st_fx = d.step(Event::ControlQuery(
+        ReplyId(1),
+        QueryKind::Status {
+            include_queued: true,
+        },
+    ));
+    assert!(st_fx.iter().any(|e| matches!(
+        e,
+        Effect::ReplyControl(ReplyId(1), ControlSnapshot::Status { holds, .. }) if holds.len() == 1
+    )));
+
+    d.submit(2, req(2, Some(1), 20 * MIB, 0));
+    let fx = d.reply(mem_hi.clone(), 2_000);
+    assert!(saved(
+        &fx,
+        2,
+        Outcome::Deferred(WaitBlockReason::Hold(cede::ActiveHold::MemoryPressure(
+            2_500
+        )))
+    ));
+    d.save_ok(2, SavePhase::Final);
+
+    // Two waiting jobs queue under hold, stay queued inside hysteresis, then release one at a time.
+    d.submit(3, req(3, None, 20 * MIB, 60_000));
+    d.submit(4, req(4, None, 20 * MIB, 60_000));
+    let fx = d.reply(mem_hi, 3_000);
+    assert!(!prepared(&fx, 3) && !prepared(&fx, 4));
+    let mut mid = ok.clone();
+    mid.host.mem_pressure_bps = Some(1_500);
+    d.step(Event::TimerFired(3_500));
+    let fx = d.reply(mid, 3_500);
+    assert!(!prepared(&fx, 3) && !prepared(&fx, 4));
+
+    // Hold clears: only job 3 promotes; job 4 waits for LaunchStarted(3) and a fresh reading.
+    d.step(Event::TimerFired(4_000));
+    let fx = d.reply(ok.clone(), 4_000);
+    assert!(prepared(&fx, 3) && !prepared(&fx, 4));
+    d.step(ev_prep(JobId(3), 13, ok.clone()));
+    d.save_ok(3, SavePhase::Uncollected);
+    let fx = d.reply(ok.clone(), 4_200);
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::ReleaseGo(JobId(3), _)))
+            && !prepared(&fx, 4)
+    );
+    let fx = d.step(Event::LaunchStarted(JobId(3)));
+    assert!(fx.iter().any(|e| matches!(e, Effect::RequestSample { .. })));
+
+    // If the fresh reading spikes on disk pressure, job 4 stays held instead of starting.
+    let mut io_hi = ok.clone();
+    io_hi.host.io_pressure_bps = Some(3_500);
+    let fx = d.reply(io_hi, 4_500);
+    assert!(!prepared(&fx, 4));
+
+    // Unreadable PSI clears the hold so job 4 promotes on the next reading.
+    let mut unread = ok.clone();
+    unread.host.io_pressure_bps = None;
+    d.step(Event::TimerFired(5_000));
+    let fx = d.reply(unread, 5_000);
+    assert!(prepared(&fx, 4));
 }

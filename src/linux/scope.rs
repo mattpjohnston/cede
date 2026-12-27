@@ -73,7 +73,7 @@ pub struct PreparedScope {
     // before ChildGuard reaps the helper process.
     sock: OwnedFd,
     child: ChildGuard,
-    dir_pin: Option<PinnedDir>,
+    dir_pin: Option<std::sync::Arc<PinnedDir>>,
     env: Option<CallerEnv>,
     pub memory: Memory,
     pub boundary: Boundary,

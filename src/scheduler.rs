@@ -8,10 +8,10 @@ use alloc::{string::String, vec, vec::Vec};
 use core::num::NonZeroU64;
 
 use crate::{
-    AdmissionAction, Budget, Decision, EffectiveLimits, GroupMemory, MAX_QUEUE_BYPASSES,
-    MAX_WAIT_MS, StaticLimits, WaitBlockReason, competing_reserved_bytes, decide_with_wait,
-    effective_cgroup_limits, is_deadline_reached, subtree_reserved_bytes, subtree_used_bytes,
-    target_identity_matches,
+    ActiveHold, AdmissionAction, Budget, Decision, DiskSpace, EffectiveLimits, GroupMemory,
+    HoldState, HostReadings, MAX_QUEUE_BYPASSES, MAX_WAIT_MS, StaticLimits, WaitBlockReason,
+    competing_reserved_bytes, decide_with_hold, effective_cgroup_limits, is_deadline_reached,
+    subtree_reserved_bytes, subtree_used_bytes, target_identity_matches,
 };
 
 const NS_PER_MS: u128 = 1_000_000;
@@ -59,6 +59,7 @@ enum WaitFit {
     Ready,
     Memory,
     Slot,
+    Hold(ActiveHold),
 }
 #[derive(Clone, Copy)]
 struct QueuedEval {
@@ -97,6 +98,8 @@ pub struct Sample {
     pub groups: Vec<GroupMemory>,
     pub slot_free: bool,
     pub scope_usage: BTreeMap<JobId, u64>,
+    pub host: HostReadings,
+    pub job_disks: BTreeMap<JobId, Option<DiskSpace>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopeInfo {
@@ -189,6 +192,7 @@ pub enum ControlSnapshot {
         total_reserved: u64,
         total_used: u64,
         jobs: Vec<(JobId, JobView)>,
+        holds: Vec<ActiveHold>,
     },
     Inspect(Option<JobView>),
     CancelAccepted(JobId, JobView),
@@ -203,6 +207,7 @@ pub enum Event {
     },
     RunSubmitted(ConnId, RunRequest),
     ClientDisconnected(ConnId),
+    HostReadingsUpdated(HostReadings),
     SampleReady {
         sample_gen: u64,
         sample: Sample,
@@ -357,6 +362,9 @@ pub struct SchedulerState {
     sample_in_flight: Option<u64>,
     last_sample_ns: Option<u64>,
     last_usage: BTreeMap<JobId, u64>,
+    holds: HoldState,
+    pace_release: bool,
+    paced_starting: Option<JobId>,
     armed_timer: Option<u64>,
     stopping: bool,
     exited: bool,
@@ -417,6 +425,7 @@ impl SchedulerState {
                     j.conn = None;
                 }
             }
+            Event::HostReadingsUpdated(readings) => self.on_host_readings(readings, &mut fx),
             Event::SampleReady {
                 sample_gen: g,
                 sample,
@@ -441,17 +450,7 @@ impl SchedulerState {
                 sample,
                 created_scope,
             } => self.on_prepared(id, live, &sample, created_scope, &mut fx),
-            Event::LaunchStarted(id) => {
-                if let Some(JobPhase::Starting { live, cancel }) = self.phase_of(id) {
-                    let scope = live.scope.clone();
-                    self.set_phase(id, JobPhase::Running { live, cancel });
-                    fx.push(Effect::WatchPidfd(id));
-                    if cancel {
-                        self.mark_signaled(id);
-                        fx.push(teardown(id, &scope, true));
-                    }
-                }
-            }
+            Event::LaunchStarted(id) => self.on_launch_started(id, &mut fx),
             Event::LaunchFailed { id, scope } => self.on_failed(id, scope, &mut fx),
             Event::ReceiptSaved(id, ph, r) => self.on_saved(id, ph, r, &mut fx),
             Event::JobExited(id, o) => self.on_exited(id, o, &mut fx),
@@ -586,6 +585,48 @@ impl SchedulerState {
         self.jobs.insert(req.id, job);
         self.request_sample(fx);
     }
+    fn on_host_readings(&mut self, readings: HostReadings, fx: &mut Vec<Effect>) {
+        if self.stopping {
+            return;
+        }
+        let was_held = self.holds.any_host_hold();
+        self.holds.update(readings);
+        if self.holds.any_host_hold() && !self.queue.is_empty() {
+            self.pace_release = true;
+        }
+        if was_held && !self.holds.any_host_hold() && !self.queue.is_empty() {
+            self.request_sample(fx);
+        }
+    }
+    fn on_launch_started(&mut self, id: JobId, fx: &mut Vec<Effect>) {
+        let Some(JobPhase::Starting { live, cancel }) = self.phase_of(id) else {
+            return;
+        };
+        let scope = live.scope.clone();
+        self.set_phase(id, JobPhase::Running { live, cancel });
+        fx.push(Effect::WatchPidfd(id));
+        if cancel {
+            self.mark_signaled(id);
+            fx.push(teardown(id, &scope, true));
+        }
+        if self.paced_starting == Some(id) {
+            self.paced_starting = None;
+            if !self.stopping {
+                if self.queue.is_empty() && !self.holds.any_host_hold() {
+                    self.pace_release = false;
+                }
+                if !self.queue.is_empty()
+                    || self
+                        .jobs
+                        .values()
+                        .any(|j| matches!(j.phase, JobPhase::Pending(_)))
+                {
+                    self.sample_gen = self.sample_gen.saturating_add(1);
+                    self.request_sample(fx);
+                }
+            }
+        }
+    }
     fn on_sample(&mut self, gen_id: u64, s: &Sample, boot: u64, fx: &mut Vec<Effect>) {
         if self.sample_in_flight == Some(gen_id) {
             self.sample_in_flight = None;
@@ -598,6 +639,16 @@ impl SchedulerState {
             return self.request_sample(fx);
         }
         self.last_sample_ns = Some(boot);
+        self.holds.update(s.host);
+        if self.holds.any_host_hold() && !self.queue.is_empty() {
+            self.pace_release = true;
+        }
+        if self
+            .paced_starting
+            .is_some_and(|pid| !self.is_starting_phase(pid))
+        {
+            self.paced_starting = None;
+        }
         self.last_usage.clear();
         for (&id, &b) in &s.scope_usage {
             if let Some(j) = self.jobs.get(&id)
@@ -795,6 +846,9 @@ impl SchedulerState {
     // any cancel reply, releases if held and drops; live-scope phases hold
     // reservations until ScopeTornDown via DetachedCleanup with no outcome.
     fn on_worker_died(&mut self, id: JobId, fx: &mut Vec<Effect>) {
+        if self.paced_starting == Some(id) {
+            self.paced_starting = None;
+        }
         let (scope, sigterm) = match self.phase_of(id) {
             None | Some(JobPhase::Adopted { .. }) => return,
             Some(JobPhase::Pending(_)) => return drop(self.jobs.remove(&id)),
@@ -944,6 +998,7 @@ impl SchedulerState {
                     total_reserved,
                     total_used,
                     jobs,
+                    holds: self.holds.host_holds().into_iter().flatten().collect(),
                 }
             }
         };
@@ -1056,6 +1111,20 @@ impl SchedulerState {
         };
         running < limit
     }
+    fn is_starting_phase(&self, id: JobId) -> bool {
+        self.jobs.get(&id).is_some_and(|j| {
+            matches!(
+                j.phase,
+                JobPhase::Preparing(_)
+                    | JobPhase::Persisting(..)
+                    | JobPhase::Releasing(_)
+                    | JobPhase::Starting { .. }
+            )
+        })
+    }
+    fn job_hold_for(&self, s: &Sample, id: JobId) -> Option<ActiveHold> {
+        self.holds.job_hold(s.job_disks.get(&id).copied().flatten())
+    }
     fn eval_queue(
         &self,
         s: &Sample,
@@ -1074,7 +1143,9 @@ impl SchedulerState {
                 == Decision::Admit;
             let nested = self.has_reserving_ancestor(job.req);
             let slot = self.slot_free_for(running, nested);
-            let fit = if !mem {
+            let fit = if let Some(hold) = self.job_hold_for(s, id) {
+                WaitFit::Hold(hold)
+            } else if !mem {
                 WaitFit::Memory
             } else if s.slot_free && !slot {
                 WaitFit::Slot
@@ -1093,12 +1164,17 @@ impl SchedulerState {
     }
     fn promote_queue(&mut self, s: &Sample, eff: EffectiveLimits, fx: &mut Vec<Effect>) -> bool {
         let mut promoted = false;
+        let mut any_held = false;
         while !self.queue.is_empty() {
             let base = self.subtree(None, (None, 0), None, Some(&s.scope_usage));
             let running = self.running_count();
             let evals = self.eval_queue(s, eff, base, running);
+            if evals.iter().any(|q| matches!(q.fit, WaitFit::Hold(_))) {
+                any_held = true;
+                self.pace_release = true;
+            }
             let mut chosen = None;
-            if s.slot_free {
+            if s.slot_free && self.paced_starting.is_none() {
                 let (mut any_blk, mut mem_blk) = (false, false);
                 for (idx, q) in evals.iter().enumerate() {
                     let blk = !q.zd && if q.nested { mem_blk } else { any_blk };
@@ -1119,6 +1195,9 @@ impl SchedulerState {
                 let id = self.queue.remove(idx).expect("idx");
                 self.start_preparing(id, q.comp, fx);
                 promoted = true;
+                if self.pace_release {
+                    self.paced_starting = Some(id);
+                }
             } else {
                 let (mut any_blk, mut mem_blk) = (false, false);
                 for (&id, q) in self.queue.iter().zip(&evals) {
@@ -1128,8 +1207,11 @@ impl SchedulerState {
                         let blk = !q.zd && if q.nested { mem_blk } else { any_blk };
                         qi.reason = if s.slot_free {
                             match q.fit {
+                                WaitFit::Hold(hold) => WaitBlockReason::Hold(hold),
                                 WaitFit::Slot => WaitBlockReason::Busy,
-                                WaitFit::Ready if blk => WaitBlockReason::Queue,
+                                WaitFit::Ready if blk || self.paced_starting.is_some() => {
+                                    WaitBlockReason::Queue
+                                }
                                 WaitFit::Memory | WaitFit::Ready => WaitBlockReason::Memory,
                             }
                         } else {
@@ -1143,6 +1225,9 @@ impl SchedulerState {
                 }
                 break;
             }
+        }
+        if !promoted && self.paced_starting.is_none() && !self.holds.any_host_hold() && !any_held {
+            self.pace_release = false;
         }
         promoted
     }
@@ -1207,18 +1292,21 @@ impl SchedulerState {
             };
             let (comp, zd) = self.cand_info_at(req, &s.scope_usage, base_val);
             let nested = self.has_reserving_ancestor(req);
-            let q_ok = zd
-                || cache
-                    .as_ref()
-                    .expect("cache")
-                    .2
-                    .iter()
-                    .all(|q| (nested && q.slot_only()) || q.bypasses < self.config.max_bypasses);
-            let bdg = budget_for(s, ef, comp, None);
-            let lim = static_limits(s, ef, req.limit_bytes);
+            let q_ok = self.paced_starting.is_none()
+                && (zd
+                    || cache.as_ref().expect("cache").2.iter().all(|q| {
+                        (nested && q.slot_only()) || q.bypasses < self.config.max_bypasses
+                    }));
             let wait = req.wait_ms > 0;
-            let mut action =
-                decide_with_wait(bdg, lim, req.requested_bytes, s.slot_free, q_ok, wait);
+            let mut action = decide_with_hold(
+                budget_for(s, ef, comp, None),
+                static_limits(s, ef, req.limit_bytes),
+                req.requested_bytes,
+                s.slot_free,
+                self.job_hold_for(s, req.id),
+                q_ok,
+                wait,
+            );
             if !self.slot_free_for(run_val, nested)
                 && matches!(
                     action,
@@ -1248,14 +1336,16 @@ impl SchedulerState {
                         self.reject_pending(id, "queue full", fx);
                         continue;
                     }
+                    if matches!(reason, WaitBlockReason::Hold(_)) {
+                        self.pace_release = true;
+                    }
                     self.enqueue_job(id, reason, comp, t, &s.cgroup, fx);
                     if let Some((_, _, evals)) = &mut cache {
-                        let fit = if reason == WaitBlockReason::Memory {
-                            WaitFit::Memory
-                        } else if s.slot_free && reason == WaitBlockReason::Busy {
-                            WaitFit::Slot
-                        } else {
-                            WaitFit::Ready
+                        let fit = match reason {
+                            WaitBlockReason::Hold(h) => WaitFit::Hold(h),
+                            WaitBlockReason::Memory => WaitFit::Memory,
+                            WaitBlockReason::Busy if s.slot_free => WaitFit::Slot,
+                            WaitBlockReason::Busy | WaitBlockReason::Queue => WaitFit::Ready,
                         };
                         evals.push(QueuedEval {
                             comp,
@@ -1301,6 +1391,9 @@ impl SchedulerState {
         }
     }
     fn drain(&mut self, id: JobId, s: String, o: Option<Outcome>, ab: bool, fx: &mut Vec<Effect>) {
+        if self.paced_starting == Some(id) {
+            self.paced_starting = None;
+        }
         if ab {
             fx.push(Effect::AbortScope(id));
         }
@@ -1311,12 +1404,18 @@ impl SchedulerState {
         self.set_phase(id, JobPhase::Draining(DrainingInfo { scope, next, live }));
     }
     fn finalize(&mut self, id: JobId, out: Outcome, r: Option<ReplyId>, fx: &mut Vec<Effect>) {
+        if self.paced_starting == Some(id) {
+            self.paced_starting = None;
+        }
         if let Some(j) = self.jobs.get_mut(&id) {
             j.phase = JobPhase::Finalizing(out, r, j.uncollected_saved);
             fx.push(Effect::SaveReceipt(id, SavePhase::Final, out, j.reserved));
         }
     }
     fn release_res(&mut self, id: JobId, remove: bool, fx: &mut Vec<Effect>) {
+        if self.paced_starting == Some(id) {
+            self.paced_starting = None;
+        }
         let parent = self.jobs.get(&id).and_then(|j| j.req.parent);
         if remove {
             self.jobs.remove(&id);

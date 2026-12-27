@@ -2,8 +2,8 @@
 use super::read_limits_for_cgroup_path;
 use crate::{
     receipt::{
-        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, Memory, Outcome, Reason, Receipt,
-        WaitReason, WaitRecord, WaitResolution,
+        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, HoldRecord, Memory, Outcome, Reason,
+        Receipt, WaitReason, WaitRecord, WaitResolution,
     },
     view::{ActionPermission, QueueWaitView, WorkloadState, WorkloadView},
 };
@@ -21,13 +21,21 @@ pub struct InspectReply {
 pub struct QueueAnnouncement {
     pub id: Uuid,
     pub reason: WaitReason,
+    pub hold: Option<HoldRecord>,
     pub deadline_unix_ms: u64,
     pub binding_limit: Option<BindingLimit>,
 }
 
 impl QueueAnnouncement {
     pub fn format_queued_line(&self) -> String {
-        if self.reason == WaitReason::Memory
+        if let Some(hold) = &self.hold {
+            format!(
+                "cede: queued until Unix time {} ms waiting for {}. {}",
+                self.deadline_unix_ms,
+                hold.phrase(),
+                hold.sentence(true)
+            )
+        } else if self.reason == WaitReason::Memory
             && let Some(binding) = &self.binding_limit
         {
             format!(
@@ -64,6 +72,7 @@ pub(super) struct QueuedWorkload<'a> {
     pub deadline_unix_ms: u64,
     pub wait_ms: u64,
     pub reason: WaitReason,
+    pub hold: Option<&'a HoldRecord>,
     pub sampled_at_unix_ms: u64,
     pub memory: &'a Memory,
     pub boundary: &'a Boundary,
@@ -130,6 +139,7 @@ pub(super) fn active_view(
         queue: None,
         wait: workload.wait.cloned(),
         outcome: None,
+        hold: None,
         termination: None,
     }
 }
@@ -153,6 +163,7 @@ pub(super) fn starting_snapshot(
         boundary: Some(workload.boundary?.clone()),
         wait: workload.wait.cloned(),
         outcome: Outcome::Uncollected,
+        hold: None,
         termination: None,
     })
 }
@@ -170,6 +181,7 @@ pub(super) fn queued_view(
     view.permissions.push(ActionPermission::Cancel);
     view.queue = Some(QueueWaitView {
         reason: queued.reason,
+        hold: queued.hold.cloned(),
         queued_at_unix_ms: queued.queued_at_unix_ms,
         deadline_unix_ms: queued.deadline_unix_ms,
         wait_ms: queued.wait_ms,
@@ -199,6 +211,7 @@ pub(super) fn queued_snapshot(queued: &QueuedWorkload<'_>, host: &str, actor: u3
         outcome: Outcome::Queued {
             reason: queued.reason,
         },
+        hold: queued.hold.cloned(),
         termination: None,
     }
 }
@@ -253,6 +266,12 @@ pub(super) fn wait_receipt(
         reason: queued.reason,
         resolution,
     };
+    let hold = match end {
+        WaitOutcome::Expired(Reason::Busy) | WaitOutcome::Cancelled | WaitOutcome::Aborted => {
+            queued.hold.cloned()
+        }
+        WaitOutcome::Deferred | WaitOutcome::Expired(_) => None,
+    };
     Receipt {
         schema: CURRENT_SCHEMA,
         id: queued.id,
@@ -266,6 +285,7 @@ pub(super) fn wait_receipt(
         boundary: Some(queued.boundary.clone()),
         wait: Some(wait),
         outcome,
+        hold,
         termination: None,
     }
 }

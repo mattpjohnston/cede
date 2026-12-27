@@ -289,6 +289,7 @@ fn sampler_ignores_stale_release_slot_hold_id() {
         .send(SamplerMessage::Read {
             sample_gen: 1,
             targets: Vec::new(),
+            disk_targets: Vec::new(),
         })
         .expect("read 1");
     let OwnerMessage::SampleReady {
@@ -307,6 +308,7 @@ fn sampler_ignores_stale_release_slot_hold_id() {
         .send(SamplerMessage::Read {
             sample_gen: 2,
             targets: Vec::new(),
+            disk_targets: Vec::new(),
         })
         .expect("read 2");
     let OwnerMessage::SampleReady {
@@ -326,6 +328,7 @@ fn sampler_ignores_stale_release_slot_hold_id() {
         .send(SamplerMessage::Read {
             sample_gen: 3,
             targets: Vec::new(),
+            disk_targets: Vec::new(),
         })
         .expect("read 3");
     let OwnerMessage::SampleReady {

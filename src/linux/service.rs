@@ -115,7 +115,7 @@ enum ControlRequest {
 #[derive(Serialize, Deserialize)]
 enum ControlReply {
     Pong { cancel_authorized: bool },
-    Status(StatusReport),
+    Status(Box<StatusReport>),
     Inspect(Option<Box<WorkloadView>>),
     InspectLive(Option<Box<InspectReply>>),
     Cancel(CancelReport),
@@ -499,7 +499,7 @@ pub enum StatusQuery {
 pub fn query_status(state: &Path) -> Result<StatusQuery> {
     let token = read_owner_token(state).ok();
     match send_control_optional(state, &ControlRequest::Status { token }) {
-        Ok(Some(ControlReply::Status(report))) => Ok(StatusQuery::Live(Box::new(report))),
+        Ok(Some(ControlReply::Status(report))) => Ok(StatusQuery::Live(report)),
         Ok(None) => Ok(StatusQuery::Stopped),
         Err(error) if is_protocol_version_mismatch(&error) => Err(error),
         Ok(Some(_)) | Err(_) => Ok(StatusQuery::Unreachable),
@@ -598,10 +598,16 @@ fn build_live_status(
     cancel_authorized: bool,
 ) -> ControlReply {
     let scan = scan_receipts(&service.dir);
-    let (total_reserved, mut workloads) = match service.runtime.snapshot(&host, uid, now_ms) {
+    let snap = match service.runtime.snapshot(&host, uid, now_ms) {
         Ok(v) => v,
         Err(error) => return ControlReply::Error(format!("{error:#}")),
     };
+    let (total_reserved, mut workloads, holds, host_checks) = (
+        snap.total_reserved,
+        snap.workloads,
+        snap.holds,
+        snap.host_checks,
+    );
     let (cgroup, enforced_limits) = match read_cgroup_limits() {
         Ok(v) => v,
         Err(error) => return ControlReply::Error(format!("{error:#}")),
@@ -649,7 +655,7 @@ fn build_live_status(
     if cancel_authorized {
         permissions.push(ActionPermission::Cancel);
     }
-    ControlReply::Status(StatusReport {
+    ControlReply::Status(Box::new(StatusReport {
         host,
         actor: Some(uid),
         observed_at_unix_ms: now_ms,
@@ -659,12 +665,14 @@ fn build_live_status(
         enforced_limits,
         binding_limit,
         total_reserved_bytes: Some(total_reserved.bytes),
+        holds,
+        host_checks,
         receipt_scan_ok,
         receipt_scan_error,
         permissions,
         workloads,
         recent: None,
-    })
+    }))
 }
 
 struct ControlContext<'a> {
@@ -816,7 +824,7 @@ fn handle_run(
             .context("The service request is missing a working directory.")?,
     );
     ensure!(dir.is_absolute(), "The working directory must be absolute.");
-    let dir_pin = PinnedDir::open(dir)?;
+    let dir_pin = Arc::new(PinnedDir::open(dir)?);
     let stated_cgroup = fields
         .next()
         .and_then(OsStr::to_str)
