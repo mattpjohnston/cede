@@ -400,39 +400,58 @@ cancels, tears down, or exits, the worker or cancel thread sends `remove <id>`.
 The guard accepts only verified `cede-<id>.scope` paths under the user's slice
 tree and opens `cgroup.freeze`, `cgroup.kill`, and `memory.current` once per
 scope. It never touches agent sessions, virtual machines, or anything outside
-those scopes. Before answering `removed <id>`, the guard thaws the job and
-forgets it. Cancel, teardown, and final receipt collection wait up to 1 s for
-`removed <id>` off the owner thread, end the wait at once if the guard is dead,
-and thaw the scope again after the wait.
+those scopes. When a job is added and should not be paused, the guard writes
+`0` to `cgroup.freeze` first and retries on later ticks if that write fails, so
+a replacement guard starts from a known unpaused state. Before answering
+`removed <id>`, the guard thaws the job and forgets it. Cancel, teardown, and
+final receipt collection wait up to 1 s for `removed <id>` off the owner
+thread, end the wait at once if the guard is dead, and thaw the scope again
+after the wait. If `removed <id>` does not arrive within 1 s, the service
+prints one notice with the job ID on stderr. When `removed <id>` times out or
+the guard dies without confirming removal, the saved receipt leaves out the
+`guard` field rather than claiming `stopped: false`. Final receipt collection
+decides `owner_cancel` from whether cancel was already requested when the
+command was reaped, so a cancel arriving during the `removed` wait never marks
+an already exited command as cancelled.
 
 Every 100 ms on Linux `CLOCK_BOOTTIME`, the guard reads the `full` `total`
 counter from an already open `/proc/pressure/memory` file and runs the pure
 state machine in `src/guard.rs`. If the gap since the previous sample is more
-than 1.5 s, the guard starts the 1 s window again so old stalls or system sleep
-cannot cause a stop. A filling window stays distinct from a failed read. After
-1 s of failed reads, the guard thaws every paused job and reports that it
-cannot act in `status` and `doctor`. When readings return, it clears that
-warning and guards again. The guard checks every freeze, thaw, and kill write.
-A failed freeze leaves the job unpaused and ineligible to be stopped. A failed
-thaw keeps the job paused, retries on every tick, and sends `resumed` only
-after a thaw write succeeds.
+than 1.5 s, the guard computes the stall share over the whole gap and restarts
+the 1 s window for later normal ticks. A high late reading pauses jobs as
+normal. One late reading alone never stops a job, and a second high late
+reading in a row may stop one once 3 s have passed. A calm late reading starts
+the calm timer from now. After system sleep, the stall share over the gap is
+close to zero, so nothing is paused or stopped. A filling window stays distinct
+from a failed read. After 1 s of continuous failed reads, the guard thaws every
+paused job and reports that it cannot act in `status` and `doctor`. If jobs are
+paused and there has been no usable stall percentage for 5 s for any reason,
+the guard thaws every paused job. When readings return, it clears that warning
+and guards again. The guard checks every freeze, thaw, and kill write. A failed
+freeze leaves the job unpaused and ineligible to be stopped. A failed thaw
+keeps the job paused, retries on every tick, and sends `resumed` only after a
+thaw write succeeds.
 
 - Pause: a memory stall of 20% or more over the last 1 s freezes every tracked
   job at once. While any job is paused, the service holds new starts with
   `hold.kind` set to `memory_guard`. A job that finishes launching while others
-  are already paused is frozen at once when registered.
-- Stop: 3 s after a pause, if the last 1 s is still 20% or more, the guard
-  picks the newest eligible paused job holding at least 64 MiB. It writes
+  are already paused is frozen at once when registered, and the 3 s stop timer
+  waits for 3 s of high stall after every job is paused.
+- Stop: 3 s after every job is paused, if the stall is still 20% or more, the
+  guard picks the newest eligible paused job holding at least 64 MiB. It writes
   `cgroup.kill` first and sends `stopped <id>` only if that write succeeds,
   repeating every 3 s while the stall stays at 20% or more. It never stops a
   job that was not paused first, never stops a parent job before its tracked
   children, and never stops an adopted job with unknown parentage. Order of
   `add` sets age.
-- Resume: after 3 s below 5%, the guard thaws the oldest paused job, then one
-  more every 2 s while the stall stays below 5%. If the stall stays between 5%
-  and 20% for 30 s, it thaws the oldest paused job anyway.
-- Relapse: a new pause within 10 s of a thaw stops the newest eligible paused
-  job of 64 MiB or more straight away when two or more jobs are paused.
+- Resume: after 3 s below 5%, or the current relapse backoff if longer, the
+  guard thaws the oldest paused job, then one more every 2 s while the stall
+  stays below 5%. If the stall stays between 5% and 20% for 30 s, or the
+  current relapse backoff if longer, it thaws the oldest paused job anyway.
+- Relapse backoff: a pause within 10 s of a thaw never stops a job straight
+  away. Instead, each relapse doubles the calm wait before the next thaw from
+  3 s up to 60 s. Once no job has been paused for 60 s, the calm wait resets
+  to 3 s.
 
 To avoid leaving any job frozen, the guard runs in its own process group and
 handles `SIGINT`, `SIGHUP`, and `SIGTERM` by thawing every tracked job and
