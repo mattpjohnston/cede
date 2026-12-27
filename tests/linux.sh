@@ -1276,6 +1276,14 @@ bin=$1
 state=$2
 term_slice=$3
 tdir="$state/term"
+report_failure() {
+  local line=$1 newest
+  echo "Kill cause check failed at script line $line." >&2
+  newest=$(ls -t "$tdir"/cede/*.json "$tdir"/svc/cede/*.json 2>/dev/null | head -n 1)
+  if [[ -n $newest ]]; then jq -c '{outcome, termination}' "$newest" >&2; fi
+}
+set -o errtrace
+trap 'report_failure "$LINENO"' ERR
 mkdir -p "$tdir" "$tdir/no-journal" "$tdir/spy-journal"
 export XDG_STATE_HOME="$tdir"
 oom_py='import pathlib; pathlib.Path("/proc/self/oom_score_adj").write_text("500"); b = bytearray(14 << 20); b[::4096] = b"1" * (len(b) // 4096)'
