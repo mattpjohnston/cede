@@ -1334,7 +1334,10 @@ printf '#!/bin/sh\ntouch "%s/journal-hit"\nexit 0\n' "$tdir" >"$tdir/spy-journal
 # journald can write the entry some time after the kill, so answer nothing at first.
 mkdir -p "$tdir/late-journal"
 printf '#!/bin/sh\necho x >>"%s/late-calls"\nif test "$(wc -l <"%s/late-calls")" -le 8; then exit 0; fi\nPATH="${PATH#*:}"\nexec journalctl "$@"\n' "$tdir" "$tdir" >"$tdir/late-journal/journalctl"
-chmod +x "$tdir/no-journal/journalctl" "$tdir/spy-journal/journalctl" "$tdir/late-journal/journalctl"
+# On a busy disk the entry can take seconds, so hide it for the first three.
+mkdir -p "$tdir/slow-journal"
+printf '#!/bin/sh\nnow=$(date +%%s%%3N)\ntest -e "%s/slow-start" || echo "$now" >"%s/slow-start"\nif test $((now - $(cat "%s/slow-start"))) -lt 3000; then exit 0; fi\nPATH="${PATH#*:}"\nexec journalctl "$@"\n' "$tdir" "$tdir" "$tdir" >"$tdir/slow-journal/journalctl"
+chmod +x "$tdir"/{no,spy,late,slow}-journal/journalctl
 vanish_case() {
   local name=$1 path_prefix=$2 body=$3 sib=$4 want=$5 expect_rc=$6
   rm -f "$tdir/$name.cg" "$tdir/$name.go" "$tdir/journal-hit"
@@ -1368,6 +1371,7 @@ vanish_case vanish-ordinary "$tdir/spy-journal:" "pass" none none 0
 test ! -e "$tdir/journal-hit"
 vanish_case vanish-ok "" "$oom_py" none job_limit 137
 vanish_case vanish-late "$tdir/late-journal:" "$oom_py" none job_limit 137
+vanish_case vanish-slow "$tdir/slow-journal:" "$oom_py" none job_limit 137
 # The same, when a child is killed and the job itself exits 0. Only the first three answers are empty.
 child_oom='import os, signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); pid = os.fork(); pid or (open("/proc/self/oom_score_adj", "w").write("500"), bytearray(b"1") * (14 << 20)); pid and os.waitpid(pid, 0)'
 printf 'x\nx\nx\nx\nx\n' >"$tdir/late-calls"

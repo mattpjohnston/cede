@@ -25,8 +25,11 @@ use std::{
 pub const TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 /// Delay after cgroup.kill before printing one diagnostic while continuing to wait.
 pub const SLOW_KILL_NOTICE: Duration = Duration::from_secs(5);
-/// journald can write a kill some time after the process ends.
-const JOURNAL_TIMEOUT: Duration = Duration::from_secs(2);
+/// journald can write a kill some time after the process ends. On a busy disk it
+/// took 1.7 seconds. The job keeps its place meanwhile, so do not wait for long.
+const JOURNAL_WAIT_KILLED: Duration = Duration::from_secs(5);
+/// A stuck `journalctl` may use at least this long, even when the wait is shorter.
+const JOURNAL_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 const JOURNAL_RETRY: Duration = Duration::from_millis(50);
 /// A shorter wait when the main process was not killed. The kill may belong to
 /// another job in the same slice, and this job should not end late because of it.
@@ -318,7 +321,7 @@ impl JobCgroup {
             .next()
             .filter(|name| name.strip_suffix(".scope").is_some())?;
         let wait = if matches!(outcome, Outcome::Signaled { signal: 9 }) {
-            JOURNAL_TIMEOUT
+            JOURNAL_WAIT_KILLED
         } else {
             JOURNAL_WAIT_OTHER_EXIT
         };
@@ -623,7 +626,7 @@ fn run_journalctl_once(unit: &str, deadline: Instant) -> Option<Vec<u8>> {
 
 fn query_user_journal_termination(unit: &str, wait: Duration) -> Option<TerminationCause> {
     let started = Instant::now();
-    let deadline = started + JOURNAL_TIMEOUT;
+    let deadline = started + wait.max(JOURNAL_CALL_TIMEOUT);
     loop {
         let output = run_journalctl_once(unit, deadline)?;
         let cause = parse_journal_termination(&output, unit);
