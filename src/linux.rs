@@ -1,5 +1,6 @@
 pub mod caller;
 pub mod cgroup;
+pub mod guard_proc;
 pub mod host;
 mod process;
 mod runtime;
@@ -647,6 +648,8 @@ fn build_receipt_at(
         outcome,
         hold: None,
         termination: None,
+        guard: None,
+        service: false,
     })
 }
 
@@ -967,7 +970,7 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
             .args(["--user", "show", "--property=Version"])
             .output()
             .is_ok_and(|out| out.status.success());
-    let (service_state, cancel_authorized) = service::ping_service(state)?;
+    let (service_state, cancel_authorized, guard) = service::ping_service(state)?;
     let obs = host::read_host_observation(state, &host::DiskProber::new());
     let host_checks = HostChecks::from_observation(&obs);
     let scan = scan_receipts(state);
@@ -993,6 +996,7 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
         swap_controller_ok,
         systemd_user_ok,
         service_state,
+        guard,
         enforced_limits,
         pause: pause_hold_record(&obs.pause),
         host_checks: Some(host_checks),

@@ -1,5 +1,8 @@
 //! Cgroup teardown, detached cleanup on worker death, and single-round cancel signaling.
-use super::{OwnerMessage, RuntimeHealth};
+use super::{
+    OwnerMessage, RuntimeHealth,
+    guard::{GuardHandle, remove_and_wait_opt},
+};
 use crate::linux::{
     cgroup::{JobCgroup, TEARDOWN_GRACE, poll_timeout},
     process::process_identity,
@@ -18,6 +21,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use uuid::Uuid;
 
 #[cfg(test)]
 pub(super) type CleanupHook =
@@ -39,6 +43,7 @@ pub(super) fn teardown_cgroup(
     if cgroup.is_empty()? {
         return Ok(());
     }
+    cgroup.thaw();
     if sigterm {
         cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
     }
@@ -66,10 +71,12 @@ pub(super) fn teardown_cgroup(
 pub(super) fn spawn_detached_cleanup(
     owner_tx: mpsc::Sender<OwnerMessage>,
     id: JobId,
+    uuid: Uuid,
     scope_path: &str,
     cgroup: Option<Arc<JobCgroup>>,
     pidfd: Option<Arc<OwnedFd>>,
     stop_fd: Option<Arc<OwnedFd>>,
+    guard: Option<GuardHandle>,
     sigterm: bool,
     #[cfg(test)] test_config: &CleanupTestConfig,
 ) -> std::result::Result<(), String> {
@@ -99,7 +106,15 @@ pub(super) fn spawn_detached_cleanup(
                         let current = thread::current();
                         hook(id, &cleanup_path, current.id(), current.name());
                     }
-                    run_detached_cleanup(&owner_tx, id, &cleanup_path, cgroup.as_deref(), sigterm);
+                    run_detached_cleanup(
+                        &owner_tx,
+                        id,
+                        uuid,
+                        &cleanup_path,
+                        cgroup.as_deref(),
+                        guard.as_ref(),
+                        sigterm,
+                    );
                     drop(pidfd);
                     drop(stop_fd);
                     drop(cgroup);
@@ -114,8 +129,10 @@ pub(super) fn spawn_detached_cleanup(
 fn run_detached_cleanup(
     owner_tx: &mpsc::Sender<OwnerMessage>,
     id: JobId,
+    uuid: Uuid,
     scope_path: &str,
     cgroup: Option<&JobCgroup>,
+    guard: Option<&GuardHandle>,
     sigterm: bool,
 ) {
     let opened;
@@ -147,6 +164,7 @@ fn run_detached_cleanup(
             }
         }
     };
+    let _ = remove_and_wait_opt(guard, id, uuid, target);
     let on_slow = |note: &str| {
         let _ = writeln!(std::io::stderr(), "{note}");
     };
@@ -171,6 +189,7 @@ pub(super) fn signal_scope_once(
     cgroup: &JobCgroup,
     pidfd: Option<&OwnedFd>,
 ) {
+    cgroup.thaw();
     let others: Vec<u32> = cgroup
         .processes()
         .unwrap_or_default()

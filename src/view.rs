@@ -1,8 +1,8 @@
 //! Shared CLI and JSON views for doctor, status, inspect, explain and cancel.
 use crate::receipt::{
-    BindingLimit, Boundary, BoundaryKind, GroupLimit, HoldRecord, LimitKind, Memory, Outcome,
-    PressurePct, Reason, Receipt, ReceiptScan, Termination, WaitReason, WaitRecord, WaitResolution,
-    format_bytes, format_group_limit_spec, format_group_use, format_held_back,
+    BindingLimit, Boundary, BoundaryKind, GroupLimit, GuardRecord, HoldRecord, LimitKind, Memory,
+    Outcome, PressurePct, Reason, Receipt, ReceiptScan, Termination, WaitReason, WaitRecord,
+    WaitResolution, format_bytes, format_group_limit_spec, format_group_use, format_held_back,
     format_recheck_reserved, format_timestamp, format_wait_ms, is_zero, now_unix_ms,
 };
 use serde::{Deserialize, Serialize};
@@ -219,12 +219,41 @@ impl ServiceHealth {
     }
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct GuardHealth {
+    pub running: bool,
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl GuardHealth {
+    fn fmt_line(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.running, self.locked) {
+            (true, true) => write!(f, "The memory guard is running with locked memory.")?,
+            (true, false) => write!(
+                f,
+                "The memory guard is running, but its memory is not locked."
+            )?,
+            (false, _) => write!(f, "The memory guard is not running.")?,
+        }
+        if let Some(detail) = &self.detail {
+            write!(f, " {detail}")?;
+        }
+        writeln!(f)
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LiveInfo {
     pub actor: u32,
     pub observed_at_unix_ms: u64,
     pub stale: bool,
     pub state: WorkloadState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<GuardRecord>,
     pub permissions: Vec<ActionPermission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
@@ -262,6 +291,8 @@ impl InspectOutput {
                 observed_at_unix_ms: active.observed_at_unix_ms,
                 stale: active.stale,
                 state: active.state,
+                paused: active.paused,
+                guard: active.guard,
                 permissions: active.permissions,
                 pid: active.pid,
                 start_time_ticks: active.start_time_ticks,
@@ -276,6 +307,8 @@ impl InspectOutput {
                 observed_at_unix_ms: receipt.recorded_at_unix_ms,
                 stale: is_stale,
                 state,
+                paused: None,
+                guard: None,
                 permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
                 pid: None,
                 start_time_ticks: None,
@@ -324,6 +357,17 @@ impl fmt::Display for InspectOutput {
             write!(f, "\nThis saved outcome is final.")?;
         } else {
             write!(f, "\nThis reading is live.")?;
+        }
+        if view.paused == Some(true) {
+            write!(
+                f,
+                "\nThe memory guard paused this job because the PC is short of memory."
+            )?;
+        }
+        if self.receipt.guard.is_none()
+            && let Some(sentence) = view.guard.and_then(GuardRecord::pause_sentence)
+        {
+            write!(f, "\n{sentence}")?;
         }
         if let (Some(pid), Some(start)) = (view.pid, view.start_time_ticks) {
             write!(
@@ -389,6 +433,8 @@ pub struct WorkloadView {
     pub observed_at_unix_ms: u64,
     pub stale: bool,
     pub state: WorkloadState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
     pub permissions: Vec<ActionPermission>,
     pub requested_bytes: NonZeroU64,
     pub enforced_limits: Vec<GroupLimit>,
@@ -412,6 +458,8 @@ pub struct WorkloadView {
     pub hold: Option<HoldRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<Termination>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<GuardRecord>,
 }
 
 impl WorkloadView {
@@ -425,6 +473,7 @@ impl WorkloadView {
             observed_at_unix_ms: saved.recorded_at_unix_ms,
             stale: is_stale,
             state,
+            paused: None,
             permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
             requested_bytes: saved.requested_bytes,
             enforced_limits: saved.memory.limits,
@@ -438,6 +487,7 @@ impl WorkloadView {
             outcome: Some(saved.outcome),
             hold: saved.hold,
             termination: saved.termination,
+            guard: saved.guard,
         }
     }
 }
@@ -452,6 +502,8 @@ pub struct StatusReport {
     pub service_state: ServiceHealth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_cgroup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<GuardHealth>,
     pub enforced_limits: Vec<GroupLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_limit: Option<BindingLimit>,
@@ -503,6 +555,7 @@ impl StatusReport {
             stale: true,
             service_state,
             service_cgroup: None,
+            guard: None,
             enforced_limits: Vec::new(),
             binding_limit: None,
             total_reserved_bytes,
@@ -696,6 +749,15 @@ fn fmt_workload_view(
             "\nAdopted after the service stopped. Its result was lost."
         )?;
     }
+    if w.paused == Some(true) {
+        write!(
+            f,
+            "\nThe memory guard paused this job because the PC is short of memory."
+        )?;
+    }
+    if let Some(sentence) = w.guard.and_then(GuardRecord::pause_sentence) {
+        write!(f, "\n{sentence}")?;
+    }
     if let Some(q) = &w.queue {
         write!(
             f,
@@ -719,23 +781,26 @@ fn fmt_workload_view(
         )?;
         if let Some(termination) = &w.termination {
             write!(f, " {}", termination.sentence())?;
+        } else if w.guard.is_some_and(|g| g.stopped) {
+            write!(f, " {}", GuardRecord::stop_sentence())?;
         }
     }
+    fmt_workload_limits(f, w)?;
+    if w.stale {
+        write!(f, "\nThis workload reading is stale.")?;
+    }
+    Ok(())
+}
+
+fn fmt_workload_limits(f: &mut fmt::Formatter<'_>, w: &WorkloadView) -> fmt::Result {
     let live_limits = w.state.is_live() && !w.stale;
     if let Some(binding) = &w.binding_limit {
-        if w.state == WorkloadState::Queued {
-            write!(
-                f,
-                "\nThe binding limit at the last check was {}.",
-                binding.phrase()
-            )?;
+        let label = if w.state == WorkloadState::Queued {
+            "The binding limit at the last check"
         } else {
-            write!(
-                f,
-                "\nThe check-time binding limit was {}.",
-                binding.phrase()
-            )?;
-        }
+            "The check-time binding limit"
+        };
+        write!(f, "\n{label} was {}.", binding.phrase())?;
     }
     if let Some(static_limit) = &w.static_limit
         && Some(static_limit) != w.binding_limit.as_ref()
@@ -747,26 +812,18 @@ fn fmt_workload_view(
         )?;
     }
     for group in &w.enforced_limits {
-        if live_limits {
-            write!(
-                f,
-                "\nEnforced workload limit on {} is {} with {}.",
-                group.path.escape_default(),
-                format_group_limit_spec(group),
-                format_group_use(group, "")
-            )?;
+        let (prefix, verb) = if live_limits {
+            ("Enforced workload limit", "is")
         } else {
-            write!(
-                f,
-                "\nCheck-time workload limit on {} was {} with {}.",
-                group.path.escape_default(),
-                format_group_limit_spec(group),
-                format_group_use(group, "")
-            )?;
-        }
-    }
-    if w.stale {
-        write!(f, "\nThis workload reading is stale.")?;
+            ("Check-time workload limit", "was")
+        };
+        write!(
+            f,
+            "\n{prefix} on {} {verb} {} with {}.",
+            group.path.escape_default(),
+            format_group_limit_spec(group),
+            format_group_use(group, "")
+        )?;
     }
     Ok(())
 }
@@ -814,6 +871,9 @@ impl StatusReport {
         if let Some(cgroup) = &self.service_cgroup {
             writeln!(f, "The service cgroup is {}.", cgroup.escape_default())?;
         }
+        if let Some(guard) = &self.guard {
+            guard.fmt_line(f)?;
+        }
         writeln!(
             f,
             "Permitted actions are {}.",
@@ -823,7 +883,15 @@ impl StatusReport {
             writeln!(f, "The binding service limit is {}.", binding.phrase())?;
         }
         if !self.holds.is_empty() {
-            writeln!(f, "New work is held. Running jobs carry on.")?;
+            if self
+                .holds
+                .iter()
+                .any(|hold| matches!(hold, HoldRecord::MemoryGuard))
+            {
+                writeln!(f, "New work is held.")?;
+            } else {
+                writeln!(f, "New work is held. Running jobs carry on.")?;
+            }
             for hold in &self.holds {
                 writeln!(f, "{}", hold.sentence(true))?;
             }
@@ -902,6 +970,8 @@ pub struct ExplainReport {
     pub observed_at_unix_ms: u64,
     pub stale: bool,
     pub state: WorkloadState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
     pub permissions: Vec<ActionPermission>,
     pub requested_bytes: NonZeroU64,
     pub headroom_bytes: u64,
@@ -932,6 +1002,8 @@ pub struct ExplainReport {
     pub hold: Option<HoldRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<Termination>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<GuardRecord>,
     pub summary: String,
     pub next_step: String,
 }
@@ -940,18 +1012,8 @@ impl ExplainReport {
     pub fn from_inspect(output: &InspectOutput) -> Self {
         let receipt = &output.receipt;
         let view = &output.view;
-        let can_cancel = view.permissions.contains(&ActionPermission::Cancel);
         let (summary, next_step) = receipt.termination_summary().map_or_else(
-            || {
-                explain_text(
-                    receipt,
-                    view.state,
-                    view.stale,
-                    can_cancel,
-                    view.pid.is_none(),
-                    view.queue.as_ref(),
-                )
-            },
+            || explain_text(receipt, view),
             |(summary, advice)| (summary, advice.to_owned()),
         );
         let (
@@ -987,6 +1049,7 @@ impl ExplainReport {
             observed_at_unix_ms: view.observed_at_unix_ms,
             stale: view.stale,
             state: view.state,
+            paused: view.paused,
             permissions: view.permissions.clone(),
             requested_bytes: receipt.requested_bytes,
             headroom_bytes,
@@ -1015,6 +1078,7 @@ impl ExplainReport {
                 .and_then(|q| q.hold.clone())
                 .or_else(|| receipt.hold.clone()),
             termination: receipt.termination.clone(),
+            guard: receipt.guard.or(view.guard),
             summary,
             next_step,
         }
@@ -1454,32 +1518,27 @@ fn explain_launch_failed(receipt: &Receipt) -> (String, String) {
     }
 }
 
-fn explain_text(
-    receipt: &Receipt,
-    state: WorkloadState,
-    is_stale: bool,
-    can_cancel: bool,
-    adopted: bool,
-    queue: Option<&QueueWaitView>,
-) -> (String, String) {
-    match (&receipt.outcome, state) {
-        (Outcome::Queued { .. }, _) | (_, WorkloadState::Queued) => {
-            explain_queued(receipt, can_cancel, queue)
-        }
-        (Outcome::Uncollected, WorkloadState::Starting) => (
-            format!(
-                "The command is starting with {} requested.",
-                format_bytes(receipt.requested_bytes.get())
-            ),
+fn explain_live_uncollected(receipt: &Receipt, view: &LiveInfo) -> (String, String) {
+    let can_cancel = view.permissions.contains(&ActionPermission::Cancel);
+    let adopted = view.pid.is_none();
+    let paused = view.paused == Some(true);
+    let pause_note = if paused {
+        " The memory guard paused it because the PC is short of memory."
+    } else {
+        ""
+    };
+    let req = format_bytes(receipt.requested_bytes.get());
+    match view.state {
+        WorkloadState::Starting => (
+            format!("The command is starting with {req} requested.{pause_note}"),
             format!(
                 "Run cede inspect {} again once the process starts.",
                 receipt.id
             ),
         ),
-        (Outcome::Uncollected, WorkloadState::Running) if adopted => (
+        WorkloadState::Running if adopted => (
             format!(
-                "Still running with {} requested. Its result was lost when the service stopped.",
-                format_bytes(receipt.requested_bytes.get())
+                "Still running with {req} requested.{pause_note} Its result was lost when the service stopped."
             ),
             if can_cancel {
                 format!(
@@ -1491,17 +1550,28 @@ fn explain_text(
                     .to_owned()
             },
         ),
-        (Outcome::Uncollected, WorkloadState::CancelPending) if adopted => (
+        WorkloadState::CancelPending if adopted => (
             "Cede sent SIGTERM to the adopted scope and is waiting for it to empty. Its result was lost when the service stopped."
                 .to_owned(),
             "Wait for it to finish and check the work yourself, because Cede will not record a final result."
                 .to_owned(),
         ),
-        (Outcome::Uncollected, WorkloadState::Running) => (
-            format!(
-                "The command is running with {} requested.",
-                format_bytes(receipt.requested_bytes.get())
-            ),
+        WorkloadState::Running if paused => (
+            format!("The command is running with {req} requested.{pause_note}"),
+            if can_cancel {
+                format!(
+                    "Wait for memory pressure to fall so the guard can resume it, or run cede cancel {} to stop it.",
+                    receipt.id
+                )
+            } else {
+                format!(
+                    "Wait for memory pressure to fall so the guard can resume it, then run cede inspect {} to read the result.",
+                    receipt.id
+                )
+            },
+        ),
+        WorkloadState::Running => (
+            format!("The command is running with {req} requested."),
             if can_cancel {
                 format!(
                     "Wait for it to finish or run cede cancel {} to request termination.",
@@ -1514,7 +1584,7 @@ fn explain_text(
                 )
             },
         ),
-        (Outcome::Uncollected, WorkloadState::CancelPending) => (
+        WorkloadState::CancelPending => (
             "Cede sent SIGTERM to the verified process and is waiting for the host to confirm exit."
                 .to_owned(),
             format!(
@@ -1522,8 +1592,8 @@ fn explain_text(
                 receipt.id
             ),
         ),
-        (Outcome::Uncollected, _) => (
-            if is_stale {
+        _ => (
+            if view.stale {
                 "This reading is stale. Cede has no final result and cannot confirm whether the command is still running. The result was lost if the service or launcher stopped before saving it."
                     .to_owned()
             } else {
@@ -1531,6 +1601,16 @@ fn explain_text(
             },
             "Check local processes and the command's work before you retry.".to_owned(),
         ),
+    }
+}
+
+fn explain_text(receipt: &Receipt, view: &LiveInfo) -> (String, String) {
+    let can_cancel = view.permissions.contains(&ActionPermission::Cancel);
+    match (&receipt.outcome, view.state) {
+        (Outcome::Queued { .. }, _) | (_, WorkloadState::Queued) => {
+            explain_queued(receipt, can_cancel, view.queue.as_ref())
+        }
+        (Outcome::Uncollected, _) => explain_live_uncollected(receipt, view),
         (Outcome::Deferred { reason }, _) => explain_deferred(receipt, *reason),
         (Outcome::Cancelled, _) => (
             "The command did not start. Cede cancelled the queued request before it started."
@@ -1672,6 +1752,9 @@ impl fmt::Display for ExplainReport {
                 format_wait_ms(waited_ms),
                 HoldRecord::wait_phrase(w.reason, self.hold.as_ref())
             )?;
+        }
+        if let Some(sentence) = self.guard.and_then(GuardRecord::pause_sentence) {
+            writeln!(f, "{sentence}")?;
         }
         self.fmt_limits(f)
     }
@@ -1845,6 +1928,8 @@ pub struct DoctorReport {
     pub swap_controller_ok: bool,
     pub systemd_user_ok: bool,
     pub service_state: ServiceHealth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<GuardHealth>,
     pub enforced_limits: Vec<GroupLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause: Option<HoldRecord>,
@@ -1893,6 +1978,9 @@ impl fmt::Display for DoctorReport {
         )?;
         if let Some(cgroup) = &self.cgroup {
             writeln!(f, "Current cgroup is {}.", cgroup.escape_default())?;
+        }
+        if let Some(guard) = &self.guard {
+            guard.fmt_line(f)?;
         }
         if let Some(pause) = &self.pause {
             writeln!(f, "{}", pause.sentence(true))?;

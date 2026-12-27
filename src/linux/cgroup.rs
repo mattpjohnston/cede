@@ -135,6 +135,7 @@ pub struct JobCgroup {
     dir: OwnedFd,
     events: OwnedFd,
     kill: OwnedFd,
+    freeze: Option<OwnedFd>,
     // [0] = memory.events, [1] = memory.events.local
     memory_events: [Option<OwnedFd>; 2],
     base_events: [MemoryEventCounts; 2],
@@ -179,6 +180,7 @@ impl JobCgroup {
         };
         let events = open_ctl("cgroup.events", OFlags::RDONLY)?;
         let kill = open_ctl("cgroup.kill", OFlags::WRONLY)?;
+        let freeze = open_ctl("cgroup.freeze", OFlags::WRONLY).ok();
         let _procs = open_ctl("cgroup.procs", OFlags::RDONLY)?;
         let memory_events = [
             open_ctl("memory.events", OFlags::RDONLY).ok(),
@@ -206,6 +208,7 @@ impl JobCgroup {
             dir,
             events,
             kill,
+            freeze,
             memory_events,
             base_events,
             parent_events,
@@ -219,6 +222,13 @@ impl JobCgroup {
 
     pub fn events_fd(&self) -> &OwnedFd {
         &self.events
+    }
+
+    /// Best-effort thaw of this job's cgroup so SIGTERM or normal execution can proceed.
+    pub fn thaw(&self) {
+        if let Some(fd) = &self.freeze {
+            let _ = write(fd, b"0");
+        }
     }
 
     /// List the limits above this job that ran out since launch, or `None` when

@@ -400,6 +400,7 @@ pub enum HoldRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    MemoryGuard,
     MemoryPressure(PressureReading),
     DiskPressure(PressureReading),
     DiskSpace {
@@ -423,6 +424,7 @@ impl From<cede::ActiveHold> for HoldRecord {
                 since_unix_ms,
                 error: None,
             },
+            cede::ActiveHold::MemoryGuard => Self::MemoryGuard,
             cede::ActiveHold::MemoryPressure(a) => {
                 Self::MemoryPressure(pr(a, cede::MEM_HOLD_BPS, cede::MEM_RESUME_BPS))
             }
@@ -469,6 +471,7 @@ impl HoldRecord {
     pub fn phrase(&self) -> &'static str {
         match self {
             Self::Paused { .. } => "new jobs to resume",
+            Self::MemoryGuard => "paused jobs to resume",
             Self::MemoryPressure(_) => "host memory pressure to fall",
             Self::DiskPressure(_) => "host disk pressure to fall",
             Self::DiskSpace {
@@ -498,6 +501,14 @@ impl HoldRecord {
                 format!(
                     "New jobs {are} paused because the pause file could not be read.{d} Run cede resume to clear it and allow new jobs."
                 )
+            }
+            Self::MemoryGuard if live => {
+                "The memory guard paused running jobs because the PC is short of memory. Cede holds new work until they resume."
+                    .to_owned()
+            }
+            Self::MemoryGuard => {
+                "The memory guard had paused running jobs because the PC was short of memory. Cede held new work until they resumed."
+                    .to_owned()
             }
             Self::MemoryPressure(r) | Self::DiskPressure(r) => {
                 let kind = if matches!(self, Self::MemoryPressure(_)) {
@@ -549,6 +560,7 @@ impl HoldRecord {
     pub fn advice(&self) -> &'static str {
         match self {
             Self::Paused { .. } => "Run cede resume to allow new jobs, then submit a new request.",
+            Self::MemoryGuard => "Wait for paused jobs to resume, then submit a new request.",
             Self::MemoryPressure(_) => {
                 "Wait for host memory pressure to fall, then submit a new request."
             }
@@ -586,6 +598,39 @@ pub struct WaitRecord {
     pub ended_at_unix_ms: u64,
     pub reason: WaitReason,
     pub resolution: WaitResolution,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardRecord {
+    #[serde(default)]
+    pub stopped: bool,
+    pub pause_count: u32,
+    pub pause_total_ms: u64,
+}
+
+impl GuardRecord {
+    pub fn pause_sentence(self) -> Option<String> {
+        if self.pause_count == 0 {
+            return None;
+        }
+        let times = if self.pause_count == 1 {
+            "1 time".to_owned()
+        } else {
+            format!("{} times", self.pause_count)
+        };
+        Some(format!(
+            "The memory guard paused this job {times} for {}.",
+            format_wait_ms(self.pause_total_ms)
+        ))
+    }
+
+    pub const fn stop_sentence() -> &'static str {
+        "Cede stopped this job because the PC was still short of memory after pausing it."
+    }
+
+    pub const fn stop_advice() -> &'static str {
+        "Check what changed, then run it again when the PC is less busy."
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -692,6 +737,10 @@ pub struct Receipt {
     pub hold: Option<HoldRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<Termination>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<GuardRecord>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub service: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -788,6 +837,11 @@ impl Boundary {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 pub(crate) fn is_zero(value: &u64) -> bool {
     *value == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+pub(crate) fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -1465,7 +1519,7 @@ impl Receipt {
                     && *available_bytes <= *total_bytes
                     && *floor_bytes <= *total_bytes
             }
-            HoldRecord::Pacing => true,
+            HoldRecord::MemoryGuard | HoldRecord::Pacing => true,
         };
         let outcome_ok = matches!(
             self.outcome,
@@ -1483,6 +1537,23 @@ impl Receipt {
         Ok(())
     }
 
+    fn validate_guard(&self) -> Result<()> {
+        let Some(guard) = self.guard else {
+            return Ok(());
+        };
+        let counts_ok = guard.pause_count > 0 || (guard.stopped && guard.pause_total_ms == 0);
+        let outcome_ok = matches!(
+            self.outcome,
+            Outcome::Exited { .. } | Outcome::Signaled { .. }
+        );
+        let cause_ok = !guard.stopped || self.termination.is_none();
+        ensure!(
+            counts_ok && outcome_ok && cause_ok,
+            "The guard record disagrees with the receipt."
+        );
+        Ok(())
+    }
+
     pub fn validate(&self, id: Uuid) -> Result<()> {
         ensure!(
             self.id == id && self.schema == CURRENT_SCHEMA,
@@ -1495,6 +1566,7 @@ impl Receipt {
         self.validate_recheck_memory()?;
         self.validate_hold()?;
         self.validate_termination()?;
+        self.validate_guard()?;
         // A busy slot takes precedence over headroom.
         let fits = budget.decide(self.requested_bytes, true) == Decision::Admit;
         let consistent = match self.outcome {
@@ -1790,20 +1862,37 @@ impl Receipt {
     }
 
     pub fn termination_summary(&self) -> Option<(String, &'static str)> {
-        let termination = self.termination.as_ref()?;
         let lead = match self.outcome {
             Outcome::Exited { code } => format!("The command exited {code}. "),
             Outcome::Signaled { signal } => format!("Signal {signal} ended the command. "),
             _ => return None,
         };
-        Some((
-            format!("{lead}{} Files may have changed.", termination.sentence()),
-            termination.cause.advice(),
-        ))
+        if let Some(termination) = self.termination.as_ref() {
+            return Some((
+                format!("{lead}{} Files may have changed.", termination.sentence()),
+                termination.cause.advice(),
+            ));
+        }
+        if self.guard.is_some_and(|g| g.stopped) {
+            return Some((
+                format!(
+                    "{lead}{} Files may have changed.",
+                    GuardRecord::stop_sentence()
+                ),
+                GuardRecord::stop_advice(),
+            ));
+        }
+        None
     }
 
     #[cfg(target_os = "linux")]
     pub fn format_termination_notice(&self) -> Option<String> {
+        if self.guard.is_some_and(|g| g.stopped) {
+            return Some(
+                "cede: Stopped this job because the PC was still short of memory after pausing it. Files may have changed. Check what changed, then run it again when the PC is less busy."
+                    .to_owned(),
+            );
+        }
         let termination = self.termination.as_ref()?;
         Some(format!(
             "cede: {} Files may have changed. {}",
@@ -1970,6 +2059,9 @@ impl Receipt {
                 format_wait_ms(waited_ms),
                 HoldRecord::wait_phrase(wait.reason, self.hold.as_ref())
             )?;
+        }
+        if let Some(sentence) = self.guard.and_then(GuardRecord::pause_sentence) {
+            write!(f, "\n{sentence}")?;
         }
         if self.memory.reserved_bytes > 0 {
             write!(

@@ -5,7 +5,7 @@ bin=$(realpath "$1")
 state=$(mktemp -d)
 export XDG_STATE_HOME=$state
 quiet_host="$state/quiet-host.json"
-printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 owner=''
 client=''
@@ -26,7 +26,19 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" 2>/dev/null || true
+  if [[ -n ${to_gpid:-} ]]; then
+    kill -CONT "$to_gpid" 2>/dev/null || true
+  fi
+  local rf rcg
+  for rf in "$state"/cede/*.json; do
+    if [[ -f $rf ]]; then
+      rcg=$(jq -r '.boundary.cgroup // empty' "$rf" 2>/dev/null) || true
+      if [[ -n $rcg && -w "/sys/fs/cgroup$rcg/cgroup.freeze" ]]; then
+        printf '0' >"/sys/fs/cgroup$rcg/cgroup.freeze" 2>/dev/null || true
+      fi
+    fi
+  done
   if [[ -s "$state/trap-pid" ]]; then
     kill -KILL "$(<"$state/trap-pid")" 2>/dev/null || true
   fi
@@ -656,7 +668,7 @@ systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.sli
 bin=$1 state=$2 trap_id=$3 bystander=$4
 export XDG_STATE_HOME=$state
 quiet_host="$state/quiet-host.json"
-printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 
 # 1. Doctor, status, inspect and explain from a reconnected sibling scope agree.
@@ -1354,7 +1366,7 @@ systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.sli
 bin=$1 state=$2 qb_id=$3
 export XDG_STATE_HOME=$state
 quiet_host="$state/quiet-host.json"
-printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 
 # Status shows running + queued with only the running workload reserved (no double count).
@@ -1505,7 +1517,7 @@ systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.sli
 bin=$1 state=$2 qcb_id=$3
 export XDG_STATE_HOME=$state
 quiet_host="$state/quiet-host.json"
-printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 "$bin" cancel "$qcb_id" --json | jq -e --arg id "$qcb_id" '
   .id == $id and .state == "cancelled" and .stale == false and .pid == null and .start_time_ticks == null
@@ -1866,8 +1878,8 @@ socks = []
 try:
     deadline = time.monotonic() + 5.0
     # Wait for prior control handlers to exit so thread count reflects only the
-    # accept thread, cede-owner, cede-sampler, and our sockets.
-    while len(os.listdir(task_dir)) != 3:
+    # accept thread, cede-owner, cede-sampler, cede-guard, and our sockets.
+    while len(os.listdir(task_dir)) != 4:
         assert time.monotonic() < deadline, "timed out waiting for idle service threads"
         time.sleep(0.005)
     while True:
@@ -1880,7 +1892,7 @@ try:
             for s in ready:
                 socks.remove(s)
                 s.close()
-        elif len(os.listdir(task_dir)) >= 131:
+        elif len(os.listdir(task_dir)) >= 132:
             break
         assert time.monotonic() < deadline, "timed out holding 128 handler slots"
     proc = subprocess.run(
@@ -2493,3 +2505,568 @@ systemctl --user stop "$notify_slice"
 systemctl --user revert "$notify_slice"
 notify_slice=''
 echo 'PASS: transient Type=notify user service handled start, SIGTERM, waiting refusal, restart, and memory adoption'
+
+# Emergency memory guard: status/doctor reporting, pause & resume with intact output,
+# stop newest & keep oldest with receipt, cancel while paused, guard SIGKILL recovery,
+# and service SIGKILL + adoption thaw recovery.
+guard_pid_of() {
+  python3 - "$1" <<'PYEOF'
+import pathlib, sys
+ppid = sys.argv[1]
+for p in pathlib.Path("/proc").iterdir():
+    if not p.name.isdigit():
+        continue
+    try:
+        stat = (p / "stat").read_text()
+        after = stat[stat.rfind(")") + 2:].split()
+        if after[1] == ppid and b"__guard" in (p / "cmdline").read_bytes():
+            print(p.name)
+            sys.exit(0)
+    except OSError:
+        pass
+sys.exit(1)
+PYEOF
+}
+
+pgrp_of() {
+  awk '{sub(/^.*\) /, ""); print $3}' "/proc/$1/stat"
+}
+
+assert_no_frozen_scopes() {
+  local f cg freeze
+  for f in "$state"/cede/*.json; do
+    [[ -f $f ]] || continue
+    cg=$(jq -r '.boundary.cgroup // empty' "$f" 2>/dev/null) || continue
+    if [[ -n $cg && -r "/sys/fs/cgroup$cg/cgroup.freeze" ]]; then
+      freeze=$(<"/sys/fs/cgroup$cg/cgroup.freeze")
+      if [[ "$freeze" != "0" ]]; then
+        echo "FAIL: scope $cg was left frozen (cgroup.freeze=$freeze)" >&2
+        return 1
+      fi
+    fi
+  done
+}
+
+cat >"$state/guard-tick.py" <<'PYEOF'
+import pathlib, signal, sys, time
+mb = int(sys.argv[1])
+ticks_path = pathlib.Path(sys.argv[2])
+rel_path = pathlib.Path(sys.argv[3])
+done_path = pathlib.Path(sys.argv[4])
+ignore_int = sys.argv[5] == "ignore_int"
+label = sys.argv[6]
+if ignore_int:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+buf = bytearray(mb * 1024 * 1024)
+for i in range(0, len(buf), 4096):
+    buf[i] = 1
+if label:
+    print("before", flush=True)
+n = 0
+while not rel_path.exists():
+    n += 1
+    ticks_path.write_text(f"{n}\n")
+    time.sleep(0.02)
+if label:
+    print(label, flush=True)
+done_path.touch()
+PYEOF
+
+wait_ticks_started() {
+  local f="$1"
+  ticks_started_check() {
+    [[ -s "$f" ]] && [[ "$(<"$f")" -ge 3 ]]
+  }
+  wait_for ticks_started_check
+}
+
+assert_stopped_progress() {
+  local f="$1" t1 t2
+  sleep 0.08
+  t1=$(<"$f")
+  sleep 0.4
+  t2=$(<"$f")
+  test -n "$t1" && test "$t1" = "$t2"
+}
+
+assert_advancing() {
+  local f="$1" base cur
+  base=$(<"$f")
+  ticks_advancing_check() {
+    cur=$(<"$f")
+    [[ -n "$cur" && "$cur" -gt "$base" ]]
+  }
+  wait_for ticks_advancing_check
+}
+
+guard_host="$state/guard-host.json"
+set_guard_host() {
+  printf '%s\n' "$1" >"$guard_host.tmp"
+  mv "$guard_host.tmp" "$guard_host"
+}
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+export CEDE_TEST_HOST_READINGS="$guard_host"
+
+# Guard refuses any path that is not a Cede job scope and answers remove with removed.
+printf 'add 11111111-1111-4111-8111-111111111111 /user.slice\nremove 11111111-1111-4111-8111-111111111111\n' | "$bin" __guard >guard-reject.out
+grep -F 'ready locked=' guard-reject.out >/dev/null
+grep -F 'error Rejected non-job cgroup path.' guard-reject.out >/dev/null
+grep -F 'removed 11111111-1111-4111-8111-111111111111' guard-reject.out >/dev/null
+
+# When memlock fails (ulimit -l 0), the guard still runs and status/doctor report unlocked.
+: >owner.log
+(cd / && ulimit -l 0 && exec "$bin" serve) >owner.log 2>&1 &
+owner=$!
+wait_for grep -q 'ready' owner.log
+"$bin" status --json | jq -e '.guard.running == true and .guard.locked == false' >/dev/null
+"$bin" doctor --json | jq -e '.guard.running == true and .guard.locked == false' >/dev/null
+"$bin" status | grep -F 'memory is not locked' >/dev/null
+"$bin" doctor | grep -F 'memory is not locked' >/dev/null
+kill_owner
+
+# Unreadable PSI makes the guard say it cannot act in status and doctor.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":{"error":"PSI disabled"},"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+start
+"$bin" status --json | jq -e '.guard.running == true and (.guard.detail | contains("cannot act"))' >/dev/null
+"$bin" doctor --json | jq -e '.guard.running == true and (.guard.detail | contains("cannot act"))' >/dev/null
+kill_owner
+
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+start
+"$bin" status --json | jq -e '.guard.running == true and (.guard.locked | type == "boolean")' >/dev/null
+"$bin" doctor --json | jq -e '.guard.running == true and (.guard.locked | type == "boolean")' >/dev/null
+
+# 1. Pause and resume: prove the command stops making progress while paused, holds new work,
+# carries on after resume with stdout intact, and records pause counts in the guard field.
+"$bin" run --service --need-mib 4 -- python3 "$state/guard-tick.py" 1 "$state/guard-pr.ticks" "$state/guard-pr-release" "$state/guard-pr-done" normal after >guard-pr.out 2>guard-pr.err &
+r1=$!
+wait_ticks_started "$state/guard-pr.ticks"
+wait_for grep -q '^cede: receipt ' guard-pr.err
+pr_id=$(awk '/^cede: receipt / {print $3}' guard-pr.err)
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+pr_paused() {
+  "$bin" status --json | jq -e --arg id "$pr_id" 'any(.workloads[]; .id == $id and .state == "running" and .paused == true) and any(.holds[]; .kind == "memory_guard")' >/dev/null
+}
+wait_for pr_paused
+assert_stopped_progress "$state/guard-pr.ticks"
+"$bin" inspect "$pr_id" --json | jq -e '.view.state == "running" and .view.paused == true' >/dev/null
+"$bin" explain "$pr_id" --json | jq -e '.state == "running" and .paused == true' >/dev/null
+"$bin" status >guard-status.txt
+grep -F 'memory guard paused this job' guard-status.txt >/dev/null
+grep -F 'memory guard paused running jobs' guard-status.txt >/dev/null
+if grep -F 'Running jobs carry on.' guard-status.txt >/dev/null; then exit 1; fi
+"$bin" inspect "$pr_id" | grep -F 'memory guard paused this job' >/dev/null
+"$bin" explain "$pr_id" | grep -F 'memory guard paused it' >/dev/null
+wait_for grep -Fxq 'cede: Paused this job because the PC is short of memory. It will carry on by itself.' guard-pr.err
+
+# While paused, new non-waiting work is held (exit 75) and waiting work queues until resume.
+rc=0
+"$bin" run --service --need-mib 4 -- touch "$state/guard-unexpected" 2>guard-held.err || rc=$?
+test "$rc" = 75
+test ! -e "$state/guard-unexpected"
+held_id=$(awk '/^cede: receipt / {print $3}' guard-held.err)
+"$bin" inspect "$held_id" --json | jq -e '.outcome == {kind:"deferred", reason:"busy"} and .hold == {kind:"memory_guard"}' >/dev/null
+
+"$bin" run --service --need-mib 4 --wait 15s -- touch "$state/guard-wait-ran" 2>guard-wait.err &
+r2=$!
+wait_for grep -q 'paused jobs to resume' guard-wait.err
+test ! -e "$state/guard-wait-ran"
+
+# Drop stall below 5%; job resumes after 3 s of calm, makes progress again, and queued job starts.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+pr_resumed() {
+  grep -Fx 'cede: Resumed.' guard-pr.err >/dev/null
+}
+wait_for pr_resumed
+assert_advancing "$state/guard-pr.ticks"
+wait "$r2"
+r2=''
+test -e "$state/guard-wait-ran"
+touch "$state/guard-pr-release"
+wait_for test -e "$state/guard-pr-done"
+wait "$r1"
+r1=''
+printf 'before\nafter\n' | cmp - guard-pr.out
+"$bin" inspect "$pr_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .termination == null and .guard.stopped == false and .guard.pause_count == 1 and .guard.pause_total_ms >= 2000' >/dev/null
+assert_no_frozen_scopes
+echo 'PASS: guard froze progress, held new starts, resumed with stdout intact, and wrote guard receipt'
+
+# 2. Stop the newest and keep the oldest, and verify the stopped job's receipt and exit 137.
+# Restart the service so the previous test's thaw does not trigger relapse backoff.
+kill_owner
+start
+"$bin" run --service --need-mib 8 -- python3 "$state/guard-tick.py" 4 "$state/guard-old.ticks" "$state/guard-old-release" "$state/guard-old-done" normal oldest-ok >guard-old.out 2>guard-old.err &
+r1=$!
+wait_ticks_started "$state/guard-old.ticks"
+wait_for grep -q '^cede: receipt ' guard-old.err
+old_id=$(awk '/^cede: receipt / {print $3}' guard-old.err)
+
+"$bin" run --service --need-mib 8 -- python3 "$state/guard-tick.py" 4 "$state/guard-new.ticks" "$state/guard-new-release" "$state/guard-new-done" normal newest-should-stop >guard-new.out 2>guard-new.err &
+r2=$!
+wait_ticks_started "$state/guard-new.ticks"
+wait_for grep -q '^cede: receipt ' guard-new.err
+new_id=$(awk '/^cede: receipt / {print $3}' guard-new.err)
+
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_min_stop_bytes":2097152,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+rc=0
+wait "$r2" || rc=$?
+r2=''
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+test "$rc" = 137
+grep -Fx 'cede: Stopped this job because the PC was still short of memory after pausing it. Files may have changed. Check what changed, then run it again when the PC is less busy.' guard-new.err >/dev/null
+"$bin" inspect "$new_id" --json | jq -e '.schema == 3 and .service == true and .outcome == {kind:"signaled", signal:9} and .termination == null and .guard.stopped == true and .guard.pause_count >= 1 and .guard.pause_total_ms >= 2000' >/dev/null
+"$bin" explain "$new_id" --json | jq -e '.termination == null and .guard.stopped == true and .guard.pause_count >= 1' >/dev/null
+"$bin" explain "$new_id" | grep -F 'short of memory after pausing it' >/dev/null
+
+# Oldest survives, resumes once stall clears, and finishes cleanly.
+old_resumed() {
+  grep -Fx 'cede: Resumed.' guard-old.err >/dev/null
+}
+wait_for old_resumed
+assert_advancing "$state/guard-old.ticks"
+touch "$state/guard-old-release"
+wait_for test -e "$state/guard-old-done"
+wait "$r1"
+r1=''
+printf 'before\noldest-ok\n' | cmp - guard-old.out
+"$bin" inspect "$old_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .guard.stopped == false and .guard.pause_count == 1 and .guard.pause_total_ms >= 2000' >/dev/null
+assert_no_frozen_scopes
+echo 'PASS: guard stopped newest job with exit 137 and guard receipt while keeping oldest alive'
+
+# 3. Cancel of a paused job whose SIGTERM handler must finish (under active 25% stall).
+cat >"$state/guard-cancel.sh" <<'SH'
+#!/bin/sh
+trap 'sleep 0.35; touch "$1/guard-cancel-caught"; exit 0' TERM
+touch "$1/guard-cancel-ready"
+while :; do sleep .05; done
+SH
+"$bin" run --service --need-mib 4 -- sh "$state/guard-cancel.sh" "$state" 2>guard-cancel.err &
+r1=$!
+wait_for test -e "$state/guard-cancel-ready"
+wait_for grep -q '^cede: receipt ' guard-cancel.err
+gc_id=$(awk '/^cede: receipt / {print $3}' guard-cancel.err)
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_min_stop_bytes":1,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+gc_paused() {
+  "$bin" status --json | jq -e --arg id "$gc_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+}
+wait_for gc_paused
+"$bin" cancel "$gc_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+wait_for test -e "$state/guard-cancel-caught"
+wait "$r1"
+r1=''
+"$bin" inspect "$gc_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .termination == {cause:"owner_cancel"} and .guard.stopped == false and .guard.pause_count == 1' >/dev/null
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+assert_no_frozen_scopes
+echo 'PASS: cancelling a paused job let its SIGTERM handler finish without refreezing or guard kill'
+
+# 4. Guard killed with SIGKILL while jobs are paused: service thaws all jobs and restarts guard.
+"$bin" run --service --need-mib 4 -- python3 "$state/guard-tick.py" 1 "$state/guard-kill-1.ticks" "$state/guard-kill-rel-1" "$state/guard-kill-done-1" normal '' 2>guard-kill-1.err &
+r1=$!
+wait_ticks_started "$state/guard-kill-1.ticks"
+wait_for grep -q '^cede: receipt ' guard-kill-1.err
+gk1_id=$(awk '/^cede: receipt / {print $3}' guard-kill-1.err)
+
+"$bin" run --service --need-mib 4 -- python3 "$state/guard-tick.py" 1 "$state/guard-kill-2.ticks" "$state/guard-kill-rel-2" "$state/guard-kill-done-2" normal '' 2>guard-kill-2.err &
+r2=$!
+wait_ticks_started "$state/guard-kill-2.ticks"
+wait_for grep -q '^cede: receipt ' guard-kill-2.err
+gk2_id=$(awk '/^cede: receipt / {print $3}' guard-kill-2.err)
+
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+gk_paused() {
+  "$bin" status --json | jq -e --arg a "$gk1_id" --arg b "$gk2_id" 'any(.workloads[]; .id == $a and .paused == true) and any(.workloads[]; .id == $b and .paused == true)' >/dev/null
+}
+wait_for gk_paused
+assert_stopped_progress "$state/guard-kill-1.ticks"
+assert_stopped_progress "$state/guard-kill-2.ticks"
+old_guard_pid=$(guard_pid_of "$owner")
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+touch "$state/guard-kill-rel-1" "$state/guard-kill-rel-2"
+kill -KILL "$old_guard_pid"
+wait_for test -e "$state/guard-kill-done-1"
+wait_for test -e "$state/guard-kill-done-2"
+wait "$r1"
+r1=''
+wait "$r2"
+r2=''
+grep -Fx 'cede: Resumed.' guard-kill-1.err >/dev/null
+grep -Fx 'cede: Resumed.' guard-kill-2.err >/dev/null
+guard_restarted() {
+  local new_pid
+  new_pid=$(guard_pid_of "$owner" 2>/dev/null) || return 1
+  test "$new_pid" != "$old_guard_pid"
+  "$bin" status --json | jq -e '.guard.running == true' >/dev/null
+}
+wait_for guard_restarted
+assert_no_frozen_scopes
+echo 'PASS: killing the guard with SIGKILL thawed all paused jobs and restarted the guard'
+
+# 5. Guard killed between cgroup.kill and the stopped message: service still thaws every scope.
+kill_owner
+start
+"$bin" run --service --need-mib 8 -- python3 "$state/guard-tick.py" 4 "$state/guard-km-old.ticks" "$state/guard-km-old-rel" "$state/guard-km-old-done" normal km-old-ok >guard-km-old.out 2>guard-km-old.err &
+r1=$!
+wait_ticks_started "$state/guard-km-old.ticks"
+wait_for grep -q '^cede: receipt ' guard-km-old.err
+
+"$bin" run --service --need-mib 8 -- python3 "$state/guard-tick.py" 4 "$state/guard-km-new.ticks" "$state/guard-km-new-rel" "$state/guard-km-new-done" normal km-new-dead >guard-km-new.out 2>guard-km-new.err &
+r2=$!
+wait_ticks_started "$state/guard-km-new.ticks"
+wait_for grep -q '^cede: receipt ' guard-km-new.err
+km_new_id=$(awk '/^cede: receipt / {print $3}' guard-km-new.err)
+km_gpid=$(guard_pid_of "$owner")
+
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_min_stop_bytes":2097152,"guard_kill_self_after_kill":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+rc=0
+wait "$r2" || rc=$?
+r2=''
+test "$rc" = 137
+"$bin" inspect "$km_new_id" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .guard == null' >/dev/null
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_kill_self_after_kill":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+km_restarted() {
+  local new_pid
+  new_pid=$(guard_pid_of "$owner" 2>/dev/null) || return 1
+  test "$new_pid" != "$km_gpid"
+}
+wait_for km_restarted
+assert_advancing "$state/guard-km-old.ticks"
+touch "$state/guard-km-old-rel"
+wait_for test -e "$state/guard-km-old-done"
+wait "$r1"
+r1=''
+printf 'before\nkm-old-ok\n' | cmp - guard-km-old.out
+assert_no_frozen_scopes
+echo 'PASS: guard killed between cgroup.kill and stopped message left nothing frozen'
+
+# 6. Readings lost during a pause: after 1 s guard thaws job, status/doctor say it cannot act,
+# and recovery restores guarding when readings return.
+kill_owner
+start
+"$bin" run --service --need-mib 4 -- python3 "$state/guard-tick.py" 1 "$state/guard-psi.ticks" "$state/guard-psi-rel" "$state/guard-psi-done" normal '' 2>guard-psi.err &
+r1=$!
+wait_ticks_started "$state/guard-psi.ticks"
+wait_for grep -q '^cede: receipt ' guard-psi.err
+psi_id=$(awk '/^cede: receipt / {print $3}' guard-psi.err)
+
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+psi_paused() {
+  "$bin" status --json | jq -e --arg id "$psi_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+}
+wait_for psi_paused
+assert_stopped_progress "$state/guard-psi.ticks"
+
+# Lose PSI readings while paused: must thaw after ~1 s and report guard cannot act.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":{"error":"PSI read failed"},"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+psi_thawed() {
+  "$bin" status --json | jq -e --arg id "$psi_id" 'any(.workloads[]; .id == $id and (.paused // false) == false) and (.guard.detail | contains("cannot act"))' >/dev/null
+}
+wait_for psi_thawed
+"$bin" doctor --json | jq -e '.guard.running == true and (.guard.detail | contains("cannot act"))' >/dev/null
+assert_advancing "$state/guard-psi.ticks"
+
+# Readings return: warning clears and guard pauses the job again on high stall.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+psi_recovered() {
+  "$bin" status --json | jq -e '.guard.running == true and .guard.detail == null' >/dev/null
+}
+wait_for psi_recovered
+"$bin" doctor --json | jq -e '.guard.running == true and .guard.detail == null' >/dev/null
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+wait_for psi_paused
+assert_stopped_progress "$state/guard-psi.ticks"
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+psi_resumed_twice() {
+  test "$(grep -Fxc 'cede: Resumed.' guard-psi.err)" -ge 2
+}
+wait_for psi_resumed_twice
+touch "$state/guard-psi-rel"
+wait_for test -e "$state/guard-psi-done"
+wait "$r1"
+r1=''
+"$bin" inspect "$psi_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .guard.pause_count == 2' >/dev/null
+assert_no_frozen_scopes
+echo 'PASS: losing PSI readings during a pause thawed jobs after 1 s, reported it, and recovered'
+
+# 7. Service killed with SIGKILL while jobs are paused, plus adoption thaw, adopted pause-only,
+# and direct cede run never guarded on adoption.
+"$bin" run --service --need-mib 4 -- python3 "$state/guard-tick.py" 1 "$state/guard-sk-1.ticks" "$state/guard-sk-rel-1" "$state/guard-sk-done-1" normal '' 2>guard-sk-1.err &
+r1=$!
+wait_ticks_started "$state/guard-sk-1.ticks"
+wait_for grep -q '^cede: receipt ' guard-sk-1.err
+sk1_id=$(awk '/^cede: receipt / {print $3}' guard-sk-1.err)
+
+"$bin" run --service --need-mib 4 -- python3 "$state/guard-tick.py" 1 "$state/guard-sk-2.ticks" "$state/guard-sk-rel-2" "$state/guard-sk-done-2" normal '' 2>guard-sk-2.err &
+r2=$!
+wait_ticks_started "$state/guard-sk-2.ticks"
+wait_for grep -q '^cede: receipt ' guard-sk-2.err
+sk2_id=$(awk '/^cede: receipt / {print $3}' guard-sk-2.err)
+
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+sk_paused() {
+  "$bin" status --json | jq -e --arg a "$sk1_id" --arg b "$sk2_id" 'any(.workloads[]; .id == $a and .paused == true) and any(.workloads[]; .id == $b and .paused == true)' >/dev/null
+}
+wait_for sk_paused
+touch "$state/guard-sk-rel-1" "$state/guard-sk-rel-2"
+kill -KILL "$owner"
+wait "$owner" 2>/dev/null || true
+owner=''
+wait_for test -e "$state/guard-sk-done-1"
+wait_for test -e "$state/guard-sk-done-2"
+wait "$r1" 2>/dev/null || true
+r1=''
+wait "$r2" 2>/dev/null || true
+r2=''
+assert_no_frozen_scopes
+
+# Also prove adoption thaws a scope left frozen when both guard and service die together,
+# and that an adopted service job may be paused but never stopped.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+start
+"$bin" run --service --need-mib 8 -- python3 "$state/guard-tick.py" 4 "$state/guard-adopt.ticks" "$state/guard-adopt-rel" "$state/guard-adopt-done" normal '' 2>guard-adopt.err &
+r1=$!
+wait_ticks_started "$state/guard-adopt.ticks"
+wait_for grep -q '^cede: receipt ' guard-adopt.err
+ad_id=$(awk '/^cede: receipt / {print $3}' guard-adopt.err)
+ad_cg=$("$bin" inspect "$ad_id" --json | jq -r '.boundary.cgroup')
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+ad_paused() {
+  "$bin" status --json | jq -e --arg id "$ad_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+}
+wait_for ad_paused
+ad_gpid=$(guard_pid_of "$owner")
+kill -STOP "$owner"
+kill -KILL "$ad_gpid"
+kill -KILL "$owner"
+wait "$owner" 2>/dev/null || true
+owner=''
+wait "$r1" 2>/dev/null || true
+r1=''
+test "$(<"/sys/fs/cgroup$ad_cg/cgroup.freeze")" = 1
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+start
+assert_advancing "$state/guard-adopt.ticks"
+# Adopted service job (unknown parent) may pause under pressure but must never be stopped.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_min_stop_bytes":1048576,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+wait_for ad_paused
+assert_stopped_progress "$state/guard-adopt.ticks"
+sleep 3.4
+"$bin" status --json | jq -e --arg id "$ad_id" 'any(.workloads[]; .id == $id and .state == "running" and .paused == true)' >/dev/null
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+assert_advancing "$state/guard-adopt.ticks"
+touch "$state/guard-adopt-rel"
+wait_for test -e "$state/guard-adopt-done"
+wait_for adopted_released "$ad_id"
+assert_no_frozen_scopes
+
+# A direct `cede run --limit-mib` adopted after crash must never be guarded.
+kill_owner
+"$bin" run --need-mib 4 --limit-mib 64 -- python3 "$state/guard-tick.py" 1 "$state/guard-addir.ticks" "$state/guard-addir-rel" "$state/guard-addir-done" normal '' 2>guard-addir.err &
+r1=$!
+wait_ticks_started "$state/guard-addir.ticks"
+wait_for grep -q '^cede: receipt ' guard-addir.err
+addir_id=$(awk '/^cede: receipt / {print $3}' guard-addir.err)
+kill -KILL "$r1"
+wait "$r1" 2>/dev/null || true
+r1=''
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_min_stop_bytes":1,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+start
+"$bin" status --json | jq -e --arg id "$addir_id" 'any(.workloads[]; .id == $id and .state == "running")' >/dev/null
+sleep 0.5
+"$bin" status --json | jq -e --arg id "$addir_id" 'any(.workloads[]; .id == $id and (.paused // false) == false)' >/dev/null
+assert_advancing "$state/guard-addir.ticks"
+touch "$state/guard-addir-rel"
+wait_for test -e "$state/guard-addir-done"
+wait_for adopted_released "$addir_id"
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+assert_no_frozen_scopes
+echo 'PASS: service SIGKILL, adoption thaw, pause-only adopted service job, and unguarded direct run'
+
+# 8. Ctrl-C (SIGINT) to the foreground process group while a job that ignores SIGINT is paused.
+kill_owner
+: >owner.log
+python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.chdir("/"); os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' "$bin" serve >owner.log 2>&1 &
+owner=$!
+wait_for grep -q 'ready' owner.log
+fg_pgid=$(pgrp_of "$owner")
+int_gpid=$(guard_pid_of "$owner")
+int_gpgrp=$(pgrp_of "$int_gpid")
+test "$int_gpgrp" = "$int_gpid"
+test "$int_gpgrp" != "$fg_pgid"
+
+"$bin" run --service --need-mib 4 -- python3 "$state/guard-tick.py" 1 "$state/guard-int.ticks" "$state/guard-int-rel" "$state/guard-int-done" ignore_int '' 2>guard-int.err &
+r1=$!
+wait_ticks_started "$state/guard-int.ticks"
+wait_for grep -q '^cede: receipt ' guard-int.err
+int_id=$(awk '/^cede: receipt / {print $3}' guard-int.err)
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+int_paused() {
+  "$bin" status --json | jq -e --arg id "$int_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+}
+wait_for int_paused
+assert_stopped_progress "$state/guard-int.ticks"
+touch "$state/guard-int-rel"
+kill -INT -- "-$fg_pgid"
+wait "$owner" 2>/dev/null || true
+owner=''
+wait_for test -e "$state/guard-int-done"
+wait "$r1" 2>/dev/null || true
+r1=''
+int_guard_gone() {
+  ! kill -0 "$int_gpid" 2>/dev/null
+}
+wait_for int_guard_gone
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+assert_no_frozen_scopes
+
+# Clean SIGTERM service stop while a job is paused also thaws the job so it keeps running.
+start
+"$bin" run --service --need-mib 4 -- python3 "$state/guard-tick.py" 1 "$state/guard-term.ticks" "$state/guard-term-rel" "$state/guard-term-done" normal '' 2>guard-term.err &
+r1=$!
+wait_ticks_started "$state/guard-term.ticks"
+wait_for grep -q '^cede: receipt ' guard-term.err
+gt_id=$(awk '/^cede: receipt / {print $3}' guard-term.err)
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+gt_paused() {
+  "$bin" status --json | jq -e --arg id "$gt_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+}
+wait_for gt_paused
+touch "$state/guard-term-rel"
+kill -TERM "$owner"
+wait "$owner"
+owner=''
+wait_for test -e "$state/guard-term-done"
+wait "$r1" 2>/dev/null || true
+r1=''
+assert_no_frozen_scopes
+echo 'PASS: Ctrl-C to foreground process group and SIGTERM service stop thawed paused jobs'
+
+# 9. Hung guard (removed timeout > 1 s): service warns once on stderr with job ID, thaws scope,
+# completes cancel, and leaves the unknown guard field out of the saved receipt.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+start
+"$bin" run --service --need-mib 4 -- python3 "$state/guard-tick.py" 1 "$state/guard-to.ticks" "$state/guard-to-rel" "$state/guard-to-done" normal '' 2>guard-to.err &
+r1=$!
+wait_ticks_started "$state/guard-to.ticks"
+wait_for grep -q '^cede: receipt ' guard-to.err
+to_id=$(awk '/^cede: receipt / {print $3}' guard-to.err)
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+to_paused() {
+  "$bin" status --json | jq -e --arg id "$to_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+}
+wait_for to_paused
+to_gpid=$(guard_pid_of "$owner")
+kill -STOP "$to_gpid"
+"$bin" cancel "$to_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+rc=0
+wait "$r1" || rc=$?
+r1=''
+test "$rc" = 143
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+kill -CONT "$to_gpid" 2>/dev/null || true
+to_gpid=''
+test "$(grep -Fc "cede: The memory guard did not confirm removing job $to_id within 1 s." owner.log)" = 1
+"$bin" inspect "$to_id" --json | jq -e '.outcome == {kind:"signaled", signal:15} and .termination == {cause:"owner_cancel"} and .guard == null' >/dev/null
+kill_owner
+assert_no_frozen_scopes
+export CEDE_TEST_HOST_READINGS="$quiet_host"
+echo 'PASS: removed timeout warned once on stderr, thawed job, and omitted unknown guard receipt field'

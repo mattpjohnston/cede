@@ -98,12 +98,12 @@ IDs.
   `--max-running` outside `1` to `64`, `--wait` with a nonzero duration without
   `--service`, `--recent 0`, or a malformed receipt ID.
 - `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout` with
-  nothing started, or the started command itself exited 75. Owner pause, host memory
-  pressure, host disk pressure, and low free disk space also defer with reason
-  `busy` and record the hold details in the optional `hold` field. This happens
-  immediately, when a `--wait` deadline expires, or when a tightened limit
-  makes a queued request unable to fit even when idle. Check `outcome.kind` in
-  the receipt to tell which happened.
+  nothing started, or the started command itself exited 75. Owner pause, memory
+  guard pauses, host memory pressure, host disk pressure, and low free disk
+  space also defer with reason `busy` and record the hold details in the
+  optional `hold` field. This happens immediately, when a `--wait` deadline
+  expires, or when a tightened limit makes a queued request unable to fit even
+  when idle. Check `outcome.kind` in the receipt to tell which happened.
 - `78`: `cede serve` refused to start for a reason that a restart cannot fix,
   matching systemd `RestartPreventExitStatus=78`. This covers missing
   `XDG_STATE_HOME` and home directory, running `cede serve` outside Linux, bad
@@ -202,12 +202,32 @@ outlives the service, its client exits `1`, reports that the outcome is
 unknown, names `cede inspect <id>`, and warns not to retry automatically.
 
 When `cede serve` restarts on the same host and user, it adopts surviving
-`cede-<id>.scope` jobs before accepting new requests. It holds their full
-requested memory and run slots until each scope empties and accepts unfiltered
-`cede cancel <id>`. If a job's scope is already empty or gone, `cede serve`
-holds nothing and starts. Those receipts stay uncollected because the exit
-status is lost. If `cede serve` cannot verify an uncollected or unreadable
-receipt, it exits `1` without changing any receipt.
+`cede-<id>.scope` jobs before accepting new requests, thaws any scope that was
+left frozen, holds their full requested memory and run slots until each scope
+empties, and accepts unfiltered `cede cancel <id>`. If a job's scope is already
+empty or gone, `cede serve` holds nothing and starts. Those receipts stay
+uncollected because the exit status is lost. If `cede serve` cannot verify an
+uncollected or unreadable receipt, it exits `1` without changing any receipt.
+
+`cede serve` also runs an emergency memory guard child process that watches
+`/proc/pressure/memory` every 100 ms. When memory stalls reach 20% over 1 s, it
+freezes running service jobs, holds new starts until they resume, and notifies
+waiting clients on stderr while keeping command stdout intact. If the stall
+stays at 20% or more for 3 s after every job is paused, it stops the newest
+eligible paused job holding at least 64 MiB (exit `137` with `guard.stopped`
+set to `true` in the receipt) and resumes jobs once pressure drops. Repeated
+pauses soon after a thaw back off the calm wait up to 60 s instead of stopping
+a job straight away. Adopted service jobs may be paused and resumed, never
+stopped. If pressure readings fail for 1 s, or no usable reading arrives for
+5 s while jobs are paused, the guard thaws paused jobs and reports when it
+cannot act until readings return. `status` and `doctor` report whether the
+guard is running, whether its memory is locked, and whether pressure readings
+are working. Set `LimitMEMLOCK` in a systemd user unit if the session default
+is too small to lock the guard's memory. `status`, `inspect`, and `explain`
+mark a live paused job as paused without adding a new state value, and saved
+receipts record `guard` (`stopped`, `pause_count`, and `pause_total_ms`) when
+the guard confirms the result. Direct `cede run` without `--service` is not
+covered by the memory guard.
 
 Closing a terminal can still close a pipe or stop the service itself.
 This test does not install a login service or support terminal reattachment.

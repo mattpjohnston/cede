@@ -47,13 +47,13 @@ trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 143; fi' TERM
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 130; fi' INT
 export XDG_STATE_HOME="$state"
 quiet_host="$state/quiet-host.json"
-printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 scope=(systemd-run --user --scope --quiet --collect --slice="$base_slice"
        -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=30s)
 systemctl --user set-property --runtime "$service_slice" MemoryMax=128M MemorySwapMax=0
 service_scope=(systemd-run --user --scope --quiet --collect --slice="$service_slice"
-       -p RuntimeMaxSec=90s)
+       -p RuntimeMaxSec=150s)
 
 # Run the isolated service suite alongside direct/scope checks when using the
 # default slice; stay sequential under a caller-supplied tight CEDE_TEST_SLICE.

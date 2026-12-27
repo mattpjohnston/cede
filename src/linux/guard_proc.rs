@@ -1,0 +1,748 @@
+//! Hidden single-threaded `cede __guard` child process.
+//! Locks memory before reporting ready, reads `/proc/pressure/memory` every
+//! 100 ms, and controls only verified Cede job scopes.
+use super::scope;
+use anyhow::Result;
+use cede::{
+    guard::{
+        GuardAction, GuardOps, GuardState, MIN_STOP_BYTES, PsiWindow, StallReading, TICK_MS,
+        parse_psi_full_total_us,
+    },
+    scheduler::JobId,
+};
+use rustix::{
+    event::{PollFd, PollFlags, poll},
+    fs::{Mode, OFlags, fcntl_getfl, fcntl_setfl, open, openat},
+    io::{Errno, pread, read, write},
+    mm::{MlockAllFlags, mlockall},
+    net::{AddressFamily, SocketFlags, SocketType, socketpair},
+    process::{getuid, setpgid},
+    stdio::{stdin, stdout},
+    time::{ClockId, Timespec, clock_gettime},
+};
+use std::{
+    collections::VecDeque,
+    fmt::Write as _,
+    os::fd::{BorrowedFd, OwnedFd},
+    path::Path,
+};
+use uuid::Uuid;
+
+const MAX_GUARD_JOBS: usize = 128;
+const MAX_LINE_BYTES: usize = 256;
+const MAX_IN_LINE: usize = 512;
+const IN_BUF_SIZE: usize = 4096;
+const MAX_OUT_QUEUE: usize = MAX_GUARD_JOBS * 3 + 16;
+
+fn now_ms() -> u64 {
+    let ts = clock_gettime(ClockId::Boottime);
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+    secs.saturating_mul(1_000).saturating_add(nanos / 1_000_000)
+}
+
+fn set_nonblock(fd: BorrowedFd<'_>) -> Result<()> {
+    fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OutLine {
+    buf: [u8; MAX_LINE_BYTES],
+    len: usize,
+}
+
+impl OutLine {
+    fn from_str(text: &str) -> Self {
+        let mut buf = [0u8; MAX_LINE_BYTES];
+        let mut len = 0;
+        for &b in text.as_bytes() {
+            if len + 1 >= MAX_LINE_BYTES {
+                break;
+            }
+            buf[len] = if matches!(b, b'\n' | b'\r') { b' ' } else { b };
+            len += 1;
+        }
+        buf[len] = b'\n';
+        Self { buf, len: len + 1 }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OutEntry {
+    line: OutLine,
+    critical: bool,
+}
+
+/// Single ordered FIFO output queue; drops oldest non-critical entry on overflow.
+struct OutQueue {
+    entries: VecDeque<OutEntry>,
+    cap: usize,
+    active: OutLine,
+    pos: usize,
+}
+
+impl OutQueue {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(cap),
+            cap,
+            active: OutLine {
+                buf: [0; MAX_LINE_BYTES],
+                len: 0,
+            },
+            pos: 0,
+        }
+    }
+    fn has_pending(&self) -> bool {
+        self.pos < self.active.len || !self.entries.is_empty()
+    }
+    fn evict_non_critical(&mut self) -> bool {
+        if let Some(pos) = self.entries.iter().position(|e| !e.critical) {
+            let _ = self.entries.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+    fn push_critical(&mut self, text: &str) {
+        if self.entries.len() == self.cap && !self.evict_non_critical() {
+            return;
+        }
+        self.entries.push_back(OutEntry {
+            line: OutLine::from_str(text),
+            critical: true,
+        });
+    }
+    fn push_normal(&mut self, text: &str) {
+        let line = OutLine::from_str(text);
+        if self
+            .entries
+            .back()
+            .is_some_and(|e| !e.critical && e.line == line)
+        {
+            return;
+        }
+        if self.entries.len() == self.cap && !self.evict_non_critical() {
+            return;
+        }
+        self.entries.push_back(OutEntry {
+            line,
+            critical: false,
+        });
+    }
+    fn flush(&mut self, out_fd: BorrowedFd<'_>) -> std::result::Result<(), ()> {
+        loop {
+            if self.pos >= self.active.len {
+                let Some(next) = self.entries.pop_front() else {
+                    return Ok(());
+                };
+                (self.active, self.pos) = (next.line, 0);
+            }
+            match write(out_fd, &self.active.buf[self.pos..self.active.len]) {
+                Ok(0) => return Err(()),
+                Ok(n) => self.pos += n,
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => return Ok(()),
+                Err(_) => return Err(()),
+            }
+        }
+    }
+}
+
+struct JobHandles {
+    id: JobId,
+    freeze: OwnedFd,
+    kill: OwnedFd,
+    mem_current: OwnedFd,
+}
+
+struct GuardHandles {
+    jobs: Vec<JobHandles>,
+    #[cfg(debug_assertions)]
+    kill_self_after_kill: bool,
+}
+
+impl GuardHandles {
+    fn new() -> Self {
+        Self {
+            jobs: Vec::with_capacity(MAX_GUARD_JOBS),
+            #[cfg(debug_assertions)]
+            kill_self_after_kill: false,
+        }
+    }
+    fn find(&self, id: JobId) -> Option<&JobHandles> {
+        self.jobs.iter().find(|j| j.id == id)
+    }
+    fn open_and_insert(
+        &mut self,
+        id: JobId,
+        cgroup_path: &str,
+    ) -> std::result::Result<(), &'static str> {
+        if self.find(id).is_some() {
+            return Ok(());
+        }
+        if self.jobs.len() >= MAX_GUARD_JOBS {
+            return Err("Guard tracked job limit reached.");
+        }
+        let rel = cgroup_path
+            .strip_prefix('/')
+            .ok_or("Invalid cgroup path.")?;
+        let dir = open(
+            Path::new("/sys/fs/cgroup").join(rel),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| "Cannot open job cgroup directory.")?;
+        let ctl = |name, flags, err| {
+            openat(&dir, name, flags | OFlags::CLOEXEC, Mode::empty()).map_err(|_| err)
+        };
+        let freeze = ctl(
+            "cgroup.freeze",
+            OFlags::WRONLY,
+            "Cannot open cgroup.freeze.",
+        )?;
+        let kill = ctl("cgroup.kill", OFlags::WRONLY, "Cannot open cgroup.kill.")?;
+        let mem_current = ctl(
+            "memory.current",
+            OFlags::RDONLY,
+            "Cannot open memory.current.",
+        )?;
+        self.jobs.push(JobHandles {
+            id,
+            freeze,
+            kill,
+            mem_current,
+        });
+        Ok(())
+    }
+    fn remove_and_thaw(&mut self, id: JobId) {
+        if let Some(pos) = self.jobs.iter().position(|j| j.id == id) {
+            let job = self.jobs.remove(pos);
+            let _ = write(&job.freeze, b"0");
+        }
+    }
+    fn thaw_all(&self) {
+        for job in &self.jobs {
+            let _ = write(&job.freeze, b"0");
+        }
+    }
+}
+
+impl GuardOps for GuardHandles {
+    fn memory_bytes(&mut self, id: JobId) -> u64 {
+        let Some(job) = self.find(id) else { return 0 };
+        let mut buf = [0u8; 64];
+        pread(&job.mem_current, &mut buf, 0)
+            .ok()
+            .and_then(|n| std::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok())
+            .unwrap_or(0)
+    }
+    fn freeze(&mut self, id: JobId) -> bool {
+        self.find(id)
+            .is_some_and(|j| write(&j.freeze, b"1").is_ok())
+    }
+    fn thaw(&mut self, id: JobId) -> bool {
+        self.find(id)
+            .is_some_and(|j| write(&j.freeze, b"0").is_ok())
+    }
+    fn kill(&mut self, id: JobId) -> bool {
+        let Some(pos) = self.jobs.iter().position(|j| j.id == id) else {
+            return false;
+        };
+        if write(&self.jobs[pos].kill, b"1").is_err() {
+            return false;
+        }
+        #[cfg(debug_assertions)]
+        if self.kill_self_after_kill {
+            let _ = rustix::process::kill_process(
+                rustix::process::getpid(),
+                rustix::process::Signal::KILL,
+            );
+        }
+        let job = self.jobs.remove(pos);
+        let _ = write(&job.freeze, b"0");
+        true
+    }
+}
+
+impl Drop for GuardHandles {
+    fn drop(&mut self) {
+        self.thaw_all();
+    }
+}
+
+#[cfg(debug_assertions)]
+mod test_override {
+    use serde::Deserialize;
+    use std::{env, fs, path::PathBuf};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Val<T> {
+        Err { error: String },
+        Ok(T),
+    }
+    #[derive(Deserialize, Default)]
+    struct FileOverrides {
+        #[serde(rename = "guard_stall_pct")]
+        stall_pct: Option<Val<f64>>,
+        #[serde(rename = "guard_min_stop_bytes")]
+        min_stop_bytes: Option<u64>,
+        #[serde(default, rename = "guard_kill_self_after_kill")]
+        kill_self_after_kill: bool,
+    }
+    pub enum StallOverride {
+        None,
+        Pct(u8),
+        Unavailable(String),
+    }
+    pub struct GuardOverride {
+        pub stall: StallOverride,
+        pub min_stop_bytes: Option<u64>,
+        pub kill_self_after_kill: bool,
+    }
+    pub struct OverrideState(Option<PathBuf>);
+    impl OverrideState {
+        pub fn from_env() -> Self {
+            Self(env::var_os("CEDE_TEST_HOST_READINGS").map(PathBuf::from))
+        }
+        pub fn read(&self) -> GuardOverride {
+            let Some(parsed) = self
+                .0
+                .as_ref()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .and_then(|s| serde_json::from_str::<FileOverrides>(&s).ok())
+            else {
+                return GuardOverride {
+                    stall: StallOverride::None,
+                    min_stop_bytes: None,
+                    kill_self_after_kill: false,
+                };
+            };
+            let stall = match parsed.stall_pct {
+                None => StallOverride::None,
+                Some(Val::Err { error }) => StallOverride::Unavailable(error),
+                Some(Val::Ok(v)) if v.is_finite() && (0.0..=100.0).contains(&v) =>
+                {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    StallOverride::Pct(v.round() as u8)
+                }
+                Some(Val::Ok(_)) => {
+                    StallOverride::Unavailable("Invalid test stall reading.".to_owned())
+                }
+            };
+            GuardOverride {
+                stall,
+                min_stop_bytes: parsed.min_stop_bytes,
+                kill_self_after_kill: parsed.kill_self_after_kill,
+            }
+        }
+    }
+}
+
+struct PsiSource {
+    fd: Option<OwnedFd>,
+    init_err: Option<String>,
+    buf: [u8; 512],
+    #[cfg(debug_assertions)]
+    overrides: test_override::OverrideState,
+}
+
+impl PsiSource {
+    fn open() -> (Self, Option<String>) {
+        let (fd, init_err) = match open(
+            "/proc/pressure/memory",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => (Some(fd), None),
+            Err(Errno::NOENT) => (
+                None,
+                Some("/proc/pressure/memory is not available on this kernel.".to_owned()),
+            ),
+            Err(err) => (
+                None,
+                Some(format!("Cannot read /proc/pressure/memory: {err}.")),
+            ),
+        };
+        #[cfg(debug_assertions)]
+        let overrides = test_override::OverrideState::from_env();
+        #[cfg(debug_assertions)]
+        let startup_err = match overrides.read().stall {
+            test_override::StallOverride::None => init_err.clone(),
+            test_override::StallOverride::Pct(_) => None,
+            test_override::StallOverride::Unavailable(msg) => Some(msg),
+        };
+        #[cfg(not(debug_assertions))]
+        let startup_err = init_err.clone();
+        (
+            Self {
+                fd,
+                init_err,
+                buf: [0u8; 512],
+                #[cfg(debug_assertions)]
+                overrides,
+            },
+            startup_err,
+        )
+    }
+
+    fn sample(
+        &mut self,
+        tick_now: u64,
+        window: &mut PsiWindow,
+        state: &mut GuardState,
+        handles: &mut GuardHandles,
+    ) -> (StallReading, Option<String>) {
+        #[cfg(debug_assertions)]
+        {
+            let ov = self.overrides.read();
+            state.set_min_stop_bytes(ov.min_stop_bytes.unwrap_or(MIN_STOP_BYTES));
+            handles.kill_self_after_kill = ov.kill_self_after_kill;
+            match ov.stall {
+                test_override::StallOverride::None => {}
+                test_override::StallOverride::Pct(p) => return (StallReading::Pct(p), None),
+                test_override::StallOverride::Unavailable(msg) => {
+                    window.reset();
+                    return (StallReading::Failed, Some(msg));
+                }
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = (state, handles);
+        if let Some(ref fd) = self.fd {
+            if let Some(total) = pread(fd, &mut self.buf, 0)
+                .ok()
+                .and_then(|n| parse_psi_full_total_us(std::str::from_utf8(&self.buf[..n]).ok()?))
+            {
+                (window.push(tick_now, total), None)
+            } else {
+                window.reset();
+                (
+                    StallReading::Failed,
+                    Some("Cannot read /proc/pressure/memory.".to_owned()),
+                )
+            }
+        } else {
+            (StallReading::Failed, self.init_err.clone())
+        }
+    }
+}
+
+struct SignalPipe {
+    read_fd: OwnedFd,
+    sig_ids: [signal_hook::SigId; 3],
+}
+impl SignalPipe {
+    fn install() -> Result<Self> {
+        let (read_fd, write_fd) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )?;
+        let w_int = write_fd.try_clone()?;
+        let w_hup = write_fd.try_clone()?;
+        let int_id = signal_hook::low_level::pipe::register(signal_hook::consts::SIGINT, w_int)?;
+        let hup_id = signal_hook::low_level::pipe::register(signal_hook::consts::SIGHUP, w_hup)
+            .inspect_err(|_| {
+                signal_hook::low_level::unregister(int_id);
+            })?;
+        let term_id =
+            signal_hook::low_level::pipe::register(signal_hook::consts::SIGTERM, write_fd)
+                .inspect_err(|_| {
+                    signal_hook::low_level::unregister(hup_id);
+                    signal_hook::low_level::unregister(int_id);
+                })?;
+        Ok(Self {
+            read_fd,
+            sig_ids: [int_id, hup_id, term_id],
+        })
+    }
+}
+impl Drop for SignalPipe {
+    fn drop(&mut self) {
+        for sig_id in self.sig_ids {
+            signal_hook::low_level::unregister(sig_id);
+        }
+    }
+}
+
+fn fmt_id(buf: &mut String, prefix: &str, id: JobId) {
+    buf.clear();
+    let _ = write!(buf, "{prefix} {}", Uuid::from_u128(id.0));
+}
+
+fn handle_cmd(
+    line: &str,
+    owner_uid: u32,
+    state: &mut GuardState,
+    handles: &mut GuardHandles,
+    out: &mut OutQueue,
+    buf: &mut String,
+) {
+    let mut parts = line.split_whitespace();
+    match parts.next() {
+        None => {}
+        Some("add") => {
+            let (Some(id_s), Some(path)) = (parts.next(), parts.next()) else {
+                return out.push_normal("error Invalid add command.");
+            };
+            let third = parts.next();
+            if parts.next().is_some() {
+                return out.push_normal("error Invalid add command.");
+            }
+            let Ok(uuid) = Uuid::parse_str(id_s) else {
+                return out.push_normal("error Invalid job ID.");
+            };
+            let (parent, can_stop) = match third {
+                None => (None, true),
+                Some("adopted") => (None, false),
+                Some(ps) => match Uuid::parse_str(ps) {
+                    Ok(pu) => (Some(JobId(pu.as_u128())), true),
+                    Err(_) => return out.push_normal("error Invalid parent job ID."),
+                },
+            };
+            if !scope::is_job_scope_cgroup(path, owner_uid, uuid) {
+                return out.push_normal("error Rejected non-job cgroup path.");
+            }
+            let id = JobId(uuid.as_u128());
+            if let Err(msg) = handles.open_and_insert(id, path) {
+                buf.clear();
+                let _ = write!(buf, "error {msg}");
+                return out.push_normal(buf);
+            }
+            if let Some(GuardAction::Pause(pid)) = state.add_job(id, parent, can_stop, handles) {
+                fmt_id(buf, "paused", pid);
+                out.push_normal(buf);
+            }
+        }
+        Some("remove") => {
+            let (Some(id_s), None) = (parts.next(), parts.next()) else {
+                return out.push_normal("error Invalid remove command.");
+            };
+            let Ok(uuid) = Uuid::parse_str(id_s) else {
+                return out.push_normal("error Invalid job ID.");
+            };
+            let id = JobId(uuid.as_u128());
+            let _ = state.remove_job(id);
+            handles.remove_and_thaw(id);
+            fmt_id(buf, "removed", id);
+            out.push_critical(buf);
+        }
+        Some(_) => out.push_normal("error Unknown guard command."),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn run() -> Result<u8> {
+    // Isolate from the service's foreground process group so Ctrl-C does not
+    // kill the guard before it thaws paused jobs.
+    let _ = setpgid(None, None);
+    let uid = getuid().as_raw();
+    let (in_fd, out_fd) = (stdin(), stdout());
+    set_nonblock(in_fd)?;
+    set_nonblock(out_fd)?;
+    let signals = SignalPipe::install()?;
+    let (mut psi, startup_err) = PsiSource::open();
+
+    // Pre-allocate all working buffers before locking memory.
+    let mut state = GuardState::with_capacity(MAX_GUARD_JOBS, MIN_STOP_BYTES);
+    let mut handles = GuardHandles::new();
+    let mut psi_window = PsiWindow::new();
+    let mut out = OutQueue::with_capacity(MAX_OUT_QUEUE);
+    let mut actions = Vec::with_capacity(MAX_GUARD_JOBS);
+    let (mut in_buf, mut in_len, mut discard) = ([0u8; IN_BUF_SIZE], 0usize, false);
+    let mut fmt_buf = String::with_capacity(MAX_LINE_BYTES);
+
+    let locked =
+        mlockall(MlockAllFlags::CURRENT | MlockAllFlags::FUTURE | MlockAllFlags::ONFAULT).is_ok();
+    let psi_tag = if startup_err.is_none() {
+        "ok"
+    } else {
+        "unavailable"
+    };
+    let _ = write!(fmt_buf, "ready locked={locked} psi={psi_tag}");
+    out.push_critical(&fmt_buf);
+    if let Some(ref msg) = startup_err {
+        state.set_psi_unhealthy(true);
+        fmt_buf.clear();
+        let _ = write!(fmt_buf, "psi unavailable {msg}");
+        out.push_normal(&fmt_buf);
+    }
+    if out.flush(out_fd).is_err() {
+        return Ok(0);
+    }
+
+    let (mut next_tick, mut was_unhealthy) = (now_ms(), state.psi_unhealthy());
+    loop {
+        let wait_ms = next_tick.saturating_sub(now_ms()).min(TICK_MS);
+        let timeout = Timespec {
+            tv_sec: i64::try_from(wait_ms / 1_000).unwrap_or(0),
+            tv_nsec: i64::try_from((wait_ms % 1_000) * 1_000_000).unwrap_or(0),
+        };
+        let mut fds = [
+            PollFd::new(&in_fd, PollFlags::IN),
+            PollFd::new(&signals.read_fd, PollFlags::IN),
+            PollFd::new(&out_fd, PollFlags::OUT),
+        ];
+        let nfds = if out.has_pending() { 3 } else { 2 };
+        if let Err(err) = poll(&mut fds[..nfds], Some(&timeout))
+            && err != Errno::INTR
+        {
+            break;
+        }
+        if fds[1].revents().intersects(PollFlags::IN) {
+            break;
+        }
+        if nfds == 3
+            && fds[2].revents().intersects(PollFlags::OUT | PollFlags::ERR)
+            && out.flush(out_fd).is_err()
+        {
+            break;
+        }
+        if fds[0]
+            .revents()
+            .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+        {
+            let mut eof = false;
+            loop {
+                if in_len == in_buf.len() {
+                    (discard, in_len) = (true, 0);
+                }
+                match read(in_fd, &mut in_buf[in_len..]) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        in_len += n;
+                        let mut start = 0;
+                        while let Some(rel) = in_buf[start..in_len].iter().position(|&b| b == b'\n')
+                        {
+                            let end = start + rel;
+                            if discard || rel > MAX_IN_LINE {
+                                out.push_normal("error Guard command line too long.");
+                                discard = false;
+                            } else if let Ok(line) = std::str::from_utf8(&in_buf[start..end]) {
+                                handle_cmd(
+                                    line.trim_end_matches('\r'),
+                                    uid,
+                                    &mut state,
+                                    &mut handles,
+                                    &mut out,
+                                    &mut fmt_buf,
+                                );
+                            } else {
+                                out.push_normal("error Non-UTF-8 guard command.");
+                            }
+                            start = end + 1;
+                        }
+                        if start > 0 {
+                            in_buf.copy_within(start..in_len, 0);
+                            in_len -= start;
+                        }
+                    }
+                    Err(Errno::INTR) => {}
+                    Err(Errno::AGAIN) => break,
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+            if out.flush(out_fd).is_err() || eof {
+                break;
+            }
+        }
+
+        let tick_now = now_ms();
+        if tick_now < next_tick {
+            continue;
+        }
+        next_tick = tick_now.saturating_add(TICK_MS);
+        let (reading, fail_msg) = psi.sample(tick_now, &mut psi_window, &mut state, &mut handles);
+        actions.clear();
+        state.tick_into(tick_now, reading, &mut handles, &mut actions);
+        for action in actions.drain(..) {
+            match action {
+                GuardAction::Pause(id) => {
+                    fmt_id(&mut fmt_buf, "paused", id);
+                    out.push_normal(&fmt_buf);
+                }
+                GuardAction::Resume(id) => {
+                    fmt_id(&mut fmt_buf, "resumed", id);
+                    out.push_normal(&fmt_buf);
+                }
+                GuardAction::Stop(id) => {
+                    fmt_id(&mut fmt_buf, "stopped", id);
+                    out.push_critical(&fmt_buf);
+                }
+            }
+        }
+        let now_unhealthy = state.psi_unhealthy();
+        if now_unhealthy && !was_unhealthy {
+            was_unhealthy = true;
+            fmt_buf.clear();
+            let msg = fail_msg
+                .as_deref()
+                .unwrap_or("Cannot read /proc/pressure/memory.");
+            let _ = write!(fmt_buf, "psi unavailable {msg}");
+            out.push_normal(&fmt_buf);
+        } else if !now_unhealthy && was_unhealthy {
+            was_unhealthy = false;
+            out.push_normal("psi ok");
+        }
+        if out.flush(out_fd).is_err() {
+            break;
+        }
+    }
+
+    handles.thaw_all();
+    let _ = out.flush(out_fd);
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drain_lines(q: &mut OutQueue) -> Vec<String> {
+        q.entries
+            .drain(..)
+            .map(|e| {
+                std::str::from_utf8(&e.line.buf[..e.line.len])
+                    .unwrap()
+                    .trim_end_matches('\n')
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn out_queue_keeps_exact_fifo_order_and_preserves_critical_on_overflow() {
+        let mut q = OutQueue::with_capacity(4);
+        q.push_normal("paused a");
+        q.push_critical("stopped a");
+        q.push_normal("resumed b");
+        q.push_critical("removed a");
+        // Overflow evicts the oldest non-critical ("paused a") and keeps FIFO order.
+        q.push_normal("paused b");
+        assert_eq!(
+            drain_lines(&mut q),
+            vec!["stopped a", "resumed b", "removed a", "paused b"]
+        );
+
+        // Non-adjacent identical normal events are preserved so transitions stay ordered.
+        let mut q2 = OutQueue::with_capacity(6);
+        q2.push_normal("paused a");
+        q2.push_normal("paused a"); // adjacent duplicate dropped
+        q2.push_normal("resumed a");
+        q2.push_normal("paused a");
+        assert_eq!(
+            drain_lines(&mut q2),
+            vec!["paused a", "resumed a", "paused a"]
+        );
+    }
+}

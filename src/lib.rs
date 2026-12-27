@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+pub mod guard;
 pub mod scheduler;
 
 use core::num::NonZeroU64;
@@ -350,6 +351,7 @@ pub enum PauseReading {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveHold {
     Paused { since_unix_ms: Option<u64> },
+    MemoryGuard,
     MemoryPressure(u16),
     DiskPressure(u16),
     DiskSpace { target: DiskTarget, disk: DiskSpace },
@@ -380,7 +382,15 @@ pub const fn next_pressure_hold(
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GuardPauseState {
+    #[default]
+    Clear,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HoldState {
+    pub guard_pause: GuardPauseState,
     pub mem_held: bool,
     pub io_held: bool,
     pub state_disk_held: bool,
@@ -399,20 +409,29 @@ impl HoldState {
         self.state_disk_held = r.state_disk.is_some_and(DiskSpace::below_floor);
         self.last = r;
     }
+    pub const fn set_guard_paused(&mut self, paused: bool) {
+        self.guard_pause = if paused {
+            GuardPauseState::Paused
+        } else {
+            GuardPauseState::Clear
+        };
+    }
     #[must_use]
     pub const fn any_host_hold(self) -> bool {
         matches!(self.last.paused, PauseReading::Paused(_))
+            || matches!(self.guard_pause, GuardPauseState::Paused)
             || self.mem_held
             || self.io_held
             || self.state_disk_held
     }
     #[must_use]
-    pub fn host_holds(self) -> [Option<ActiveHold>; 4] {
+    pub fn host_holds(self) -> [Option<ActiveHold>; 5] {
         [
             match self.last.paused {
                 PauseReading::NotPaused => None,
                 PauseReading::Paused(since_unix_ms) => Some(ActiveHold::Paused { since_unix_ms }),
             },
+            matches!(self.guard_pause, GuardPauseState::Paused).then_some(ActiveHold::MemoryGuard),
             self.mem_held
                 .then_some(self.last.mem_pressure_bps)
                 .flatten()

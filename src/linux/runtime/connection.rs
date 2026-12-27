@@ -2,6 +2,7 @@
 use super::{
     JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth,
     cleanup::teardown_cgroup,
+    guard::{GuardHandle, RemoveWait, remove_and_wait_opt},
     sampler::{measure_targets, to_scheduler_sample},
 };
 use crate::{
@@ -35,6 +36,7 @@ use std::{
     process::{Child, ExitStatus},
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, TryRecvError},
     },
     thread,
@@ -309,6 +311,7 @@ pub(super) fn run_job(
     state_dir: &Path,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: &RuntimeHealth,
+    guard: Option<&GuardHandle>,
     connection_id: ConnId,
     requested_bytes: NonZeroU64,
     spec: LaunchSpec,
@@ -358,6 +361,7 @@ pub(super) fn run_job(
         state_dir,
         owner_tx,
         health,
+        guard,
         job_id,
         uuid,
         requested_bytes,
@@ -374,6 +378,7 @@ pub(super) fn drive_job_commands(
     state_dir: &Path,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: &RuntimeHealth,
+    guard: Option<&GuardHandle>,
     job_id: JobId,
     uuid: Uuid,
     requested_bytes: NonZeroU64,
@@ -516,12 +521,18 @@ pub(super) fn drive_job_commands(
                     continue;
                 };
                 if health.is_exiting() {
+                    if let Some(cg) = &driver.job_cgroup {
+                        cg.thaw();
+                    }
                     prep.abort();
                     drop_guard.armed = false;
                     return Err(health.stopped_error());
                 }
                 let scope_path = prep.boundary.cgroup.clone();
                 if let Err(error) = caller.recheck_placement(&scope_path) {
+                    if let Some(cg) = &driver.job_cgroup {
+                        cg.thaw();
+                    }
                     prep.abort();
                     let message = format!("{error:#}");
                     last_error = Some(message.clone());
@@ -539,6 +550,9 @@ pub(super) fn drive_job_commands(
                 // Check service health immediately before releasing GO so a
                 // buffered ReleaseGo from a dead owner cannot start a command.
                 if health.is_exiting() {
+                    if let Some(cg) = &driver.job_cgroup {
+                        cg.thaw();
+                    }
                     prep.abort();
                     drop_guard.armed = false;
                     return Err(health.stopped_error());
@@ -583,7 +597,7 @@ pub(super) fn drive_job_commands(
                     }
                 }
             }
-            JobCommand::WatchPidfd => {
+            JobCommand::WatchPidfd { cancel_requested } => {
                 let Some(child) = driver.running_child.take() else {
                     continue;
                 };
@@ -594,10 +608,13 @@ pub(super) fn drive_job_commands(
                 };
                 match watch_running_job(
                     job_id,
+                    uuid,
                     child,
                     pidfd,
                     cgroup,
                     sfd,
+                    guard,
+                    &cancel_requested,
                     job_rx,
                     owner_tx,
                     pending_teardown.take(),
@@ -622,6 +639,7 @@ pub(super) fn drive_job_commands(
                     continue;
                 }
                 if let Some(cgroup) = &driver.job_cgroup {
+                    let _ = remove_and_wait_opt(guard, job_id, uuid, cgroup);
                     let mut on_slow = |note: &str| {
                         let _ = writeln!(std::io::stderr(), "{note}");
                         announce(RunNotice::Diagnostic(note));
@@ -636,6 +654,9 @@ pub(super) fn drive_job_commands(
                     drop_guard.armed = false;
                     return Err(health.stopped_error());
                 }
+            }
+            JobCommand::Diagnostic(message) => {
+                announce(RunNotice::Diagnostic(&message));
             }
             JobCommand::Notify(notice) => match notice {
                 ClientNotice::Admitted(_) => {
@@ -760,6 +781,8 @@ pub(super) enum WatchError {
 fn report_child_exit(
     job_id: JobId,
     status: Option<ExitStatus>,
+    cancelled_at_reap: bool,
+    guard_unknown: bool,
     cgroup: &JobCgroup,
     memory_watch: &mut MemoryWatch,
     owner_tx: &mpsc::Sender<OwnerMessage>,
@@ -779,6 +802,8 @@ fn report_child_exit(
                 id: job_id,
                 outcome,
                 termination,
+                cancelled_at_reap,
+                guard_unknown,
             })
             .map_err(|_| WatchError::SchedulerStopped)
     } else {
@@ -786,6 +811,8 @@ fn report_child_exit(
             id: job_id,
             outcome: ExitOutcome::Lost,
             termination: None,
+            cancelled_at_reap,
+            guard_unknown,
         });
         Err(WatchError::JobLost(anyhow::anyhow!(
             "Cede lost the exit status. Check the command before you retry."
@@ -793,13 +820,16 @@ fn report_child_exit(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn watch_running_job(
     job_id: JobId,
+    uuid: Uuid,
     mut child: Child,
     child_pidfd: &OwnedFd,
     cgroup: &JobCgroup,
     stop_fd: &OwnedFd,
+    guard: Option<&GuardHandle>,
+    cancel_requested: &AtomicBool,
     job_rx: &mpsc::Receiver<JobCommand>,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     initial_teardown: Option<bool>,
@@ -808,22 +838,41 @@ pub(super) fn watch_running_job(
 ) -> std::result::Result<(), WatchError> {
     let mut memory_watch = MemoryWatch::new(cgroup);
     let mut exit_sent = false;
+    let mut guard_remove_wait: Option<RemoveWait> = None;
     let mut teardown_deadline: Option<Instant> = None;
     let mut torn_down_sent = false;
-    let mut on_slow = |note: &str| {
-        let _ = writeln!(std::io::stderr(), "{note}");
-        announce(RunNotice::Diagnostic(note));
+
+    let report = |status,
+                  cancelled_at_reap: bool,
+                  watch: &mut MemoryWatch,
+                  remove_wait: &mut Option<RemoveWait>| {
+        let wait =
+            *remove_wait.get_or_insert_with(|| remove_and_wait_opt(guard, job_id, uuid, cgroup));
+        let guard_unknown = matches!(wait, RemoveWait::TimedOut | RemoveWait::GuardDead);
+        report_child_exit(
+            job_id,
+            status,
+            cancelled_at_reap,
+            guard_unknown,
+            cgroup,
+            watch,
+            owner_tx,
+        )
     };
 
-    let report = |status, watch: &mut MemoryWatch| {
-        report_child_exit(job_id, status, cgroup, watch, owner_tx)
-    };
-
-    if let Some(sigterm) = initial_teardown {
+    let begin_teardown = |sigterm: bool, remove_wait: &mut Option<RemoveWait>| {
+        if remove_wait.is_some() {
+            cgroup.thaw();
+        } else {
+            *remove_wait = Some(remove_and_wait_opt(guard, job_id, uuid, cgroup));
+        }
         if sigterm && !cgroup.is_empty().unwrap_or(false) {
             cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
         }
-        teardown_deadline = Some(Instant::now() + TEARDOWN_GRACE);
+        Instant::now() + TEARDOWN_GRACE
+    };
+    if let Some(sigterm) = initial_teardown {
+        teardown_deadline = Some(begin_teardown(sigterm, &mut guard_remove_wait));
     }
 
     loop {
@@ -832,36 +881,51 @@ pub(super) fn watch_running_job(
         }
         loop {
             match job_rx.try_recv() {
+                Ok(JobCommand::Diagnostic(message)) => announce(RunNotice::Diagnostic(&message)),
                 Ok(JobCommand::Teardown { sigterm }) => {
-                    if teardown_deadline.is_none() {
-                        if sigterm && !cgroup.is_empty().unwrap_or(false) {
-                            cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
-                        }
-                        teardown_deadline = Some(Instant::now() + TEARDOWN_GRACE);
-                    }
+                    teardown_deadline
+                        .get_or_insert_with(|| begin_teardown(sigterm, &mut guard_remove_wait));
                 }
                 Ok(other) => pending_commands.push_back(other),
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    return Err(WatchError::SchedulerStopped);
-                }
+                Err(TryRecvError::Disconnected) => return Err(WatchError::SchedulerStopped),
             }
         }
         if !exit_sent {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    report(Some(status), &mut memory_watch)?;
+                    let cancelled_at_reap = cancel_requested.load(Ordering::Acquire);
+                    report(
+                        Some(status),
+                        cancelled_at_reap,
+                        &mut memory_watch,
+                        &mut guard_remove_wait,
+                    )?;
                     exit_sent = true;
                 }
                 Ok(None) => {}
-                Err(_) => return report(None, &mut memory_watch),
+                Err(_) => {
+                    let cancelled_at_reap = cancel_requested.load(Ordering::Acquire);
+                    return report(
+                        None,
+                        cancelled_at_reap,
+                        &mut memory_watch,
+                        &mut guard_remove_wait,
+                    );
+                }
             }
         }
         if !torn_down_sent && let Some(deadline) = teardown_deadline {
             let empty = if matches!(cgroup.is_empty(), Ok(true)) {
                 true
             } else if Instant::now() >= deadline {
-                if cgroup.kill_and_wait_empty(&mut on_slow).is_err() {
+                if cgroup
+                    .kill_and_wait_empty(|note: &str| {
+                        let _ = writeln!(std::io::stderr(), "{note}");
+                        announce(RunNotice::Diagnostic(note));
+                    })
+                    .is_err()
+                {
                     return Err(WatchError::JobLost(anyhow::anyhow!(
                         "Cede could not confirm that the cgroup is empty. Keeping the memory reservation."
                     )));
@@ -876,7 +940,14 @@ pub(super) fn watch_running_job(
                     .send(OwnerMessage::ScopeTornDown(job_id))
                     .map_err(|_| WatchError::SchedulerStopped)?;
                 if !exit_sent {
-                    report(child.wait().ok(), &mut memory_watch)?;
+                    let status = child.wait().ok();
+                    let cancelled_at_reap = cancel_requested.load(Ordering::Acquire);
+                    report(
+                        status,
+                        cancelled_at_reap,
+                        &mut memory_watch,
+                        &mut guard_remove_wait,
+                    )?;
                     exit_sent = true;
                 }
             }

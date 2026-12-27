@@ -25,7 +25,7 @@ use std::{
     fs,
     num::NonZeroU64,
     process::{Command, Stdio},
-    sync::{Arc, mpsc},
+    sync::{Arc, atomic::AtomicBool, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -85,7 +85,11 @@ fn connection_handles_teardown_before_watch_pidfd_without_deadlock() {
     job_tx
         .send(JobCommand::Teardown { sigterm: true })
         .expect("send teardown");
-    job_tx.send(JobCommand::WatchPidfd).expect("send watch");
+    job_tx
+        .send(JobCommand::WatchPidfd {
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+        })
+        .expect("send watch");
 
     let stop_for_owner = Arc::clone(&stop_fd);
     let owner_thread = thread::spawn(move || {
@@ -142,6 +146,7 @@ fn connection_handles_teardown_before_watch_pidfd_without_deadlock() {
             &state_dir,
             &owner_tx,
             &health,
+            None,
             job_id,
             uuid,
             NonZeroU64::new(MIB).expect("nonzero"),
@@ -196,6 +201,8 @@ fn stale_sample_does_not_release_later_jobs_slot_lock() {
             id: id1,
             outcome: ExitOutcome::Exited(0),
             termination: None,
+            cancelled_at_reap: false,
+            guard_unknown: false,
         })
         .expect("exited");
     assert!(matches!(
@@ -598,6 +605,7 @@ fn buffered_release_go_after_owner_death_aborts_without_launching() {
         dir.path(),
         &owner_tx,
         &health,
+        None,
         job_id,
         uuid,
         requested,
