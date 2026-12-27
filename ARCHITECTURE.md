@@ -126,7 +126,8 @@ parent slice's counters, and asks the user journal about this unit only if they
 show a kill. The journal can lag, so Cede asks again for up to 5 seconds if the
 job ended with signal 9, or half a second if it ended another way. The parent's
 counters name the job's own limit only when this was the only kill under that
-slice. If both the job's limit and a shared limit ran
+slice. If the job had no limit of its own and exactly one shared limit ran out,
+Cede names that one. If both the job's limit and a shared limit ran
 out, or Cede cannot read a shared limit, the cause is `memory`. Without proof
 of a kill there is no `termination`.
 
