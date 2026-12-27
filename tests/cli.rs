@@ -3297,3 +3297,191 @@ fn pause_receipts_and_offline_status_doctor() {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
+
+fn seed_many_receipts(dir: &Path, count: usize) {
+    let mib = 1024u64 * 1024;
+    write_offline_receipt(
+        dir,
+        ID,
+        1_700_000_000_000,
+        16 * mib,
+        &serde_json::json!({"kind": "exited", "code": 0}),
+    );
+    for i in 1..count {
+        let id = format!("50000000-0000-4000-8000-{i:012}");
+        write_offline_receipt(
+            dir,
+            &id,
+            1_700_000_000_000 + u64::try_from(i).unwrap() * 1_000,
+            16 * mib,
+            &serde_json::json!({"kind": "exited", "code": 0}),
+        );
+    }
+}
+
+fn run_with_closed_stdout(state: &Path, args: &[&str]) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = cede_cmd()
+        .env("XDG_STATE_HOME", state)
+        .args(args)
+        .stdout(writer)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn broken_pipe_exits_quietly_for_text_and_json() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    seed_many_receipts(&dir, 200);
+
+    // Partial reader: output exceeds the pipe buffer so cede hits BrokenPipe
+    // mid-write after the reader takes only the first line of text or first
+    // byte of --json output.
+    for (args, read_line) in [
+        (&["status", "--recent", "200"][..], true),
+        (&["status", "--recent", "200", "--json"][..], false),
+    ] {
+        let full = run_cede(state.path(), args);
+        assert!(full.status.success(), "args={args:?}");
+        assert!(
+            full.stdout.len() > 65_536,
+            "expected >64 KiB stdout for {args:?}, got {}",
+            full.stdout.len()
+        );
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let child = cede_cmd()
+            .env("XDG_STATE_HOME", state.path())
+            .args(args)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut taken = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            std::io::Read::read_exact(&mut reader, &mut byte).unwrap();
+            taken.push(byte[0]);
+            if !read_line || byte[0] == b'\n' {
+                break;
+            }
+        }
+        if read_line {
+            assert!(taken.ends_with(b"\n") && taken.len() > 1);
+        } else {
+            assert_eq!(taken, b"{");
+        }
+        drop(reader);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stderr,
+            b"",
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Immediate closed pipe across every report and help command.
+    let doctor_expected = run_cede(state.path(), &["doctor"]).status.code();
+    let cases: &[(&[&str], Option<i32>)] = &[
+        (&["status"], Some(0)),
+        (&["status", "--json"], Some(0)),
+        (&["inspect", ID], Some(0)),
+        (&["inspect", ID, "--json"], Some(0)),
+        (&["explain", ID], Some(0)),
+        (&["explain", ID, "--json"], Some(0)),
+        (&["doctor"], doctor_expected),
+        (&["doctor", "--json"], doctor_expected),
+        (&["--help"], Some(0)),
+        (&["--version"], Some(0)),
+        (&["status", "--help"], Some(0)),
+        #[cfg(target_os = "linux")]
+        (&["pause"], Some(0)),
+        #[cfg(target_os = "linux")]
+        (&["pause", "--json"], Some(0)),
+        #[cfg(target_os = "linux")]
+        (&["resume"], Some(0)),
+        #[cfg(target_os = "linux")]
+        (&["resume", "--json"], Some(0)),
+    ];
+    for &(args, expected) in cases {
+        let out = run_with_closed_stdout(state.path(), args);
+        assert_eq!(
+            out.status.code(),
+            expected,
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stderr,
+            b"",
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stdout_write_error_reports_and_exits_one() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    seed_many_receipts(&dir, 1);
+
+    for args in [
+        &["status"][..],
+        &["status", "--json"][..],
+        &["doctor"][..],
+        &["doctor", "--json"][..],
+        &["inspect", ID][..],
+        &["inspect", ID, "--json"][..],
+        &["explain", ID][..],
+        &["explain", ID, "--json"][..],
+        &["pause"][..],
+        &["pause", "--json"][..],
+        &["resume"][..],
+        &["resume", "--json"][..],
+        &["--help"][..],
+        &["--version"][..],
+    ] {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let child = cede_cmd()
+            .env("XDG_STATE_HOME", state.path())
+            .args(args)
+            .stdout(full)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "args={args:?} stderr={err}");
+        assert!(err.starts_with("cede: "), "args={args:?} stderr={err}");
+        assert!(!err.contains("panicked"), "args={args:?} stderr={err}");
+        assert!(
+            err.contains("No space left on device"),
+            "args={args:?} stderr={err}"
+        );
+    }
+}

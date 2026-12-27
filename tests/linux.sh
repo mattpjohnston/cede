@@ -1479,3 +1479,35 @@ direct_disk_id=$(awk '/^cede: receipt / {print $3}' "$state/direct-disk.err")
 printf '{"memory_pressure":{"error":"no psi"},"disk_pressure":{"error":"no psi"},"state_disk":{"error":"no reading"},"working_dir_disk":{"error":"no reading"}}\n' >"$direct_host"
 "${scope[@]}" --unit="$unit-direct-unread" -- env CEDE_TEST_HOST_READINGS="$direct_host" "$bin" run --need-mib 1 -- true 2>"$state/direct-unread.err"
 echo 'PASS: direct runs enforce holds once and carry on when pressure cannot be read'
+
+# Direct cede run keeps child signal handling and exit code on a broken pipe.
+"${scope[@]}" --unit="$unit-direct-pipe" -- bash -euo pipefail -s -- "$bin" "$state" <<'PIPESCRIPT'
+bin=$1 state=$2
+export XDG_STATE_HOME=$state
+
+set +e
+"$bin" run --need-mib 1 -- yes 2>"$state/pipe-sig.err" | head -1 >"$state/pipe-sig.out"
+sig_rc=${PIPESTATUS[0]}
+set -e
+test "$sig_rc" = 141
+test "$(<"$state/pipe-sig.out")" = y
+sig_id=$(awk '/^cede: receipt / {print $3}' "$state/pipe-sig.err")
+"$bin" inspect "$sig_id" --json | jq -e '.outcome == {kind:"signaled", signal:13}' >/dev/null
+
+rc=0
+python3 - "$bin" <<'PYEOF' 2>"$state/pipe-exit.err" || rc=$?
+import os, subprocess, sys
+r, w = os.pipe()
+os.close(r)
+p = subprocess.run(
+    [sys.argv[1], "run", "--need-mib", "1", "--", "sh", "-c", 'trap "" PIPE; printf "a\nb\n" 2>/dev/null; exit 42'],
+    stdout=w,
+)
+os.close(w)
+sys.exit(p.returncode)
+PYEOF
+test "$rc" = 42
+exit_id=$(awk '/^cede: receipt / {print $3}' "$state/pipe-exit.err")
+"$bin" inspect "$exit_id" --json | jq -e '.outcome == {kind:"exited", code:42}' >/dev/null
+PIPESCRIPT
+echo 'PASS: direct cede run keeps child SIGPIPE handling and exit code on broken pipe'
