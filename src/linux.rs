@@ -92,6 +92,31 @@ pub struct LaunchSpec {
     pub stdio: Option<(OwnedFd, OwnedFd, OwnedFd)>,
     pub limit_bytes: Option<NonZeroU64>,
     pub wait_ms: u64,
+    pub stop_on_disconnect: bool,
+}
+
+pub(super) fn is_peer_disconnected(fd: &OwnedFd) -> bool {
+    let zero = rustix::time::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    loop {
+        let mut fds = [rustix::event::PollFd::new(
+            fd,
+            rustix::event::PollFlags::empty(),
+        )];
+        match rustix::event::poll(&mut fds, Some(&zero)) {
+            Err(rustix::io::Errno::INTR) => {}
+            Ok(n) if n > 0 => {
+                return fds[0].revents().intersects(
+                    rustix::event::PollFlags::HUP
+                        | rustix::event::PollFlags::ERR
+                        | rustix::event::PollFlags::NVAL,
+                );
+            }
+            Ok(_) | Err(_) => return false,
+        }
+    }
 }
 
 pub enum RunNotice<'a> {
@@ -567,6 +592,7 @@ pub fn run(
         stdio: None,
         limit_bytes,
         wait_ms: 0,
+        stop_on_disconnect: false,
     };
     supervise_direct(state, requested_bytes, spec, |receipt| {
         eprintln!("cede: receipt {}", receipt.id);
@@ -740,7 +766,7 @@ fn supervise_direct_scoped(
         Some(dir) => dir.clone(),
         None => std::env::current_dir()?,
     };
-    let prepared = scope::prepare(state, id, requested_bytes, Some(limit_bytes), spec)?;
+    let prepared = scope::prepare(state, id, requested_bytes, Some(limit_bytes), spec, None)?;
     let (outcome, hold) = direct_outcome(
         state,
         &work_dir,

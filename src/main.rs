@@ -105,6 +105,9 @@ enum Action {
         /// Let a running Cede service collect the exit even if this client disconnects.
         #[arg(long)]
         service: bool,
+        /// Stop the job or remove it from the queue if this client disconnects. Requires --service.
+        #[arg(long)]
+        stop_on_disconnect: bool,
         /// Wait up to this duration for capacity before deferring (for example 0, 500ms, 5s, 2m).
         #[arg(long, value_name = "DURATION", value_parser = parse_wait_ms)]
         wait: Option<u64>,
@@ -324,6 +327,7 @@ fn execute() -> Result<u8> {
             limit_mib,
             command,
             service,
+            stop_on_disconnect,
             wait,
         } => execute_run(
             &state,
@@ -331,6 +335,7 @@ fn execute() -> Result<u8> {
             limit_mib,
             &command,
             service,
+            stop_on_disconnect,
             wait.unwrap_or(0),
         ),
         Action::Pause { json } => execute_pause(&state, true, json),
@@ -353,10 +358,15 @@ fn execute_run(
     limit_mib: Option<u64>,
     command: &[OsString],
     service: bool,
+    stop_on_disconnect: bool,
     wait_ms: u64,
 ) -> Result<u8> {
     if wait_ms > 0 && !service {
         eprintln!("cede: Waiting for capacity requires --service. Nothing started.");
+        return Ok(2);
+    }
+    if stop_on_disconnect && !service {
+        eprintln!("cede: Stopping on disconnect requires --service. Nothing started.");
         return Ok(2);
     }
     #[cfg(target_os = "linux")]
@@ -374,14 +384,29 @@ fn execute_run(
             None => None,
         };
         if service {
-            linux::service::submit(state, bytes, limit_bytes, wait_ms, command)
+            linux::service::submit(
+                state,
+                bytes,
+                limit_bytes,
+                wait_ms,
+                stop_on_disconnect,
+                command,
+            )
         } else {
             linux::run(state, bytes, limit_bytes, command)
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (state, need_mib, limit_mib, command, service, wait_ms);
+        let _ = (
+            state,
+            need_mib,
+            limit_mib,
+            command,
+            service,
+            stop_on_disconnect,
+            wait_ms,
+        );
         anyhow::bail!("Cede needs Linux and a bounded cgroup v2 to run commands. Nothing started.")
     }
 }

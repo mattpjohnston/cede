@@ -14,7 +14,9 @@ use crate::{
     linux::{caller::Caller, cgroup::JobCgroup, current_cgroup_path, scope::PreparedScope},
     receipt::{Boundary, Outcome as ReceiptOutcome, Reserved},
 };
-use cede::scheduler::{ExitOutcome, JobId, Outcome as SchedOutcome, ReplyId, SavePhase, ScopeInfo};
+use cede::scheduler::{
+    ConnId, ExitOutcome, JobId, Outcome as SchedOutcome, ReplyId, SavePhase, ScopeInfo,
+};
 use rustix::{
     event::{EventfdFlags, eventfd},
     net::{self, AddressFamily, SocketFlags, SocketType},
@@ -83,7 +85,10 @@ fn connection_handles_teardown_before_watch_pidfd_without_deadlock() {
 
     // Force Teardown BEFORE WatchPidfd while the child is already running.
     job_tx
-        .send(JobCommand::Teardown { sigterm: true })
+        .send(JobCommand::Teardown {
+            sigterm: true,
+            disconnect: false,
+        })
         .expect("send teardown");
     job_tx
         .send(JobCommand::WatchPidfd {
@@ -147,10 +152,12 @@ fn connection_handles_teardown_before_watch_pidfd_without_deadlock() {
             &owner_tx,
             &health,
             None,
+            ConnId(1),
             job_id,
             uuid,
             NonZeroU64::new(MIB).expect("nonzero"),
             &caller,
+            None,
             &job_rx,
             &mut drop_guard,
             driver,
@@ -201,7 +208,8 @@ fn stale_sample_does_not_release_later_jobs_slot_lock() {
             id: id1,
             outcome: ExitOutcome::Exited(0),
             termination: None,
-            cancelled_at_reap: false,
+            owner_cancelled_at_reap: false,
+            disconnect_stopped_at_reap: false,
             guard_unknown: false,
         })
         .expect("exited");
@@ -479,9 +487,9 @@ fn parent_cancel_during_persisting_produces_valid_launch_failed_receipt() {
                 pidfd: Arc::new(
                     eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("fd"),
                 ),
-                stop_fd: Arc::new(
+                stop_fd: Some(Arc::new(
                     eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("fd"),
-                ),
+                )),
             },
         )))
         .expect("child scope prepared");
@@ -606,10 +614,12 @@ fn buffered_release_go_after_owner_death_aborts_without_launching() {
         &owner_tx,
         &health,
         None,
+        ConnId(1),
         job_id,
         uuid,
         requested,
         &caller,
+        None,
         &job_rx,
         &mut drop_guard,
         driver,

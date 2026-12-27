@@ -18,7 +18,7 @@ use crate::{
     view::{ActionPermission, CancelReport, GuardHealth, HostChecks, WorkloadState, WorkloadView},
 };
 use cede::scheduler::{
-    ControlSnapshot, JobId, JobPhase, JobView, Outcome as SchedOutcome, PoolId,
+    CancelSource, ControlSnapshot, JobId, JobPhase, JobView, Outcome as SchedOutcome, PoolId,
     Reserved as SchedReserved, SavePhase, SchedulerState,
 };
 use std::{collections::BTreeMap, num::NonZeroU64};
@@ -129,6 +129,10 @@ pub(super) fn build_receipt(
     let now_ms = now_unix_ms().unwrap_or(0);
     let latest_cgroup = latest_sample.map(|snapshot| snapshot.memory_sample.cgroup.clone());
     let sched_wait_reason = state.jobs().get(&id).and_then(|job| job.wait_reason);
+    let stopped_before_launch = state
+        .jobs()
+        .get(&id)
+        .is_some_and(|job| job.cancel_source() == Some(CancelSource::ClientDisconnect));
     let meta = jobs.get_mut(&id)?;
     let pause_error = pause_error_for(latest_host_obs, meta.last_hold.as_ref()).map(str::to_owned);
     let sched_hold =
@@ -184,6 +188,12 @@ pub(super) fn build_receipt(
                     if base.guard.is_some_and(|g| g.stopped) {
                         base.termination = None;
                     }
+                    base.stopped_on_disconnect = meta.stopped_on_disconnect
+                        && base.termination.is_none()
+                        && !base.guard.is_some_and(|g| g.stopped);
+                } else if matches!(base.outcome, ReceiptOutcome::LaunchFailed) {
+                    base.stopped_on_disconnect =
+                        stopped_before_launch && base.recheck_memory.is_none();
                 }
                 meta.finalizing_receipt = Some(base.clone());
                 base
@@ -261,7 +271,11 @@ pub(super) fn build_receipt(
                         memory: &memory,
                         boundary: &boundary,
                     };
-                    let receipt = wait_receipt(&queued, host.to_owned(), uid, now_ms, wait_outcome);
+                    let mut receipt =
+                        wait_receipt(&queued, host.to_owned(), uid, now_ms, wait_outcome);
+                    if matches!(wait_outcome, WaitOutcome::Cancelled) {
+                        receipt.stopped_on_disconnect = stopped_before_launch;
+                    }
                     meta.finalizing_receipt = Some(receipt.clone());
                     return Some((receipt, None, false));
                 }
@@ -297,6 +311,10 @@ pub(super) fn build_receipt(
                         .filter(|w| w.reason == WaitReason::Busy)
                         .and_then(|_| meta.last_hold.clone())
                 });
+                let receipt_outcome = receipt_outcome_from_scheduler(outcome);
+                let stopped_on_disconnect = matches!(receipt_outcome, ReceiptOutcome::LaunchFailed)
+                    && stopped_before_launch
+                    && recheck_memory.is_none();
                 let receipt = Receipt {
                     schema: CURRENT_SCHEMA,
                     id: meta.uuid,
@@ -309,11 +327,11 @@ pub(super) fn build_receipt(
                     recheck_memory,
                     boundary: Some(boundary),
                     wait,
-                    outcome: receipt_outcome_from_scheduler(outcome),
+                    outcome: receipt_outcome,
                     hold,
                     termination: None,
                     guard: None,
-                    stopped_on_disconnect: false,
+                    stopped_on_disconnect,
                     service: true,
                 };
                 meta.finalizing_receipt = Some(receipt.clone());

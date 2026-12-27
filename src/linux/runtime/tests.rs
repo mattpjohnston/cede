@@ -274,13 +274,14 @@ pub(super) fn wait_for_fd_readable(fd: &OwnedFd, timeout: Duration) -> bool {
     matches!(poll(&mut fds, Some(&wait)), Ok(n) if n > 0 && fds[0].revents().intersects(PollFlags::IN))
 }
 
-pub(super) fn submit_job(
+pub(super) fn submit_job_with_disconnect(
     owner_tx: &mpsc::Sender<OwnerMessage>,
     conn_id: u64,
     uuid: Uuid,
     requested_mib: u64,
     wait_ms: u64,
     caller_cgroup: &str,
+    stop_on_disconnect: bool,
 ) -> (JobId, mpsc::Receiver<JobCommand>) {
     let id = JobId(uuid.as_u128());
     let (job_tx, job_rx) = mpsc::channel();
@@ -292,31 +293,54 @@ pub(super) fn submit_job(
             requested_bytes: NonZeroU64::new(requested_mib * MIB).expect("nonzero"),
             limit_bytes: None,
             wait_ms,
+            stop_on_disconnect,
             caller_cgroup: caller_cgroup.to_owned(),
             ancestors: Vec::new(),
             work_dir: None,
+            stop_fd: None,
             job_tx,
         })
         .expect("submit");
     (id, job_rx)
 }
 
-pub(super) fn drive_job_to_running(
+pub(super) fn submit_job(
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    conn_id: u64,
+    uuid: Uuid,
+    requested_mib: u64,
+    wait_ms: u64,
+    caller_cgroup: &str,
+) -> (JobId, mpsc::Receiver<JobCommand>) {
+    submit_job_with_disconnect(
+        owner_tx,
+        conn_id,
+        uuid,
+        requested_mib,
+        wait_ms,
+        caller_cgroup,
+        false,
+    )
+}
+
+pub(super) fn drive_job_to_running_with_disconnect(
     mock: &MockRuntime,
     fake_root: &Path,
     conn_id: u64,
     uuid: Uuid,
     requested_mib: u64,
     scope_path: &str,
-) -> (mpsc::Receiver<JobCommand>, Arc<OwnedFd>) {
+    stop_on_disconnect: bool,
+) -> (mpsc::Receiver<JobCommand>, Arc<OwnedFd>, Arc<AtomicBool>) {
     let sample_cgroup = "/user.slice/test-slice.slice";
-    let (id, job_rx) = submit_job(
+    let (id, job_rx) = submit_job_with_disconnect(
         &mock.runtime.owner_tx,
         conn_id,
         uuid,
         requested_mib,
         0,
         sample_cgroup,
+        stop_on_disconnect,
     );
     let gen0 = recv_sample_gen(&mock.sampler_rx);
     send_sample(
@@ -353,7 +377,7 @@ pub(super) fn drive_job_to_running(
                 sampled_at_unix_ms: 1_000,
                 cgroup,
                 pidfd,
-                stop_fd: Arc::clone(&stop_fd),
+                stop_fd: Some(Arc::clone(&stop_fd)),
             },
         )))
         .expect("scope prepared");
@@ -392,10 +416,31 @@ pub(super) fn drive_job_to_running(
         .owner_tx
         .send(OwnerMessage::LaunchStarted(id))
         .expect("launch started");
-    assert!(matches!(
-        job_rx.recv_timeout(TIMEOUT).expect("watch pidfd"),
-        JobCommand::WatchPidfd { .. }
-    ));
+    let JobCommand::WatchPidfd { cancel_requested } =
+        job_rx.recv_timeout(TIMEOUT).expect("watch pidfd")
+    else {
+        panic!("expected WatchPidfd");
+    };
+    (job_rx, stop_fd, cancel_requested)
+}
+
+pub(super) fn drive_job_to_running(
+    mock: &MockRuntime,
+    fake_root: &Path,
+    conn_id: u64,
+    uuid: Uuid,
+    requested_mib: u64,
+    scope_path: &str,
+) -> (mpsc::Receiver<JobCommand>, Arc<OwnedFd>) {
+    let (job_rx, stop_fd, _) = drive_job_to_running_with_disconnect(
+        mock,
+        fake_root,
+        conn_id,
+        uuid,
+        requested_mib,
+        scope_path,
+        false,
+    );
     (job_rx, stop_fd)
 }
 
@@ -466,9 +511,11 @@ fn worker_died_on_panic_and_early_return_runs_detached_cleanup_on_third_thread()
                 requested_bytes: NonZeroU64::MIN,
                 limit_bytes: None,
                 wait_ms: 0,
+                stop_on_disconnect: false,
                 caller_cgroup: format!("{scope_path}/late"),
                 ancestors: Vec::new(),
                 work_dir: None,
+                stop_fd: None,
                 job_tx: late_tx,
             })
             .expect("submit from survivor");
@@ -860,6 +907,7 @@ fn tightened_memory_high_deferral_receipt_preserves_busy_wait_reason() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn watch_running_job_honors_teardown_sigterm_flag() {
     let real_cgroup = current_cgroup_path().expect("current cgroup");
     for sigterm in [false, true] {
@@ -911,7 +959,10 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
 
         let driver = thread::spawn(move || {
             job_tx
-                .send(JobCommand::Teardown { sigterm })
+                .send(JobCommand::Teardown {
+                    sigterm,
+                    disconnect: false,
+                })
                 .expect("send teardown");
             let _ = rustix::io::write(&stop_fd_driver, &1u64.to_ne_bytes());
             if sigterm {
@@ -938,13 +989,17 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
         let mut pending = VecDeque::new();
         let mut announce = |_: crate::linux::RunNotice<'_>| {};
         let cancel_requested = AtomicBool::new(false);
+        let mut disconnect_sent = false;
         let result = watch_running_job(
             JobId(1),
             Uuid::from_u128(1),
+            ConnId(1),
             child,
             &pidfd,
             &cgroup,
             &stop_fd,
+            None,
+            &mut disconnect_sent,
             None,
             &cancel_requested,
             &job_rx,
@@ -1002,7 +1057,8 @@ fn memory_termination_wins_over_accepted_cancel_before_exit() {
             id,
             outcome: ExitOutcome::Signaled(9),
             termination: Some(memory_termination.clone()),
-            cancelled_at_reap: true,
+            owner_cancelled_at_reap: true,
+            disconnect_stopped_at_reap: false,
             guard_unknown: false,
         })
         .unwrap();
@@ -1131,7 +1187,7 @@ fn start_guarded_test_job(fake_root: &Path, guard_body: &str, child_sh: &str) ->
                 sampled_at_unix_ms: 1_000,
                 cgroup: Arc::clone(&cgroup),
                 pidfd: Arc::clone(&pidfd),
-                stop_fd: Arc::clone(&stop_fd),
+                stop_fd: Some(Arc::clone(&stop_fd)),
             },
         )))
         .unwrap();
@@ -1188,14 +1244,18 @@ fn start_guarded_test_job(fake_root: &Path, guard_body: &str, child_sh: &str) ->
 fn watch_and_finish_guarded_job(mut job: GuardedTestJob) -> crate::receipt::Receipt {
     let mut pending = VecDeque::new();
     let mut announce = |_: crate::linux::RunNotice<'_>| {};
+    let mut disconnect_sent = false;
     assert!(
         watch_running_job(
             job.id,
             job.uuid,
+            ConnId(1),
             job.child.take().unwrap(),
             &job.pidfd,
             &job.cgroup,
             &job.stop_fd,
+            None,
+            &mut disconnect_sent,
             Some(&job.guard_handle),
             &job.cancel_requested,
             &job.job_rx,
@@ -1550,4 +1610,240 @@ fn service_stop_aborts_waiter_leaves_running_job_and_exits_cleanly() {
         running_rx.recv_timeout(TIMEOUT),
         Err(mpsc::RecvTimeoutError::Disconnected)
     ));
+}
+
+#[test]
+fn self_exit_before_disconnect_sigterm_never_marks_stopped_on_disconnect() {
+    let real_cgroup = current_cgroup_path().expect("current cgroup");
+    let fake_root = tempfile::tempdir().expect("fake root");
+    let cg_dir = fake_root.path().join(real_cgroup.trim_start_matches('/'));
+    fs::create_dir_all(&cg_dir).expect("create fake cgroup dir");
+    let events_file = cg_dir.join("cgroup.events");
+    fs::write(&events_file, "populated 1\nfrozen 0\n").expect("events");
+    fs::write(cg_dir.join("cgroup.kill"), "").expect("kill");
+
+    let child = Command::new("sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .expect("spawn fast child");
+    let child_pid = child.id();
+    fs::write(cg_dir.join("cgroup.procs"), format!("{child_pid}\n")).expect("procs");
+    let cgroup = JobCgroup::open_at(fake_root.path(), &real_cgroup).expect("open fake cgroup");
+    let pidfd = pidfd_open(
+        Pid::from_raw(i32::try_from(child_pid).expect("pid")).expect("nonzero"),
+        PidfdFlags::empty(),
+    )
+    .expect("pidfd_open");
+    // Wait until the fast child has actually exited before watch_running_job starts,
+    // while passing an already-closed client socket AND initial disconnect teardown.
+    assert!(wait_for_fd_readable(&pidfd, TIMEOUT));
+    let (client_end, server_end) = rustix::net::socketpair(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::SEQPACKET,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )
+    .expect("socketpair");
+    drop(client_end);
+
+    let stop_fd =
+        Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("eventfd"));
+    let (_job_tx, job_rx) = mpsc::channel();
+    let (owner_tx, owner_rx) = mpsc::channel();
+    let stop_driver = Arc::clone(&stop_fd);
+    let watcher = thread::spawn(move || {
+        let mut saw_disconnect_stopped = None;
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            if let Ok(msg) = owner_rx.recv_timeout(Duration::from_millis(50)) {
+                match msg {
+                    OwnerMessage::JobExited {
+                        disconnect_stopped_at_reap,
+                        owner_cancelled_at_reap,
+                        ..
+                    } => {
+                        assert!(!owner_cancelled_at_reap);
+                        saw_disconnect_stopped = Some(disconnect_stopped_at_reap);
+                        fs::write(&events_file, "populated 0\nfrozen 0\n").expect("empty");
+                        let _ = rustix::io::write(&stop_driver, &1u64.to_ne_bytes());
+                    }
+                    OwnerMessage::ScopeTornDown(_) => break,
+                    _ => {}
+                }
+            }
+        }
+        saw_disconnect_stopped
+    });
+
+    let mut pending = VecDeque::new();
+    let mut announce = |_: crate::linux::RunNotice<'_>| {};
+    let cancel_requested = AtomicBool::new(false);
+    let mut disconnect_sent = false;
+    assert!(
+        watch_running_job(
+            JobId(1),
+            Uuid::from_u128(1),
+            ConnId(1),
+            child,
+            &pidfd,
+            &cgroup,
+            &stop_fd,
+            Some(&server_end),
+            &mut disconnect_sent,
+            None,
+            &cancel_requested,
+            &job_rx,
+            &owner_tx,
+            Some((true, true)),
+            &mut pending,
+            &mut announce,
+        )
+        .is_ok(),
+        "watch finished"
+    );
+    assert_eq!(
+        watcher.join().expect("watcher"),
+        Some(false),
+        "a child that already exited by itself must never be recorded as stopped on disconnect"
+    );
+}
+
+#[test]
+fn disconnect_before_launch_records_stopped_on_disconnect_launch_failed() {
+    let mock = start_mock_runtime();
+    let sample_cgroup = "/user.slice/test-slice.slice";
+    let pre_uuid = Uuid::new_v4();
+    let (pre_id, pre_rx) = submit_job_with_disconnect(
+        &mock.runtime.owner_tx,
+        10,
+        pre_uuid,
+        16,
+        0,
+        sample_cgroup,
+        true,
+    );
+    let gen0 = recv_sample_gen(&mock.sampler_rx);
+    send_sample(
+        &mock.runtime.owner_tx,
+        gen0,
+        make_memory_sample(sample_cgroup, 128, None, 8),
+        true,
+        boottime_nanos(),
+    );
+    assert!(matches!(
+        pre_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::PrepareScope { .. }
+    ));
+    mock.runtime
+        .owner_tx
+        .send(OwnerMessage::ClientDisconnected(ConnId(10)))
+        .unwrap();
+    assert!(matches!(
+        pre_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::AbortScope
+    ));
+    mock.runtime
+        .owner_tx
+        .send(OwnerMessage::LaunchFailed {
+            id: pre_id,
+            scope: None,
+            recheck_memory: None,
+            message: "The client disconnected before launch. Nothing started.".to_owned(),
+        })
+        .unwrap();
+    let JobCommand::SaveReceipt {
+        phase: SavePhase::Final,
+        receipt,
+        ..
+    } = pre_rx.recv_timeout(TIMEOUT).unwrap()
+    else {
+        panic!("expected Final receipt for pre-launch disconnect");
+    };
+    assert_eq!(receipt.outcome, ReceiptOutcome::LaunchFailed);
+    assert!(receipt.stopped_on_disconnect);
+    assert!(receipt.termination.is_none());
+    receipt.validate(receipt.id).unwrap();
+    mock.runtime
+        .owner_tx
+        .send(OwnerMessage::ReceiptSaved {
+            id: pre_id,
+            phase: SavePhase::Final,
+            result: Ok(()),
+        })
+        .unwrap();
+}
+
+#[test]
+fn disconnect_during_running_sets_stopped_on_disconnect_and_oom_still_wins() {
+    use crate::receipt::{Termination, TerminationCause};
+    use cede::scheduler::ExitOutcome;
+
+    let mock = start_mock_runtime();
+    let fake_root = tempfile::tempdir().unwrap();
+    for (with_oom, expect_disc) in [(false, true), (true, false)] {
+        let uuid = Uuid::new_v4();
+        let id = JobId(uuid.as_u128());
+        let conn = if with_oom { 12 } else { 11 };
+        let scope = format!("/user.slice/test-slice.slice/cede-disc-{conn}.scope");
+        let (job_rx, _stop, cancel_requested) = drive_job_to_running_with_disconnect(
+            &mock,
+            fake_root.path(),
+            conn,
+            uuid,
+            16,
+            &scope,
+            true,
+        );
+        mock.runtime
+            .owner_tx
+            .send(OwnerMessage::ClientDisconnected(ConnId(conn)))
+            .unwrap();
+        assert!(matches!(
+            job_rx.recv_timeout(TIMEOUT).unwrap(),
+            JobCommand::Teardown {
+                sigterm: true,
+                disconnect: true
+            }
+        ));
+        assert!(
+            !cancel_requested.load(std::sync::atomic::Ordering::Acquire),
+            "client disconnect must not set owner cancel_requested"
+        );
+        let mem_term = with_oom
+            .then(|| Termination::limit(TerminationCause::JobLimit, Some(scope), Some(16 * MIB)));
+        mock.runtime
+            .owner_tx
+            .send(OwnerMessage::JobExited {
+                id,
+                outcome: ExitOutcome::Signaled(if with_oom { 9 } else { 15 }),
+                termination: mem_term.clone(),
+                owner_cancelled_at_reap: false,
+                disconnect_stopped_at_reap: true,
+                guard_unknown: false,
+            })
+            .unwrap();
+        mock.runtime
+            .owner_tx
+            .send(OwnerMessage::ScopeTornDown(id))
+            .unwrap();
+        let JobCommand::SaveReceipt {
+            phase: SavePhase::Final,
+            receipt,
+            ..
+        } = job_rx.recv_timeout(TIMEOUT).unwrap()
+        else {
+            panic!("expected Final receipt");
+        };
+        assert_eq!(receipt.stopped_on_disconnect, expect_disc);
+        assert_eq!(receipt.termination, mem_term);
+        receipt.validate(receipt.id).unwrap();
+        mock.runtime
+            .owner_tx
+            .send(OwnerMessage::ReceiptSaved {
+                id,
+                phase: SavePhase::Final,
+                result: Ok(()),
+            })
+            .unwrap();
+    }
 }

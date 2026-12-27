@@ -60,7 +60,8 @@ const TOKEN_FILE: &str = "owner.token";
 const MAX_PACKET: usize = 64 * 1024;
 const RUN_FDS: usize = 4;
 const VERSION_CONTROL: u8 = 6;
-const VERSION_RUN: u8 = 8;
+const VERSION_RUN: u8 = 9;
+const RUN_FLAG_STOP_ON_DISCONNECT: u8 = 1 << 0;
 const UNSUPPORTED_VERSION_PREFIX: &str = "The service request version is unsupported.";
 const CONTROL_SLOTS: usize = 8;
 const EXTRA_RUN_HANDLERS: usize = 8;
@@ -227,6 +228,7 @@ pub fn submit(
     bytes: NonZeroU64,
     limit_bytes: Option<NonZeroU64>,
     wait_ms: u64,
+    stop_on_disconnect: bool,
     args: &[OsString],
 ) -> Result<u8> {
     let client = pre_delivery(socket())?;
@@ -238,7 +240,8 @@ pub fn submit(
     let env = pre_delivery(CallerEnv::capture())?;
     let cwd = pre_delivery(std::env::current_dir())?;
     // Unix paths and arguments can contain non-UTF-8 bytes, but never NUL.
-    let mut packet = vec![VERSION_RUN];
+    let flags = u8::from(stop_on_disconnect) * RUN_FLAG_STOP_ON_DISCONNECT;
+    let mut packet = vec![VERSION_RUN, flags];
     packet.extend_from_slice(&bytes.get().to_be_bytes());
     packet.extend_from_slice(&limit_bytes.map_or(0, NonZeroU64::get).to_be_bytes());
     packet.extend_from_slice(&wait_ms.to_be_bytes());
@@ -825,7 +828,15 @@ fn handle_run(
     let _run_slot = RunSlotGuard::try_acquire(&service.active_runs, service.max_run_handlers)
         .context("The service cannot accept another run request. Nothing started.")?;
     let payload = &packet[1..len];
-    let (size, rest) = payload
+    let (&flags, rest) = payload
+        .split_first()
+        .context("The service request is missing run flags.")?;
+    ensure!(
+        flags & !RUN_FLAG_STOP_ON_DISCONNECT == 0,
+        "The service request contains unsupported flags. Nothing started."
+    );
+    let stop_on_disconnect = flags & RUN_FLAG_STOP_ON_DISCONNECT != 0;
+    let (size, rest) = rest
         .split_at_checked(8)
         .context("The service request is missing a memory estimate.")?;
     let bytes = NonZeroU64::new(u64::from_be_bytes(size.try_into()?))
@@ -882,11 +893,13 @@ fn handle_run(
         stdio: Some((input, output, error)),
         limit_bytes,
         wait_ms,
+        stop_on_disconnect,
     };
     drop(packet);
+    let client_conn = stop_on_disconnect.then_some(connection);
     service
         .runtime
-        .run_job(bytes, spec, &caller, |notice| match notice {
+        .run_job(bytes, spec, &caller, client_conn, |notice| match notice {
             RunNotice::Queued(info) => {
                 let message = format!("cede: receipt {}\n{}", info.id, info.format_queued_line());
                 reply(connection, message.as_bytes());
@@ -1015,7 +1028,7 @@ fn send_control_reply(
 }
 
 fn reply(connection: &OwnedFd, data: &[u8]) {
-    // A disconnected client cannot cancel a command or prevent exit collection.
+    // Sending notices never blocks exit collection or teardown if the client has gone.
     let _ = net::send(connection, data, SendFlags::NOSIGNAL | SendFlags::DONTWAIT);
 }
 

@@ -1,12 +1,13 @@
 //! Create and verify a transient Linux systemd scope before executing a command.
 use super::{
     LaunchSpec, PinnedDir, caller::CallerEnv, ensure_limits_preserved, format_recheck_refusal,
-    memory_with_cgroup, read_cgroup_limits,
+    is_peer_disconnected, memory_with_cgroup, read_cgroup_limits,
 };
 use crate::receipt::{Boundary, Memory, Reserved};
 use anyhow::{Context, Result, ensure};
 use cede::{Decision, preserves_all_limits};
 use rustix::{
+    event::{PollFd, PollFlags, poll},
     fs::{Mode, OFlags, fstat, open},
     net::{
         self, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags,
@@ -15,6 +16,7 @@ use rustix::{
         sockopt::{Timeout, set_socket_timeout, socket_peercred},
     },
     process::{fchdir, getuid},
+    time::Timespec,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -210,23 +212,66 @@ fn handshake_socket_path(state: &Path, id: Uuid, uid: u32) -> PathBuf {
     candidate
 }
 
+fn poll_for_fd_or_disconnect(
+    fd: &OwnedFd,
+    cancel_conn: Option<&OwnedFd>,
+    wait: Duration,
+) -> Result<bool> {
+    let ts = Timespec {
+        tv_sec: i64::try_from(wait.as_secs()).unwrap_or(1),
+        tv_nsec: i64::from(wait.subsec_nanos()),
+    };
+    let mut fds = Vec::with_capacity(2);
+    fds.push(PollFd::new(fd, PollFlags::IN));
+    if let Some(cancel) = cancel_conn {
+        fds.push(PollFd::new(cancel, PollFlags::empty()));
+    }
+    match poll(&mut fds, Some(&ts)) {
+        Ok(_) => {
+            if fds.get(1).is_some_and(|p| {
+                p.revents()
+                    .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+            }) {
+                anyhow::bail!("The client disconnected before launch. Nothing started.");
+            }
+            Ok(fds[0]
+                .revents()
+                .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR))
+        }
+        Err(rustix::io::Errno::INTR) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn accept_helper(
     listener: &OwnedFd,
     child: &mut Child,
     encoded_request: &[u8],
+    cancel_conn: Option<&OwnedFd>,
 ) -> Result<(OwnedFd, ScopeReply)> {
     set_socket_timeout(listener, Timeout::Recv, Some(Duration::from_millis(100)))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     let child_pid = i32::try_from(child.id())?;
     let owner_uid = getuid();
     let conn = loop {
+        if cancel_conn.is_some_and(is_peer_disconnected) {
+            anyhow::bail!("The client disconnected before launch. Nothing started.");
+        }
         if child.try_wait()?.is_some() {
             anyhow::bail!("Cede could not create a verified Linux memory scope. Nothing started.");
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             anyhow::bail!(
                 "Cede could not create a verified Linux memory scope in time. Nothing started."
             );
+        }
+        if !poll_for_fd_or_disconnect(
+            listener,
+            cancel_conn,
+            remaining.min(Duration::from_millis(100)),
+        )? {
+            continue;
         }
         match net::accept_with(listener, SocketFlags::CLOEXEC) {
             Ok(fd) => {
@@ -251,6 +296,21 @@ fn accept_helper(
     )?;
     net::send(&conn, encoded_request, SendFlags::NOSIGNAL)
         .context("Cede could not send the scope check request to the launcher. Nothing started.")?;
+    let read_deadline = Instant::now() + remaining.max(Duration::from_secs(1));
+    loop {
+        if cancel_conn.is_some_and(is_peer_disconnected) {
+            anyhow::bail!("The client disconnected before launch. Nothing started.");
+        }
+        let left = read_deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            anyhow::bail!(
+                "Cede could not verify the new Linux memory scope in time. Nothing started."
+            );
+        }
+        if poll_for_fd_or_disconnect(&conn, cancel_conn, left.min(Duration::from_millis(100)))? {
+            break;
+        }
+    }
     let mut buf = vec![0u8; MAX_SCOPE_PACKET];
     let count = rustix::io::read(&conn, &mut buf[..])
         .context("Cede could not verify the new Linux memory scope in time. Nothing started.")?;
@@ -346,8 +406,9 @@ pub fn verify_refused_scope(
         stdio: None,
         limit_bytes: Some(limit_bytes),
         wait_ms: 0,
+        stop_on_disconnect: false,
     };
-    let prepared = prepare_with_request(state, id, None, Some(limit_bytes), dummy)?;
+    let prepared = prepare_with_request(state, id, None, Some(limit_bytes), dummy, None)?;
     let memory = prepared.memory.clone();
     let boundary = prepared.boundary.clone();
     prepared.abort();
@@ -360,8 +421,16 @@ pub fn prepare(
     requested_bytes: NonZeroU64,
     limit_bytes: Option<NonZeroU64>,
     spec: LaunchSpec,
+    cancel_conn: Option<&OwnedFd>,
 ) -> Result<PreparedScope> {
-    prepare_with_request(state, id, Some(requested_bytes), limit_bytes, spec)
+    prepare_with_request(
+        state,
+        id,
+        Some(requested_bytes),
+        limit_bytes,
+        spec,
+        cancel_conn,
+    )
 }
 
 fn boundary_for_scope(
@@ -383,6 +452,7 @@ fn prepare_with_request(
     requested_bytes: Option<NonZeroU64>,
     limit_bytes: Option<NonZeroU64>,
     spec: LaunchSpec,
+    cancel_conn: Option<&OwnedFd>,
 ) -> Result<PreparedScope> {
     let uid = getuid().as_raw();
     let (caller_cgroup, caller_limits) = read_cgroup_limits()?;
@@ -456,7 +526,7 @@ fn prepare_with_request(
         "Cede could not start systemd-run to create a Linux memory scope. Nothing started.",
     )?);
 
-    let (conn, reply) = accept_helper(&listener, child.as_mut(), &encoded)?;
+    let (conn, reply) = accept_helper(&listener, child.as_mut(), &encoded, cancel_conn)?;
     drop(listener);
     match reply {
         ScopeReply::Refused(reason) => {

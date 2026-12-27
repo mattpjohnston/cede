@@ -41,6 +41,14 @@ fn invalid_input_is_not_a_resource_decision() {
         vec!["run", "--need-mib", "1", "--wait", "5d", "--", "true"],
         vec!["run", "--need-mib", "1", "--wait", "25h", "--", "true"],
         vec!["run", "--need-mib", "1", "--wait", "5s", "--", "true"],
+        vec![
+            "run",
+            "--need-mib",
+            "1",
+            "--stop-on-disconnect",
+            "--",
+            "true",
+        ],
         vec!["status", "--recent", "0"],
         vec!["serve", "--max-running", "0"],
         vec!["serve", "--max-running", "65"],
@@ -2524,10 +2532,10 @@ fn run_service_refuses_a_service_that_ignores_the_caller() {
     net::bind(&listener, &SocketAddrUnix::new(&sock_path).unwrap()).unwrap();
     net::listen(&listener, 4).unwrap();
 
-    // Simulate an older service that would use its own environment and rejects
-    // version 8 with UNSUPPORTED_VERSION_MSG + exit 1.
+    // Simulate an older service that rejects run version 9 with
+    // UNSUPPORTED_VERSION_MSG + exit 1.
     let server = thread::spawn(move || {
-        for _ in 0..2 {
+        for expected_flags in [0u8, 0u8, 1u8] {
             let conn = net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
             let mut buf = [0u8; 4096];
             let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
@@ -2539,8 +2547,9 @@ fn run_service_refuses_a_service_that_ignores_the_caller() {
                 RecvFlags::CMSG_CLOEXEC,
             )
             .unwrap();
-            assert!(msg.bytes > 0);
-            assert_eq!(buf[0], 8, "client must send caller-aware run version 8");
+            assert!(msg.bytes > 1);
+            assert_eq!(buf[0], 9, "client must send run version 9");
+            assert_eq!(buf[1], expected_flags, "unexpected run flags byte");
             net::send(
                 &conn,
                 b"cede: The service request version is unsupported.",
@@ -2570,6 +2579,16 @@ fn run_service_refuses_a_service_that_ignores_the_caller() {
             "1",
             "--wait",
             "5s",
+            "--",
+            "touch",
+            marker_str,
+        ],
+        vec![
+            "run",
+            "--service",
+            "--stop-on-disconnect",
+            "--need-mib",
+            "1",
             "--",
             "touch",
             marker_str,
