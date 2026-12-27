@@ -11,7 +11,7 @@ test. A plan does not imply platform support.
 | --- | --- | --- |
 | [M0. Foundations](https://github.com/mattpjohnston/cede/milestone/1) | Implemented on Linux | Tell which command ran when both attempts returned 75. |
 | [M1. Trust one workload](https://github.com/mattpjohnston/cede/milestone/2) | Implemented on Linux; quiet-machine sample pending in [#7](https://github.com/mattpjohnston/cede/issues/7) | Reconnect while the command runs. Inspect its limits and cancel the right workload. |
-| [M2. Share one machine](https://github.com/mattpjohnston/cede/milestone/3) | Memory reservations, throttle checks, a bounded wait queue and requests from any session implemented on Linux; separate limits for sessions, builds and virtual machines, pressure holds and script migration pending | Queue work when the host is busy. Let every session progress without counting the same memory twice. |
+| [M2. Share one machine](https://github.com/mattpjohnston/cede/milestone/3) | Memory reservations, throttle checks, a bounded wait queue, pressure and pause holds, and requests from any session implemented on Linux; separate limits for sessions, builds and virtual machines and script migration pending | Queue work when the host is busy. Let every session progress without counting the same memory twice. |
 | [M3. Protect the desktop](https://github.com/mattpjohnston/cede/milestone/4) | Measurement script implemented; policy comparison pending | Compare completed work and interactive delay before and after a policy change. |
 | [M4. Retire agentjob](https://github.com/mattpjohnston/cede/milestone/8) | Planned in [#29](https://github.com/mattpjohnston/cede/issues/29) | Run the same jobs without `agentjob` and lose no function that someone still uses. |
 | [M5. Check native controls](https://github.com/mattpjohnston/cede/milestone/5) | Offline receipt scanning implemented; native enforcement pending | Test the limits Windows and macOS can enforce. |
@@ -59,8 +59,7 @@ Build these parts in order:
 7. **Accept more requests** ([#42](https://github.com/mattpjohnston/cede/issues/42)). Done. Running and waiting
    have separate bounds: 16 running by default (`--max-running`, 1 to 64) and up
    to 64 waiting.
-8. **Wait for capacity** ([#8](https://github.com/mattpjohnston/cede/issues/8)). The queue and the pressure holds are done. Pause
-   control is in [#36](https://github.com/mattpjohnston/cede/issues/36).
+8. **Wait for capacity** ([#8](https://github.com/mattpjohnston/cede/issues/8), [#36](https://github.com/mattpjohnston/cede/issues/36)). Done. The queue, pressure holds, and pause control are implemented.
 9. **Name a pressure kill** ([#26](https://github.com/mattpjohnston/cede/issues/26)). Record it only when the host reports it, so an
    agent does not repeat the same command without a change.
 10. **Move the scripts** ([#28](https://github.com/mattpjohnston/cede/issues/28)). Keep low CPU and disk priority, private scratch space
@@ -82,11 +81,11 @@ and cancellation permission. The request survives a client disconnect.
 Cancelled and expired requests never start. Cede holds back the memory each
 running job asked for until the job uses it.
 
-Cede holds new work while disk or memory pressure is high, or while free disk
-space is below a set floor. Running work carries on.
+Cede holds new work while disk or memory pressure is high, while free disk
+space is below a set floor, or while paused with `cede pause`. Running work
+carries on until the pressure falls or the owner runs `cede resume`.
 
-Still to build: use CPU priority instead of a CPU admission check. Let the owner
-pause and resume new launches without stopping running work.
+Still to build: use CPU priority instead of a CPU admission check.
 
 Cede lets one later request that fits pass a waiting request. A child job whose
 parent has already reserved its memory can also pass, and does not count

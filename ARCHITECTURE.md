@@ -286,11 +286,13 @@ clients fail instead of hanging, refuses new requests, and exits with that
 error. Connection threads also check service health immediately before releasing
 `GO` so a buffered command from a dead owner never starts a command.
 
-## Host pressure and disk space holds
+## Host pressure, disk space, and pause holds
 
-Cede holds new work under three conditions. Jobs that are already running or
+Cede holds new work under four conditions. Jobs that are already running or
 already starting carry on.
 
+- The owner ran `cede pause`, which writes `paused.json` in the state directory
+  atomically like a receipt. `cede resume` removes that file.
 - Host memory pressure in `/proc/pressure/memory` (`full avg10`) rises above
   20.00%, and stays held until it falls below 10.00%.
 - Host disk pressure in `/proc/pressure/io` (`full avg10`) rises above 60.00%,
@@ -299,14 +301,26 @@ already starting carry on.
   directory filesystem falls below 5 GiB or 5% of total space, whichever is
   smaller.
 
+`paused.json` is the only source of truth for pause state. The sampler reads it
+on each regular check, direct `cede run` reads it once, and `status` and
+`doctor` read it even when the service is stopped. The pause survives a service
+crash and restart. Pausing twice keeps the first pause time and changes nothing.
+Resuming when not paused changes nothing. Unlike pressure and disk readings, an
+existing `paused.json` that Cede cannot read is treated as paused and reports
+why, because the owner asked for it. A resume takes effect on the next regular
+check without a new control message. When pause and another hold are active at
+the same time, `status` lists both, and a receipt records `paused` because new
+work cannot start until the owner runs `cede resume` even if pressure clears.
+
 Full swap alone never holds work. A request with `--wait` enters the queue with
 the hold detail. A request without `--wait` exits 75 with `outcome.reason` set
 to `busy` and the hold detail in the optional `hold` field so schema 3 stays
-readable by older Cede binaries. A job that waited for a hold and then ran keeps
+readable by pre-hold binaries. A job that waited for a hold and then ran keeps
 that `hold` field in its saved receipt. Direct `cede run` without `--service`
-runs the same hold check once. A child submitted by a running job is held too.
-A parent that waits synchronously for that child stays running and holds its
-memory until the hold lifts or the child's wait deadline expires.
+runs the same hold check once. A child submitted by a running job is held too,
+including while paused. A parent that waits synchronously for that child stays
+running and holds its memory until the hold lifts or the child's wait deadline
+expires.
 
 A waiter held only by its own working directory filesystem keeps its place in
 line, does not hold back other jobs or children, does not use or enforce a

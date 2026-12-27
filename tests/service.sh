@@ -24,7 +24,7 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" 2>/dev/null || true
   if [[ -s "$state/trap-pid" ]]; then
     kill -KILL "$(<"$state/trap-pid")" 2>/dev/null || true
   fi
@@ -2224,3 +2224,86 @@ if grep -F 'a free place to run' hold-tight.out; then exit 1; fi
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 kill_owner
 echo 'PASS: service holds, hysteresis, child hold, working-dir floor, and unreadable sensors'
+
+# Owner pause and resume: idempotency, stopped status/doctor, direct run, child hold,
+# dual holds, crash survival, waiting resume, and unreadable pause file.
+rm -f cede/owner.sock
+"$bin" resume --json | jq -e '.paused == false and .changed == false' >/dev/null
+"$bin" pause --json >pause-1.json
+pause_ts=$(jq -r '.paused_at_unix_ms' pause-1.json)
+jq -e '.paused == true and .changed == true and .paused_at_unix_ms > 0' pause-1.json >/dev/null
+"$bin" pause --json | jq -e --argjson ts "$pause_ts" '.paused == true and .changed == false and .paused_at_unix_ms == $ts' >/dev/null
+"$bin" status --json | jq -e --argjson ts "$pause_ts" '.service_state == "stopped" and .holds == [{kind:"paused", since_unix_ms:$ts}]' >/dev/null
+"$bin" doctor --json | jq -e --argjson ts "$pause_ts" '.pause == {kind:"paused", since_unix_ms:$ts}' >/dev/null
+rc=0
+"$bin" run --need-mib 4 -- touch "$state/unexpected" 2>pause-direct.err || rc=$?
+test "$rc" = 75
+test ! -e "$state/unexpected"
+grep -F 'cede resume' pause-direct.err >/dev/null
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' pause-direct.err)" --json | jq -e --argjson ts "$pause_ts" '.schema == 3 and .outcome == {kind:"deferred", reason:"busy"} and .hold == {kind:"paused", since_unix_ms:$ts}' >/dev/null
+"$bin" resume --json | jq -e '.paused == false and .changed == true' >/dev/null
+"$bin" run --need-mib 4 -- true 2>pause-direct-ok.err
+
+set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+export CEDE_TEST_HOST_READINGS="$host_json"
+start
+"$bin" run --service --need-mib 12 -- sh -c "touch '$state/pause-p-ready'; while ! test -f '$state/pause-child-go'; do sleep .01; done; rc=0; '$bin' run --service --need-mib 4 -- touch '$state/unexpected' 2>'$state/pause-child.err' || rc=\$?; printf '%s\n' \"\$rc\" >'$state/pause-child.rc'; while ! test -f '$state/pause-p-release'; do sleep .01; done" 2>pause-p.err &
+r1=$!
+wait_for test -e "$state/pause-p-ready"
+pause_ts2=$("$bin" pause --json | jq -r '.paused_at_unix_ms')
+touch "$state/pause-child-go"
+wait_for test -s "$state/pause-child.rc"
+test "$(<"$state/pause-child.rc")" = 75
+test ! -e "$state/unexpected"
+grep -F 'cede resume' "$state/pause-child.err" >/dev/null
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$state/pause-child.err")" --json | jq -e --argjson ts "$pause_ts2" '.outcome == {kind:"deferred", reason:"busy"} and .hold == {kind:"paused", since_unix_ms:$ts}' >/dev/null
+
+set_host '{"memory_pressure":25.0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+"$bin" status --json | jq -e '(.holds | map(.kind)) == ["paused", "memory_pressure"]' >/dev/null
+rc=0
+"$bin" run --service --need-mib 4 -- touch "$state/unexpected" 2>pause-dual.err || rc=$?
+test "$rc" = 75
+test ! -e "$state/unexpected"
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' pause-dual.err)" --json | jq -e '.outcome == {kind:"deferred", reason:"busy"} and .hold.kind == "paused"' >/dev/null
+export CEDE_TEST_HOST_READINGS="$quiet_host"
+touch "$state/pause-p-release"
+wait "$r1"
+r1=''
+
+kill_owner
+"$bin" status --json | jq -e --argjson ts "$pause_ts2" '.service_state == "unreachable" and .holds == [{kind:"paused", since_unix_ms:$ts}]' >/dev/null
+start
+"$bin" status --json | jq -e --argjson ts "$pause_ts2" '.service_state == "running" and .holds == [{kind:"paused", since_unix_ms:$ts}]' >/dev/null
+"$bin" run --service --need-mib 4 --wait 20s -- touch "$state/pause-w1-ran" 2>pause-w1.err &
+r2=$!
+"$bin" run --service --need-mib 4 --wait 20s -- touch "$state/pause-w2-ran" 2>pause-w2.err &
+r3=$!
+wait_for grep -q '^cede: queued ' pause-w1.err
+wait_for grep -q '^cede: queued ' pause-w2.err
+grep -F 'cede resume' pause-w1.err >/dev/null
+test ! -e "$state/pause-w1-ran"
+test ! -e "$state/pause-w2-ran"
+"$bin" resume >/dev/null
+wait "$r2"
+r2=''
+wait "$r3"
+r3=''
+test -e "$state/pause-w1-ran"
+test -e "$state/pause-w2-ran"
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' pause-w1.err)" --json | jq -e '.outcome == {kind:"exited", code:0} and .wait.resolution == "admitted" and .hold.kind == "paused"' >/dev/null
+
+"$bin" pause >/dev/null
+chmod 000 "$state/cede/paused.json"
+"$bin" pause --json | jq -e '.paused == true and .changed == false and (.error | length > 0)' >/dev/null
+"$bin" status --json | jq -e '.holds[0].kind == "paused" and (.holds[0].error | length > 0)' >/dev/null
+"$bin" doctor | grep -F 'could not be read' >/dev/null
+rc=0
+"$bin" run --service --need-mib 4 -- touch "$state/unexpected" 2>pause-unread.err || rc=$?
+test "$rc" = 75
+test ! -e "$state/unexpected"
+grep -F 'could not be read' pause-unread.err >/dev/null
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' pause-unread.err)" --json | jq -e '.hold.kind == "paused" and (.hold.error | length > 0)' >/dev/null
+"$bin" resume --json | jq -e '.paused == false and .changed == true' >/dev/null
+"$bin" run --service --need-mib 4 -- true 2>pause-after-unread.err
+kill_owner
+echo 'PASS: pause and resume worked across direct runs, children, dual holds, crash restart, and unreadable file'

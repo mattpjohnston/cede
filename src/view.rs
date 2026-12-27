@@ -477,6 +477,7 @@ impl StatusReport {
         service_state: ServiceHealth,
         scan: ReceiptScan,
         recent_limit: Option<usize>,
+        pause: Option<HoldRecord>,
     ) -> Self {
         let workloads = scan
             .unresolved
@@ -505,7 +506,7 @@ impl StatusReport {
             enforced_limits: Vec::new(),
             binding_limit: None,
             total_reserved_bytes,
-            holds: Vec::new(),
+            holds: pause.into_iter().collect(),
             host_checks: None,
             receipt_scan_ok: scan.ok,
             receipt_scan_error: scan.error,
@@ -1769,6 +1770,64 @@ impl fmt::Display for CancelReport {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Serialize, Debug, Clone)]
+pub struct PauseReport {
+    pub host: String,
+    pub actor: u32,
+    pub observed_at_unix_ms: u64,
+    pub paused: bool,
+    pub changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_at_unix_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl fmt::Display for PauseReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (h, a, now) = (self.host.escape_default(), self.actor, now_unix_ms().ok());
+        let tail = if self.changed {
+            ""
+        } else {
+            " Nothing changed."
+        };
+        match (self.paused, self.paused_at_unix_ms) {
+            (true, Some(ts)) => {
+                let verb = if self.changed { "are" } else { "were already" };
+                let when = format_timestamp(ts, now);
+                let extra = if self.changed {
+                    " Running jobs carry on."
+                } else {
+                    tail
+                };
+                write!(
+                    f,
+                    "New jobs {verb} paused on {h} for user ID {a} since {when}.{extra} Run cede resume to allow new jobs."
+                )
+            }
+            (true, None) => {
+                let d = self
+                    .error
+                    .as_deref()
+                    .map_or(String::new(), |e| format!(" {e}"));
+                write!(
+                    f,
+                    "New jobs are already paused on {h} for user ID {a} because the pause file could not be read.{d}{tail} Run cede resume to clear it and allow new jobs."
+                )
+            }
+            (false, _) if self.changed => {
+                write!(
+                    f,
+                    "New jobs are resumed on {h} for user ID {a}. Waiting jobs start on the next check."
+                )
+            }
+            (false, _) => write!(f, "New jobs are not paused on {h} for user ID {a}.{tail}"),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct DoctorReport {
@@ -1787,6 +1846,8 @@ pub struct DoctorReport {
     pub systemd_user_ok: bool,
     pub service_state: ServiceHealth,
     pub enforced_limits: Vec<GroupLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<HoldRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_checks: Option<HostChecks>,
     pub receipt_scan_ok: bool,
@@ -1832,6 +1893,9 @@ impl fmt::Display for DoctorReport {
         )?;
         if let Some(cgroup) = &self.cgroup {
             writeln!(f, "Current cgroup is {}.", cgroup.escape_default())?;
+        }
+        if let Some(pause) = &self.pause {
+            writeln!(f, "{}", pause.sentence(true))?;
         }
         if let Some(checks) = &self.host_checks {
             checks.fmt_lines(f, true)?;

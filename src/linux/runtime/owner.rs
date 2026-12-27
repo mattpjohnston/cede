@@ -279,7 +279,12 @@ impl Owner {
     #[allow(clippy::too_many_lines)]
     fn dispatch(&mut self, effects: Vec<Effect>, refresh_queued: bool) {
         if refresh_queued {
-            update_queued_snapshots(&self.state, self.latest_sample.as_ref(), &mut self.jobs);
+            update_queued_snapshots(
+                &self.state,
+                self.latest_sample.as_ref(),
+                self.latest_host_obs.as_ref(),
+                &mut self.jobs,
+            );
         }
         let mut pending_sample: Option<u64> = None;
         for effect in effects {
@@ -343,6 +348,7 @@ impl Owner {
                     if let Some((receipt, refused_scoped_limit, started_job)) = build_receipt(
                         &self.state,
                         self.latest_sample.as_ref(),
+                        self.latest_host_obs.as_ref(),
                         &self.host,
                         self.uid,
                         &mut self.jobs,
@@ -450,7 +456,11 @@ impl Owner {
                                 let now_ms = now_unix_ms().unwrap_or(0);
                                 let deadline_unix_ms = now_ms.saturating_add(wait_ms);
                                 let wait_reason = WaitReason::from(reason);
-                                let hold = HoldRecord::from_wait_block(reason);
+                                let pause_error = self
+                                    .latest_host_obs
+                                    .as_ref()
+                                    .and_then(|o| o.pause.as_ref().err().map(String::as_str));
+                                let hold = HoldRecord::from_wait_block(reason, pause_error);
                                 meta.queued_at_unix_ms = Some(now_ms);
                                 meta.deadline_unix_ms = Some(deadline_unix_ms);
                                 meta.last_wait_reason = Some(wait_reason);

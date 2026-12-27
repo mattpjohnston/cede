@@ -44,9 +44,13 @@ receipts from a fresh terminal with `cede status --recent`:
 ./target/debug/cede inspect <id>
 ./target/debug/cede explain <id>
 ./target/debug/cede cancel <id>
+./target/debug/cede pause
+./target/debug/cede resume
 ```
 
-Add `--json` to any of those commands for machine-readable output. `status`,
+Add `--json` to any of those commands for machine-readable output. `cede pause`
+stops new launches while running and starting workloads carry on, and
+`cede resume` allows them again. `status`,
 `explain`, `cancel`, and `doctor` report the host, actor user ID, observation
 time, staleness flag, enforced limits, and permitted actions. `inspect` includes
 the same live metadata under `view` for saved schema 3 receipts and active
@@ -73,7 +77,7 @@ IDs.
 
 ## Exit codes
 
-- `0`: The command succeeded, or `status`, `inspect`, `explain`, `cancel`, or a
+- `0`: The command succeeded, or `status`, `inspect`, `explain`, `cancel`, `pause`, `resume`, or a
   ready `doctor` check succeeded. `status` and `doctor` still exit `0` when
   some saved receipts fail validation, reporting `receipt_scan_ok: false` and
   `receipt_scan_error` (on Linux, `doctor` still exits `1` when the memory
@@ -82,13 +86,13 @@ IDs.
   cgroup limit or controller, a failed command launch, an unreachable service on
   `run --service` or `cancel`, a protocol version mismatch with the service, a
   full wait queue of 64 waiting requests, a queued workload cancelled before
-  launch, a missing or invalid receipt on `inspect`, `explain`, or `serve`, or
+  launch, a state directory error on `pause` or `resume`, a missing or invalid receipt on `inspect`, `explain`, or `serve`, or
   `doctor` when the Linux memory controller is not ready.
 - `2`: Invalid CLI arguments, such as `--need-mib 0`, `--limit-mib 0`,
   `--max-running` outside `1` to `64`, `--wait` with a nonzero duration without
   `--service`, `--recent 0`, or a malformed receipt ID.
 - `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout` with
-  nothing started, or the started command itself exited 75. Host memory
+  nothing started, or the started command itself exited 75. Owner pause, host memory
   pressure, host disk pressure, and low free disk space also defer with reason
   `busy` and record the hold details in the optional `hold` field. This happens
   immediately, when a `--wait` deadline expires, or when a tightened limit

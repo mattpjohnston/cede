@@ -1,9 +1,9 @@
 use cede::{
     ActiveHold, AdmissionAction, Budget, DISK_FLOOR_BYTES, Decision, DiskSpace, DiskTarget,
     GroupMemory, HeadroomBound, HoldState, HostReadings, IO_HOLD_BPS, IO_RESUME_BPS, MAX_WAIT_MS,
-    MEM_HOLD_BPS, MEM_RESUME_BPS, MemoryLimitKind, StaticBound, StaticLimits, WaitBlockReason,
-    competing_reserved_bytes, constant_time_eq, decide_with_hold, decide_with_wait,
-    effective_cgroup_limits, is_deadline_reached, is_same_or_descendant,
+    MEM_HOLD_BPS, MEM_RESUME_BPS, MemoryLimitKind, PauseReading, StaticBound, StaticLimits,
+    WaitBlockReason, competing_reserved_bytes, constant_time_eq, decide_with_hold,
+    decide_with_wait, effective_cgroup_limits, is_deadline_reached, is_same_or_descendant,
     is_same_or_descendant_limit, is_valid_cgroup_path, is_valid_limit_path, next_pressure_hold,
     parse_duration_ms, preserves_all_limits, subtree_reserved_bytes, subtree_used_bytes,
     target_identity_matches,
@@ -607,6 +607,7 @@ fn hold_hysteresis_and_disk_floor_rules() {
     let mut hs = HoldState::default();
     let ok = Some(ds(50 * gib, 100 * gib));
     let rd = |m| HostReadings {
+        paused: PauseReading::NotPaused,
         mem_pressure_bps: m,
         io_pressure_bps: Some(0),
         state_disk: ok,
@@ -667,4 +668,24 @@ fn hold_hysteresis_and_disk_floor_rules() {
         dec(10, true, true),
         AdmissionAction::Queue(WaitBlockReason::Hold(h))
     );
+}
+
+#[test]
+fn pause_hold_priority_and_unreadable() {
+    let p = |ts| Some(ActiveHold::Paused { since_unix_ms: ts });
+    let mut hs = HoldState::default();
+    let mut r = HostReadings {
+        paused: PauseReading::Paused(Some(42)),
+        mem_pressure_bps: Some(2_500),
+        ..HostReadings::default()
+    };
+    hs.update(r);
+    assert_eq!(hs.job_hold(None), p(Some(42)));
+    assert_eq!(hs.host_holds().into_iter().flatten().count(), 2);
+    (r.paused, r.mem_pressure_bps) = (PauseReading::Paused(None), None);
+    hs.update(r);
+    assert_eq!(hs.job_hold(None), p(None));
+    r.paused = PauseReading::NotPaused;
+    hs.update(r);
+    assert_eq!(hs.job_hold(None), None);
 }

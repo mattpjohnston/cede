@@ -11,10 +11,11 @@ pub mod workload;
 use crate::{
     receipt::{
         BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, HoldRecord, MAX_RECEIPTS, Memory,
-        Outcome, Reason, Receipt, Reserved, UnsupportedSchema, effective_limits, now_unix_ms,
-        read_receipt_file, receipt_files, scan_receipts,
+        Outcome, PAUSE_FILE, PauseFile, Reason, Receipt, Reserved, UnsupportedSchema,
+        effective_limits, now_unix_ms, pause_hold_record, read_pause_file, read_receipt_file,
+        receipt_files, scan_receipts,
     },
-    view::{ActionPermission, DoctorReport, HostChecks, ServiceHealth, StatusReport},
+    view::{ActionPermission, DoctorReport, HostChecks, PauseReport, ServiceHealth, StatusReport},
 };
 use anyhow::{Context, Result, ensure};
 use caller::CallerEnv;
@@ -472,18 +473,73 @@ pub(super) fn save(state: &Path, receipt: &Receipt) -> Result<()> {
     Ok(())
 }
 
-fn prepare(state: &Path) -> Result<()> {
+fn check_state_dir(meta: &fs::Metadata) -> Result<()> {
     let uid = getuid().as_raw();
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(state)?;
-    let meta = state.symlink_metadata()?;
     ensure!(
         meta.is_dir() && meta.uid() == uid && meta.mode() & 0o777 == 0o700,
         "The state directory must belong to you and have mode 0700."
     );
     Ok(())
+}
+
+fn prepare(state: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(state)?;
+    check_state_dir(&state.symlink_metadata()?)
+}
+
+pub fn set_pause(state: &Path, pause: bool) -> Result<PauseReport> {
+    let (host, actor, observed_at_unix_ms) = (hostname()?, getuid().as_raw(), now_unix_ms()?);
+    let mut report = PauseReport {
+        host,
+        actor,
+        observed_at_unix_ms,
+        paused: pause,
+        changed: false,
+        paused_at_unix_ms: None,
+        error: None,
+    };
+    if pause {
+        prepare(state)?;
+        let dir = File::open(state)?;
+        dir.lock()?;
+        match read_pause_file(state) {
+            Ok(Some(ts)) => report.paused_at_unix_ms = Some(ts),
+            Err(e) => report.error = Some(e),
+            Ok(None) => {
+                let mut tmp = tempfile::NamedTempFile::new_in(state)?;
+                serde_json::to_writer(
+                    &mut tmp,
+                    &PauseFile {
+                        paused_at_unix_ms: observed_at_unix_ms,
+                    },
+                )?;
+                tmp.as_file().sync_all()?;
+                tmp.persist(state.join(PAUSE_FILE))?;
+                dir.sync_all()?;
+                (report.changed, report.paused_at_unix_ms) = (true, Some(observed_at_unix_ms));
+            }
+        }
+        return Ok(report);
+    }
+    match state.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+        Err(e) => return Err(e.into()),
+        Ok(meta) => check_state_dir(&meta)?,
+    }
+    let dir = File::open(state)?;
+    dir.lock()?;
+    match fs::remove_file(state.join(PAUSE_FILE)) {
+        Ok(()) => {
+            dir.sync_all()?;
+            report.changed = true;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("Cannot remove the pause file. New jobs remain paused."),
+    }
+    Ok(report)
 }
 
 pub fn run(
@@ -595,9 +651,11 @@ fn direct_outcome(
     requested_bytes: NonZeroU64,
     slot_free: bool,
 ) -> (Outcome, Option<HoldRecord>) {
-    let hold = slot_free
-        .then(|| host::check_direct_hold(state, work_dir))
-        .flatten();
+    let (hold, pause_error) = if slot_free {
+        host::check_direct_hold(state, work_dir)
+    } else {
+        (None, None)
+    };
     let max = memory
         .expected_static_limit(Some(boundary))
         .map_or(u64::MAX, |l| l.limit_bytes);
@@ -620,7 +678,7 @@ fn direct_outcome(
             Outcome::Deferred {
                 reason: Reason::from(r),
             },
-            HoldRecord::from_wait_block(r),
+            HoldRecord::from_wait_block(r, pause_error.as_deref()),
         ),
     }
 }
@@ -871,6 +929,7 @@ pub fn status(state: &Path, recent_limit: Option<usize>) -> Result<StatusReport>
         service_state,
         scan,
         recent_limit,
+        pause_hold_record(&read_pause_file(state)),
     ))
 }
 
@@ -928,6 +987,7 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
         systemd_user_ok,
         service_state,
         enforced_limits,
+        pause: pause_hold_record(&obs.pause),
         host_checks: Some(host_checks),
         receipt_scan_ok: scan.ok,
         receipt_scan_error: scan.error,

@@ -22,7 +22,11 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
   matching peer user ID. `cede serve` writes a mode `0600` authorization token
   to `owner.token` inside the mode `0700` state directory. `cede cancel`
   requires both a matching peer user ID and that token, verified in constant
-  time. A receipt ID alone grants no control access.
+  time. A receipt ID alone grants no control access. `cede pause` and
+  `cede resume` write or remove `paused.json` inside the mode `0700` state
+  directory using the existing same-user directory checks and no separate
+  token. Any job or command running as this user may pause or resume new
+  launches.
 - Safe failure and PID reuse. On Linux, the service opens a `pidfd` and records
   `/proc/<pid>/stat` start time at launch so stale cancellation requests cannot
   signal a reused process ID. Cancellation reports `cancel_pending` until the
