@@ -252,15 +252,25 @@ impl Driver {
     fn wait_as(&mut self, id: u128, mib: u64, w: u64, s: &Sample, t: u64, r: WaitBlockReason) {
         assert!(queued_as(&self.q(id, mib * MIB, w, s.clone(), t), id, r));
     }
-    fn start(&mut self, id: u128, p: Option<u128>, bytes: u64, pid: u32, s: &Sample, boot: u64) {
+    fn run_prepared(&mut self, id: u128, pid: u32, s: &Sample, boot: u64) {
         let j = JobId(id);
-        self.submit(u64::try_from(id).expect("c"), req(id, p, bytes, 0));
-        assert!(prepared(&self.reply(s.clone(), boot), id));
         self.step(ev_prep(j, pid, s.clone()));
         self.save_ok(id, SavePhase::Uncollected);
         self.reply(s.clone(), boot);
         self.step(Event::LaunchStarted(j));
         assert!(matches!(self.phase(id), JobPhase::Running { .. }));
+    }
+    fn sub(&mut self, id: u128, p: u128, mib: u64, s: &Sample, t: u64) -> Vec<Effect> {
+        self.submit(
+            u64::try_from(id).expect("c"),
+            req(id, Some(p), mib * MIB, 60_000),
+        );
+        self.reply(s.clone(), t)
+    }
+    fn start(&mut self, id: u128, p: Option<u128>, bytes: u64, pid: u32, s: &Sample, boot: u64) {
+        self.submit(u64::try_from(id).expect("c"), req(id, p, bytes, 0));
+        assert!(prepared(&self.reply(s.clone(), boot), id));
+        self.run_prepared(id, pid, s, boot);
     }
 }
 
@@ -425,7 +435,8 @@ impl TraceGen {
                     })
                     .collect();
                 let p = (!parents.is_empty() && self.range(2) == 0).then(|| self.pick(&parents).0);
-                let wait = u64::from(self.range(3) != 0) * (self.range(5) + 1) * 200;
+                let scale = if self.range(2) == 0 { 5_000 } else { 200 };
+                let wait = u64::from(self.range(3) != 0) * (self.range(5) + 1) * scale;
                 let unit = if self.4 { 8 * MIB } else { 16 * MIB };
                 let mut r = req(self.1, p, (self.range(6) + 1) * unit, wait);
                 if self.range(4) == 0 {
@@ -619,21 +630,33 @@ impl RefModel {
         let used_bytes = bytes.saturating_sub(u64::try_from(rem).unwrap_or(u64::MAX));
         Reserved { bytes, used_bytes }
     }
-    fn fits_with(&self, sm: &Sample, usage: &BTreeMap<JobId, u64>, r: RunRequest) -> (bool, bool) {
-        let before = ref_tree(&self.reserving, None, &BTreeMap::new()).0;
-        let mut copy = self.reserving.clone();
+    fn fits_in(
+        sm: &Sample,
+        u: &BTreeMap<JobId, u64>,
+        ns: &Nodes,
+        freed: u128,
+        r: RunRequest,
+    ) -> (bool, bool) {
+        let before = ref_tree(ns, None, &BTreeMap::new()).0;
+        let mut copy = ns.clone();
         let p = r.parent.filter(|k| copy.contains_key(k));
         copy.insert(JobId(u128::MAX), (p, r.requested_bytes.get()));
-        let (tot_r, tot_u) = ref_tree(&copy, None, usage);
+        let (tot_r, tot_u) = ref_tree(&copy, None, u);
         let unused = tot_r - tot_u;
-        let mut ok = static_ok(sm, r)
-            && unused + u128::from(sm.reserve_bytes) <= u128::from(sm.available_bytes);
+        let cap = u128::from(sm.total_memory_bytes).max(u128::from(sm.available_bytes));
+        let avail = (u128::from(sm.available_bytes) + freed).min(cap);
+        let mut ok = static_ok(sm, r) && unused + u128::from(sm.reserve_bytes) <= avail;
         for g in &sm.groups {
-            let gu = u128::from(g.current_bytes).saturating_sub(u128::from(g.reclaimable_bytes));
+            let gu = u128::from(g.current_bytes)
+                .saturating_sub(u128::from(g.reclaimable_bytes))
+                .saturating_sub(freed);
             ok &= g.max_bytes.is_none_or(|m| unused + gu <= u128::from(m))
                 && g.high_bytes.is_none_or(|h| unused + gu <= u128::from(h));
         }
         (ok, p.is_some() && tot_r == before)
+    }
+    fn fits_with(&self, sm: &Sample, usage: &BTreeMap<JobId, u64>, r: RunRequest) -> (bool, bool) {
+        Self::fits_in(sm, usage, &self.reserving, 0, r)
     }
     fn check_desc(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>, root: JobId, cancel: bool) {
         let pre = ctx.pre.jobs();
@@ -901,7 +924,38 @@ impl RefModel {
         };
         self.reserving.len() < cap
     }
-    fn check_admit(&mut self, ctx: &StepCtx<'_>, id: JobId, p: PoolId, q: &mut Vec<(JobId, u32)>) {
+    fn anc_of(&self, jobs: &BTreeMap<JobId, Job>, w: &[JobId]) -> Nodes {
+        self.reserving
+            .iter()
+            .filter(|&(&id, _)| w.iter().any(|&x| is_desc(jobs, x, id)))
+            .map(|(&id, &v)| (id, v))
+            .collect()
+    }
+    fn fits_a(
+        &self,
+        sm: &Sample,
+        u: &BTreeMap<JobId, u64>,
+        anc: &Nodes,
+        r: RunRequest,
+        n: bool,
+    ) -> bool {
+        let cap = self.max_running + usize::from(n) * self.max_nested_extra;
+        let freed: u128 = self
+            .reserving
+            .keys()
+            .filter(|id| !anc.contains_key(id))
+            .map(|id| u128::from(u.get(id).copied().unwrap_or(0)))
+            .sum();
+        anc.len() < cap && Self::fits_in(sm, u, anc, freed, r).0
+    }
+    fn check_admit(
+        &mut self,
+        st: &SchedulerState,
+        ctx: &StepCtx<'_>,
+        id: JobId,
+        p: PoolId,
+        q: &mut Vec<(JobId, u32)>,
+    ) {
         let fresh_id = self.started.insert(id) && !self.never_start.contains(&id);
         let ok = p == PoolId::DEFAULT && !ctx.pre.is_stopping() && fresh_id;
         ctx.ok(ok, "admit precondition");
@@ -927,9 +981,27 @@ impl RefModel {
             None
         };
         let end = q_pos.unwrap_or(q.len());
-        let (mut any_capped, mut mem_capped) = (false, false);
+        let st_q = st.queue(PoolId::DEFAULT).expect("q");
+        let cur = match pj.phase {
+            JobPhase::Pending(s) => Some(s),
+            _ => None,
+        };
+        let mut w: Vec<JobId> = q.iter().map(|&(qid, _)| qid).collect();
+        w.extend(pre.iter().filter_map(|(&pid, j)| match j.phase {
+            JobPhase::Pending(s)
+                if (j.req.wait_ms > 0 || pid == id)
+                    && static_ok(sm, j.req)
+                    && (cur.is_none_or(|c| s >= c) || st_q.contains(&pid)) =>
+            {
+                Some(pid)
+            }
+            _ => None,
+        }));
+        let anc = self.anc_of(pre, &w);
+        let (mut any_capped, mut mem_capped, mut blks) = (false, false, Vec::with_capacity(end));
         for &(eid, ebyp) in &q[..end] {
             if self.bypass_exempt(sm, eid) {
+                blks.push(false);
                 continue;
             }
             let e_req = pre[&eid].req;
@@ -938,23 +1010,20 @@ impl RefModel {
             let (e_mem, e_zd) = self.fits_with(sm, &usage, e_req);
             let e_slot = self.slot_ok(pre, e_req);
             let e_slot_only = !e_held && e_mem && !e_slot;
-            let exempt = zd || (nested && e_slot_only);
+            let e_blk = !e_slot_only
+                && (e_nested || !any_capped)
+                && self.fits_a(sm, &usage, &anc, e_req, e_nested);
+            blks.push(e_blk);
+            let exempt = zd || (nested && !e_blk);
             ctx.ok(exempt || ebyp < MAX_QUEUE_BYPASSES, "bypassed capped");
             let e_blocked = !e_zd && if e_nested { mem_capped } else { any_capped };
             ctx.ok(e_held || !e_mem || !e_slot || e_blocked, "overtook fitting");
             any_capped |= ebyp >= MAX_QUEUE_BYPASSES;
-            mem_capped |= !e_slot_only && ebyp >= MAX_QUEUE_BYPASSES;
+            mem_capped |= e_blk && ebyp >= MAX_QUEUE_BYPASSES;
         }
         if !zd {
-            for (eid, b) in &mut q[..end] {
-                if self.bypass_exempt(sm, *eid) {
-                    continue;
-                }
-                let e_req = pre[eid].req;
-                let e_held = self.job_held(sm, *eid, boot_ns);
-                let e_slot_only =
-                    !e_held && self.fits_with(sm, &usage, e_req).0 && !self.slot_ok(pre, e_req);
-                if !(nested && e_slot_only) {
+            for ((eid, b), &e_blk) in q[..end].iter_mut().zip(&blks) {
+                if (e_blk || !nested) && !self.bypass_exempt(sm, *eid) {
                     *b += 1;
                 }
             }
@@ -1004,7 +1073,7 @@ impl RefModel {
                     if matches!(pre.get(id).map(|j| &j.phase), Some(JobPhase::Queued(_))) {
                         promoted_q += 1;
                     }
-                    self.check_admit(ctx, *id, *p, &mut live_q);
+                    self.check_admit(st, ctx, *id, *p, &mut live_q);
                 }
                 Effect::ReleaseGo(id, comp) => {
                     let ok = !ctx.pre.is_stopping()
@@ -1105,8 +1174,15 @@ impl RefModel {
             return;
         }
         let usage = sample_usage(sm, st.jobs());
+        let q_ids: Vec<_> = st
+            .queue(PoolId::DEFAULT)
+            .expect("q")
+            .iter()
+            .copied()
+            .collect();
+        let anc = self.anc_of(st.jobs(), &q_ids);
         let (mut any_capped, mut mem_capped) = (false, false);
-        for &qid in st.queue(PoolId::DEFAULT).expect("pool") {
+        for &qid in &q_ids {
             let job = &st.jobs()[&qid];
             let JobPhase::Queued(q) = &job.phase else {
                 continue;
@@ -1118,15 +1194,30 @@ impl RefModel {
             let nested = self.has_reserving_ancestor(st.jobs(), job.req);
             let (mem, zd) = self.fits_with(sm, &usage, job.req);
             let slot = self.slot_ok(st.jobs(), job.req);
-            let slot_only = !held && mem && !slot;
             let blocked = !zd && if nested { mem_capped } else { any_capped };
             ctx.ok(
                 held || !mem || !slot || blocked,
                 "runnable waiter left queued",
             );
+            let slot_only = !held && mem && !slot;
+            let blocks = !slot_only
+                && (nested || !any_capped)
+                && self.fits_a(sm, &usage, &anc, job.req, nested);
             any_capped |= q.bypasses >= MAX_QUEUE_BYPASSES;
-            mem_capped |= !slot_only && q.bypasses >= MAX_QUEUE_BYPASSES;
+            mem_capped |= blocks && q.bypasses >= MAX_QUEUE_BYPASSES;
         }
+        let stuck = !self.reserving.is_empty()
+            && !self.any_host_hold()
+            && !self.pacing_active(boot_ns)
+            && anc.len() == self.reserving.len()
+            && q_ids.iter().any(|&qid| {
+                let r = st.jobs()[&qid].req;
+                self.has_reserving_ancestor(st.jobs(), r)
+                    && !self.bypass_exempt(sm, qid)
+                    && self.fits_with(sm, &usage, r).0
+                    && self.slot_ok(st.jobs(), r)
+            });
+        ctx.ok(!stuck, "deadlocked waiting children");
     }
     fn check_step(&mut self, d: &mut Driver, seed: u64, trace: &[Event]) {
         let (pre, ev) = (d.st.clone(), trace.last().expect("ev"));
@@ -1350,13 +1441,14 @@ fn bypass_limit_stops_at_exact_cap_and_allows_nested_child() {
 #[test]
 fn freed_memory_goes_to_the_bypassed_waiter_before_later_waiters() {
     let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
-    d.start(1, None, 40 * MIB, 10, &s, 1_000);
-    d.wait_as(2, 80, 60_000, &s, 2_000, WaitBlockReason::Memory);
+    d.start(1, None, 30 * MIB, 10, &s, 1_000);
+    d.start(7, None, 30 * MIB, 17, &s, 1_500);
+    d.wait_as(2, 60, 60_000, &s, 2_000, WaitBlockReason::Memory);
     // Job 3 uses up the one bypass that waiter 2 allows.
-    d.start(3, None, 20 * MIB, 11, &s, 3_000);
-    d.wait_as(4, 20, 60_000, &s, 4_000, WaitBlockReason::Queue);
-    d.start(5, Some(1), 40 * MIB, 12, &s, 5_000);
-    d.submit(6, req(6, Some(1), 40 * MIB, 60_000));
+    d.start(3, None, 10 * MIB, 11, &s, 3_000);
+    d.wait_as(4, 10, 60_000, &s, 4_000, WaitBlockReason::Queue);
+    d.start(5, Some(1), 30 * MIB, 12, &s, 5_000);
+    d.submit(6, req(6, Some(1), 30 * MIB, 60_000));
     assert!(queued_as(
         &d.reply(s.clone(), 6_000),
         6,
@@ -1379,7 +1471,7 @@ fn freed_memory_goes_to_the_bypassed_waiter_before_later_waiters() {
         let fx = d.reply(s.clone(), 8_000);
         assert!(!prepared(&fx, 2) && !prepared(&fx, 4));
     }
-    d.finish(1);
+    d.finish(7);
     let fx = d.reply(s, 9_000);
     assert!(prepared(&fx, 2) && prepared(&fx, 4));
 }
@@ -2199,32 +2291,31 @@ fn nested_child_does_not_deadlock_behind_running_place_waiter() {
         assert!(matches!(d.phase(2), JobPhase::Queued(q) if q.bypasses == 0));
     }
     d.finish(1);
-    assert!(prepared(&d.reply(s, 3_000), 2));
+    assert!(prepared(&d.reply(s.clone(), 3_000), 2));
 
-    // Memory-waiter fairness stays unchanged; once that waiter becomes
-    // running-place-only, nested children are no longer held behind it.
-    let (mut d, tight, roomy) = (
-        driver_with(1, MAX_WAITING),
-        pool(120 * MIB, 0),
-        pool(200 * MIB, 0),
-    );
+    // The same holds when an unrelated job has the other place. A waiter short
+    // of memory holds the child back until all it lacks is a running place.
+    let (mut d, tight) = (driver_with(2, MAX_WAITING), pool(130 * MIB, 0));
     d.start(10, None, 40 * MIB, 10, &tight, 1_000);
-    d.wait_as(11, 90, 10_000, &tight, 2_000, WaitBlockReason::Memory);
-    d.start(12, Some(10), 50 * MIB, 12, &tight, 2_100);
-    assert!(matches!(d.phase(11), JobPhase::Queued(q) if q.bypasses == 1));
-    d.finish(12);
+    d.start(11, None, 40 * MIB, 11, &tight, 1_100);
+    d.wait_as(12, 60, 10_000, &tight, 2_000, WaitBlockReason::Memory);
+    d.start(13, Some(10), 50 * MIB, 13, &tight, 2_100);
+    assert!(matches!(d.phase(12), JobPhase::Queued(q) if q.bypasses == 1));
+    d.finish(13);
     d.reply(tight.clone(), 2_200);
-    d.submit(13, req(13, Some(10), 50 * MIB, 10_000));
     assert!(queued_as(
-        &d.reply(tight, 2_300),
-        13,
+        &d.sub(14, 10, 50, &tight, 2_300),
+        14,
         WaitBlockReason::Queue
     ));
     d.step(Event::TimerFired(d.timer.expect("timer")));
-    assert!(prepared(&d.reply(roomy.clone(), 2_400), 13));
-    assert!(matches!(d.phase(11), JobPhase::Queued(q) if q.bypasses == 1));
-    d.submit(14, req(14, Some(10), 60 * MIB, 10_000));
-    assert!(prepared(&d.reply(roomy, 2_500), 14));
+    assert!(prepared(&d.reply(s.clone(), 2_400), 14));
+    assert!(matches!(d.phase(12), JobPhase::Queued(q) if q.bypasses == 1));
+    d.run_prepared(14, 14, &s, 2_450);
+    for id in [14, 11] {
+        d.finish(id);
+    }
+    assert!(prepared(&d.reply(s, 2_500), 12));
 }
 
 #[test]
@@ -2711,4 +2802,155 @@ fn pause_holds_new_work_and_children_paces_resume_and_lists_both_holds() {
     clear.host_observed_ns = 8 * sec;
     d.step(Event::TimerFired(8 * sec));
     assert!(prepared(&d.reply(clear, 8 * sec), 5));
+}
+
+fn burn_bypass(d: &mut Driver, id: u128, s: &Sample, t: u64) {
+    d.start(id, None, 10 * MIB, u32::try_from(id).expect("p") + 10, s, t);
+    d.finish(id);
+    d.reply(s.clone(), t + 100);
+}
+
+#[test]
+fn nested_child_does_not_deadlock_behind_memory_waiter() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.wait_as(2, 80, 60_000, &s, 2_000, WaitBlockReason::Memory);
+    d.start(3, Some(1), 50 * MIB, 13, &s, 3_000);
+    assert!(matches!(d.phase(2), JobPhase::Queued(q) if q.bypasses == 0));
+    d.finish(3);
+    d.reply(s.clone(), 4_000);
+    burn_bypass(&mut d, 5, &s, 4_200);
+    d.def(6, 10, 0, &s, 4_400, WaitBlockReason::Queue);
+    assert!(prepared(&d.sub(4, 1, 50, &s, 5_000), 4));
+    assert!(matches!(d.phase(2), JobPhase::Queued(q) if q.bypasses == 1));
+    d.run_prepared(4, 14, &s, 5_100);
+    d.finish(4);
+    assert!(!prepared(&d.reply(s.clone(), 6_000), 2));
+    d.finish(1);
+    assert!(prepared(&d.reply(s, 7_000), 2));
+}
+
+#[test]
+fn ancestor_group_fairness_and_edge_cases() {
+    let (s, mem, que) = (
+        pool(100 * MIB, 0),
+        WaitBlockReason::Memory,
+        WaitBlockReason::Queue,
+    );
+    let mut d = Driver::default();
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, None, 40 * MIB, 11, &s, 1_500);
+    d.wait_as(3, 50, 60_000, &s, 2_000, mem);
+    burn_bypass(&mut d, 4, &s, 2_500);
+    assert!(queued_as(&d.sub(5, 1, 50, &s, 3_000), 5, que));
+    let fx = d.sub(6, 2, 50, &s, 3_500);
+    assert!(prepared(&fx, 5) && queued_as(&fx, 6, que));
+    d.run_prepared(5, 15, &s, 3_600);
+    d.finish(5);
+    d.finish(1);
+    let fx = d.reply(s.clone(), 4_000);
+    assert!(prepared(&fx, 3) && prepared(&fx, 6));
+
+    let mut d = Driver::default();
+    d.start(1, None, 30 * MIB, 10, &s, 1_000);
+    d.start(2, Some(1), 60 * MIB, 12, &s, 1_500);
+    d.wait_as(3, 70, 60_000, &s, 2_000, mem);
+    d.start(4, Some(1), 35 * MIB, 14, &s, 2_500);
+    assert!(matches!(d.phase(3), JobPhase::Queued(q) if q.bypasses == 1));
+    d.finish(4);
+    d.reply(s.clone(), 2_600);
+    assert!(queued_as(&d.sub(5, 1, 35, &s, 3_000), 5, que));
+    d.finish(2);
+    let fx = d.reply(s.clone(), 4_000);
+    assert!(prepared(&fx, 3) && !prepared(&fx, 5));
+
+    let mut d = Driver::default();
+    d.start(1, None, 30 * MIB, 10, &s, 1_000);
+    d.start(2, Some(1), 40 * MIB, 12, &s, 1_500);
+    d.wait_as(3, 80, 60_000, &s, 2_000, mem);
+    burn_bypass(&mut d, 4, &s, 2_200);
+    d.start(5, Some(2), 50 * MIB, 15, &s, 2_500);
+    d.finish(5);
+    d.finish(2);
+    d.finish(1);
+    assert!(prepared(&d.reply(s.clone(), 3_000), 3));
+
+    let mut d = Driver::default();
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, Some(1), 40 * MIB, 12, &s, 1_200);
+    d.start(3, None, 30 * MIB, 13, &s, 1_400);
+    d.wait_as(4, 50, 60_000, &s, 2_000, mem);
+    burn_bypass(&mut d, 5, &s, 2_200);
+    assert!(queued_as(&d.sub(6, 2, 50, &s, 2_500), 6, que));
+    d.finish(3);
+    assert!(prepared(&d.reply(s, 3_000), 4));
+}
+
+#[test]
+fn parent_counts_while_its_arriving_child_has_no_disk_reading() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, None, 40 * MIB, 11, &s, 1_500);
+    d.wait_as(3, 50, 60_000, &s, 2_000, WaitBlockReason::Memory);
+    d.submit(4, req(4, Some(1), 50 * MIB, 60_000));
+    // Job 5 arrives while the sample for job 4 is already in flight.
+    d.submit(5, req(5, Some(2), 50 * MIB, 60_000));
+    let mut only4 = s;
+    for id in [3, 4] {
+        only4.job_disks.insert(JobId(id), ok_disk());
+    }
+    let fx = d.reply_raw(only4, 3_000);
+    assert!(prepared(&fx, 4) && matches!(d.phase(5), JobPhase::Pending(_)));
+    assert!(matches!(d.phase(3), JobPhase::Queued(q) if q.bypasses == 0));
+}
+
+#[test]
+fn child_that_cannot_wait_does_not_let_another_child_pass() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, None, 20 * MIB, 11, &s, 1_500);
+    d.wait_as(3, 50, 60_000, &s, 2_000, WaitBlockReason::Memory);
+    burn_bypass(&mut d, 4, &s, 2_500);
+    // Waiter 3 fits beside job 1 alone, and job 6 is refused at once.
+    d.submit(5, req(5, Some(1), 60 * MIB, 0));
+    d.submit(6, req(6, Some(2), 90 * MIB, 0));
+    let fx = d.reply(s.clone(), 3_000);
+    assert!(!prepared(&fx, 5) && !prepared(&fx, 6));
+    for id in [5, 6] {
+        d.save_ok(id, SavePhase::Final);
+    }
+    d.finish(2);
+    assert!(prepared(&d.reply(s, 4_000), 3));
+}
+
+#[test]
+fn ancestor_check_external_memory_overuse_chain_and_slots() {
+    let (s, mem) = (pool(100 * MIB, 0), WaitBlockReason::Memory);
+    let mut over = pool(100 * MIB, 60 * MIB);
+    over.scope_usage.insert(JobId(1), 60 * MIB);
+    for (p_mib, c_mib, sample) in [(40, 50, pool(100 * MIB, 30 * MIB)), (30, 35, over)] {
+        let mut d = Driver::default();
+        d.start(1, None, p_mib * MIB, 10, &s, 1_000);
+        d.wait_as(2, 50, 60_000, &sample, 2_000, mem);
+        burn_bypass(&mut d, 3, &sample, 2_200);
+        assert!(prepared(&d.sub(4, 1, c_mib, &sample, 2_500), 4));
+    }
+    let mut d = Driver::default();
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, None, 30 * MIB, 12, &s, 1_200);
+    d.wait_as(3, 80, 60_000, &s, 2_000, mem);
+    d.wait_as(4, 50, 60_000, &s, 2_100, mem);
+    d.start(5, None, 10 * MIB, 15, &s, 2_200);
+    d.finish(5);
+    d.finish(2);
+    d.reply(s.clone(), 2_500);
+    assert!(prepared(&d.sub(6, 1, 50, &s, 3_000), 6));
+
+    let (mut d, ext20) = (driver_with(2, MAX_WAITING), pool(100 * MIB, 20 * MIB));
+    d.start(1, None, 35 * MIB, 10, &s, 1_000);
+    d.wait_as(2, 50, 60_000, &ext20, 2_000, mem);
+    burn_bypass(&mut d, 3, &ext20, 2_100);
+    d.start(4, Some(1), 35 * MIB, 14, &ext20, 2_300);
+    d.start(5, Some(1), 40 * MIB, 15, &ext20, 2_400);
+    assert!(prepared(&d.sub(6, 4, 40, &s, 2_500), 6));
 }

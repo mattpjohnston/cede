@@ -86,7 +86,16 @@ reservations. Queued admission uses arrival order with bounded backfilling
 (at most one bypass per earlier waiting entry) so a large waiting request does
 not block one smaller job and a stream of smaller jobs cannot starve the large
 request. Zero-delta nested children covered by an active ancestor reservation
-can proceed without deadlocking behind unrelated queued requests. Cancelling a
+can proceed without deadlocking behind unrelated queued requests. For children
+that need extra memory, Cede treats all reserving ancestors of waiting and
+arriving requests as one group. An arriving request without `--wait` counts only
+while Cede decides that request, since it starts or is refused at once. An
+earlier waiter holds back a child only if
+that waiter could start with nothing running in Cede except those ancestors.
+That check keeps current memory used outside Cede, any parent use above its
+request, the running place limit, and earlier capped waiters. If that waiter
+could not start even then, a child of a running job may pass it without using a
+bypass. Outside requests stay behind it once its one bypass is used. Cancelling a
 queued workload or letting its deadline expire removes it from the queue and
 writes a final receipt so freeing capacity later never starts it. Separate
 users, different state directories and children from direct launches that
@@ -190,10 +199,11 @@ request that would wait with exit code 1 and reports how many are waiting
 without starting anything. A nested child whose active ancestor already holds a
 running place may go past `--max-running` by at most 32 in total; beyond that it
 waits or defers as `busy` like any other request. Such a child is never held
-behind a queued request that waits only for a running place and does not use up
-that request's bypass allowance; requests waiting for memory keep the existing
-fairness rule. The socket accept loop reserves 8 connection slots for control
-queries and cancellation above the run-handler cap
+behind a queued request that lacks only a running place, and does not use up
+that request's bypass allowance. A place frees when any job ends, which can take
+hours. Requests waiting for memory follow the ancestor rule above. The socket
+accept loop reserves 8 connection slots for control queries and cancellation
+above the run-handler cap
 (`max_running + 32 nested + 64 waiting + 8 margin`). Idle connections up to the
 combined handler cap still reach the socket limit. Each launch request sends the
 working directory, the client's cgroup and start time, the arguments and four
