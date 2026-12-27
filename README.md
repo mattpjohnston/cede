@@ -107,8 +107,8 @@ IDs.
 - `78`: `cede serve` refused to start for a reason that a restart cannot fix,
   matching systemd `RestartPreventExitStatus=78`. This covers missing
   `XDG_STATE_HOME` and home directory, running `cede serve` outside Linux, bad
-  state directory ownership or mode other than `0700`, another `cede serve`
-  holding `owner.lock`, a service cgroup with its own memory limit instead of a
+  state directory ownership or mode other than `0700`, a lock file that Cede may
+  not open, another `cede serve` holding `owner.lock`, a service cgroup with its own memory limit instead of a
   bounded slice, a non-socket at `owner.sock`, and a socket path over the Linux
   Unix socket limit.
 - Child exit code (`0` to `255`) or `128 + signal`: The command started and
