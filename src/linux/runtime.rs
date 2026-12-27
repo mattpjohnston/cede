@@ -39,7 +39,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -102,7 +102,9 @@ pub(super) enum JobCommand {
     ReleaseGo {
         reserved: ReceiptReserved,
     },
-    WatchPidfd,
+    WatchPidfd {
+        cancel_requested: Arc<AtomicBool>,
+    },
     Teardown {
         sigterm: bool,
     },
@@ -194,6 +196,8 @@ pub(super) enum OwnerMessage {
         id: JobId,
         outcome: ExitOutcome,
         termination: Option<Termination>,
+        cancelled_at_reap: bool,
+        guard_unknown: bool,
     },
     ScopeTornDown(JobId),
     CancelRequested {
@@ -610,7 +614,7 @@ impl Runtime {
                     cgroup,
                     pidfd,
                 } => {
-                    guard::remove_and_wait_opt(self.guard.as_ref(), job_id, uuid, &cgroup);
+                    let _ = guard::remove_and_wait_opt(self.guard.as_ref(), job_id, uuid, &cgroup);
                     cleanup::signal_scope_once(live.as_ref(), &cgroup, pidfd.as_deref());
                     self.owner_tx
                         .send(OwnerMessage::CancelSignaled { reply, id: job_id })

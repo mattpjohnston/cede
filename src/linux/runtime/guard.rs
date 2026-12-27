@@ -16,8 +16,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
-        mpsc::{self, TryRecvError},
+        Arc, Mutex,
+        mpsc::{self, RecvTimeoutError, TryRecvError},
     },
     thread,
     time::{Duration, Instant},
@@ -28,6 +28,13 @@ const RESTART_BACKOFF: Duration = Duration::from_millis(100);
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 const REMOVE_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RemoveWait {
+    Confirmed,
+    GuardDead,
+    TimedOut,
+}
 
 pub(super) enum GuardCommand {
     Add {
@@ -41,7 +48,7 @@ pub(super) enum GuardCommand {
     Remove {
         id: JobId,
         uuid: Uuid,
-        ack: Option<mpsc::SyncSender<()>>,
+        ack: Option<mpsc::SyncSender<RemoveWait>>,
     },
     Stop,
 }
@@ -50,6 +57,7 @@ pub(super) enum GuardCommand {
 pub(super) struct GuardHandle {
     tx: mpsc::Sender<GuardCommand>,
     wake_fd: Arc<OwnedFd>,
+    timed_out_warned: Arc<Mutex<VecDeque<JobId>>>,
 }
 
 impl GuardHandle {
@@ -58,12 +66,29 @@ impl GuardHandle {
         let _ = write(&*self.wake_fd, &1u64.to_ne_bytes());
     }
 
+    fn warn_timeout_once(&self, id: JobId, uuid: Uuid) -> bool {
+        let mut seen = self
+            .timed_out_warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seen.contains(&id) {
+            return false;
+        }
+        if seen.len() >= 256 {
+            let _ = seen.pop_front();
+        }
+        seen.push_back(id);
+        drop(seen);
+        eprintln!("cede: The memory guard did not confirm removing job {uuid} within 1 s.");
+        true
+    }
+
     /// Ask the guard to thaw and forget this job, wait up to 1 s for `removed`
     /// (ending at once if the guard is dead), then thaw the scope from the service.
     /// Never call this on the owner thread.
-    pub(super) fn remove_and_wait(&self, id: JobId, uuid: Uuid, cgroup: &JobCgroup) {
+    pub(super) fn remove_and_wait(&self, id: JobId, uuid: Uuid, cgroup: &JobCgroup) -> RemoveWait {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if self
+        let result = if self
             .tx
             .send(GuardCommand::Remove {
                 id,
@@ -73,9 +98,19 @@ impl GuardHandle {
             .is_ok()
         {
             let _ = write(&*self.wake_fd, &1u64.to_ne_bytes());
-            let _ = ack_rx.recv_timeout(REMOVE_WAIT_TIMEOUT);
-        }
+            match ack_rx.recv_timeout(REMOVE_WAIT_TIMEOUT) {
+                Ok(status) => status,
+                Err(RecvTimeoutError::Timeout) => {
+                    let _ = self.warn_timeout_once(id, uuid);
+                    RemoveWait::TimedOut
+                }
+                Err(RecvTimeoutError::Disconnected) => RemoveWait::GuardDead,
+            }
+        } else {
+            RemoveWait::GuardDead
+        };
         cgroup.thaw();
+        result
     }
 }
 
@@ -84,11 +119,12 @@ pub(super) fn remove_and_wait_opt(
     id: JobId,
     uuid: Uuid,
     cgroup: &JobCgroup,
-) {
+) -> RemoveWait {
     if let Some(handle) = guard {
-        handle.remove_and_wait(id, uuid, cgroup);
+        handle.remove_and_wait(id, uuid, cgroup)
     } else {
         cgroup.thaw();
+        RemoveWait::Confirmed
     }
 }
 
@@ -104,7 +140,7 @@ struct TrackedJob {
 
 struct PendingRemoval {
     cgroup: Option<Arc<JobCgroup>>,
-    acks: Vec<mpsc::SyncSender<()>>,
+    acks: Vec<mpsc::SyncSender<RemoveWait>>,
 }
 
 struct GuardChild {
@@ -214,7 +250,7 @@ fn drain_pending_removals(pending_removals: &mut BTreeMap<JobId, PendingRemoval>
             cgroup.thaw();
         }
         for tx in pending.acks {
-            let _ = tx.send(());
+            let _ = tx.send(RemoveWait::GuardDead);
         }
     }
 }
@@ -300,7 +336,7 @@ fn handle_guard_line(
         let id = JobId(id.as_u128());
         if let Some(pending) = pending_removals.remove(&id) {
             for tx in pending.acks {
-                let _ = tx.send(());
+                let _ = tx.send(RemoveWait::Confirmed);
             }
         }
     } else if let Some(msg) = line.strip_prefix("error ") {
@@ -336,6 +372,7 @@ pub(super) fn start_guard_supervisor(
         GuardHandle {
             tx: cmd_tx,
             wake_fd,
+            timed_out_warned: Arc::new(Mutex::new(VecDeque::new())),
         },
         initial,
         done_rx,
@@ -427,7 +464,7 @@ fn supervisor_loop(
                             job.cgroup.thaw();
                         }
                         if let Some(tx) = ack {
-                            let _ = tx.send(());
+                            let _ = tx.send(RemoveWait::GuardDead);
                         }
                     }
                 }
@@ -647,7 +684,10 @@ done"#
             cgroup: Arc::clone(&cgroup),
         });
         let started = Instant::now();
-        handle.remove_and_wait(id, uuid, &cgroup);
+        assert_eq!(
+            handle.remove_and_wait(id, uuid, &cgroup),
+            RemoveWait::Confirmed
+        );
         // Must have waited for the delayed `removed` reply, not returned at once.
         assert!(started.elapsed() >= Duration::from_millis(120));
         // `stopped` arrived on owner_rx BEFORE remove_and_wait returned!
@@ -699,7 +739,10 @@ done"#,
             cgroup: Arc::clone(&cgroup),
         });
         let started = Instant::now();
-        handle.remove_and_wait(id, uuid, &cgroup);
+        assert_eq!(
+            handle.remove_and_wait(id, uuid, &cgroup),
+            RemoveWait::GuardDead
+        );
         // Must end right away when guard dies, well before the 1 s bound.
         assert!(started.elapsed() < Duration::from_millis(500));
         let freeze_val = fs::read_to_string(dir.path().join("fake/dead1/cgroup.freeze")).unwrap();
@@ -794,6 +837,51 @@ fi"#,
         handle.send(GuardCommand::Stop);
         assert!(matches!(
             done_rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn remove_and_wait_times_out_in_1s_and_warns_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_00aa);
+        let id = JobId(uuid.as_u128());
+        let cgroup = fake_cgroup(dir.path(), "hung1");
+        let script = fake_guard_script(
+            dir.path(),
+            r#"printf 'ready locked=false psi=ok\n'
+while IFS= read -r line; do
+  case "$line" in
+    remove\ *) sleep 5 ;;
+  esac
+done"#,
+        );
+        let (owner_tx, _owner_rx) = mpsc::channel();
+        let (handle, health, done_rx) = start_guard_supervisor(script, owner_tx).unwrap();
+        assert!(health.running);
+        handle.send(GuardCommand::Add {
+            id,
+            uuid,
+            scope: "/fake/hung1".to_owned(),
+            parent: None,
+            can_stop: true,
+            cgroup: Arc::clone(&cgroup),
+        });
+        let started = Instant::now();
+        assert_eq!(
+            handle.remove_and_wait(id, uuid, &cgroup),
+            RemoveWait::TimedOut
+        );
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("fake/hung1/cgroup.freeze")).unwrap(),
+            "0"
+        );
+        // Second timeout for the same job ID must not print again.
+        assert!(!handle.warn_timeout_once(id, uuid));
+        handle.send(GuardCommand::Stop);
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_secs(3)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
     }

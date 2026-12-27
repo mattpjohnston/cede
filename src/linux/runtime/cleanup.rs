@@ -164,7 +164,7 @@ fn run_detached_cleanup(
             }
         }
     };
-    remove_and_wait_opt(guard, id, uuid, target);
+    let _ = remove_and_wait_opt(guard, id, uuid, target);
     let on_slow = |note: &str| {
         let _ = writeln!(std::io::stderr(), "{note}");
     };

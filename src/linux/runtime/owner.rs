@@ -36,6 +36,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::Duration,
@@ -49,6 +50,14 @@ const GUARD_RESUMED_LINE: &str = "cede: Resumed.";
 pub(super) struct SampleSnapshot {
     pub memory_sample: MemorySample,
     pub sampled_at_unix_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GuardOutcome {
+    Known,
+    DiedWhilePaused,
+    Unknown,
+    Stopped,
 }
 
 pub(super) struct OwnerJob {
@@ -73,18 +82,24 @@ pub(super) struct OwnerJob {
     pub finalizing_receipt: Option<Receipt>,
     pub launch_error: Option<String>,
     pub termination: Option<Termination>,
+    pub cancel_requested: Arc<AtomicBool>,
     pub guard_added: bool,
     pub guard_paused_since_ms: Option<u64>,
     pub guard_pause_count: u32,
     pub guard_pause_total_ms: u64,
-    pub guard_stopped: bool,
+    pub guard_outcome: GuardOutcome,
 }
 
 impl OwnerJob {
     pub fn guard_record(&self, now_ms: u64) -> Option<GuardRecord> {
-        if !self.guard_stopped && self.guard_pause_count == 0 {
-            return None;
-        }
+        let stopped = match self.guard_outcome {
+            GuardOutcome::Unknown => return None,
+            GuardOutcome::Known | GuardOutcome::DiedWhilePaused if self.guard_pause_count == 0 => {
+                return None;
+            }
+            GuardOutcome::Known | GuardOutcome::DiedWhilePaused => false,
+            GuardOutcome::Stopped => true,
+        };
         let extra = self
             .guard_paused_since_ms
             .map_or(0, |since| now_ms.saturating_sub(since));
@@ -94,7 +109,7 @@ impl OwnerJob {
             self.guard_pause_total_ms.saturating_add(extra)
         };
         Some(GuardRecord {
-            stopped: self.guard_stopped,
+            stopped,
             pause_count: self.guard_pause_count,
             pause_total_ms,
         })
@@ -230,11 +245,12 @@ impl Owner {
                     finalizing_receipt: None,
                     launch_error: None,
                     termination: None,
+                    cancel_requested: Arc::new(AtomicBool::new(false)),
                     guard_added: false,
                     guard_paused_since_ms: None,
                     guard_pause_count: 0,
                     guard_pause_total_ms: 0,
-                    guard_stopped: false,
+                    guard_outcome: GuardOutcome::Known,
                 },
             );
             // Only guard adopted jobs whose receipt shows cede serve started them.
@@ -416,6 +432,17 @@ impl Owner {
                 &mut self.jobs,
             );
         }
+        // Publish cancel state before dispatching SignalScope or TeardownScope
+        // so watch_running_job observes the exact state at child reap time.
+        for (&id, job) in self.state.jobs() {
+            if matches!(
+                job.phase,
+                JobPhase::Running { cancel: true, .. } | JobPhase::AwaitingExit
+            ) && let Some(meta) = self.jobs.get(&id)
+            {
+                meta.cancel_requested.store(true, Ordering::Release);
+            }
+        }
         let mut pending_sample: Option<u64> = None;
         for effect in effects {
             match effect {
@@ -591,7 +618,9 @@ impl Owner {
                 }
                 Effect::WatchPidfd(id) => {
                     if let Some(meta) = self.jobs.get(&id) {
-                        let _ = meta.job_tx.send(JobCommand::WatchPidfd);
+                        let _ = meta.job_tx.send(JobCommand::WatchPidfd {
+                            cancel_requested: Arc::clone(&meta.cancel_requested),
+                        });
                     }
                 }
                 Effect::NotifyClient(connection_id, notice) => {
@@ -746,11 +775,12 @@ impl Owner {
                         finalizing_receipt: None,
                         launch_error: None,
                         termination: None,
+                        cancel_requested: Arc::new(AtomicBool::new(false)),
                         guard_added: false,
                         guard_paused_since_ms: None,
                         guard_pause_count: 0,
                         guard_pause_total_ms: 0,
-                        guard_stopped: false,
+                        guard_outcome: GuardOutcome::Known,
                     },
                 );
                 self.state.step(Event::RunSubmitted(
@@ -875,18 +905,23 @@ impl Owner {
                 id,
                 outcome,
                 termination,
+                cancelled_at_reap,
+                guard_unknown,
             } => {
-                let cancel_before_exit = matches!(
-                    self.state.jobs().get(&id).map(|job| &job.phase),
-                    Some(JobPhase::Running { cancel: true, .. } | JobPhase::AwaitingExit)
-                );
                 if let Some(meta) = self.jobs.get_mut(&id) {
                     meta.clear_guard_tracking();
-                    if meta.guard_stopped {
+                    if meta.guard_outcome != GuardOutcome::Stopped
+                        && (guard_unknown
+                            || (meta.guard_outcome == GuardOutcome::DiedWhilePaused
+                                && outcome == ExitOutcome::Signaled(9)))
+                    {
+                        meta.guard_outcome = GuardOutcome::Unknown;
+                    }
+                    if meta.guard_outcome == GuardOutcome::Stopped {
                         meta.termination = None;
                     } else {
                         meta.termination = termination.or_else(|| {
-                            (cancel_before_exit
+                            (cancelled_at_reap
                                 && matches!(
                                     outcome,
                                     ExitOutcome::Exited(_) | ExitOutcome::Signaled(_)
@@ -1019,7 +1054,7 @@ impl Owner {
                 if live_unpaused
                     && let Some(meta) = self.jobs.get_mut(&id)
                     && meta.guard_added
-                    && !meta.guard_stopped
+                    && meta.guard_outcome != GuardOutcome::Stopped
                     && meta.guard_paused_since_ms.is_none()
                 {
                     meta.guard_paused_since_ms = Some(at_ms);
@@ -1036,7 +1071,7 @@ impl Owner {
                     meta.guard_pause_total_ms = meta
                         .guard_pause_total_ms
                         .saturating_add(at_ms.saturating_sub(since));
-                    if !meta.guard_stopped {
+                    if meta.guard_outcome != GuardOutcome::Stopped {
                         Self::wake_job(meta, JobCommand::Diagnostic(GUARD_RESUMED_LINE.to_owned()));
                     }
                     self.sync_guard_hold();
@@ -1045,7 +1080,7 @@ impl Owner {
             }
             OwnerMessage::GuardStopped { id, at_ms } => {
                 if let Some(meta) = self.jobs.get_mut(&id) {
-                    meta.guard_stopped = true;
+                    meta.guard_outcome = GuardOutcome::Stopped;
                     meta.guard_added = false;
                     if let Some(since) = meta.guard_paused_since_ms.take() {
                         meta.guard_pause_total_ms = meta
@@ -1060,10 +1095,13 @@ impl Owner {
             OwnerMessage::GuardDied { at_ms } => {
                 for meta in self.jobs.values_mut() {
                     if let Some(since) = meta.guard_paused_since_ms.take() {
+                        if meta.guard_outcome == GuardOutcome::Known {
+                            meta.guard_outcome = GuardOutcome::DiedWhilePaused;
+                        }
                         meta.guard_pause_total_ms = meta
                             .guard_pause_total_ms
                             .saturating_add(at_ms.saturating_sub(since));
-                        if !meta.guard_stopped {
+                        if meta.guard_outcome != GuardOutcome::Stopped {
                             Self::wake_job(
                                 meta,
                                 JobCommand::Diagnostic(GUARD_RESUMED_LINE.to_owned()),

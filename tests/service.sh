@@ -26,7 +26,10 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" 2>/dev/null || true
+  if [[ -n ${to_gpid:-} ]]; then
+    kill -CONT "$to_gpid" 2>/dev/null || true
+  fi
   local rf rcg
   for rf in "$state"/cede/*.json; do
     if [[ -f $rf ]]; then
@@ -2689,7 +2692,7 @@ assert_no_frozen_scopes
 echo 'PASS: guard froze progress, held new starts, resumed with stdout intact, and wrote guard receipt'
 
 # 2. Stop the newest and keep the oldest, and verify the stopped job's receipt and exit 137.
-# Restart the service so the previous test's thaw does not trigger the 10 s relapse rule.
+# Restart the service so the previous test's thaw does not trigger relapse backoff.
 kill_owner
 start
 "$bin" run --service --need-mib 8 -- python3 "$state/guard-tick.py" 4 "$state/guard-old.ticks" "$state/guard-old-release" "$state/guard-old-done" normal oldest-ok >guard-old.out 2>guard-old.err &
@@ -2810,6 +2813,7 @@ wait_for grep -q '^cede: receipt ' guard-km-old.err
 r2=$!
 wait_ticks_started "$state/guard-km-new.ticks"
 wait_for grep -q '^cede: receipt ' guard-km-new.err
+km_new_id=$(awk '/^cede: receipt / {print $3}' guard-km-new.err)
 km_gpid=$(guard_pid_of "$owner")
 
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_min_stop_bytes":2097152,"guard_kill_self_after_kill":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
@@ -2817,6 +2821,7 @@ rc=0
 wait "$r2" || rc=$?
 r2=''
 test "$rc" = 137
+"$bin" inspect "$km_new_id" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .guard == null' >/dev/null
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_kill_self_after_kill":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 km_restarted() {
   local new_pid
@@ -3033,5 +3038,35 @@ wait_for test -e "$state/guard-term-done"
 wait "$r1" 2>/dev/null || true
 r1=''
 assert_no_frozen_scopes
-export CEDE_TEST_HOST_READINGS="$quiet_host"
 echo 'PASS: Ctrl-C to foreground process group and SIGTERM service stop thawed paused jobs'
+
+# 9. Hung guard (removed timeout > 1 s): service warns once on stderr with job ID, thaws scope,
+# completes cancel, and leaves the unknown guard field out of the saved receipt.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+start
+"$bin" run --service --need-mib 4 -- python3 "$state/guard-tick.py" 1 "$state/guard-to.ticks" "$state/guard-to-rel" "$state/guard-to-done" normal '' 2>guard-to.err &
+r1=$!
+wait_ticks_started "$state/guard-to.ticks"
+wait_for grep -q '^cede: receipt ' guard-to.err
+to_id=$(awk '/^cede: receipt / {print $3}' guard-to.err)
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+to_paused() {
+  "$bin" status --json | jq -e --arg id "$to_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+}
+wait_for to_paused
+to_gpid=$(guard_pid_of "$owner")
+kill -STOP "$to_gpid"
+"$bin" cancel "$to_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+rc=0
+wait "$r1" || rc=$?
+r1=''
+test "$rc" = 143
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+kill -CONT "$to_gpid" 2>/dev/null || true
+to_gpid=''
+test "$(grep -Fc "cede: The memory guard did not confirm removing job $to_id within 1 s." owner.log)" = 1
+"$bin" inspect "$to_id" --json | jq -e '.outcome == {kind:"signaled", signal:15} and .termination == {cause:"owner_cancel"} and .guard == null' >/dev/null
+kill_owner
+assert_no_frozen_scopes
+export CEDE_TEST_HOST_READINGS="$quiet_host"
+echo 'PASS: removed timeout warned once on stderr, thawed job, and omitted unknown guard receipt field'

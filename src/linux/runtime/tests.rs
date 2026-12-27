@@ -28,7 +28,11 @@ use std::{
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, atomic::AtomicU64, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64},
+        mpsc,
+    },
     thread::{self, ThreadId},
     time::{Duration, Instant},
 };
@@ -390,7 +394,7 @@ pub(super) fn drive_job_to_running(
         .expect("launch started");
     assert!(matches!(
         job_rx.recv_timeout(TIMEOUT).expect("watch pidfd"),
-        JobCommand::WatchPidfd
+        JobCommand::WatchPidfd { .. }
     ));
     (job_rx, stop_fd)
 }
@@ -933,6 +937,7 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
 
         let mut pending = VecDeque::new();
         let mut announce = |_: crate::linux::RunNotice<'_>| {};
+        let cancel_requested = AtomicBool::new(false);
         let result = watch_running_job(
             JobId(1),
             Uuid::from_u128(1),
@@ -941,6 +946,7 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
             &cgroup,
             &stop_fd,
             None,
+            &cancel_requested,
             &job_rx,
             &owner_tx,
             None,
@@ -996,6 +1002,8 @@ fn memory_termination_wins_over_accepted_cancel_before_exit() {
             id,
             outcome: ExitOutcome::Signaled(9),
             termination: Some(memory_termination.clone()),
+            cancelled_at_reap: true,
+            guard_unknown: false,
         })
         .unwrap();
     owner_tx.send(OwnerMessage::ScopeTornDown(id)).unwrap();
@@ -1008,6 +1016,304 @@ fn memory_termination_wins_over_accepted_cancel_before_exit() {
         panic!("expected final SaveReceipt");
     };
     assert_eq!(receipt.termination, Some(memory_termination));
+}
+
+struct GuardedTestJob {
+    id: JobId,
+    uuid: Uuid,
+    child: Option<std::process::Child>,
+    pidfd: Arc<OwnedFd>,
+    cgroup: Arc<JobCgroup>,
+    stop_fd: Arc<OwnedFd>,
+    cancel_requested: Arc<AtomicBool>,
+    guard_handle: super::guard::GuardHandle,
+    job_rx: mpsc::Receiver<JobCommand>,
+    owner_tx: mpsc::Sender<OwnerMessage>,
+    owner_thread: thread::JoinHandle<()>,
+    guard_done: mpsc::Receiver<()>,
+}
+
+fn spawn_guarded_owner(
+    fake_root: &Path,
+    guard_body: &str,
+) -> (
+    mpsc::Sender<OwnerMessage>,
+    mpsc::Receiver<SamplerMessage>,
+    super::guard::GuardHandle,
+    thread::JoinHandle<()>,
+    mpsc::Receiver<()>,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = fake_root.join(format!("guard-{}.sh", Uuid::new_v4()));
+    fs::write(&script, format!("#!/bin/sh\n{guard_body}\n")).unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(&script, perms).unwrap();
+
+    let health = Arc::new(RuntimeHealth::new().expect("health"));
+    let (owner_tx, owner_rx) = mpsc::channel();
+    let (sampler_tx, sampler_rx) = mpsc::channel();
+    let (guard_handle, initial_health, guard_done) =
+        super::guard::start_guard_supervisor(script, owner_tx.clone()).unwrap();
+    let shared_guard_health = Arc::new(Mutex::new(Some(initial_health.clone())));
+    let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+    let startup = super::StartupAdoption {
+        jobs: Vec::new(),
+        guard: Some(guard_handle.clone()),
+        initial_guard_health: Some(initial_health),
+        shared_guard_health,
+        ready_tx,
+    };
+    let owner_self_tx = owner_tx.clone();
+    let owner_thread = thread::spawn(move || {
+        owner_loop(
+            "test-host".to_owned(),
+            1000,
+            &owner_rx,
+            owner_self_tx,
+            sampler_tx,
+            health,
+            DEFAULT_MAX_RUNNING,
+            Some(startup),
+            CleanupTestConfig::default(),
+        );
+    });
+    let _ = ready_rx.recv();
+    (owner_tx, sampler_rx, guard_handle, owner_thread, guard_done)
+}
+
+fn start_guarded_test_job(fake_root: &Path, guard_body: &str, child_sh: &str) -> GuardedTestJob {
+    let (owner_tx, sampler_rx, guard_handle, owner_thread, guard_done) =
+        spawn_guarded_owner(fake_root, guard_body);
+    let uuid = Uuid::new_v4();
+    let scope = format!("/fake/cede-{uuid}.scope");
+    let cgroup = make_fake_empty_cgroup(fake_root, &scope);
+    let (id, job_rx) = submit_job(&owner_tx, 1, uuid, 16, 0, "/user.slice");
+    let sgen = recv_sample_gen(&sampler_rx);
+    send_sample(
+        &owner_tx,
+        sgen,
+        make_memory_sample("/user.slice", 128, None, 0),
+        true,
+        1_000,
+    );
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::PrepareScope { .. }
+    ));
+
+    let child = Command::new("sh").args(["-c", child_sh]).spawn().unwrap();
+    let pid = child.id();
+    let pidfd = Arc::new(
+        pidfd_open(
+            Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
+            PidfdFlags::empty(),
+        )
+        .unwrap(),
+    );
+    let stop_fd = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap());
+    let mem = make_memory_sample(&scope, 128, None, 0);
+    let sample = to_scheduler_sample(&mem, true, BTreeMap::new());
+    owner_tx
+        .send(OwnerMessage::ScopePrepared(Box::new(
+            PreparedScopePayload {
+                id,
+                live: ScopeInfo {
+                    scope: scope.clone(),
+                    pid,
+                    start_ticks: 1,
+                },
+                sample,
+                created_scope: false,
+                memory: Box::new(mem.memory),
+                boundary: Boundary::inherited(scope, true),
+                sampled_at_unix_ms: 1_000,
+                cgroup: Arc::clone(&cgroup),
+                pidfd: Arc::clone(&pidfd),
+                stop_fd: Arc::clone(&stop_fd),
+            },
+        )))
+        .unwrap();
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::SaveReceipt {
+            phase: SavePhase::Uncollected,
+            ..
+        }
+    ));
+    owner_tx
+        .send(OwnerMessage::ReceiptSaved {
+            id,
+            phase: SavePhase::Uncollected,
+            result: Ok(()),
+        })
+        .unwrap();
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::Notify(ClientNotice::Admitted(_))
+    ));
+    let gen2 = recv_sample_gen(&sampler_rx);
+    send_sample(
+        &owner_tx,
+        gen2,
+        make_memory_sample("/user.slice", 128, None, 0),
+        true,
+        2_000,
+    );
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::ReleaseGo { .. }
+    ));
+    owner_tx.send(OwnerMessage::LaunchStarted(id)).unwrap();
+    let JobCommand::WatchPidfd { cancel_requested } = job_rx.recv_timeout(TIMEOUT).unwrap() else {
+        panic!("expected WatchPidfd");
+    };
+    GuardedTestJob {
+        id,
+        uuid,
+        child: Some(child),
+        pidfd,
+        cgroup,
+        stop_fd,
+        cancel_requested,
+        guard_handle,
+        job_rx,
+        owner_tx,
+        owner_thread,
+        guard_done,
+    }
+}
+
+fn watch_and_finish_guarded_job(mut job: GuardedTestJob) -> crate::receipt::Receipt {
+    let mut pending = VecDeque::new();
+    let mut announce = |_: crate::linux::RunNotice<'_>| {};
+    assert!(
+        watch_running_job(
+            job.id,
+            job.uuid,
+            job.child.take().unwrap(),
+            &job.pidfd,
+            &job.cgroup,
+            &job.stop_fd,
+            Some(&job.guard_handle),
+            &job.cancel_requested,
+            &job.job_rx,
+            &job.owner_tx,
+            None,
+            &mut pending,
+            &mut announce,
+        )
+        .is_ok()
+    );
+    let receipt = loop {
+        let cmd = pending
+            .pop_front()
+            .unwrap_or_else(|| job.job_rx.recv_timeout(TIMEOUT).unwrap());
+        if let JobCommand::SaveReceipt {
+            phase: SavePhase::Final,
+            receipt,
+            ..
+        } = cmd
+        {
+            break *receipt;
+        }
+    };
+    let _ = job.owner_tx.send(OwnerMessage::ReceiptSaved {
+        id: job.id,
+        phase: SavePhase::Final,
+        result: Ok(()),
+    });
+    let _ = job.owner_tx.send(OwnerMessage::ServiceStop);
+    drop(job.owner_tx);
+    job.owner_thread.join().unwrap();
+    let _ = job.guard_done.recv_timeout(Duration::from_secs(3));
+    receipt
+}
+
+#[test]
+fn cancel_during_removed_wait_does_not_mark_exited_job_owner_cancel() {
+    use crate::receipt::{Termination, TerminationCause};
+
+    let fake_root = tempfile::tempdir().unwrap();
+    let guard_body = "printf 'ready locked=false psi=ok\\n'\n\
+        while IFS= read -r line; do\n\
+          case \"$line\" in\n\
+            remove\\ *) id=${line#remove }; sleep 0.25; printf 'removed %s\\n' \"$id\" ;;\n\
+          esac\n\
+        done";
+    let job = start_guarded_test_job(fake_root.path(), guard_body, "exit 0");
+    let cancel_owner = job.owner_tx.clone();
+    let cancel_id = job.id;
+    let cancel_thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        let (control_tx, _control_rx) = mpsc::channel();
+        let _ = cancel_owner.send(OwnerMessage::CancelRequested {
+            reply: ReplyId(99),
+            id: cancel_id,
+            pid: None,
+            start_ticks: None,
+            boot_ns: boottime_nanos(),
+            host: "test-host".to_owned(),
+            actor: 1000,
+            now_ms: 5_000,
+            control_tx,
+        });
+    });
+    let receipt = watch_and_finish_guarded_job(job);
+    cancel_thread.join().unwrap();
+    assert_eq!(receipt.outcome, ReceiptOutcome::Exited { code: 0 });
+    assert_eq!(receipt.termination, None);
+
+    // By contrast, a cancel requested before the child exits still records owner_cancel.
+    let job2 = start_guarded_test_job(
+        fake_root.path(),
+        "printf 'ready locked=false psi=ok\\n'\n\
+         while IFS= read -r line; do\n\
+           case \"$line\" in\n\
+             remove\\ *) printf 'removed %s\\n' \"${line#remove }\" ;;\n\
+           esac\n\
+         done",
+        "sleep 0.25; exit 0",
+    );
+    let (control_tx, _control_rx) = mpsc::channel();
+    job2.owner_tx
+        .send(OwnerMessage::CancelRequested {
+            reply: ReplyId(100),
+            id: job2.id,
+            pid: None,
+            start_ticks: None,
+            boot_ns: boottime_nanos(),
+            host: "test-host".to_owned(),
+            actor: 1000,
+            now_ms: 5_000,
+            control_tx,
+        })
+        .unwrap();
+    let receipt2 = watch_and_finish_guarded_job(job2);
+    assert_eq!(
+        receipt2.termination,
+        Some(Termination::new(TerminationCause::OwnerCancel))
+    );
+}
+
+#[test]
+fn removed_timeout_omits_unknown_guard_field_from_receipt() {
+    let fake_root = tempfile::tempdir().unwrap();
+    let guard_body = "printf 'ready locked=false psi=ok\\n'\n\
+        while IFS= read -r line; do\n\
+          case \"$line\" in\n\
+            add\\ *) id=$(printf '%s' \"$line\" | awk '{print $2}'); printf 'paused %s\\n' \"$id\" ;;\n\
+            remove\\ *) sleep 5 ;;\n\
+          esac\n\
+        done";
+    let job = start_guarded_test_job(fake_root.path(), guard_body, "sleep 0.15; exit 0");
+    assert!(matches!(
+        job.job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::Diagnostic(msg) if msg.contains("Paused")
+    ));
+    let receipt = watch_and_finish_guarded_job(job);
+    assert_eq!(receipt.guard, None);
 }
 
 fn cancel_queued_job(
