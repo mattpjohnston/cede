@@ -1428,20 +1428,20 @@ echo 'PASS: interrupted collection does not imply success'
 
 # Direct runs without the service apply the same hold check once.
 direct_host="$state/direct-host.json"
-printf '{"memory_pressure":0,"disk_pressure":65.0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$direct_host"
+printf '{"memory_pressure":0,"disk_pressure":65.0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$direct_host"
 rc=0
 "${scope[@]}" --unit="$unit-direct-hold" -- env CEDE_TEST_HOST_READINGS="$direct_host" "$bin" run --need-mib 1 -- touch "$state/unexpected" 2>"$state/direct-hold.err" || rc=$?
 test "$rc" = 75
 test ! -e "$state/unexpected"
 direct_hold_id=$(awk '/^cede: receipt / {print $3}' "$state/direct-hold.err")
 "$bin" inspect "$direct_hold_id" --json | jq -e '.schema == 3 and .outcome == {kind:"deferred", reason:"busy"} and .hold.kind == "disk_pressure"' >/dev/null
-printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":1073741824,"total_bytes":107374182400}}\n' >"$direct_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":1073741824,"total_bytes":107374182400},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$direct_host"
 rc=0
 systemd-run --user --quiet --collect --scope --slice="$parent_slice" --unit="$unit-direct-disk" -p RuntimeMaxSec=20s -- env CEDE_TEST_HOST_READINGS="$direct_host" "$bin" run --need-mib 1 --limit-mib 32 -- touch "$state/unexpected" 2>"$state/direct-disk.err" || rc=$?
 test "$rc" = 75
 test ! -e "$state/unexpected"
 direct_disk_id=$(awk '/^cede: receipt / {print $3}' "$state/direct-disk.err")
 "$bin" inspect "$direct_disk_id" --json | jq -e '.outcome == {kind:"deferred", reason:"busy"} and .hold.kind == "disk_space" and .hold.target == "state_dir"' >/dev/null
-printf '{"memory_pressure":{"error":"no psi"},"disk_pressure":{"error":"no psi"}}\n' >"$direct_host"
+printf '{"memory_pressure":{"error":"no psi"},"disk_pressure":{"error":"no psi"},"state_disk":{"error":"no reading"},"working_dir_disk":{"error":"no reading"}}\n' >"$direct_host"
 "${scope[@]}" --unit="$unit-direct-unread" -- env CEDE_TEST_HOST_READINGS="$direct_host" "$bin" run --need-mib 1 -- true 2>"$state/direct-unread.err"
 echo 'PASS: direct runs enforce holds once and carry on when pressure cannot be read'

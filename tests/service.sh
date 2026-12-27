@@ -2104,7 +2104,8 @@ echo 'PASS: serve refused an unresolved old receipt without modifying or deletin
 # Host pressure and disk holds: idle status, hysteresis, child hold, per-job working dir, and unreadable sensors.
 host_json="$state/host-readings.json"
 set_host() {
-  printf '%s\n' "$1" >"$host_json.tmp"
+  # Without its own reading, a working directory gets a roomy one, never this PC's disk.
+  jq -c '{working_dir_disk: {available_bytes: 50000000000, total_bytes: 100000000000}} + .' <<<"$1" >"$host_json.tmp"
   mv "$host_json.tmp" "$host_json"
 }
 set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
@@ -2193,7 +2194,7 @@ rc=0
 wait "$r2" || rc=$?
 r2=''
 test "$rc" = 1
-set_host '{"memory_pressure":{"error":"PSI disabled"},"disk_pressure":{"error":"PSI disabled"},"state_disk":{"error":"mount timed out"}}'
+set_host '{"memory_pressure":{"error":"PSI disabled"},"disk_pressure":{"error":"PSI disabled"},"state_disk":{"error":"mount timed out"},"working_dir_disk":{"error":"mount timed out"}}'
 "$bin" status >hold-unread.out
 grep -F 'Host memory pressure could not be read.' hold-unread.out >/dev/null
 grep -F 'mount timed out' hold-unread.out >/dev/null
@@ -2201,6 +2202,25 @@ if grep -F '0.00%' hold-unread.out; then exit 1; fi
 "$bin" doctor >hold-doc.out
 grep -F 'PSI disabled' hold-doc.out >/dev/null
 "$bin" run --service --need-mib 4 -- true 2>hold-unread-run.err
+
+# A limit that shrinks during a hold refuses the request, and the receipt still says it waited for the hold.
+set_host '{"memory_pressure":0,"disk_pressure":65.0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+"$bin" run --service --need-mib 80 --wait 20s -- touch "$state/unexpected" 2>hold-tight.err &
+r2=$!
+wait_for grep -q '^cede: queued ' hold-tight.err
+own_unit=$(basename "$(sed -n 's/^0:://p' /proc/self/cgroup)")
+systemctl --user set-property --runtime "$own_unit" MemoryHigh=64M
+rc=0
+wait "$r2" || rc=$?
+r2=''
+systemctl --user set-property --runtime "$own_unit" MemoryHigh=infinity
+test "$rc" = 75
+test ! -e "$state/unexpected"
+hold_tight_id=$(awk '/^cede: receipt / {print $3}' hold-tight.err)
+"$bin" inspect "$hold_tight_id" --json | jq -e '.outcome == {kind:"deferred", reason:"memory"} and .wait.resolution == "deferred" and .hold.kind == "disk_pressure"' >/dev/null
+"$bin" inspect "$hold_tight_id" >hold-tight.out
+grep -F 'host disk pressure to fall' hold-tight.out >/dev/null
+if grep -F 'a free place to run' hold-tight.out; then exit 1; fi
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 kill_owner
 echo 'PASS: service holds, hysteresis, child hold, working-dir floor, and unreadable sensors'

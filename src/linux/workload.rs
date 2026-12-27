@@ -267,10 +267,11 @@ pub(super) fn wait_receipt(
         resolution,
     };
     let hold = match end {
-        WaitOutcome::Expired(Reason::Busy) | WaitOutcome::Cancelled | WaitOutcome::Aborted => {
-            queued.hold.cloned()
-        }
-        WaitOutcome::Deferred | WaitOutcome::Expired(_) => None,
+        WaitOutcome::Expired(Reason::Busy)
+        | WaitOutcome::Cancelled
+        | WaitOutcome::Aborted
+        | WaitOutcome::Deferred => queued.hold.cloned(),
+        WaitOutcome::Expired(_) => None,
     };
     Receipt {
         schema: CURRENT_SCHEMA,

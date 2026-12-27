@@ -313,8 +313,9 @@ flight waits for the next sample to check its working directory rather than
 running unchecked.
 
 After a host hold ends, the scheduler rechecks all limits and spaces waiting
-starts at least two seconds apart on its own clock and timer until the queue is
-empty or another host hold begins. Requests that arrive during that two-second
+starts at least two seconds apart on its own clock and timer. This ends when the
+queue is empty, when only jobs held by their own working directory are left, or
+when another host hold begins. Requests that arrive during that two-second
 gap either queue or exit 75 with `outcome.reason` set to `busy` and `hold.kind`
 set to `pacing`. Host readings carry a monotonic timestamp taken before reading
 so an older sample never clears a hold set by a newer `status` reading. If a

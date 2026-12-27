@@ -473,6 +473,18 @@ pub enum WaitBlockReason {
     Queue,
     Hold(ActiveHold),
 }
+impl WaitBlockReason {
+    #[must_use]
+    pub const fn is_work_dir_hold(self) -> bool {
+        matches!(
+            self,
+            Self::Hold(ActiveHold::DiskSpace {
+                target: DiskTarget::WorkingDir,
+                ..
+            })
+        )
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionAction {

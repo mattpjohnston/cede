@@ -745,6 +745,13 @@ impl RefModel {
     fn on_hold_event(&mut self, ctx: &StepCtx<'_>) -> bool {
         let pre = ctx.pre.jobs();
         match ctx.trace.last().expect("ev") {
+            Event::SampleReady { sample, .. } if !ctx.pre.is_stopping() => {
+                self.update_holds(sample.host, sample.host_observed_ns);
+                if self.any_host_hold() && !ctx.pre.queue(PoolId::DEFAULT).expect("q").is_empty() {
+                    self.pace_next_ns = Some(self.pace_next_ns.unwrap_or(0));
+                }
+                false
+            }
             Event::HostReadingsUpdated {
                 readings,
                 observed_ns,
@@ -1040,9 +1047,6 @@ impl RefModel {
                 _ => {}
             }
         }
-        if st.queue(PoolId::DEFAULT).expect("pool").is_empty() {
-            self.pace_next_ns = None;
-        }
         if let Some((sm, _)) = ctx.fresh {
             if pace_before {
                 ctx.ok(
@@ -1069,6 +1073,15 @@ impl RefModel {
                     ctx.ok(q.bypasses == want_byp, "bypasses mismatch");
                 }
             }
+        }
+        let work_dir_only = |id: &JobId| matches!(&st.jobs()[id].phase, JobPhase::Queued(q) if q.reason.is_work_dir_hold());
+        if st
+            .queue(PoolId::DEFAULT)
+            .expect("pool")
+            .iter()
+            .all(work_dir_only)
+        {
+            self.pace_next_ns = None;
         }
     }
     fn check_no_runnable_waiter(
@@ -2551,6 +2564,49 @@ fn pending_job_waits_for_its_own_disk_reading_while_unreadable_runs() {
     s3.job_disks.insert(JobId(3), DiskReading::Unreadable);
     let fx = d.reply_raw(s3, 3 * sec);
     assert!(prepared(&fx, 3));
+}
+
+#[test]
+fn out_of_date_sample_still_starts_a_hold() {
+    let sec = 1_000_000_000u64;
+    let (mut d, ok) = (Driver::default(), pool(200 * MIB, 0));
+    d.submit(1, req(1, None, 20 * MIB, 0));
+    assert!(prepared(&d.reply(ok.clone(), sec), 1));
+    d.step(ev_prep(JobId(1), 10, ok.clone()));
+    // Saving job 1's receipt makes the sample asked for by job 2 out of date.
+    d.submit(2, req(2, None, 20 * MIB, 0));
+    d.save_ok(1, SavePhase::Uncollected);
+    let mut peak = ok.clone();
+    (peak.host.io_pressure_bps, peak.host_observed_ns) = (Some(6_500), 2 * sec);
+    let old = d.samples.remove(0);
+    assert!(old < d.st.sample_gen());
+    let fx = d.step(ev_sample(old, peak, 2 * sec));
+    assert!(!prepared(&fx, 2) && no_out(&fx, 2));
+    // 45% is below the level that starts a hold but above the level that ends one.
+    let mut easing = ok;
+    (easing.host.io_pressure_bps, easing.host_observed_ns) = (Some(4_500), 3 * sec);
+    let fx = d.reply(easing, 3 * sec);
+    let hold = WaitBlockReason::Hold(ActiveHold::DiskPressure(4_500));
+    assert!(saved(&fx, 2, Outcome::Deferred(hold)));
+}
+
+#[test]
+fn work_dir_waiter_does_not_keep_spacing_out_starts() {
+    let sec = 1_000_000_000u64;
+    let (mut d, mut low) = (Driver::default(), pool(300 * MIB, 0));
+    low.job_disks.insert(JobId(1), low_disk());
+    let mut held = low.clone();
+    (held.host.mem_pressure_bps, held.host_observed_ns) = (Some(2_500), sec);
+    d.submit(1, req(1, None, 20 * MIB, 600_000));
+    d.reply(held.clone(), sec);
+    d.submit(2, req(2, None, 20 * MIB, 600_000));
+    d.reply(held, sec);
+    // The host recovers. Job 2 starts and only job 1, on a full disk, still waits.
+    low.host_observed_ns = 5 * sec;
+    d.step(Event::TimerFired(5 * sec));
+    assert!(prepared(&d.reply(low.clone(), 5 * sec), 2));
+    d.submit(3, req(3, None, 20 * MIB, 0));
+    assert!(prepared(&d.reply(low, 5 * sec + 1_000), 3));
 }
 
 #[test]

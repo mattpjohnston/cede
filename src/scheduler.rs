@@ -617,6 +617,13 @@ impl SchedulerState {
         self.jobs.insert(req.id, job);
         self.request_sample(fx);
     }
+    // A waiter held only by its own folder's disk can wait for hours. It must not
+    // keep spacing out other starts after the host has recovered.
+    fn has_paced_waiter(&self) -> bool {
+        self.queue.iter().any(|id| {
+            !matches!(&self.jobs[id].phase, JobPhase::Queued(q) if q.reason.is_work_dir_hold())
+        })
+    }
     fn apply_host_readings(&mut self, readings: HostReadings, observed_ns: u64) -> bool {
         if self.last_host_ns.is_some_and(|last| observed_ns < last) {
             return false;
@@ -649,11 +656,13 @@ impl SchedulerState {
             return;
         }
         self.expire_all(boot, fx);
+        // Host pressure does not depend on which jobs run, so keep it from a sample
+        // that is out of date for admission. Dropping it could miss a peak.
+        self.apply_host_readings(s.host, s.host_observed_ns);
         if gen_id != self.sample_gen {
             return self.request_sample(fx);
         }
         self.last_sample_ns = Some(boot);
-        self.apply_host_readings(s.host, s.host_observed_ns);
         self.last_usage.clear();
         for (&id, &b) in &s.scope_usage {
             if let Some(j) = self.jobs.get(&id)
@@ -1245,7 +1254,7 @@ impl SchedulerState {
                 break;
             }
         }
-        if self.queue.is_empty() {
+        if !self.has_paced_waiter() {
             self.pace_next_ns = None;
         }
         (promoted, resample)
@@ -1453,7 +1462,7 @@ impl SchedulerState {
         fx.push(Effect::RequestSample { sample_gen, scopes });
     }
     fn sync_timer(&mut self, fx: &mut Vec<Effect>) {
-        if self.queue.is_empty() {
+        if !self.has_paced_waiter() {
             self.pace_next_ns = None;
         }
         let mut min_dl = None::<u128>;

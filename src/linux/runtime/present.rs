@@ -211,6 +211,7 @@ pub(super) fn build_receipt(
                         SchedOutcome::Cancelled | SchedOutcome::Aborted => {
                             sched_hold.or_else(|| meta.last_hold.clone())
                         }
+                        SchedOutcome::Deferred(_) => sched_hold,
                         _ => None,
                     };
                     let queued = QueuedWorkload {
