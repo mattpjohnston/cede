@@ -219,6 +219,9 @@ pub(super) enum OwnerMessage {
     PanicForTest,
 }
 
+const CANCEL_UNKNOWN: &str =
+    "Cede cannot tell whether the cancel worked. Run cede inspect with the job ID.";
+
 enum HealthState {
     Running,
     Stopped,
@@ -413,20 +416,25 @@ impl Runtime {
         let _ = self.owner_tx.send(OwnerMessage::ServiceStop);
     }
 
-    fn stopped_error(&self) -> anyhow::Error {
-        self.health.stopped_error()
+    /// For status, inspect and cancel. They must not say that nothing started,
+    /// because the job they ask about may be running.
+    fn control_error(&self) -> anyhow::Error {
+        if self.fatal_error().is_some() {
+            return self.health.stopped_error();
+        }
+        anyhow::anyhow!("The service is stopping. Jobs that are already running carry on.")
     }
 
     pub fn snapshot(&self, host: &str, actor: u32, now_ms: u64) -> Result<RuntimeStatus> {
         if self.health.is_exiting() {
-            return Err(self.stopped_error());
+            return Err(self.control_error());
         }
         let host_obs = read_host_observation(&self.state_dir, &self.disk_prober);
         let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
         let (control_tx, control_rx) = mpsc::channel();
         self.owner_tx
             .send(OwnerMessage::HostObserved(Box::new(host_obs)))
-            .map_err(|_| self.stopped_error())?;
+            .map_err(|_| self.control_error())?;
         self.owner_tx
             .send(OwnerMessage::ControlQuery {
                 reply,
@@ -438,13 +446,13 @@ impl Runtime {
                 now_ms,
                 control_tx,
             })
-            .map_err(|_| self.stopped_error())?;
+            .map_err(|_| self.control_error())?;
         let ControlAction::Status {
             total_reserved,
             mut workloads,
             holds,
             host_checks,
-        } = control_rx.recv().map_err(|_| self.stopped_error())?
+        } = control_rx.recv().map_err(|_| self.control_error())?
         else {
             anyhow::bail!("Unexpected status reply from scheduler.");
         };
@@ -470,7 +478,7 @@ impl Runtime {
         now_ms: u64,
     ) -> Result<Option<InspectReply>> {
         if self.health.is_exiting() {
-            return Err(self.stopped_error());
+            return Err(self.control_error());
         }
         let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
         let (control_tx, control_rx) = mpsc::channel();
@@ -483,8 +491,8 @@ impl Runtime {
                 now_ms,
                 control_tx,
             })
-            .map_err(|_| self.stopped_error())?;
-        let ControlAction::Inspect(found) = control_rx.recv().map_err(|_| self.stopped_error())?
+            .map_err(|_| self.control_error())?;
+        let ControlAction::Inspect(found) = control_rx.recv().map_err(|_| self.control_error())?
         else {
             anyhow::bail!("Unexpected inspect reply from scheduler.");
         };
@@ -506,7 +514,7 @@ impl Runtime {
         now_ms: u64,
     ) -> Result<Option<CancelReport>> {
         if self.health.is_exiting() {
-            return Err(self.stopped_error());
+            return Err(self.control_error());
         }
         let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
         let (control_tx, control_rx) = mpsc::channel();
@@ -522,9 +530,12 @@ impl Runtime {
                 now_ms,
                 control_tx,
             })
-            .map_err(|_| self.stopped_error())?;
+            .map_err(|_| self.control_error())?;
         loop {
-            match control_rx.recv().map_err(|_| self.stopped_error())? {
+            match control_rx
+                .recv()
+                .map_err(|_| self.control_error().context(CANCEL_UNKNOWN))?
+            {
                 ControlAction::SignalScope {
                     job_id,
                     live,
@@ -534,7 +545,7 @@ impl Runtime {
                     cleanup::signal_scope_once(live.as_ref(), &cgroup, pidfd.as_deref());
                     self.owner_tx
                         .send(OwnerMessage::CancelSignaled { reply, id: job_id })
-                        .map_err(|_| self.stopped_error())?;
+                        .map_err(|_| self.control_error().context(CANCEL_UNKNOWN))?;
                 }
                 ControlAction::CancelDone(result) => {
                     return Ok(result?.map(|(mut report, boundary)| {
@@ -558,7 +569,7 @@ impl Runtime {
         announce: impl FnMut(RunNotice<'_>),
     ) -> Result<Option<u8>> {
         if self.health.is_exiting() {
-            return Err(self.stopped_error());
+            return Err(self.health.stopped_error());
         }
         let connection_id = ConnId(self.next_connection_id.fetch_add(1, Ordering::Relaxed) + 1);
         connection::run_job(

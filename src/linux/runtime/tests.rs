@@ -1225,6 +1225,15 @@ fn service_stop_aborts_waiter_leaves_running_job_and_exits_cleanly() {
     ));
     assert!(wait_for_fd_readable(mock.runtime.shutdown_fd(), TIMEOUT));
     assert!(mock.runtime.is_exiting() && mock.runtime.fatal_error().is_none());
+    let id = uuid::Uuid::from_u128(1);
+    for error in [
+        mock.runtime.cancel(id, None, None, "host", 0, 0).err(),
+        mock.runtime.find_active(id, "host", 0, 0).err(),
+        mock.runtime.snapshot("host", 0, 0).err(),
+    ] {
+        let text = format!("{:#}", error.expect("the service is stopping"));
+        assert!(!text.contains("Nothing started"), "{text}");
+    }
     assert!(wait_for_fd_readable(&running_stop_fd, TIMEOUT));
     assert!(matches!(
         running_rx.recv_timeout(TIMEOUT),
