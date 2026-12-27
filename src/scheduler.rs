@@ -3,7 +3,7 @@
 //! All transitions run through [`SchedulerState::step`] with no OS calls,
 //! clock reads, threads, or I/O.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::{string::String, vec, vec::Vec};
 use core::num::NonZeroU64;
 
@@ -72,12 +72,10 @@ struct QueuedEval {
     fit: WaitFit,
     zd: bool,
     nested: bool,
+    blocks_nested: bool,
     bypasses: u32,
 }
 impl QueuedEval {
-    const fn slot_only(self) -> bool {
-        matches!(self.fit, WaitFit::Slot)
-    }
     const fn bypass_exempt(self) -> bool {
         matches!(
             self.fit,
@@ -1137,6 +1135,54 @@ impl SchedulerState {
                 .map(|_| ActiveHold::Pacing)
         })
     }
+    fn ancestor_budget(
+        &self,
+        s: &Sample,
+        eff: EffectiveLimits,
+    ) -> (BTreeSet<JobId>, (u128, u128), u64, u64) {
+        let mut ids = BTreeSet::new();
+        for j in self.jobs.values() {
+            let r = j.req;
+            let pend = matches!(j.phase, JobPhase::Pending(_))
+                && s.job_disks.contains_key(&r.id)
+                && self.ensure_parent_active(r.parent).is_none()
+                && static_limits(s, eff, r.limit_bytes).can_ever_fit(r.requested_bytes);
+            if matches!(j.phase, JobPhase::Queued(_)) || pend {
+                let mut cur = r.parent;
+                for _ in 0..=self.jobs.len() {
+                    let Some(p) = cur.and_then(|id| self.jobs.get(&id)) else {
+                        break;
+                    };
+                    if p.phase.holds_reservation() && !ids.insert(p.req.id) {
+                        break;
+                    }
+                    cur = p.req.parent;
+                }
+            }
+        }
+        let mut other = 0u64;
+        for j in self.jobs.values() {
+            if j.phase.holds_reservation()
+                && !ids.contains(&j.req.id)
+                && j.phase.live_scope().is_some()
+            {
+                other = other.saturating_add(s.scope_usage.get(&j.req.id).copied().unwrap_or(0));
+            }
+        }
+        let mut free = u64::MAX;
+        for g in &s.groups {
+            let used = g.used_bytes().saturating_sub(other);
+            for lim in [g.max_bytes, g.high_bytes].into_iter().flatten() {
+                free = free.min(lim.saturating_sub(used));
+            }
+        }
+        let avail = s
+            .available_bytes
+            .saturating_add(other)
+            .min(s.total_memory_bytes.max(s.available_bytes));
+        let base = self.subtree_in(None, (None, 0), None, Some(&s.scope_usage), Some(&ids));
+        (ids, base, free, avail)
+    }
     fn eval_queue(
         &self,
         s: &Sample,
@@ -1145,13 +1191,18 @@ impl SchedulerState {
         running: usize,
         boot: u64,
     ) -> Vec<QueuedEval> {
+        if self.queue.is_empty() {
+            return Vec::new();
+        }
+        let (a_ids, a_base, a_free, a_avail) = self.ancestor_budget(s, eff);
         let mut out = Vec::with_capacity(self.queue.len());
+        let mut any_blk = false;
         for &id in &self.queue {
             let job = &self.jobs[&id];
             let JobPhase::Queued(qi) = &job.phase else {
                 continue;
             };
-            let (comp, zd) = self.cand_info_at(job.req, &s.scope_usage, base);
+            let (comp, zd) = self.cand_info_at(job.req, &s.scope_usage, base, None);
             let mem = budget_for(s, eff, comp, None).decide(job.req.requested_bytes, true)
                 == Decision::Admit;
             let nested = self.has_reserving_ancestor(job.req);
@@ -1169,13 +1220,30 @@ impl SchedulerState {
             } else {
                 WaitFit::PendingDisk
             };
-            out.push(QueuedEval {
+            let mut ev = QueuedEval {
                 comp,
                 fit,
                 zd,
                 nested,
+                blocks_nested: false,
                 bypasses: qi.bypasses,
-            });
+            };
+            if !ev.bypass_exempt() {
+                let (ac, _) = self.cand_info_at(job.req, &s.scope_usage, a_base, Some(&a_ids));
+                let ab = Budget {
+                    available_bytes: a_avail,
+                    reserve_bytes: s.reserve_bytes,
+                    cgroup_free_bytes: a_free,
+                    shared_free_bytes: None,
+                    reserved_bytes: ac.bytes,
+                    reserved_used_bytes: ac.used_bytes,
+                };
+                ev.blocks_nested = (nested || !any_blk)
+                    && self.slot_free_for(a_ids.len(), nested)
+                    && ab.decide(job.req.requested_bytes, true) == Decision::Admit;
+                any_blk |= qi.bypasses >= self.config.max_bypasses;
+            }
+            out.push(ev);
         }
         out
     }
@@ -1206,7 +1274,7 @@ impl SchedulerState {
                     }
                     let capped = q.bypasses >= self.config.max_bypasses;
                     any_blk |= capped;
-                    mem_blk |= !q.slot_only() && capped;
+                    mem_blk |= q.blocks_nested && capped;
                 }
             }
             if let Some(idx) = chosen {
@@ -1247,7 +1315,7 @@ impl SchedulerState {
                         if !q.bypass_exempt() {
                             let capped = qi.bypasses >= self.config.max_bypasses;
                             any_blk |= capped;
-                            mem_blk |= !q.slot_only() && capped;
+                            mem_blk |= q.blocks_nested && capped;
                         }
                     }
                 }
@@ -1308,7 +1376,6 @@ impl SchedulerState {
             .collect();
         pending.sort_unstable();
         let (mut admitted, mut resample) = (false, false);
-        let mut cache: Option<((u128, u128), usize, Vec<QueuedEval>)> = None;
         for (_, id) in pending {
             let req = self.jobs[&id].req;
             if let Some(msg) = self.ensure_parent_active(req.parent) {
@@ -1319,20 +1386,15 @@ impl SchedulerState {
                 resample = true;
                 continue;
             };
-            let (base_val, run_val) = {
-                let (base, running, _) = cache.get_or_insert_with(|| {
-                    let base = self.subtree(None, (None, 0), None, Some(&s.scope_usage));
-                    let running = self.running_count();
-                    (base, running, self.eval_queue(s, ef, base, running, t))
-                });
-                (*base, *running)
-            };
-            let (comp, zd) = self.cand_info_at(req, &s.scope_usage, base_val);
+            let base = self.subtree(None, (None, 0), None, Some(&s.scope_usage));
+            let running = self.running_count();
+            let evals = self.eval_queue(s, ef, base, running, t);
+            let (comp, zd) = self.cand_info_at(req, &s.scope_usage, base, None);
             let nested = self.has_reserving_ancestor(req);
             let q_ok = zd
-                || cache.as_ref().expect("cache").2.iter().all(|q| {
+                || evals.iter().all(|q| {
                     q.bypass_exempt()
-                        || (nested && q.slot_only())
+                        || (nested && !q.blocks_nested)
                         || q.bypasses < self.config.max_bypasses
                 });
             let wait = req.wait_ms > 0;
@@ -1346,14 +1408,13 @@ impl SchedulerState {
                     q_ok,
                     wait,
                 ),
-                self.slot_free_for(run_val, nested),
+                self.slot_free_for(running, nested),
                 wait,
             );
             match action {
                 AdmissionAction::Admit => {
-                    let evals_snap = cache.take().expect("cache").2;
                     if !zd {
-                        self.inc_bypasses(self.queue.len(), &evals_snap, nested);
+                        self.inc_bypasses(self.queue.len(), &evals, nested);
                     }
                     self.start_preparing(id, comp, fx);
                     admitted = true;
@@ -1367,15 +1428,6 @@ impl SchedulerState {
                         self.pace_next_ns = Some(self.pace_next_ns.unwrap_or(0));
                     }
                     self.enqueue_job(id, reason, comp, t, &s.cgroup, fx);
-                    if let Some((_, _, evals)) = &mut cache {
-                        evals.push(QueuedEval {
-                            comp,
-                            fit: wait_fit_for(reason, s.slot_free),
-                            zd,
-                            nested,
-                            bypasses: 0,
-                        });
-                    }
                 }
                 AdmissionAction::Defer(reason) => {
                     self.jobs.get_mut(&id).expect("pending").reserved = comp;
@@ -1387,7 +1439,7 @@ impl SchedulerState {
     }
     fn inc_bypasses(&mut self, count: usize, evals: &[QueuedEval], nested: bool) {
         for (&id, q) in self.queue.iter().zip(evals).take(count) {
-            if q.bypass_exempt() || (nested && q.slot_only()) {
+            if q.bypass_exempt() || (nested && !q.blocks_nested) {
                 continue;
             }
             if let Some(JobPhase::Queued(qi)) = self.jobs.get_mut(&id).map(|j| &mut j.phase) {
@@ -1498,23 +1550,26 @@ impl SchedulerState {
         }
     }
     fn cand_info(&self, r: RunRequest, usage: &BTreeMap<JobId, u64>) -> (Reserved, bool) {
-        self.cand_info_at(r, usage, self.subtree(None, (None, 0), None, Some(usage)))
+        let base = self.subtree(None, (None, 0), None, Some(usage));
+        self.cand_info_at(r, usage, base, None)
     }
     fn cand_info_at(
         &self,
         r: RunRequest,
         usage: &BTreeMap<JobId, u64>,
         base: (u128, u128),
+        only: Option<&BTreeSet<JobId>>,
     ) -> (Reserved, bool) {
         let req = r.requested_bytes.get();
-        if r.parent.is_none() {
+        let parent = r.parent.filter(|p| only.is_none_or(|set| set.contains(p)));
+        if parent.is_none() {
             return (
                 reserved_for(base.0, base.0.saturating_add(u128::from(req)), req, base.1),
                 false,
             );
         }
         // Include the candidate so a parent's own use never credits its share.
-        let (after, used) = self.subtree(None, (r.parent, req), None, Some(usage));
+        let (after, used) = self.subtree_in(None, (parent, req), None, Some(usage), only);
         (reserved_for(base.0, after, req, used), after == base.0)
     }
     fn competing_self(&self, id: JobId, usage: &BTreeMap<JobId, u64>) -> Reserved {
@@ -1532,6 +1587,16 @@ impl SchedulerState {
         skip: Option<JobId>,
         usage: Option<&BTreeMap<JobId, u64>>,
     ) -> (u128, u128) {
+        self.subtree_in(root, add, skip, usage, None)
+    }
+    fn subtree_in(
+        &self,
+        root: Option<JobId>,
+        add: (Option<JobId>, u64),
+        skip: Option<JobId>,
+        usage: Option<&BTreeMap<JobId, u64>>,
+        only: Option<&BTreeSet<JobId>>,
+    ) -> (u128, u128) {
         let skip_p = skip.and_then(|s| self.jobs.get(&s).and_then(|j| j.req.parent));
         let (mut c_res, mut c_used) = (0u128, 0u128);
         for ch in self.jobs.values() {
@@ -1539,8 +1604,12 @@ impl SchedulerState {
             if p == skip {
                 p = skip_p;
             }
-            if Some(ch.req.id) != skip && ch.phase.holds_reservation() && p == root {
-                let (cr, cu) = self.subtree(Some(ch.req.id), add, skip, usage);
+            if Some(ch.req.id) != skip
+                && ch.phase.holds_reservation()
+                && only.is_none_or(|set| set.contains(&ch.req.id))
+                && p == root
+            {
+                let (cr, cu) = self.subtree_in(Some(ch.req.id), add, skip, usage, only);
                 c_res = c_res.saturating_add(cr);
                 c_used = c_used.saturating_add(cu);
             }
@@ -1580,15 +1649,6 @@ fn apply_slot_cap(action: AdmissionAction, slot_free: bool, wait: bool) -> Admis
         };
     }
     action
-}
-
-const fn wait_fit_for(reason: WaitBlockReason, slot_free: bool) -> WaitFit {
-    match reason {
-        WaitBlockReason::Hold(h) => WaitFit::Hold(h),
-        WaitBlockReason::Memory => WaitFit::Memory,
-        WaitBlockReason::Busy if slot_free => WaitFit::Slot,
-        WaitBlockReason::Busy | WaitBlockReason::Queue => WaitFit::Ready,
-    }
 }
 
 fn reserved_for(before: u128, after: u128, req: u64, used: u128) -> Reserved {
