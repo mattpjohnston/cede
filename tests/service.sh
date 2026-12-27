@@ -3230,6 +3230,8 @@ echo 'PASS: --stop-on-disconnect used grace and cgroup.kill for a SIGTERM-ignori
 # 3. Queued request with --stop-on-disconnect is removed on disconnect, never
 # starts, and unblocks a later waiter behind its bypass barrier.
 rm -f disc-q-hold-ready disc-q-hold-rel disc-q-unexpected disc-q-after-ran
+# The script must expand inside the job, not here.
+# shellcheck disable=SC2016
 "$bin" run --service --need-mib 80 -- sh -c '
   touch "$1/disc-q-hold-ready"
   while ! test -f "$1/disc-q-hold-rel"; do sleep .01; done
