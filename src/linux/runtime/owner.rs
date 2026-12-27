@@ -13,8 +13,8 @@ use super::{
 use crate::{
     linux::{MemorySample, cgroup::JobCgroup, workload::QueueAnnouncement},
     receipt::{
-        Boundary, GroupLimit, Memory, Receipt, Termination, TerminationCause, TerminationTarget,
-        WaitReason, WaitRecord, WaitResolution, now_unix_ms,
+        Boundary, GroupLimit, Memory, Receipt, Termination, TerminationCause, WaitReason,
+        WaitRecord, WaitResolution, now_unix_ms,
     },
 };
 use cede::{
@@ -647,20 +647,9 @@ impl Owner {
                 );
                 if let Some(meta) = self.jobs.get_mut(&id) {
                     meta.termination = termination.or_else(|| {
-                        if !cancel_before_exit {
-                            return None;
-                        }
-                        let target = match outcome {
-                            ExitOutcome::Signaled(9 | 15) => Some(TerminationTarget::Command),
-                            ExitOutcome::Exited(_) => None,
-                            ExitOutcome::Signaled(_) | ExitOutcome::Lost => return None,
-                        };
-                        Some(Termination {
-                            cause: TerminationCause::OwnerCancel,
-                            target,
-                            limit_cgroup: None,
-                            limit_bytes: None,
-                        })
+                        (cancel_before_exit
+                            && matches!(outcome, ExitOutcome::Exited(_) | ExitOutcome::Signaled(_)))
+                        .then_some(Termination::new(TerminationCause::OwnerCancel))
                     });
                 }
                 self.state.step(Event::JobExited(id, outcome))

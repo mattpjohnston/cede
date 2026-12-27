@@ -581,8 +581,8 @@ fn fmt_workload_view(
     }
     if let Some(outcome) = &w.outcome {
         fmt_workload_outcome(f, outcome, w.wait.as_ref(), w.boundary.as_ref())?;
-        if let Some(term) = &w.termination {
-            write!(f, " {}", term.status_sentence())?;
+        if let Some(termination) = &w.termination {
+            write!(f, " {}", termination.sentence())?;
         }
     }
     let live_limits = w.state.is_live() && !w.stale;
@@ -794,33 +794,19 @@ impl ExplainReport {
         let receipt = &output.receipt;
         let view = &output.view;
         let can_cancel = view.permissions.contains(&ActionPermission::Cancel);
-        let (summary, next_step) = receipt
-            .termination
-            .as_ref()
-            .filter(|_| {
-                matches!(
-                    receipt.outcome,
-                    Outcome::Exited { .. } | Outcome::Signaled { .. }
+        let (summary, next_step) = receipt.termination_summary().map_or_else(
+            || {
+                explain_text(
+                    receipt,
+                    view.state,
+                    view.stale,
+                    can_cancel,
+                    view.pid.is_none(),
+                    view.queue.as_ref(),
                 )
-            })
-            .map_or_else(
-                || {
-                    explain_text(
-                        receipt,
-                        view.state,
-                        view.stale,
-                        can_cancel,
-                        view.pid.is_none(),
-                        view.queue.as_ref(),
-                    )
-                },
-                |t| {
-                    (
-                        format!("{} Files may have changed.", t.sentence(&receipt.outcome)),
-                        t.cause.advice().to_owned(),
-                    )
-                },
-            );
+            },
+            |(summary, advice)| (summary, advice.to_owned()),
+        );
         let (
             sampled_at_unix_ms,
             headroom_bytes,

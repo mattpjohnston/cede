@@ -602,26 +602,26 @@ fn watch_direct_scoped_child(
     pidfd: Option<OwnedFd>,
     cgroup: &cgroup::JobCgroup,
 ) -> Result<(ExitStatus, cgroup::MemoryWatch)> {
-    let mut mem_watch = cgroup::MemoryWatch::new(cgroup);
+    let mut memory_watch = cgroup::MemoryWatch::new(cgroup);
     let Some(pidfd) = pidfd else {
         let status = child.wait()?;
-        mem_watch.sample(cgroup);
-        return Ok((status, mem_watch));
+        memory_watch.sample(cgroup);
+        return Ok((status, memory_watch));
     };
     loop {
-        mem_watch.sample(cgroup);
+        memory_watch.sample(cgroup);
         if let Some(status) = child.try_wait()? {
-            mem_watch.sample(cgroup);
-            return Ok((status, mem_watch));
+            memory_watch.sample(cgroup);
+            return Ok((status, memory_watch));
         }
-        let mut fds = Vec::with_capacity(3);
-        fds.push(rustix::event::PollFd::new(
+        let mut poll_fds = Vec::with_capacity(3);
+        poll_fds.push(rustix::event::PollFd::new(
             &pidfd,
             rustix::event::PollFlags::IN,
         ));
-        mem_watch.push_poll_fds(cgroup, &mut fds);
+        memory_watch.push_poll_fds(cgroup, &mut poll_fds);
         if matches!(
-            rustix::event::poll(&mut fds, None),
+            rustix::event::poll(&mut poll_fds, None),
             Err(error) if error != rustix::io::Errno::INTR
         ) {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -690,10 +690,10 @@ fn supervise_direct_scoped(
             return Err(error);
         }
     };
-    let (status, mut mem_watch) = watch_direct_scoped_child(child, pidfd, &cgroup)
+    let (status, mut memory_watch) = watch_direct_scoped_child(child, pidfd, &cgroup)
         .context("Cede lost the exit status. Check the command before you retry.")?;
     let (outcome, _) = outcome_from_status(status)?;
-    let termination = cgroup.classify_memory_termination(&mut mem_watch, &outcome);
+    let termination = cgroup.classify_memory_termination(&mut memory_watch, &outcome);
     finish_receipt(state, &mut receipt, status, termination)
 }
 

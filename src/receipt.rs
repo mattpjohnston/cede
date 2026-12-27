@@ -334,18 +334,9 @@ impl TerminationCause {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TerminationTarget {
-    Command,
-    Subprocess,
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Termination {
     pub cause: TerminationCause,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<TerminationTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_cgroup: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -353,99 +344,54 @@ pub struct Termination {
 }
 
 impl Termination {
-    pub fn sentence(&self, outcome: &Outcome) -> String {
-        let (lead, exited) = match outcome {
-            Outcome::Signaled { signal } => (format!("Signal {signal} ended the command"), false),
-            Outcome::Exited { code } => (format!("The command exited {code}"), true),
-            _ => ("The workload ended".to_owned(), false),
-        };
-        let sub = self.target == Some(TerminationTarget::Subprocess);
-        let cmd = self.target == Some(TerminationTarget::Command);
-        let detail = match self.cause {
-            TerminationCause::JobLimit | TerminationCause::SharedLimit => {
-                let job = self.cause == TerminationCause::JobLimit;
-                let k = if job {
-                    "the job memory limit"
-                } else {
-                    "the shared memory limit"
-                };
-                let lim = match (&self.limit_cgroup, self.limit_bytes) {
-                    (Some(cg), Some(b)) => {
-                        format!("{k} of {} on {}", format_bytes(b), cg.escape_default())
-                    }
-                    (Some(cg), None) => format!("{k} on {}", cg.escape_default()),
-                    (None, _) => if job { k } else { "a shared memory limit" }.to_owned(),
-                };
-                match (exited, sub, cmd) {
-                    (true, true, _) => format!(
-                        ", and the kernel killed another process in the job after it hit {lim}"
-                    ),
-                    (_, true, _) => format!(" after another process in the job hit {lim}"),
-                    (_, _, true) => format!(" after it hit {lim}"),
-                    _ => format!(" after the job hit {lim}"),
-                }
-            }
-            TerminationCause::SystemdOomd => {
-                let who = match self.target {
-                    Some(TerminationTarget::Command) => "it",
-                    Some(TerminationTarget::Subprocess) => "another process in the job",
-                    None => "a process in the job",
-                };
-                let join = match (exited, sub, cmd) {
-                    (true, true, _) => ", and",
-                    (_, _, true) => " because",
-                    _ => " after",
-                };
-                format!("{join} systemd-oomd killed {who}")
-            }
-            TerminationCause::Memory => {
-                let pre = match (exited, sub, cmd) {
-                    (true, true, _) => {
-                        ", and the host killed another process in the job for memory, though"
-                    }
-                    (_, true, _) => {
-                        " after the host killed another process in the job for memory, though"
-                    }
-                    (_, _, true) => " for memory, though",
-                    _ => " after a memory kill in the job, though",
-                };
-                format!("{pre} Cede could not tell which limit fired")
-            }
-            TerminationCause::OwnerCancel => if !exited && cmd {
-                " because the owner cancelled it"
-            } else {
-                " after the owner cancelled it"
-            }
-            .to_owned(),
-        };
-        format!("{lead}{detail}.")
+    #[cfg(target_os = "linux")]
+    pub const fn new(cause: TerminationCause) -> Self {
+        Self {
+            cause,
+            limit_cgroup: None,
+            limit_bytes: None,
+        }
     }
 
-    pub fn status_sentence(&self) -> String {
-        if self.cause == TerminationCause::OwnerCancel {
-            return "The owner cancelled it.".to_owned();
+    #[cfg(target_os = "linux")]
+    pub const fn limit(
+        cause: TerminationCause,
+        cgroup: Option<String>,
+        bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            cause,
+            limit_cgroup: cgroup,
+            limit_bytes: bytes,
         }
-        let who = match self.target {
-            Some(TerminationTarget::Command) => "it",
-            Some(TerminationTarget::Subprocess) => "another process in the job",
-            None => "a process in the job",
+    }
+
+    pub fn sentence(&self) -> String {
+        let limit = match (&self.limit_cgroup, self.limit_bytes) {
+            (Some(cgroup), Some(bytes)) => {
+                format!(" of {} on {}", format_bytes(bytes), cgroup.escape_default())
+            }
+            (Some(cgroup), None) => format!(" on {}", cgroup.escape_default()),
+            (None, _) => String::new(),
         };
-        if self.cause == TerminationCause::Memory {
-            return format!("The host killed {who} for memory.");
+        let prefix = "The kernel killed a process in this job after";
+        match self.cause {
+            TerminationCause::JobLimit => format!("{prefix} the job hit its memory limit{limit}."),
+            TerminationCause::SharedLimit if limit.is_empty() => {
+                format!("{prefix} a shared memory limit ran out.")
+            }
+            TerminationCause::SharedLimit => {
+                format!("{prefix} the shared memory limit{limit} ran out.")
+            }
+            TerminationCause::SystemdOomd => "systemd-oomd killed a process in this job.".to_owned(),
+            TerminationCause::Memory => {
+                "The host killed a process in this job for memory, though Cede could not tell which limit fired."
+                    .to_owned()
+            }
+            TerminationCause::OwnerCancel => {
+                "The owner cancelled this job before it exited.".to_owned()
+            }
         }
-        let by = match (self.cause, self.limit_bytes) {
-            (TerminationCause::JobLimit, Some(b)) => {
-                format!("The job memory limit of {}", format_bytes(b))
-            }
-            (TerminationCause::JobLimit, None) => "The job memory limit".to_owned(),
-            (TerminationCause::SharedLimit, Some(b)) => {
-                format!("A shared memory limit of {}", format_bytes(b))
-            }
-            (TerminationCause::SharedLimit, None) => "A shared memory limit".to_owned(),
-            (TerminationCause::SystemdOomd, _) => "systemd-oomd".to_owned(),
-            (TerminationCause::Memory | TerminationCause::OwnerCancel, _) => unreachable!(),
-        };
-        format!("{by} killed {who}.")
     }
 }
 
@@ -1173,44 +1119,37 @@ impl Receipt {
     }
 
     fn validate_termination(&self) -> Result<()> {
-        let Some(ref t) = self.termination else {
+        let Some(ref termination) = self.termination else {
             return Ok(());
         };
         let boundary = self
             .boundary
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Missing boundary."))?;
-        let limit_ok = t
+        let limit_ok = termination
             .limit_bytes
-            .is_none_or(|b| b > 0 && t.limit_cgroup.is_some())
-            && t.limit_cgroup.as_deref().is_none_or(is_valid_limit_path)
-            && match (t.cause, t.limit_cgroup.as_deref()) {
-                (TerminationCause::JobLimit, Some(cg)) => {
-                    is_same_or_descendant(cg, &boundary.cgroup)
+            .is_none_or(|bytes| bytes > 0 && termination.limit_cgroup.is_some())
+            && termination
+                .limit_cgroup
+                .as_deref()
+                .is_none_or(is_valid_limit_path)
+            && match (termination.cause, termination.limit_cgroup.as_deref()) {
+                (TerminationCause::JobLimit, Some(cgroup)) => {
+                    is_same_or_descendant(cgroup, &boundary.cgroup)
                 }
-                (TerminationCause::SharedLimit, Some(cg)) => {
-                    cg != boundary.cgroup && is_same_or_descendant_limit(&boundary.cgroup, cg)
+                (TerminationCause::SharedLimit, Some(cgroup)) => {
+                    cgroup != boundary.cgroup
+                        && is_same_or_descendant_limit(&boundary.cgroup, cgroup)
                 }
                 (TerminationCause::JobLimit | TerminationCause::SharedLimit, None) => true,
-                (_, None) => t.limit_bytes.is_none(),
+                (_, None) => termination.limit_bytes.is_none(),
                 (_, Some(_)) => false,
             };
-        let target_ok = match (t.cause, t.target, &self.outcome) {
-            (
-                TerminationCause::OwnerCancel,
-                Some(TerminationTarget::Command),
-                Outcome::Signaled { signal: 9 | 15 },
-            )
-            | (TerminationCause::OwnerCancel, None, Outcome::Exited { .. }) => true,
-            (TerminationCause::OwnerCancel, _, _) => false,
-            (_, Some(TerminationTarget::Command), Outcome::Signaled { signal: 9 })
-            | (_, Some(TerminationTarget::Subprocess), Outcome::Exited { .. })
-            | (_, None, Outcome::Exited { .. } | Outcome::Signaled { .. }) => true,
-            (_, Some(TerminationTarget::Subprocess), Outcome::Signaled { signal }) => *signal != 9,
-            _ => false,
-        };
         ensure!(
-            limit_ok && target_ok,
+            matches!(
+                self.outcome,
+                Outcome::Exited { .. } | Outcome::Signaled { .. }
+            ) && limit_ok,
             "The termination details disagree with the receipt."
         );
         Ok(())
@@ -1514,23 +1453,32 @@ impl Receipt {
         }
     }
 
+    pub fn termination_summary(&self) -> Option<(String, &'static str)> {
+        let termination = self.termination.as_ref()?;
+        let lead = match self.outcome {
+            Outcome::Exited { code } => format!("The command exited {code}. "),
+            Outcome::Signaled { signal } => format!("Signal {signal} ended the command. "),
+            _ => return None,
+        };
+        Some((
+            format!("{lead}{} Files may have changed.", termination.sentence()),
+            termination.cause.advice(),
+        ))
+    }
+
     #[cfg(target_os = "linux")]
     pub fn format_termination_notice(&self) -> Option<String> {
-        let term = self.termination.as_ref()?;
+        let termination = self.termination.as_ref()?;
         Some(format!(
             "cede: {} Files may have changed. {}",
-            term.sentence(&self.outcome),
-            term.cause.advice()
+            termination.sentence(),
+            termination.cause.advice()
         ))
     }
 
     fn fmt_outcome(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(term) = &self.termination {
-            return writeln!(
-                f,
-                "{} Files may have changed.",
-                term.sentence(&self.outcome)
-            );
+        if let Some((summary, _)) = self.termination_summary() {
+            return writeln!(f, "{summary}");
         }
         match self.outcome {
             Outcome::Queued { reason } => writeln!(

@@ -917,8 +917,8 @@ for mode in plain scoped; do
   rc=0; wait "$client" || rc=$?; client=''
   test "$rc" = 143
   assert_dead "$td_pid" "background child ($mode)"
-  "$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"signaled", signal:15} and .termination == {cause:"owner_cancel", target:"command"}' >/dev/null
-  grep -F 'owner cancelled it. Files may have changed.' "td-child-$mode.err" >/dev/null
+  "$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"signaled", signal:15} and .termination == {cause:"owner_cancel"}' >/dev/null
+  grep -F 'The owner cancelled this job before it exited. Files may have changed.' "td-child-$mode.err" >/dev/null
   wait_for service_idle
 done
 echo 'PASS: cancel stopped the job and its background child'

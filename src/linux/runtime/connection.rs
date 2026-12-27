@@ -700,19 +700,14 @@ fn finish_job(
         let message = last_error.unwrap_or("The service request failed. Nothing started.");
         anyhow::bail!("{message}");
     };
+    if matches!(outcome, SchedOutcome::Exited(_) | SchedOutcome::Signaled(_))
+        && let Some(notice) = last_saved_receipt.and_then(Receipt::format_termination_notice)
+    {
+        announce(RunNotice::Diagnostic(&notice));
+    }
     match outcome {
-        SchedOutcome::Exited(code) => {
-            if let Some(notice) = last_saved_receipt.and_then(Receipt::format_termination_notice) {
-                announce(RunNotice::Diagnostic(&notice));
-            }
-            Ok(code)
-        }
-        SchedOutcome::Signaled(signal) => {
-            if let Some(notice) = last_saved_receipt.and_then(Receipt::format_termination_notice) {
-                announce(RunNotice::Diagnostic(&notice));
-            }
-            Ok(u8::try_from(128 + signal)?)
-        }
+        SchedOutcome::Exited(code) => Ok(code),
+        SchedOutcome::Signaled(signal) => Ok(u8::try_from(128 + signal)?),
         SchedOutcome::Deferred(_) | SchedOutcome::Expired(_) | SchedOutcome::Cancelled => {
             if let Some(receipt) = last_saved_receipt {
                 announce(RunNotice::Receipt {
@@ -757,7 +752,7 @@ fn report_child_exit(
     job_id: JobId,
     status: Option<ExitStatus>,
     cgroup: &JobCgroup,
-    mem_watch: &mut MemoryWatch,
+    memory_watch: &mut MemoryWatch,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: &RuntimeHealth,
 ) -> std::result::Result<(), WatchError> {
@@ -770,7 +765,7 @@ fn report_child_exit(
         };
         let termination = receipt_outcome
             .as_ref()
-            .and_then(|out| cgroup.classify_memory_termination(mem_watch, out));
+            .and_then(|outcome| cgroup.classify_memory_termination(memory_watch, outcome));
         owner_tx
             .send(OwnerMessage::JobExited {
                 id: job_id,
@@ -804,7 +799,7 @@ pub(super) fn watch_running_job(
     pending_commands: &mut VecDeque<JobCommand>,
     announce: &mut impl FnMut(RunNotice<'_>),
 ) -> std::result::Result<(), WatchError> {
-    let mut mem_watch = MemoryWatch::new(cgroup);
+    let mut memory_watch = MemoryWatch::new(cgroup);
     let mut exit_sent = false;
     let mut teardown_deadline: Option<Instant> = None;
     let mut torn_down_sent = false;
@@ -826,7 +821,7 @@ pub(super) fn watch_running_job(
 
     loop {
         if !exit_sent {
-            mem_watch.sample(cgroup);
+            memory_watch.sample(cgroup);
         }
         loop {
             match job_rx.try_recv() {
@@ -848,11 +843,11 @@ pub(super) fn watch_running_job(
         if !exit_sent {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    report(Some(status), &mut mem_watch)?;
+                    report(Some(status), &mut memory_watch)?;
                     exit_sent = true;
                 }
                 Ok(None) => {}
-                Err(_) => return report(None, &mut mem_watch),
+                Err(_) => return report(None, &mut memory_watch),
             }
         }
         if !torn_down_sent && let Some(deadline) = teardown_deadline {
@@ -874,7 +869,7 @@ pub(super) fn watch_running_job(
                     .send(OwnerMessage::ScopeTornDown(job_id))
                     .map_err(|_| WatchError::SchedulerStopped(health.stopped_error()))?;
                 if !exit_sent {
-                    report(child.wait().ok(), &mut mem_watch)?;
+                    report(child.wait().ok(), &mut memory_watch)?;
                     exit_sent = true;
                 }
             }
@@ -884,23 +879,24 @@ pub(super) fn watch_running_job(
         }
         let timeout =
             teardown_deadline.map(|d| poll_timeout(d.saturating_duration_since(Instant::now())));
-        let mut fds = Vec::with_capacity(5);
+        let mut poll_fds = Vec::with_capacity(5);
         if !exit_sent {
-            fds.push(PollFd::new(child_pidfd, PollFlags::IN));
-            mem_watch.push_poll_fds(cgroup, &mut fds);
+            poll_fds.push(PollFd::new(child_pidfd, PollFlags::IN));
+            memory_watch.push_poll_fds(cgroup, &mut poll_fds);
         }
-        fds.push(PollFd::new(stop_fd, PollFlags::IN));
+        poll_fds.push(PollFd::new(stop_fd, PollFlags::IN));
         if teardown_deadline.is_some() && !torn_down_sent {
-            fds.push(PollFd::new(
+            poll_fds.push(PollFd::new(
                 cgroup.events_fd(),
                 PollFlags::PRI | PollFlags::ERR,
             ));
         }
-        if matches!(poll(&mut fds, timeout.as_ref()), Err(e) if e != rustix::io::Errno::INTR) {
+        if matches!(poll(&mut poll_fds, timeout.as_ref()), Err(error) if error != rustix::io::Errno::INTR)
+        {
             thread::sleep(Duration::from_millis(10));
         }
         if !exit_sent {
-            mem_watch.sample(cgroup);
+            memory_watch.sample(cgroup);
         }
         let _ = rustix::io::read(stop_fd, &mut [0u8; 8]);
     }

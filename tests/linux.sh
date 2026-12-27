@@ -1276,90 +1276,93 @@ bin=$1
 state=$2
 term_slice=$3
 tdir="$state/term"
-mkdir -p "$tdir"
+mkdir -p "$tdir" "$tdir/no-journal" "$tdir/spy-journal"
 export XDG_STATE_HOME="$tdir"
 oom_py='import pathlib; pathlib.Path("/proc/self/oom_score_adj").write_text("500"); b = bytearray(14 << 20); b[::4096] = b"1" * (len(b) // 4096)'
+rid() { awk '/^cede: receipt / {print $3}' "$1"; }
+wait_path() { for _ in {1..400}; do if test "$1" "$2"; then return 0; fi; sleep .01; done; return 1; }
 
-# 1. Job limit on direct scoped run (16 MiB): keeps stdout clean, prints one stderr notice.
-# A brief background sleep keeps the scope dir alive long enough to avoid the single-process ENODEV race here;
-# case 4 tests the vanished-files path deterministically.
+# 1. Direct scoped job limit (16 MiB): stdout stays clean, stderr prints one notice.
 rc=0
-"$bin" run --need-mib 1 --limit-mib 16 -- \
-  sh -c "sleep 0.3 & exec python3 -c 'print(\"clean-out\", flush=True); $oom_py'" \
-  >"$tdir/job.out" 2>"$tdir/job.err" || rc=$?
+"$bin" run --need-mib 1 --limit-mib 16 -- python3 -c "print('clean-out', flush=True); $oom_py" >"$tdir/job.out" 2>"$tdir/job.err" || rc=$?
 test "$rc" = 137
 printf 'clean-out\n' | cmp - "$tdir/job.out"
-job_id=$(awk '/^cede: receipt / {print $3}' "$tdir/job.err")
-"$bin" inspect "$job_id" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination.cause == "job_limit" and .termination.target == "command" and .termination.limit_cgroup == .boundary.cgroup and .termination.limit_bytes == 16777216' >/dev/null
+job_id=$(rid "$tdir/job.err")
+"$bin" inspect "$job_id" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == {cause:"job_limit", limit_cgroup:.boundary.cgroup, limit_bytes:16777216}' >/dev/null
 grep -F 'Files may have changed.' "$tdir/job.err" >/dev/null
 grep -F -- '--limit-mib' "$tdir/job.err" >/dev/null
-"$bin" explain "$job_id" | grep -F 'Files may have changed.' >/dev/null
 "$bin" explain "$job_id" | grep -F -- '--limit-mib' >/dev/null
 
-# 2. Killed child with main exiting 0 keeps exit 0 and records subprocess job_limit.
-"$bin" run --need-mib 1 --limit-mib 16 -- \
-  sh -c "trap '' TERM; printf 'main-ok\n'; python3 -c '$oom_py' || true; exit 0" \
-  >"$tdir/sub.out" 2>"$tdir/sub.err"
+# 2. Killed child with main exiting 0 keeps exit 0 and records job_limit.
+"$bin" run --need-mib 1 --limit-mib 16 -- sh -c "trap '' TERM; printf 'main-ok\n'; python3 -c '$oom_py' || true; exit 0" >"$tdir/sub.out" 2>"$tdir/sub.err"
 printf 'main-ok\n' | cmp - "$tdir/sub.out"
-sub_id=$(awk '/^cede: receipt / {print $3}' "$tdir/sub.err")
-"$bin" inspect "$sub_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .termination.cause == "job_limit" and .termination.target == "subprocess" and .termination.limit_bytes == 16777216' >/dev/null
-"$bin" explain "$sub_id" | grep -F 'another process in the job' >/dev/null
+sub_id=$(rid "$tdir/sub.err")
+"$bin" inspect "$sub_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .termination == {cause:"job_limit", limit_cgroup:.boundary.cgroup, limit_bytes:16777216}' >/dev/null
+"$bin" explain "$sub_id" | grep -F 'The command exited 0. The kernel killed a process in this job' >/dev/null
 
-# 3. Plain kill -9 gets no label; non-scoped direct run gets none; user.oomd_kill sets systemd_oomd.
+# 3. Plain kill -9 and non-scoped direct runs get no label; user.oomd_kill sets systemd_oomd.
 rc=0
 "$bin" run --need-mib 1 --limit-mib 16 -- sh -c 'kill -9 $$' 2>"$tdir/k9.err" || rc=$?
 test "$rc" = 137
-"$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$tdir/k9.err")" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == null' >/dev/null
+"$bin" inspect "$(rid "$tdir/k9.err")" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == null' >/dev/null
 rc=0
-systemd-run --user --quiet --collect --scope --slice="$term_slice" -p MemoryMax=16M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- \
-  "$bin" run --need-mib 1 -- python3 -c "$oom_py" 2>"$tdir/noscope.err" || rc=$?
+systemd-run --user --quiet --collect --scope --slice="$term_slice" -p MemoryMax=16M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- "$bin" run --need-mib 1 -- python3 -c "$oom_py" 2>"$tdir/noscope.err" || rc=$?
 test "$rc" = 137
-"$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$tdir/noscope.err")" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == null' >/dev/null
+"$bin" inspect "$(rid "$tdir/noscope.err")" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == null' >/dev/null
 rc=0
 "$bin" run --need-mib 1 --limit-mib 16 -- python3 -c 'import os, pathlib; cg = pathlib.Path("/proc/self/cgroup").read_text().strip().split("0::", 1)[1]; os.setxattr("/sys/fs/cgroup" + cg, "user.oomd_kill", b"1"); os.kill(os.getpid(), 9)' 2>"$tdir/oomd.err" || rc=$?
 test "$rc" = 137
-oomd_id=$(awk '/^cede: receipt / {print $3}' "$tdir/oomd.err")
-"$bin" inspect "$oomd_id" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == {cause:"systemd_oomd", target:"command"}' >/dev/null
+oomd_id=$(rid "$tdir/oomd.err")
+"$bin" inspect "$oomd_id" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == {cause:"systemd_oomd"}' >/dev/null
 "$bin" explain "$oomd_id" | grep -F 'wait or run less at once' >/dev/null
 if "$bin" explain "$oomd_id" | grep -F -- '--limit-mib'; then exit 1; fi
 
-# 4. Files vanishing before exit falls back to user journal ("memory"), or records nothing if journal fails.
-mkdir -p "$tdir/no-journal"
+# 4. Vanished files: skip journal on ordinary exit, recover unique job_limit, keep memory with sibling OOM, or record nothing when journal fails.
 printf '#!/bin/sh\nexit 1\n' >"$tdir/no-journal/journalctl"
-chmod +x "$tdir/no-journal/journalctl"
+printf '#!/bin/sh\ntouch "%s/journal-hit"\nexit 0\n' "$tdir" >"$tdir/spy-journal/journalctl"
+chmod +x "$tdir/no-journal/journalctl" "$tdir/spy-journal/journalctl"
 vanish_case() {
-  local name=$1 path_prefix=$2 want=$3
-  rm -f "$tdir/$name.cg" "$tdir/$name.go"
-  PATH="${path_prefix}$PATH" "$bin" run --need-mib 1 --limit-mib 16 -- python3 -c "import pathlib, time; pathlib.Path('$tdir/$name.cg').write_text(pathlib.Path('/proc/self/cgroup').read_text().strip().split('0::', 1)[1]); [time.sleep(0.005) for _ in iter(lambda: not pathlib.Path('$tdir/$name.go').exists(), False)]; $oom_py" 2>"$tdir/$name.err" &
+  local name=$1 path_prefix=$2 body=$3 sib=$4 want=$5 expect_rc=$6
+  rm -f "$tdir/$name.cg" "$tdir/$name.go" "$tdir/journal-hit"
+  PATH="${path_prefix}$PATH" "$bin" run --need-mib 1 --limit-mib 16 -- python3 -c "import pathlib, time; pathlib.Path('$tdir/$name.cg').write_text(pathlib.Path('/proc/self/cgroup').read_text().strip().split('0::', 1)[1]); [time.sleep(0.005) for _ in iter(lambda: not pathlib.Path('$tdir/$name.go').exists(), False)]; $body" 2>"$tdir/$name.err" &
   local cpid=$!
-  for _ in {1..400}; do if test -s "$tdir/$name.cg"; then break; fi; sleep .01; done
+  wait_path -s "$tdir/$name.cg"
   local cg
   cg=$(<"$tdir/$name.cg")
   kill -STOP "$cpid"
   touch "$tdir/$name.go"
   for _ in {1..400}; do if test ! -e "/sys/fs/cgroup$cg"; then break; fi; sleep .01; done
   test ! -e "/sys/fs/cgroup$cg"
+  if [[ $sib == sibling ]]; then
+    systemd-run --user --quiet --collect --scope --slice="$term_slice" -p MemoryMax=16M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- python3 -c "$oom_py" || true
+  fi
   kill -CONT "$cpid"
   local vrc=0
   wait "$cpid" || vrc=$?
-  test "$vrc" = 137
+  test "$vrc" = "$expect_rc"
   local vid
-  vid=$(awk '/^cede: receipt / {print $3}' "$tdir/$name.err")
-  if [[ $want == memory ]]; then
-    "$bin" inspect "$vid" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == {cause:"memory", target:"command"}' >/dev/null
+  vid=$(rid "$tdir/$name.err")
+  if [[ $want == job_limit ]]; then
+    "$bin" inspect "$vid" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == {cause:"job_limit", limit_cgroup:.boundary.cgroup, limit_bytes:16777216}' >/dev/null
+  elif [[ $want == memory ]]; then
+    "$bin" inspect "$vid" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == {cause:"memory"}' >/dev/null
   else
-    "$bin" inspect "$vid" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == null' >/dev/null
+    "$bin" inspect "$vid" --json | jq -e '.termination == null' >/dev/null
   fi
 }
-vanish_case vanish-ok "" memory
-vanish_case vanish-nojournal "$tdir/no-journal:" none
+vanish_case vanish-ordinary "$tdir/spy-journal:" "pass" none none 0
+test ! -e "$tdir/journal-hit"
+vanish_case vanish-ok "" "$oom_py" none job_limit 137
+vanish_case vanish-sibling "" "$oom_py" sibling memory 137
+vanish_case vanish-nojournal "$tdir/no-journal:" "$oom_py" none none 137
 
 # 5. Shared 32 MiB slice limit labels victim shared_limit and leaves innocent siblings unlabelled.
 tsvc="$tdir/svc"
 mkdir -p "$tsvc"
+export XDG_STATE_HOME="$tsvc"
 sib_pid=''
 k9sib_pid=''
-(cd / && XDG_STATE_HOME="$tsvc" exec "$bin" serve) >"$tsvc/owner.log" 2>&1 &
+(cd / && exec "$bin" serve) >"$tsvc/owner.log" 2>&1 &
 tsvc_pid=$!
 cleanup_tsvc() {
   touch "$tsvc/sib-rel" 2>/dev/null || true
@@ -1369,29 +1372,29 @@ cleanup_tsvc() {
 }
 trap cleanup_tsvc EXIT
 for _ in {1..400}; do if grep -q ready "$tsvc/owner.log"; then break; fi; sleep .01; done
-XDG_STATE_HOME="$tsvc" "$bin" run --service --need-mib 4 -- python3 -c "import pathlib, time; b = bytearray(6 << 20); b[::4096] = b'1' * (len(b) // 4096); pathlib.Path('$tsvc/sib-ready').touch(); [time.sleep(0.01) for _ in iter(lambda: not pathlib.Path('$tsvc/sib-rel').exists(), False)]" 2>"$tsvc/sib.err" &
+"$bin" run --service --need-mib 4 -- python3 -c "import pathlib, time; b = bytearray(6 << 20); b[::4096] = b'1' * (len(b) // 4096); pathlib.Path('$tsvc/sib-ready').touch(); [time.sleep(0.01) for _ in iter(lambda: not pathlib.Path('$tsvc/sib-rel').exists(), False)]" 2>"$tsvc/sib.err" &
 sib_pid=$!
-for _ in {1..400}; do if test -e "$tsvc/sib-ready"; then break; fi; sleep .01; done
-XDG_STATE_HOME="$tsvc" "$bin" run --service --need-mib 1 -- sh -c "echo \$\$ >'$tsvc/k9sib.pid'; sleep 20" 2>"$tsvc/k9sib.err" &
+wait_path -e "$tsvc/sib-ready"
+"$bin" run --service --need-mib 1 -- sh -c "echo \$\$ >'$tsvc/k9sib.pid'; sleep 20" 2>"$tsvc/k9sib.err" &
 k9sib_pid=$!
-for _ in {1..400}; do if test -s "$tsvc/k9sib.pid"; then break; fi; sleep .01; done
+wait_path -s "$tsvc/k9sib.pid"
 rc=0
-XDG_STATE_HOME="$tsvc" "$bin" run --service --need-mib 4 -- sh -c "sleep 0.3 & exec python3 -c '$oom_py'" 2>"$tsvc/vic.err" || rc=$?
+"$bin" run --service --need-mib 4 -- sh -c "sleep 0.3 & exec python3 -c '$oom_py'" 2>"$tsvc/vic.err" || rc=$?
 test "$rc" = 137
-vic_id=$(awk '/^cede: receipt / {print $3}' "$tsvc/vic.err")
-XDG_STATE_HOME="$tsvc" "$bin" inspect "$vic_id" --json | jq -e --arg sl "/$term_slice" '.outcome == {kind:"signaled", signal:9} and .termination.cause == "shared_limit" and .termination.target == "command" and (.termination.limit_cgroup | endswith($sl)) and .termination.limit_bytes == 33554432' >/dev/null
-XDG_STATE_HOME="$tsvc" "$bin" explain "$vic_id" | grep -F 'wait or run less at once' >/dev/null
-if XDG_STATE_HOME="$tsvc" "$bin" explain "$vic_id" | grep -F -- '--limit-mib'; then exit 1; fi
+vic_id=$(rid "$tsvc/vic.err")
+"$bin" inspect "$vic_id" --json | jq -e --arg sl "/$term_slice" '.outcome == {kind:"signaled", signal:9} and .termination.cause == "shared_limit" and (.termination.limit_cgroup | endswith($sl)) and .termination.limit_bytes == 33554432' >/dev/null
+"$bin" explain "$vic_id" | grep -F 'wait or run less at once' >/dev/null
+if "$bin" explain "$vic_id" | grep -F -- '--limit-mib'; then exit 1; fi
 kill -9 "$(<"$tsvc/k9sib.pid")"
 rc=0
 wait "$k9sib_pid" || rc=$?
 k9sib_pid=''
 test "$rc" = 137
-XDG_STATE_HOME="$tsvc" "$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$tsvc/k9sib.err")" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == null' >/dev/null
+"$bin" inspect "$(rid "$tsvc/k9sib.err")" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == null' >/dev/null
 touch "$tsvc/sib-rel"
 wait "$sib_pid"
 sib_pid=''
-XDG_STATE_HOME="$tsvc" "$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$tsvc/sib.err")" --json | jq -e '.outcome == {kind:"exited", code:0} and .termination == null' >/dev/null
+"$bin" inspect "$(rid "$tsvc/sib.err")" --json | jq -e '.outcome == {kind:"exited", code:0} and .termination == null' >/dev/null
 TERMSCRIPT
 echo 'PASS: termination causes proven across job limit, shared limit, subprocess exit 0, oomd xattr, vanished files, and innocent siblings'
 
