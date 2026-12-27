@@ -1384,8 +1384,9 @@ vanish_case vanish-nojournal "$tdir/no-journal:" "$oom_py" none none 137
 # The service, its clients and three jobs share it, so leave room for everything but the victim.
 # The kernel can kill a second process before the first one's memory comes back.
 # These idle processes are its next choice, so it does not take an innocent job.
+# Use the highest scores, because GitHub's runner starts every step at 500.
 decoys=()
-for _ in 1 2 3 4 5 6; do sh -c 'echo 400 >/proc/self/oom_score_adj; exec sleep 60' & decoys+=($!); done
+for _ in 1 2 3 4 5 6; do sh -c 'echo 900 >/proc/self/oom_score_adj; exec sleep 60' & decoys+=($!); done
 tsvc="$tdir/svc"
 mkdir -p "$tsvc"
 export XDG_STATE_HOME="$tsvc"
@@ -1412,7 +1413,7 @@ rc=0
 # Mark the victim before Python starts. If memory runs out while it loads, the
 # kernel must still pick it and not the innocent job.
 fill_py='b = bytearray(64 << 20); b[::4096] = b"1" * (len(b) // 4096)'
-"$bin" run --service --need-mib 4 -- sh -c 'sleep 5 & echo 500 >/proc/self/oom_score_adj; exec python3 -c "$1"' _ "$fill_py" 2>"$tsvc/vic.err" || rc=$?
+"$bin" run --service --need-mib 4 -- sh -c 'sleep 5 & echo 1000 >/proc/self/oom_score_adj; exec python3 -c "$1"' _ "$fill_py" 2>"$tsvc/vic.err" || rc=$?
 test "$rc" = 137
 vic_id=$(rid "$tsvc/vic.err")
 check_shared() {
@@ -1422,7 +1423,7 @@ check_shared "$vic_id"
 "$bin" explain "$vic_id" | grep -F 'wait or run less at once' >/dev/null
 if "$bin" explain "$vic_id" | grep -F -- '--limit-mib'; then exit 1; fi
 # The same when systemd removes the scope before Cede can read its counters.
-"$bin" run --service --need-mib 4 -- sh -c 'echo 500 >/proc/self/oom_score_adj; cat /proc/self/cgroup >"$2"; while ! test -e "$3"; do sleep .01; done; exec python3 -c "$1"' _ "$fill_py" "$tsvc/gone.cg" "$tsvc/gone.go" 2>"$tsvc/gone.err" &
+"$bin" run --service --need-mib 4 -- sh -c 'echo 1000 >/proc/self/oom_score_adj; cat /proc/self/cgroup >"$2"; while ! test -e "$3"; do sleep .01; done; exec python3 -c "$1"' _ "$fill_py" "$tsvc/gone.cg" "$tsvc/gone.go" 2>"$tsvc/gone.err" &
 gone_pid=$!
 wait_path -s "$tsvc/gone.cg"
 gone_cg=$(sed -n 's/^0:://p' "$tsvc/gone.cg")
