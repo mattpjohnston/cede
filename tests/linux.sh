@@ -1282,7 +1282,7 @@ tdir="$state/term"
 report_failure() {
   local line=$1 newest
   echo "Kill cause check failed at script line $line." >&2
-  newest=$(ls -t "$tdir"/cede/*.json "$tdir"/svc/cede/*.json 2>/dev/null | head -n 1)
+  newest=$(ls -t "$tdir"/cede/*.json "$tdir"/svc/cede/*.json 2>/dev/null | head -n 1 || true)
   if [[ -n $newest ]]; then jq -c '{outcome, termination}' "$newest" >&2; fi
 }
 set -o errtrace
@@ -1357,7 +1357,7 @@ vanish_case() {
   local vid
   vid=$(rid "$tdir/$name.err")
   if [[ $want == job_limit ]]; then
-    "$bin" inspect "$vid" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == {cause:"job_limit", limit_cgroup:.boundary.cgroup, limit_bytes:16777216}' >/dev/null
+    "$bin" inspect "$vid" --json | jq -e --argjson rc "$expect_rc" '.outcome == (if $rc == 0 then {kind:"exited", code:0} else {kind:"signaled", signal:9} end) and .termination == {cause:"job_limit", limit_cgroup:.boundary.cgroup, limit_bytes:16777216}' >/dev/null
   elif [[ $want == memory ]]; then
     "$bin" inspect "$vid" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == {cause:"memory"}' >/dev/null
   else
@@ -1368,6 +1368,10 @@ vanish_case vanish-ordinary "$tdir/spy-journal:" "pass" none none 0
 test ! -e "$tdir/journal-hit"
 vanish_case vanish-ok "" "$oom_py" none job_limit 137
 vanish_case vanish-late "$tdir/late-journal:" "$oom_py" none job_limit 137
+# The same, when a child is killed and the job itself exits 0. Only the first three answers are empty.
+child_oom='import os, signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); pid = os.fork(); pid or (open("/proc/self/oom_score_adj", "w").write("500"), bytearray(b"1") * (14 << 20)); pid and os.waitpid(pid, 0)'
+printf 'x\nx\nx\nx\nx\n' >"$tdir/late-calls"
+vanish_case vanish-late-child "$tdir/late-journal:" "$child_oom" none job_limit 0
 vanish_case vanish-sibling "" "$oom_py" sibling memory 137
 vanish_case vanish-nojournal "$tdir/no-journal:" "$oom_py" none none 137
 
