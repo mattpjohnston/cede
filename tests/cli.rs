@@ -3006,6 +3006,185 @@ fn guard_receipts_render_across_views() {
 }
 
 #[test]
+fn stopped_on_disconnect_receipts_validate_and_render_across_views() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let json = |args| {
+        serde_json::from_slice::<serde_json::Value>(&run_cede(state.path(), args).stdout).unwrap()
+    };
+    let text = |args| String::from_utf8(run_cede(state.path(), args).stdout).unwrap();
+    let views: [&[&str]; 3] = [
+        &["inspect", ID],
+        &["explain", ID],
+        &["status", "--recent", "1"],
+    ];
+
+    let base = termination_base_receipt();
+    std::fs::write(&file, base.to_string()).unwrap();
+    for val in [
+        json(&["inspect", ID, "--json"]),
+        json(&["explain", ID, "--json"]),
+        json(&["status", "--recent", "1", "--json"])["recent"][0].clone(),
+    ] {
+        assert!(val.get("stopped_on_disconnect").is_none());
+    }
+
+    for (outcome, with_guard, lead) in [
+        (
+            serde_json::json!({"kind": "signaled", "signal": 15}),
+            false,
+            "Signal 15 ended the command.",
+        ),
+        (
+            serde_json::json!({"kind": "exited", "code": 0}),
+            true,
+            "The command exited 0.",
+        ),
+    ] {
+        let mut r = base.clone();
+        r["outcome"] = outcome;
+        r["stopped_on_disconnect"] = serde_json::json!(true);
+        if with_guard {
+            r["guard"] =
+                serde_json::json!({"stopped": false, "pause_count": 1, "pause_total_ms": 500});
+        }
+        std::fs::write(&file, r.to_string()).unwrap();
+        assert_eq!(
+            json(&["inspect", ID, "--json"])["stopped_on_disconnect"],
+            true
+        );
+        assert!(
+            json(&["inspect", ID, "--json"])
+                .get("termination")
+                .is_none()
+        );
+        assert_eq!(
+            json(&["explain", ID, "--json"])["stopped_on_disconnect"],
+            true
+        );
+        assert_eq!(
+            json(&["status", "--recent", "1", "--json"])["recent"][0]["stopped_on_disconnect"],
+            true
+        );
+        for cmd in views {
+            let out = text(cmd);
+            assert!(
+                out.contains("Cede stopped this job because its client disconnected."),
+                "{out}"
+            );
+            assert!(!out.contains("owner cancelled"), "{out}");
+        }
+        let exp = text(&["explain", ID]);
+        assert!(exp.contains(lead) && exp.contains("Files may have changed."));
+        assert!(exp.contains("decide whether to run it again"));
+    }
+}
+
+#[test]
+fn stopped_on_disconnect_pre_launch_receipts_render_across_views() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let json = |args| {
+        serde_json::from_slice::<serde_json::Value>(&run_cede(state.path(), args).stdout).unwrap()
+    };
+    let text = |args| String::from_utf8(run_cede(state.path(), args).stdout).unwrap();
+    let views: [&[&str]; 3] = [
+        &["inspect", ID],
+        &["explain", ID],
+        &["status", "--recent", "1"],
+    ];
+    let base = termination_base_receipt();
+    for (outcome, wait, want, forbid) in [
+        (
+            serde_json::json!({"kind": "cancelled"}),
+            Some(serde_json::json!({
+                "queued_at_unix_ms": 1, "deadline_unix_ms": 1001, "wait_ms": 1000,
+                "ended_at_unix_ms": 500, "reason": "memory", "resolution": "cancelled"
+            })),
+            "Cede removed the queued request because its client disconnected.",
+            "Cede cancelled the queued request",
+        ),
+        (
+            serde_json::json!({"kind": "launch_failed"}),
+            None,
+            "Cede stopped the request before launch because its client disconnected.",
+            "Cede could not start the command.",
+        ),
+    ] {
+        let mut r = base.clone();
+        r["outcome"] = outcome;
+        if let Some(w) = wait {
+            r["wait"] = w;
+        }
+        r["stopped_on_disconnect"] = serde_json::json!(true);
+        std::fs::write(&file, r.to_string()).unwrap();
+        assert_eq!(
+            json(&["inspect", ID, "--json"])["stopped_on_disconnect"],
+            true
+        );
+        for cmd in views {
+            let out = text(cmd);
+            assert!(out.contains(want) && !out.contains(forbid), "{out}");
+        }
+    }
+}
+
+#[test]
+fn stopped_on_disconnect_receipts_reject_inconsistent_fields() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let base = termination_base_receipt();
+    for mut bad in [
+        {
+            let mut r = base.clone();
+            r["outcome"] = serde_json::json!({"kind": "uncollected"});
+            r
+        },
+        {
+            let mut r = base.clone();
+            r["outcome"] = serde_json::json!({"kind": "deferred", "reason": "busy"});
+            r
+        },
+        {
+            let mut r = base.clone();
+            r["termination"] = serde_json::json!({"cause": "owner_cancel"});
+            r
+        },
+        {
+            let mut r = base.clone();
+            r["guard"] =
+                serde_json::json!({"stopped": true, "pause_count": 1, "pause_total_ms": 1000});
+            r
+        },
+        {
+            let mut r = base;
+            r["outcome"] = serde_json::json!({"kind": "launch_failed"});
+            let mut recheck = r["memory"].clone();
+            recheck["cgroup_free_bytes"] = serde_json::json!(0);
+            recheck["headroom_bytes"] = serde_json::json!(0);
+            recheck["limits"][0]["current_bytes"] = serde_json::json!(16_777_216);
+            r["recheck_memory"] = recheck;
+            r
+        },
+    ] {
+        bad["stopped_on_disconnect"] = serde_json::json!(true);
+        std::fs::write(&file, bad.to_string()).unwrap();
+        assert!(
+            !run_cede(state.path(), &["inspect", ID, "--json"])
+                .status
+                .success(),
+            "accepted invalid stopped_on_disconnect receipt: {bad}"
+        );
+    }
+}
+
+#[test]
 fn termination_receipts_reject_inconsistent_fields() {
     let state = tempdir().unwrap();
     let dir = state.path().join("cede");

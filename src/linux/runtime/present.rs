@@ -163,6 +163,7 @@ pub(super) fn build_receipt(
                 hold,
                 termination: None,
                 guard: None,
+                stopped_on_disconnect: false,
                 service: true,
             };
             meta.reading = Some(reading);
@@ -312,6 +313,7 @@ pub(super) fn build_receipt(
                     hold,
                     termination: None,
                     guard: None,
+                    stopped_on_disconnect: false,
                     service: true,
                 };
                 meta.finalizing_receipt = Some(receipt.clone());

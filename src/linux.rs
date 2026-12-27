@@ -649,6 +649,7 @@ fn build_receipt_at(
         hold: None,
         termination: None,
         guard: None,
+        stopped_on_disconnect: false,
         service: false,
     })
 }

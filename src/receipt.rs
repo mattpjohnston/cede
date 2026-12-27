@@ -740,6 +740,8 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<GuardRecord>,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub stopped_on_disconnect: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub service: bool,
 }
 
@@ -1554,6 +1556,27 @@ impl Receipt {
         Ok(())
     }
 
+    fn validate_stopped_on_disconnect(&self) -> Result<()> {
+        if !self.stopped_on_disconnect {
+            return Ok(());
+        }
+        let outcome_ok = matches!(
+            self.outcome,
+            Outcome::Cancelled
+                | Outcome::LaunchFailed
+                | Outcome::Exited { .. }
+                | Outcome::Signaled { .. }
+        );
+        let cause_ok = self.termination.is_none()
+            && !self.guard.is_some_and(|g| g.stopped)
+            && self.recheck_memory.is_none();
+        ensure!(
+            outcome_ok && cause_ok,
+            "The disconnect stop record disagrees with the receipt."
+        );
+        Ok(())
+    }
+
     pub fn validate(&self, id: Uuid) -> Result<()> {
         ensure!(
             self.id == id && self.schema == CURRENT_SCHEMA,
@@ -1567,6 +1590,7 @@ impl Receipt {
         self.validate_hold()?;
         self.validate_termination()?;
         self.validate_guard()?;
+        self.validate_stopped_on_disconnect()?;
         // A busy slot takes precedence over headroom.
         let fits = budget.decide(self.requested_bytes, true) == Decision::Admit;
         let consistent = match self.outcome {
@@ -1861,6 +1885,14 @@ impl Receipt {
         }
     }
 
+    pub const fn disconnect_stop_sentence() -> &'static str {
+        "Cede stopped this job because its client disconnected."
+    }
+
+    pub const fn disconnect_stop_advice() -> &'static str {
+        "Check what changed before you decide whether to run it again."
+    }
+
     pub fn termination_summary(&self) -> Option<(String, &'static str)> {
         let lead = match self.outcome {
             Outcome::Exited { code } => format!("The command exited {code}. "),
@@ -1880,6 +1912,15 @@ impl Receipt {
                     GuardRecord::stop_sentence()
                 ),
                 GuardRecord::stop_advice(),
+            ));
+        }
+        if self.stopped_on_disconnect {
+            return Some((
+                format!(
+                    "{lead}{} Files may have changed.",
+                    Self::disconnect_stop_sentence()
+                ),
+                Self::disconnect_stop_advice(),
             ));
         }
         None
@@ -1922,6 +1963,10 @@ impl Receipt {
                 }
             }
             Outcome::Deferred { reason } => self.fmt_deferred(f, reason),
+            Outcome::Cancelled if self.stopped_on_disconnect => writeln!(
+                f,
+                "The command did not start. Cede removed the queued request because its client disconnected."
+            ),
             Outcome::Cancelled => writeln!(
                 f,
                 "The command did not start. Cede cancelled the queued request before it started."
@@ -1929,6 +1974,10 @@ impl Receipt {
             Outcome::Uncollected => writeln!(
                 f,
                 "Cede has no final result. Check whether the command ran and what it changed before you retry."
+            ),
+            Outcome::LaunchFailed if self.stopped_on_disconnect => writeln!(
+                f,
+                "The command did not start. Cede stopped the request before launch because its client disconnected."
             ),
             Outcome::LaunchFailed => writeln!(f, "Cede could not start the command."),
             Outcome::Exited { code } => writeln!(f, "The command exited {code}."),
