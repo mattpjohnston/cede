@@ -93,7 +93,9 @@ IDs.
   makes a queued request unable to fit even when idle. Check `outcome.kind` in
   the receipt to tell which happened.
 - Child exit code (`0` to `255`) or `128 + signal`: The command started and
-  finished with that status or signal.
+  finished with that status or signal. If the job was killed for memory or
+  cancelled, and Cede has proof, `termination.cause` in the receipt says so.
+  Retry with a higher `--limit-mib` only when the cause is `job_limit`.
 
 Repeat the launch with `--need-mib 129 --limit-mib 128`. The scope cannot
 accommodate the request. Cede returns 75 without starting the command. Compare

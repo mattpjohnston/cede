@@ -100,6 +100,24 @@ Cede saves a receipt with a random ID. If the request fits, Cede records
 system can establish a launch failure, an exit or a signal. A signal alone
 does not explain why the child died.
 
+A receipt can name the cause in `termination`, beside an unchanged `outcome`.
+Cede writes it only for a job in its own scope, and only with evidence:
+
+- `job_limit` or `shared_limit`: the kernel's counters show a kill in this job,
+  and which memory limit ran out. The limit's cgroup and size are recorded when
+  known.
+- `systemd_oomd`: systemd-oomd marked the job's cgroup, or the user journal
+  names the job's unit.
+- `memory`: a process in the job was killed for memory, but Cede cannot tell
+  which limit ran out or whether the whole host did.
+- `owner_cancel`: Cede accepted a cancel before the job exited and found no
+  memory kill.
+
+systemd can remove a scope before Cede reads its counters. Cede then checks the
+parent slice's counters, and asks the user journal about this unit only if they
+show a kill. The parent's counters name the job's own limit only when this was
+the only kill under that slice. Without proof there is no `termination`.
+
 Cede serialises updates to the receipt directory. It writes a private temporary
 file, syncs it, renames it and syncs the directory. When space runs out, Cede
 removes the oldest completed records first. If every record is unresolved,
