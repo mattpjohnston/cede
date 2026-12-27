@@ -1,9 +1,31 @@
+use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_cede");
 const ID: &str = "e090db56-65b6-4361-82e1-56a379169660";
+
+fn quiet_host_readings() -> &'static Path {
+    static FILE: OnceLock<tempfile::NamedTempFile> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut f,
+            br#"{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}"#,
+        )
+        .unwrap();
+        f
+    })
+    .path()
+}
+
+fn cede_cmd() -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.env("CEDE_TEST_HOST_READINGS", quiet_host_readings());
+    cmd
+}
 
 #[test]
 fn invalid_input_is_not_a_resource_decision() {
@@ -23,7 +45,7 @@ fn invalid_input_is_not_a_resource_decision() {
         vec!["serve", "--max-running", "0"],
         vec!["serve", "--max-running", "65"],
     ] {
-        let mut child = Command::new(BIN)
+        let mut child = cede_cmd()
             .env("XDG_STATE_HOME", state.path())
             .args(&args)
             .stdout(Stdio::piped())
@@ -49,7 +71,7 @@ fn invalid_input_is_not_a_resource_decision() {
 fn inspect_rejects_missing_mismatched_or_inconsistent_receipts() {
     let state = tempdir().unwrap();
     let inspect = || {
-        Command::new(BIN)
+        cede_cmd()
             .env("XDG_STATE_HOME", state.path())
             .args(["inspect", ID, "--json"])
             .output()
@@ -106,7 +128,7 @@ fn inspect_rejects_missing_mismatched_or_inconsistent_receipts() {
         let mut sample = receipt.clone();
         sample["outcome"] = outcome;
         std::fs::write(&file, sample.to_string()).unwrap();
-        let human = Command::new(BIN)
+        let human = cede_cmd()
             .env("XDG_STATE_HOME", state.path())
             .args(["inspect", ID])
             .output()
@@ -158,7 +180,7 @@ fn inspect_validates_schema_3_boundaries() {
     std::fs::create_dir(&dir).unwrap();
     let file = dir.join(format!("{ID}.json"));
     let inspect = || {
-        Command::new(BIN)
+        cede_cmd()
             .env("XDG_STATE_HOME", state.path())
             .args(["inspect", ID, "--json"])
             .output()
@@ -193,7 +215,7 @@ fn inspect_validates_schema_3_boundaries() {
     });
     std::fs::write(&file, scoped.to_string()).unwrap();
     assert!(inspect().status.success());
-    let human_scoped = Command::new(BIN)
+    let human_scoped = cede_cmd()
         .env("XDG_STATE_HOME", state.path())
         .args(["inspect", ID])
         .output()
@@ -254,7 +276,7 @@ fn inspect_validates_reserved_bytes() {
     std::fs::create_dir(&dir).unwrap();
     let file = dir.join(format!("{ID}.json"));
     let inspect = || {
-        Command::new(BIN)
+        cede_cmd()
             .env("XDG_STATE_HOME", state.path())
             .args(["inspect", ID, "--json"])
             .output()
@@ -283,7 +305,7 @@ fn inspect_validates_reserved_bytes() {
     });
     std::fs::write(&file, reserved.to_string()).unwrap();
     assert!(inspect().status.success());
-    let human_reserved = Command::new(BIN)
+    let human_reserved = cede_cmd()
         .env("XDG_STATE_HOME", state.path())
         .args(["inspect", ID])
         .output()
@@ -377,7 +399,7 @@ fn explain_marks_offline_uncollected_receipts_stale() {
         "outcome": {"kind": "uncollected"}
     });
     std::fs::write(&file, uncollected.to_string()).unwrap();
-    let explain_json = Command::new(BIN)
+    let explain_json = cede_cmd()
         .env("XDG_STATE_HOME", state.path())
         .args(["explain", ID, "--json"])
         .output()
@@ -393,7 +415,7 @@ fn explain_marks_offline_uncollected_receipts_stale() {
         parsed["permissions"],
         serde_json::json!(["inspect", "explain"])
     );
-    let explain_text = Command::new(BIN)
+    let explain_text = cede_cmd()
         .env("XDG_STATE_HOME", state.path())
         .args(["explain", ID])
         .output()
@@ -407,7 +429,7 @@ fn explain_marks_offline_uncollected_receipts_stale() {
 }
 
 fn run_cede(state: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(BIN)
+    cede_cmd()
         .env("XDG_STATE_HOME", state)
         .args(args)
         .output()
@@ -548,7 +570,7 @@ fn write_offline_receipt(
 fn status_reports_real_timestamp_when_stopped_and_empty() {
     let state = tempdir().unwrap();
 
-    let empty_status = Command::new(BIN)
+    let empty_status = cede_cmd()
         .env("XDG_STATE_HOME", state.path())
         .args(["status", "--json"])
         .output()
@@ -562,7 +584,7 @@ fn status_reports_real_timestamp_when_stopped_and_empty() {
     assert_eq!(parsed["workloads"], serde_json::json!([]));
     assert!(parsed.get("recent").is_none());
 
-    let empty_recent = Command::new(BIN)
+    let empty_recent = cede_cmd()
         .env("XDG_STATE_HOME", state.path())
         .args(["status", "--recent", "--json"])
         .output()
@@ -640,7 +662,7 @@ fn status_and_doctor_scan_offline_receipts_and_discover_recent() {
         &serde_json::json!({"kind": "launch_failed"}),
     );
 
-    let status_plain = Command::new(BIN)
+    let status_plain = cede_cmd()
         .env("XDG_STATE_HOME", state.path())
         .args(["status", "--json"])
         .output()
@@ -652,7 +674,7 @@ fn status_and_doctor_scan_offline_receipts_and_discover_recent() {
     assert_eq!(plain["workloads"][0]["id"], id_uncollected);
     assert!(plain.get("recent").is_none());
 
-    let status_recent_2 = Command::new(BIN)
+    let status_recent_2 = cede_cmd()
         .env("XDG_STATE_HOME", state.path())
         .args(["status", "--recent", "2", "--json"])
         .output()
@@ -668,7 +690,7 @@ fn status_and_doctor_scan_offline_receipts_and_discover_recent() {
     assert_eq!(recent_arr[1]["state"], "deferred");
     assert_eq!(recent_arr[1]["stale"], false);
 
-    let status_recent_all = Command::new(BIN)
+    let status_recent_all = cede_cmd()
         .env("XDG_STATE_HOME", state.path())
         .args(["status", "--recent", "--json"])
         .output()
@@ -682,7 +704,7 @@ fn status_and_doctor_scan_offline_receipts_and_discover_recent() {
     assert_eq!(all_arr[2]["id"], id_exited);
     assert_eq!(all_arr[2]["state"], "completed");
 
-    let status_text = Command::new(BIN)
+    let status_text = cede_cmd()
         .env("XDG_STATE_HOME", state.path())
         .args(["status", "--recent", "2"])
         .output()
@@ -696,7 +718,7 @@ fn status_and_doctor_scan_offline_receipts_and_discover_recent() {
     assert!(text.contains("129 MiB (135266304 bytes)"));
     assert!(text.contains("ago)"));
 
-    let doctor_json = Command::new(BIN)
+    let doctor_json = cede_cmd()
         .env("XDG_STATE_HOME", state.path())
         .args(["doctor", "--json"])
         .output()
@@ -2964,13 +2986,14 @@ fn hold_receipts_validate_and_render_across_views() {
             "25.50%",
         ),
         (
-            r#"{"kind":"disk_pressure","avg10_percent":32.0,"hold_above_percent":30.0,"resume_below_percent":15.0}"#,
-            "32.00%",
+            r#"{"kind":"disk_pressure","avg10_percent":62.0,"hold_above_percent":60.0,"resume_below_percent":30.0}"#,
+            "62.00%",
         ),
         (
             r#"{"kind":"disk_space","target":"working_dir","available_bytes":100,"total_bytes":10000,"floor_bytes":500}"#,
             "working directory filesystem",
         ),
+        (r#"{"kind":"pacing"}"#, "two seconds apart"),
     ] {
         let mut r = base.clone();
         r["hold"] = serde_json::from_str(hold_json).unwrap();
@@ -2985,6 +3008,29 @@ fn hold_receipts_validate_and_render_across_views() {
         let exp = run_cede(state.path(), &["explain", ID]);
         assert!(exp.status.success());
         assert!(String::from_utf8_lossy(&exp.stdout).contains(phrase));
+    }
+    // A job that waited for a hold and then ran keeps the hold in its saved receipt.
+    let mut ran_after_hold = base.clone();
+    ran_after_hold["outcome"] = serde_json::json!({"kind": "exited", "code": 0});
+    ran_after_hold["wait"] = serde_json::json!({
+        "queued_at_unix_ms": 1, "deadline_unix_ms": 5000, "wait_ms": 4999,
+        "ended_at_unix_ms": 2000, "reason": "busy", "resolution": "admitted"
+    });
+    ran_after_hold["hold"] = serde_json::json!({
+        "kind": "memory_pressure", "avg10_percent": 25.0,
+        "hold_above_percent": 20.0, "resume_below_percent": 10.0
+    });
+    std::fs::write(&file, ran_after_hold.to_string()).unwrap();
+    for cmd in [&["inspect", ID][..], &["explain", ID][..]] {
+        let out = run_cede(state.path(), cmd);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let txt = String::from_utf8_lossy(&out.stdout);
+        assert!(txt.contains("host memory pressure to fall"), "{txt}");
+        assert!(!txt.contains("a free place to run"), "{txt}");
     }
     for (outcome_json, hold_json) in [
         (

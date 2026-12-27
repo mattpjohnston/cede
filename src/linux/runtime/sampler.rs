@@ -64,6 +64,7 @@ pub(super) fn to_scheduler_sample(
         slot_free,
         scope_usage,
         host: cede::HostReadings::default(),
+        host_observed_ns: 0,
         job_disks: BTreeMap::new(),
     }
 }
@@ -110,6 +111,27 @@ pub(super) fn sampler_loop_with(
     sample_memory: impl FnMut() -> anyhow::Result<MemorySample>,
 ) {
     sampler_loop_inner(state_dir, sampler_rx, owner_tx, health, sample_memory, None);
+}
+
+fn sample_host_and_disks(
+    state_dir: &Path,
+    disk_targets: &[DiskTarget],
+    disk_prober: Option<&DiskProber>,
+) -> (
+    Option<Box<HostObservation>>,
+    BTreeMap<JobId, cede::DiskReading>,
+) {
+    if let Some(prober) = disk_prober {
+        let obs = read_host_observation(state_dir, prober);
+        let disks = read_job_disks(&obs, disk_targets, prober);
+        (Some(Box::new(obs)), disks)
+    } else {
+        let disks = disk_targets
+            .iter()
+            .map(|(id, _, _)| (*id, cede::DiskReading::Unreadable))
+            .collect();
+        (None, disks)
+    }
 }
 
 fn sampler_loop_inner(
@@ -167,16 +189,11 @@ fn sampler_loop_inner(
         // Measure running jobs before reading free memory so memory allocated
         // between the two readings cannot count as free twice.
         let scope_usage = measure_targets(&targets);
-        let (host_obs, job_disks) = if let Some(prober) = disk_prober {
-            let obs = read_host_observation(state_dir, prober);
-            let disks = read_job_disks(&obs, &disk_targets, prober);
-            (Some(Box::new(obs)), disks)
-        } else {
-            (None, BTreeMap::new())
-        };
+        let (host_obs, job_disks) = sample_host_and_disks(state_dir, &disk_targets, disk_prober);
         let readings = host_obs
             .as_deref()
             .map_or_default(HostObservation::readings);
+        let host_observed_ns = host_obs.as_deref().map_or(0, |o| o.observed_ns);
         let sampled = sample_memory().and_then(|memory_sample| {
             let slot_hold = if let Some((hold_id, _)) = &held_slot {
                 Some(*hold_id)
@@ -191,6 +208,7 @@ fn sampler_loop_inner(
             let boot_ns = boottime_nanos();
             let mut sample = to_scheduler_sample(&memory_sample, slot_hold.is_some(), scope_usage);
             sample.host = readings;
+            sample.host_observed_ns = host_observed_ns;
             sample.job_disks = job_disks;
             Ok((
                 memory_sample,

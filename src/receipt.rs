@@ -359,6 +359,7 @@ pub enum HoldRecord {
         total_bytes: u64,
         floor_bytes: u64,
     },
+    Pacing,
 }
 
 impl From<cede::ActiveHold> for HoldRecord {
@@ -384,6 +385,7 @@ impl From<cede::ActiveHold> for HoldRecord {
                 total_bytes: disk.total_bytes,
                 floor_bytes: disk.floor_bytes(),
             },
+            cede::ActiveHold::Pacing => Self::Pacing,
         }
     }
 }
@@ -395,6 +397,9 @@ impl HoldRecord {
             WaitBlockReason::Hold(h) => Some(Self::from(h)),
             _ => None,
         }
+    }
+    pub fn wait_phrase(reason: WaitReason, hold: Option<&Self>) -> &'static str {
+        hold.map_or(reason.phrase(), Self::phrase)
     }
     pub fn phrase(&self) -> &'static str {
         match self {
@@ -408,6 +413,7 @@ impl HoldRecord {
                 target: DiskTarget::WorkingDir,
                 ..
             } => "free disk space on the working directory filesystem",
+            Self::Pacing => "the post-hold start gap",
         }
     }
     pub fn sentence(&self, live: bool) -> String {
@@ -436,6 +442,28 @@ impl HoldRecord {
                 format_bytes(*total_bytes),
                 format_bytes(*floor_bytes)
             ),
+            Self::Pacing if live => {
+                "A host hold just ended. Cede is starting waiting jobs two seconds apart."
+                    .to_owned()
+            }
+            Self::Pacing => {
+                "A host hold had just ended. Cede was starting waiting jobs two seconds apart."
+                    .to_owned()
+            }
+        }
+    }
+    pub fn queued_detail(&self) -> String {
+        format!("waiting for {}. {}", self.phrase(), self.sentence(true))
+    }
+    pub fn deferred_summary(&self, expired: bool) -> String {
+        if expired {
+            format!(
+                "The command did not start. The wait deadline expired while waiting for {}. {}",
+                self.phrase(),
+                self.sentence(false)
+            )
+        } else {
+            format!("The command did not start. {}", self.sentence(false))
         }
     }
     pub fn advice(&self) -> &'static str {
@@ -454,6 +482,7 @@ impl HoldRecord {
                 target: DiskTarget::WorkingDir,
                 ..
             } => "Free disk space on the working directory filesystem, then submit a new request.",
+            Self::Pacing => "Wait a few seconds, then submit a new request.",
         }
     }
 }
@@ -1346,20 +1375,17 @@ impl Receipt {
                     && *available_bytes <= *total_bytes
                     && *floor_bytes <= *total_bytes
             }
+            HoldRecord::Pacing => true,
         };
         let outcome_ok = matches!(
             self.outcome,
             Outcome::Deferred {
                 reason: Reason::Busy
             }
-        ) || (self.wait.is_some()
-            && matches!(
-                self.outcome,
-                Outcome::Cancelled
-                    | Outcome::Deferred {
-                        reason: Reason::Aborted
-                    }
-            ));
+        ) || self
+            .wait
+            .as_ref()
+            .is_some_and(|w| w.reason == WaitReason::Busy);
         ensure!(
             readings_ok && outcome_ok,
             "The hold details disagree with the receipt."
@@ -1630,20 +1656,12 @@ impl Receipt {
             Reason::Memory => self.fmt_deferred_memory(f),
             Reason::Busy => {
                 if let Some(hold) = &self.hold {
-                    if expired.is_some() {
-                        writeln!(
-                            f,
-                            "The command did not start. The wait deadline expired while waiting for {}. {} Cede removed it from the queue.",
-                            hold.phrase(),
-                            hold.sentence(false)
-                        )
+                    let tail = if expired.is_some() {
+                        "Cede removed it from the queue."
                     } else {
-                        writeln!(
-                            f,
-                            "The command did not start. {} Cede did not queue this request.",
-                            hold.sentence(false)
-                        )
-                    }
+                        "Cede did not queue this request."
+                    };
+                    writeln!(f, "{} {tail}", hold.deferred_summary(expired.is_some()))
                 } else if let Some(wait) = expired {
                     writeln!(
                         f,
@@ -1713,9 +1731,8 @@ impl Receipt {
                 if let Some(hold) = &self.hold {
                     writeln!(
                         f,
-                        "The command has not started. It is queued waiting for {}. {}",
-                        hold.phrase(),
-                        hold.sentence(true)
+                        "The command has not started. It is queued {}",
+                        hold.queued_detail()
                     )
                 } else {
                     writeln!(
@@ -1853,10 +1870,6 @@ impl Receipt {
                 WaitResolution::Cancelled => "cancelled",
                 WaitResolution::Aborted => "aborted",
             };
-            let wait_for = self
-                .hold
-                .as_ref()
-                .map_or(wait.reason.phrase(), HoldRecord::phrase);
             write!(
                 f,
                 "\nCede queued this request at {} with a deadline of {} (wait budget {}). The wait ended as {} after {} waiting for {}.",
@@ -1865,7 +1878,7 @@ impl Receipt {
                 format_wait_ms(wait.wait_ms),
                 resolution,
                 format_wait_ms(waited_ms),
-                wait_for
+                HoldRecord::wait_phrase(wait.reason, self.hold.as_ref())
             )?;
         }
         if self.memory.reserved_bytes > 0 {

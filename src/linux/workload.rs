@@ -30,10 +30,9 @@ impl QueueAnnouncement {
     pub fn format_queued_line(&self) -> String {
         if let Some(hold) = &self.hold {
             format!(
-                "cede: queued until Unix time {} ms waiting for {}. {}",
+                "cede: queued until Unix time {} ms {}",
                 self.deadline_unix_ms,
-                hold.phrase(),
-                hold.sentence(true)
+                hold.queued_detail()
             )
         } else if self.reason == WaitReason::Memory
             && let Some(binding) = &self.binding_limit
@@ -61,6 +60,7 @@ pub(super) struct ActiveWorkload<'a> {
     pub memory: Option<&'a Memory>,
     pub boundary: Option<&'a Boundary>,
     pub wait: Option<&'a WaitRecord>,
+    pub hold: Option<&'a HoldRecord>,
     pub child: Option<(u32, u64)>,
     pub can_cancel: bool,
 }
@@ -139,7 +139,7 @@ pub(super) fn active_view(
         queue: None,
         wait: workload.wait.cloned(),
         outcome: None,
-        hold: None,
+        hold: workload.hold.cloned(),
         termination: None,
     }
 }
@@ -163,7 +163,7 @@ pub(super) fn starting_snapshot(
         boundary: Some(workload.boundary?.clone()),
         wait: workload.wait.cloned(),
         outcome: Outcome::Uncollected,
-        hold: None,
+        hold: workload.hold.cloned(),
         termination: None,
     })
 }

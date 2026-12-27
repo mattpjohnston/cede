@@ -46,6 +46,9 @@ trap cleanup EXIT
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 143; fi' TERM
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 130; fi' INT
 export XDG_STATE_HOME="$state"
+quiet_host="$state/quiet-host.json"
+printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+export CEDE_TEST_HOST_READINGS="$quiet_host"
 scope=(systemd-run --user --scope --quiet --collect --slice="$base_slice"
        -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=30s)
 systemctl --user set-property --runtime "$service_slice" MemoryMax=128M MemorySwapMax=0
@@ -1425,7 +1428,7 @@ echo 'PASS: interrupted collection does not imply success'
 
 # Direct runs without the service apply the same hold check once.
 direct_host="$state/direct-host.json"
-printf '{"memory_pressure":0,"disk_pressure":35.0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$direct_host"
+printf '{"memory_pressure":0,"disk_pressure":65.0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$direct_host"
 rc=0
 "${scope[@]}" --unit="$unit-direct-hold" -- env CEDE_TEST_HOST_READINGS="$direct_host" "$bin" run --need-mib 1 -- touch "$state/unexpected" 2>"$state/direct-hold.err" || rc=$?
 test "$rc" = 75

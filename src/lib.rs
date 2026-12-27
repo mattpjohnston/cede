@@ -304,8 +304,8 @@ pub const MAX_QUEUE_BYPASSES: u32 = 1;
 /// Default host PSI full avg10 thresholds (hundredths of a percent) and disk floor.
 pub const MEM_HOLD_BPS: u16 = 2_000;
 pub const MEM_RESUME_BPS: u16 = 1_000;
-pub const IO_HOLD_BPS: u16 = 3_000;
-pub const IO_RESUME_BPS: u16 = 1_500;
+pub const IO_HOLD_BPS: u16 = 6_000;
+pub const IO_RESUME_BPS: u16 = 3_000;
 pub const DISK_FLOOR_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const DISK_FLOOR_PCT: u64 = 5;
 
@@ -326,6 +326,14 @@ impl DiskSpace {
     }
 }
 
+/// Outcome of reading a job's working directory filesystem.
+/// Absence from a sample means no reading was taken yet for that job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskReading {
+    Available(DiskSpace),
+    Unreadable,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskTarget {
     StateDir,
@@ -337,6 +345,7 @@ pub enum ActiveHold {
     MemoryPressure(u16),
     DiskPressure(u16),
     DiskSpace { target: DiskTarget, disk: DiskSpace },
+    Pacing,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

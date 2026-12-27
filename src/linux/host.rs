@@ -1,18 +1,37 @@
 //! Read host PSI pressure and filesystem free space off the owner thread.
 use super::PinnedDir;
-use cede::{ActiveHold, DiskSpace, HoldState, HostReadings, scheduler::JobId};
+use cede::{ActiveHold, DiskReading, DiskSpace, HoldState, HostReadings, scheduler::JobId};
+use rustix::time::{ClockId, clock_gettime};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
 
 pub const DISK_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-const MAX_STUCK_WORKERS: usize = 8;
+const MAX_STUCK_WORKERS: usize = 2;
+
+static LAST_OBSERVED_NS: AtomicU64 = AtomicU64::new(0);
+
+fn next_observed_ns() -> u64 {
+    let ts = clock_gettime(ClockId::Boottime);
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(ts.tv_nsec).unwrap_or(0);
+    let now = secs.saturating_mul(1_000_000_000).saturating_add(nanos);
+    LAST_OBSERVED_NS
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+            Some(now.max(prev.saturating_add(1)))
+        })
+        .map_or(now, |prev| now.max(prev.saturating_add(1)))
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -20,6 +39,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[derive(Clone, Debug)]
 pub struct HostObservation {
+    pub observed_ns: u64,
     pub mem_pressure: Result<u16, String>,
     pub io_pressure: Result<u16, String>,
     pub state_disk: Result<DiskSpace, String>,
@@ -258,10 +278,12 @@ mod test_override {
 }
 
 pub fn read_host_observation(state_dir: &Path, prober: &DiskProber) -> HostObservation {
+    let observed_ns = next_observed_ns();
     #[cfg(debug_assertions)]
     let (mem_ov, io_ov, disk_ov) = match test_override::load() {
         Some(Err(e)) => {
             return HostObservation {
+                observed_ns,
                 mem_pressure: Err(e.clone()),
                 io_pressure: Err(e.clone()),
                 state_disk: Err(e),
@@ -291,6 +313,7 @@ pub fn read_host_observation(state_dir: &Path, prober: &DiskProber) -> HostObser
         },
     };
     HostObservation {
+        observed_ns,
         mem_pressure,
         io_pressure,
         state_disk,
@@ -302,32 +325,39 @@ pub fn read_job_disks(
     obs: &HostObservation,
     targets: &[(JobId, Arc<PinnedDir>, PathBuf)],
     prober: &DiskProber,
-) -> BTreeMap<JobId, Option<DiskSpace>> {
+) -> BTreeMap<JobId, DiskReading> {
     let mut out = BTreeMap::new();
     if targets.is_empty() {
         return out;
     }
     #[cfg(debug_assertions)]
     let ov = test_override::load();
-    let mut by_dev: HashMap<u64, Option<DiskSpace>> = HashMap::new();
+    let mut by_dev: HashMap<u64, DiskReading> = HashMap::new();
     for (id, pin, dir) in targets {
         let _ = dir;
         #[cfg(debug_assertions)]
         if let Some(res) = test_override::work_disk(ov.as_ref(), dir) {
-            out.insert(*id, res.ok());
+            out.insert(
+                *id,
+                res.map_or(DiskReading::Unreadable, DiskReading::Available),
+            );
             continue;
         }
-        let space = if obs.state_dev == Some(pin.dev) {
-            obs.state_disk.as_ref().ok().copied()
+        let reading = if obs.state_dev == Some(pin.dev) {
+            obs.state_disk
+                .as_ref()
+                .ok()
+                .copied()
+                .map_or(DiskReading::Unreadable, DiskReading::Available)
         } else {
             *by_dev.entry(pin.dev).or_insert_with(|| {
                 prober
                     .probe(ProbeKey::Dev(pin.dev), pin.proc_fd_path())
                     .ok()
-                    .map(|(s, _)| s)
+                    .map_or(DiskReading::Unreadable, |(s, _)| DiskReading::Available(s))
             })
         };
-        out.insert(*id, space);
+        out.insert(*id, reading);
     }
     out
 }
@@ -382,7 +412,7 @@ mod tests {
         let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
         let unblock_rx = Arc::new(Mutex::new(unblock_rx));
         let reader: ProbeFn = Arc::new(move |path: &Path| {
-            if path == Path::new("/hung-nfs") {
+            if path == Path::new("/hung-nfs-1") || path == Path::new("/hung-nfs-2") {
                 let _ = lock(&unblock_rx).recv();
             }
             Ok((
@@ -396,7 +426,7 @@ mod tests {
         let prober = DiskProber::with_reader(reader, Duration::from_millis(50));
         assert!(
             prober
-                .probe(ProbeKey::Dev(99), PathBuf::from("/hung-nfs"))
+                .probe(ProbeKey::Dev(99), PathBuf::from("/hung-nfs-1"))
                 .is_err()
         );
         assert!(
@@ -407,11 +437,24 @@ mod tests {
         let t0 = Instant::now();
         assert!(
             prober
-                .probe(ProbeKey::Dev(99), PathBuf::from("/hung-nfs"))
+                .probe(ProbeKey::Dev(99), PathBuf::from("/hung-nfs-1"))
                 .is_err()
         );
         assert!(t0.elapsed() < Duration::from_millis(25));
-        assert_eq!(lock(&prober.shared).workers, 1);
+        assert!(
+            prober
+                .probe(ProbeKey::Dev(98), PathBuf::from("/hung-nfs-2"))
+                .is_err()
+        );
+        assert_eq!(lock(&prober.shared).workers, 2);
+        // Cap of 2 stuck workers rejects further probes at once without waiting.
+        let t1 = Instant::now();
+        assert!(
+            prober
+                .probe(ProbeKey::Dev(1), PathBuf::from("/local"))
+                .is_err()
+        );
+        assert!(t1.elapsed() < Duration::from_millis(25));
         drop(unblock_tx);
         let deadline = Instant::now() + Duration::from_secs(1);
         while lock(&prober.shared).workers > 0 {
@@ -420,8 +463,25 @@ mod tests {
         }
         assert!(
             prober
-                .probe(ProbeKey::Dev(99), PathBuf::from("/hung-nfs"))
+                .probe(ProbeKey::Dev(99), PathBuf::from("/hung-nfs-1"))
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn reads_real_host_psi_and_statvfs_without_asserting_levels() {
+        for path in [
+            Path::new("/proc/pressure/memory"),
+            Path::new("/proc/pressure/io"),
+        ] {
+            if path.exists() {
+                let bps = read_psi_file(path).expect("parse real host PSI");
+                assert!(bps <= 10_000);
+            }
+        }
+        let (space, dev) = statvfs_space(Path::new(".")).expect("statvfs current dir");
+        assert!(
+            space.total_bytes > 0 && space.available_bytes <= space.total_bytes && dev.is_some()
         );
     }
 }

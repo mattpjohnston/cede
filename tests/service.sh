@@ -4,6 +4,9 @@ set -euo pipefail
 bin=$(realpath "$1")
 state=$(mktemp -d)
 export XDG_STATE_HOME=$state
+quiet_host="$state/quiet-host.json"
+printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+export CEDE_TEST_HOST_READINGS="$quiet_host"
 owner=''
 client=''
 bystander=''
@@ -639,6 +642,9 @@ systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.sli
   bash -euo pipefail -s -- "$bin" "$state" "$trap_id" "$bystander" <<'RECONNECT'
 bin=$1 state=$2 trap_id=$3 bystander=$4
 export XDG_STATE_HOME=$state
+quiet_host="$state/quiet-host.json"
+printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+export CEDE_TEST_HOST_READINGS="$quiet_host"
 
 # 1. Doctor, status, inspect and explain from a reconnected sibling scope agree.
 "$bin" doctor --json | jq -e '.service_state == "running" and .memory_controller_ok == true and .state_dir_ok == true' >/dev/null
@@ -1334,6 +1340,9 @@ systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.sli
   bash -euo pipefail -s -- "$bin" "$state" "$qb_id" <<'RECONNECT_QUEUE'
 bin=$1 state=$2 qb_id=$3
 export XDG_STATE_HOME=$state
+quiet_host="$state/quiet-host.json"
+printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+export CEDE_TEST_HOST_READINGS="$quiet_host"
 
 # Status shows running + queued with only the running workload reserved (no double count).
 "$bin" status --json >"$state/q-status.json"
@@ -1482,6 +1491,9 @@ systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.sli
   bash -euo pipefail -s -- "$bin" "$state" "$qcb_id" <<'CANCEL_QUEUE'
 bin=$1 state=$2 qcb_id=$3
 export XDG_STATE_HOME=$state
+quiet_host="$state/quiet-host.json"
+printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+export CEDE_TEST_HOST_READINGS="$quiet_host"
 "$bin" cancel "$qcb_id" --json | jq -e --arg id "$qcb_id" '
   .id == $id and .state == "cancelled" and .stale == false and .pid == null and .start_time_ticks == null
 ' >/dev/null
@@ -2146,6 +2158,11 @@ wait "$r3"
 r3=''
 test -e "$state/hold-w1-ran"
 test -e "$state/hold-w2-ran"
+hold_w1_id=$(awk '/^cede: receipt / {print $3}' hold-w1.err)
+"$bin" inspect "$hold_w1_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .wait.resolution == "admitted" and .hold.kind == "memory_pressure"' >/dev/null
+"$bin" explain "$hold_w1_id" >hold-w1-exp.out
+grep -F 'host memory pressure to fall' hold-w1-exp.out >/dev/null
+if grep -F 'a free place to run' hold-w1-exp.out; then exit 1; fi
 touch "$state/hold-p-release"
 wait "$r1"
 r1=''
@@ -2160,9 +2177,22 @@ test "$rc" = 75
 test ! -e "$state/unexpected"
 "$bin" inspect "$(awk '/^cede: receipt / {print $3}' hold-wd.err)" --json | jq -e '.hold.kind == "disk_space" and .hold.target == "working_dir"' >/dev/null
 (
-  cd "$state/ok-work"
-  "$bin" run --service --need-mib 4 -- true
-) 2>hold-wd-ok.err
+  cd "$state/low-work"
+  "$bin" run --service --need-mib 4 --wait 20s -- touch "$state/unexpected"
+) 2>hold-wd-q.err &
+r2=$!
+wait_for grep -q '^cede: queued ' hold-wd-q.err
+for _ in 1 2; do
+  (
+    cd "$state/ok-work"
+    "$bin" run --service --need-mib 4 -- true
+  ) 2>hold-wd-ok.err
+done
+"$bin" cancel "$(awk '/^cede: receipt / {print $3}' hold-wd-q.err)" >/dev/null
+rc=0
+wait "$r2" || rc=$?
+r2=''
+test "$rc" = 1
 set_host '{"memory_pressure":{"error":"PSI disabled"},"disk_pressure":{"error":"PSI disabled"},"state_disk":{"error":"mount timed out"}}'
 "$bin" status >hold-unread.out
 grep -F 'Host memory pressure could not be read.' hold-unread.out >/dev/null
@@ -2171,6 +2201,6 @@ if grep -F '0.00%' hold-unread.out; then exit 1; fi
 "$bin" doctor >hold-doc.out
 grep -F 'PSI disabled' hold-doc.out >/dev/null
 "$bin" run --service --need-mib 4 -- true 2>hold-unread-run.err
-unset CEDE_TEST_HOST_READINGS
+export CEDE_TEST_HOST_READINGS="$quiet_host"
 kill_owner
 echo 'PASS: service holds, hysteresis, child hold, working-dir floor, and unreadable sensors'

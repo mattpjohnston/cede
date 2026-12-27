@@ -340,15 +340,11 @@ impl fmt::Display for InspectOutput {
             )?;
         }
         if let Some(q) = &view.queue {
-            let waiting_for = q
-                .hold
-                .as_ref()
-                .map_or(q.reason.phrase(), HoldRecord::phrase);
             write!(
                 f,
                 "\nThis request is queued at position {} waiting for {}. The wait deadline is {}.",
                 q.queue_position,
-                waiting_for,
+                HoldRecord::wait_phrase(q.reason, q.hold.as_ref()),
                 format_timestamp(q.deadline_unix_ms, now_ms)
             )?;
             if let Some(hold) = &q.hold {
@@ -550,21 +546,13 @@ fn fmt_busy_deferred(
 ) -> fmt::Result {
     let expired = wait.filter(|w| w.resolution == WaitResolution::Expired);
     if let Some(h) = hold {
-        if expired.is_some() {
-            write!(
-                f,
-                "\nOutcome is deferred because the wait deadline expired while waiting for {}. {} The command did not start.",
-                h.phrase(),
-                h.sentence(false)
-            )
-        } else {
-            write!(
-                f,
-                "\nOutcome is deferred because new work was held. {} The command did not start.",
-                h.sentence(false)
-            )
-        }
-    } else if let Some(w) = expired {
+        return write!(
+            f,
+            "\nOutcome is deferred. {}",
+            h.deferred_summary(expired.is_some())
+        );
+    }
+    if let Some(w) = expired {
         write!(
             f,
             "\nOutcome is deferred because the wait deadline expired while waiting for {}. The command did not start.",
@@ -590,9 +578,8 @@ fn fmt_workload_outcome(
             if let Some(h) = hold {
                 write!(
                     f,
-                    "\nOutcome is queued waiting for {}. {} The command has not started.",
-                    h.phrase(),
-                    h.sentence(true)
+                    "\nOutcome is queued {}. The command has not started.",
+                    h.queued_detail()
                 )
             } else {
                 write!(
@@ -678,10 +665,6 @@ fn fmt_workload_outcome(
     }
 }
 
-fn waiting_for(reason: WaitReason, hold: Option<&HoldRecord>) -> &'static str {
-    hold.map_or(reason.phrase(), HoldRecord::phrase)
-}
-
 fn fmt_workload_view(
     f: &mut fmt::Formatter<'_>,
     w: &WorkloadView,
@@ -717,7 +700,7 @@ fn fmt_workload_view(
             f,
             "\nThis request is queued at position {} waiting for {}. The wait deadline is {}. Headroom at the last check was {}.",
             q.queue_position,
-            waiting_for(q.reason, q.hold.as_ref()),
+            HoldRecord::wait_phrase(q.reason, q.hold.as_ref()),
             format_timestamp(q.deadline_unix_ms, now_ms),
             format_bytes(q.headroom_bytes)
         )?;
@@ -1046,10 +1029,9 @@ fn explain_queued(
         && let Some(hold) = &q.hold
     {
         format!(
-            "The command has not started. It is queued at position {} waiting for {}. {} You requested {}. Headroom at the last check was {}.",
+            "The command has not started. It is queued at position {} {} You requested {}. Headroom at the last check was {}.",
             q.queue_position,
-            hold.phrase(),
-            hold.sentence(true),
+            hold.queued_detail(),
             format_bytes(receipt.requested_bytes.get()),
             format_bytes(q.headroom_bytes)
         )
@@ -1086,9 +1068,8 @@ fn explain_queued(
         }
     } else if let Some(hold) = &receipt.hold {
         format!(
-            "The command has not started. It is queued waiting for {}. {}",
-            hold.phrase(),
-            hold.sentence(true)
+            "The command has not started. It is queued {}",
+            hold.queued_detail()
         )
     } else {
         format!(
@@ -1381,21 +1362,15 @@ fn explain_deferred(receipt: &Receipt, reason: Reason) -> (String, String) {
         Reason::Memory => explain_deferred_memory(receipt),
         Reason::Busy => {
             if let Some(hold) = &receipt.hold {
-                if expired.is_some() {
-                    (
-                        format!(
-                            "The command did not start. The wait deadline expired while waiting for {}. {}",
-                            hold.phrase(),
-                            hold.sentence(false)
-                        ),
-                        format!("{} Cede removed the expired request from the queue.", hold.advice()),
-                    )
+                let tail = if expired.is_some() {
+                    "Cede removed the expired request from the queue."
                 } else {
-                    (
-                        format!("The command did not start. {}", hold.sentence(false)),
-                        format!("{} Cede did not queue this request.", hold.advice()),
-                    )
-                }
+                    "Cede did not queue this request."
+                };
+                (
+                    hold.deferred_summary(expired.is_some()),
+                    format!("{} {tail}", hold.advice()),
+                )
             } else if let Some(wait) = expired {
                 let next_step = if receipt.static_refusal().is_some() {
                     expired_memory_next_step(receipt)
@@ -1674,7 +1649,7 @@ impl fmt::Display for ExplainReport {
                 "Cede queued this request at {}. It is currently at queue position {} waiting for {}. The wait deadline expires at {}.",
                 format_timestamp(q.queued_at_unix_ms, now_ms),
                 q.queue_position,
-                waiting_for(q.reason, q.hold.as_ref()),
+                HoldRecord::wait_phrase(q.reason, q.hold.as_ref()),
                 format_timestamp(q.deadline_unix_ms, now_ms)
             )?;
         }
@@ -1694,7 +1669,7 @@ impl fmt::Display for ExplainReport {
                 format_timestamp(w.deadline_unix_ms, now_ms),
                 resolution,
                 format_wait_ms(waited_ms),
-                waiting_for(w.reason, self.hold.as_ref())
+                HoldRecord::wait_phrase(w.reason, self.hold.as_ref())
             )?;
         }
         self.fmt_limits(f)

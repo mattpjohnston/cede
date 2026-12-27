@@ -92,7 +92,10 @@ pub(super) fn update_queued_snapshots(
         {
             meta.reading = Some(sample_reading(snapshot, meta.limit_bytes, job.reserved));
             meta.last_wait_reason = Some(WaitReason::from(queued.reason));
-            meta.last_hold = HoldRecord::from_wait_block(queued.reason);
+            let new_hold = HoldRecord::from_wait_block(queued.reason);
+            if !matches!(new_hold, Some(HoldRecord::Pacing)) || meta.last_hold.is_none() {
+                meta.last_hold = new_hold;
+            }
         }
     }
 }
@@ -123,6 +126,11 @@ pub(super) fn build_receipt(
             reading
                 .memory
                 .apply_reservation(to_receipt_reserved(reserved), Some(&reading.boundary));
+            let hold = meta
+                .wait_record
+                .as_ref()
+                .filter(|w| w.reason == WaitReason::Busy)
+                .and_then(|_| meta.last_hold.clone());
             let receipt = Receipt {
                 schema: CURRENT_SCHEMA,
                 id: meta.uuid,
@@ -136,7 +144,7 @@ pub(super) fn build_receipt(
                 boundary: Some(reading.boundary.clone()),
                 wait: meta.wait_record.clone(),
                 outcome: ReceiptOutcome::Uncollected,
-                hold: None,
+                hold,
                 termination: None,
             };
             meta.reading = Some(reading);
@@ -249,7 +257,12 @@ pub(super) fn build_receipt(
                         HoldRecord::from_wait_block(reason)
                     }
                     _ => None,
-                };
+                }
+                .or_else(|| {
+                    wait.as_ref()
+                        .filter(|w| w.reason == WaitReason::Busy)
+                        .and_then(|_| meta.last_hold.clone())
+                });
                 let receipt = Receipt {
                     schema: CURRENT_SCHEMA,
                     id: meta.uuid,
@@ -331,6 +344,11 @@ pub(super) fn build_job_view(
                 .can_cancel()
                 .then(|| meta.live.as_ref().map(|live| (live.pid, live.start_ticks)))
                 .flatten();
+            let wait_hold = meta
+                .wait_record
+                .as_ref()
+                .filter(|w| w.reason == WaitReason::Busy)
+                .and(meta.last_hold.as_ref());
             let active = ActiveWorkload {
                 id: meta.uuid,
                 state,
@@ -338,6 +356,7 @@ pub(super) fn build_job_view(
                 memory: meta.reading.as_ref().map(|reading| &reading.memory),
                 boundary: meta.reading.as_ref().map(|reading| &reading.boundary),
                 wait: meta.wait_record.as_ref(),
+                hold: wait_hold,
                 child,
                 can_cancel,
             };

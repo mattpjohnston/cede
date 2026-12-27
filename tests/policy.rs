@@ -578,13 +578,15 @@ fn cgroup_limits_count_memory_high_throttle_and_ancestors() {
 
 #[test]
 fn hold_hysteresis_and_disk_floor_rules() {
+    assert_eq!((MEM_HOLD_BPS, MEM_RESUME_BPS), (2_000, 1_000));
+    assert_eq!((IO_HOLD_BPS, IO_RESUME_BPS), (6_000, 3_000));
     let mh = |w, v| next_pressure_hold(w, v, MEM_HOLD_BPS, MEM_RESUME_BPS);
     let ih = |w, v| next_pressure_hold(w, v, IO_HOLD_BPS, IO_RESUME_BPS);
-    assert!(!mh(false, Some(MEM_HOLD_BPS)) && mh(false, Some(MEM_HOLD_BPS + 1)));
-    assert!(mh(true, Some(MEM_RESUME_BPS)) && !mh(true, Some(MEM_RESUME_BPS - 1)));
+    assert!(!mh(false, Some(2_000)) && mh(false, Some(2_001)));
+    assert!(mh(true, Some(1_000)) && !mh(true, Some(999)));
     assert!(!mh(true, None));
-    assert!(!ih(false, Some(IO_HOLD_BPS)) && ih(false, Some(IO_HOLD_BPS + 1)));
-    assert!(ih(true, Some(IO_RESUME_BPS)) && !ih(true, Some(IO_RESUME_BPS - 1)));
+    assert!(!ih(false, Some(4_500)) && !ih(false, Some(6_000)) && ih(false, Some(6_001)));
+    assert!(ih(true, Some(3_000)) && !ih(true, Some(2_999)));
 
     let gib = 1024 * 1024 * 1024;
     let ds = |a, t| DiskSpace {

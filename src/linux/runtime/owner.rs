@@ -605,8 +605,22 @@ impl Owner {
                 sampled_at_unix_ms,
                 boot_ns,
             } => {
-                if let Some(obs) = host_obs {
+                if let Some(obs) = host_obs
+                    && self
+                        .latest_host_obs
+                        .as_ref()
+                        .is_none_or(|cur| obs.observed_ns >= cur.observed_ns)
+                {
                     self.latest_host_obs = Some(*obs);
+                }
+                // Mock runtime tests omit `work_dir`; real requests always pin one.
+                for (&id, meta) in &self.jobs {
+                    if meta.work_dir.is_none() {
+                        sample
+                            .job_disks
+                            .entry(id)
+                            .or_insert(cede::DiskReading::Unreadable);
+                    }
                 }
                 if let Some(hold_id) = slot_hold {
                     if hold_id > self.released_slot_hold {
@@ -745,9 +759,18 @@ impl Owner {
                 self.state.step(Event::CancelSignaled(reply, id))
             }
             OwnerMessage::HostObserved(obs) => {
-                let readings = obs.readings();
-                self.latest_host_obs = Some(*obs);
-                self.state.step(Event::HostReadingsUpdated(readings))
+                let (readings, observed_ns) = (obs.readings(), obs.observed_ns);
+                if self
+                    .latest_host_obs
+                    .as_ref()
+                    .is_none_or(|cur| observed_ns >= cur.observed_ns)
+                {
+                    self.latest_host_obs = Some(*obs);
+                }
+                self.state.step(Event::HostReadingsUpdated {
+                    readings,
+                    observed_ns,
+                })
             }
             OwnerMessage::ControlQuery {
                 reply,
