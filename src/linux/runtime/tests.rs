@@ -14,7 +14,9 @@ use crate::{
         WaitResolution,
     },
 };
-use cede::scheduler::{ClientNotice, ConnId, JobId, QueryKind, ReplyId, SavePhase, ScopeInfo};
+use cede::scheduler::{
+    ClientNotice, ConnId, DEFAULT_MAX_RUNNING, JobId, QueryKind, ReplyId, SavePhase, ScopeInfo,
+};
 use rustix::{
     event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll},
     process::{Pid, PidfdFlags, pidfd_open},
@@ -63,6 +65,7 @@ pub(super) fn start_mock_runtime() -> MockRuntime {
                 owner_self_tx,
                 owner_sampler_tx,
                 owner_health,
+                DEFAULT_MAX_RUNNING,
                 None,
                 owner_cleanup_test,
             );
@@ -161,6 +164,29 @@ pub(super) fn send_sample_with_hold(
         .expect("send sample");
 }
 
+pub(super) fn send_sample_at(
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    sample_gen: u64,
+    memory_sample: MemorySample,
+    slot_free: bool,
+    sampled_at_unix_ms: u64,
+    boot_ns: u64,
+) {
+    static NEXT_HOLD: AtomicU64 = AtomicU64::new(1);
+    let slot_hold = slot_free.then(|| NEXT_HOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let sample = to_scheduler_sample(&memory_sample, slot_hold.is_some(), BTreeMap::new());
+    owner_tx
+        .send(OwnerMessage::SampleReady {
+            sample_gen,
+            sample,
+            slot_hold,
+            memory_sample: Box::new(memory_sample),
+            sampled_at_unix_ms,
+            boot_ns,
+        })
+        .expect("send sample");
+}
+
 pub(super) fn send_sample(
     owner_tx: &mpsc::Sender<OwnerMessage>,
     sample_gen: u64,
@@ -168,9 +194,14 @@ pub(super) fn send_sample(
     slot_free: bool,
     boot_ns: u64,
 ) {
-    static NEXT_HOLD: AtomicU64 = AtomicU64::new(1);
-    let slot_hold = slot_free.then(|| NEXT_HOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    send_sample_with_hold(owner_tx, sample_gen, memory_sample, slot_hold, boot_ns);
+    send_sample_at(
+        owner_tx,
+        sample_gen,
+        memory_sample,
+        slot_free,
+        1_000,
+        boot_ns,
+    );
 }
 
 fn raw_status(
@@ -593,8 +624,7 @@ fn views_stay_stale_on_owner_and_refresh_on_caller_thread() {
 #[test]
 fn owner_thread_death_wakes_shutdown_fd_fails_clients_and_refuses_new_work() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let runtime =
-        Runtime::start(dir.path().to_path_buf(), Vec::new(), None).expect("start runtime");
+    let runtime = Runtime::start(dir.path().to_path_buf(), Vec::new(), None, 16).expect("runtime");
     let uuid = Uuid::new_v4();
     let (_, job_rx) = submit_job(&runtime.owner_tx, 1, uuid, 16, 0, "/user.slice/test.slice");
 
@@ -630,8 +660,7 @@ fn owner_thread_death_wakes_shutdown_fd_fails_clients_and_refuses_new_work() {
 #[test]
 fn sampler_thread_death_wakes_shutdown_fd_stops_owner_and_refuses_new_work() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let runtime =
-        Runtime::start(dir.path().to_path_buf(), Vec::new(), None).expect("start runtime");
+    let runtime = Runtime::start(dir.path().to_path_buf(), Vec::new(), None, 16).expect("runtime");
     let uuid = Uuid::new_v4();
     let (_, job_rx) = submit_job(&runtime.owner_tx, 1, uuid, 16, 0, "/user.slice/test.slice");
 
@@ -969,4 +998,151 @@ fn memory_termination_wins_over_accepted_cancel_before_exit() {
         panic!("expected final SaveReceipt");
     };
     assert_eq!(receipt.termination, Some(memory_termination));
+}
+
+fn cancel_queued_job(
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    reply_id: u64,
+    id: JobId,
+    rx: &mpsc::Receiver<JobCommand>,
+) {
+    let (cancel_tx, cancel_rx) = mpsc::channel();
+    owner_tx
+        .send(OwnerMessage::CancelRequested {
+            reply: ReplyId(reply_id),
+            id,
+            pid: None,
+            start_ticks: None,
+            boot_ns: boottime_nanos(),
+            host: "test-host".to_owned(),
+            actor: 1000,
+            now_ms: 5_000,
+            control_tx: cancel_tx,
+        })
+        .expect("cancel job");
+    assert!(matches!(
+        rx.recv_timeout(TIMEOUT).expect("save cancel receipt"),
+        JobCommand::SaveReceipt {
+            phase: SavePhase::Final,
+            ..
+        }
+    ));
+    owner_tx
+        .send(OwnerMessage::ReceiptSaved {
+            id,
+            phase: SavePhase::Final,
+            result: Ok(()),
+        })
+        .expect("receipt saved");
+    assert!(matches!(
+        cancel_rx.recv_timeout(TIMEOUT).expect("cancel reply"),
+        ControlAction::CancelDone(Ok(_))
+    ));
+}
+
+#[test]
+fn queued_after_earlier_sample_shows_fresh_details_in_status() {
+    use crate::view::WorkloadState;
+
+    let mock = start_mock_runtime();
+    let fake_root = tempfile::tempdir().expect("tempdir");
+    let cgroup = "/user.slice/test-slice.slice";
+    let (_rx1, _stop1) = drive_job_to_running(
+        &mock,
+        fake_root.path(),
+        1,
+        Uuid::new_v4(),
+        80,
+        "/user.slice/cede-q1.scope",
+    );
+
+    // Submit right after sample 1: stays pending until its own sample arrives.
+    let (uuid2, uuid3) = (Uuid::new_v4(), Uuid::new_v4());
+    let (id2, rx2) = submit_job(&mock.runtime.owner_tx, 2, uuid2, 80, 10_000, cgroup);
+    assert_eq!(raw_status(&mock.runtime.owner_tx, 1).1.len(), 1);
+    let gen2 = recv_sample_gen(&mock.sampler_rx);
+    send_sample_at(
+        &mock.runtime.owner_tx,
+        gen2,
+        make_memory_sample(cgroup, 128, None, 24),
+        true,
+        2_000,
+        boottime_nanos(),
+    );
+    let JobCommand::Queued(ann2) = rx2.recv_timeout(TIMEOUT).expect("queued 2") else {
+        panic!("expected Queued for job 2");
+    };
+    assert_eq!(ann2.reason, WaitReason::Memory);
+    assert!(ann2.binding_limit.is_some());
+
+    // Without any extra sample, status and inspect report full details from sample 2.
+    let (total_reserved, workloads) = raw_status(&mock.runtime.owner_tx, 2);
+    assert_eq!(total_reserved, 80 * MIB);
+    let (v2, refresh2) = workloads.iter().find(|(w, _)| w.id == uuid2).expect("j2");
+    assert!(*refresh2 && v2.state == WorkloadState::Queued && v2.stale);
+    assert_eq!(v2.enforced_limits.len(), 1);
+    let q2 = v2.queue.as_ref().expect("queue details for job 2");
+    assert_eq!(
+        (q2.reason, q2.queue_position, q2.wait_ms),
+        (WaitReason::Memory, 1, 10_000)
+    );
+    assert_eq!(q2.deadline_unix_ms, q2.queued_at_unix_ms + 10_000);
+    assert_eq!(
+        (q2.sampled_at_unix_ms, q2.reserved_bytes, q2.headroom_bytes),
+        (2_000, 80 * MIB, 24 * MIB)
+    );
+    let (insp2, _) = raw_inspect(&mock.runtime.owner_tx, 3, id2).expect("inspect 2");
+    assert_eq!(
+        insp2.snapshot.as_ref().expect("snap").sampled_at_unix_ms,
+        2_000
+    );
+    assert_eq!(
+        insp2.view.queue.as_ref().expect("q2").headroom_bytes,
+        24 * MIB
+    );
+
+    // Sample 3 refreshes both queued entries; cancelling job 2 shifts job 3 immediately.
+    let (_id3, rx3) = submit_job(&mock.runtime.owner_tx, 3, uuid3, 80, 10_000, cgroup);
+    let gen3 = recv_sample_gen(&mock.sampler_rx);
+    send_sample_at(
+        &mock.runtime.owner_tx,
+        gen3,
+        make_memory_sample(cgroup, 128, None, 32),
+        true,
+        3_000,
+        boottime_nanos(),
+    );
+    assert!(matches!(
+        rx3.recv_timeout(TIMEOUT).expect("q3"),
+        JobCommand::Queued(_)
+    ));
+    let (_, after_s3) = raw_status(&mock.runtime.owner_tx, 4);
+    for (uid, pos) in [(uuid2, 1usize), (uuid3, 2usize)] {
+        let q = after_s3
+            .iter()
+            .find(|(w, _)| w.id == uid)
+            .expect("q")
+            .0
+            .queue
+            .as_ref()
+            .expect("qv");
+        assert_eq!(
+            (q.queue_position, q.sampled_at_unix_ms, q.headroom_bytes),
+            (pos, 3_000, 16 * MIB)
+        );
+    }
+    cancel_queued_job(&mock.runtime.owner_tx, 5, id2, &rx2);
+    let (_, after_cancel) = raw_status(&mock.runtime.owner_tx, 6);
+    let q3 = after_cancel
+        .iter()
+        .find(|(w, _)| w.id == uuid3)
+        .expect("j3")
+        .0
+        .queue
+        .as_ref()
+        .expect("q3");
+    assert_eq!(
+        (q3.queue_position, q3.sampled_at_unix_ms, q3.headroom_bytes),
+        (1, 3_000, 16 * MIB)
+    );
 }

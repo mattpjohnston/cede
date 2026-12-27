@@ -147,9 +147,9 @@ other valid receipts.
 
 The Rust policy and scheduler rules in `src/lib.rs` and `src/scheduler.rs` have
 no OS dependencies. `tests/policy.rs` compares admission decisions with an
-independent sum in wider integers and checks the bounded-wait and queue fairness
-rules. `tests/scheduler.rs` runs random event traces against a reference model
-for reservations, queueing, cancellation, teardown, and worker death. Those
+independent sum in wider integers and checks the bounded-wait rules.
+`tests/scheduler.rs` runs random event traces against a reference model for
+reservations, queueing, fairness, cancellation, teardown, and worker death. Those
 tests say nothing about the accuracy of a kernel reading or a race between
 processes. Linux tests exercise those boundaries with real commands.
 
@@ -179,37 +179,48 @@ service's own. For a new scope, Cede passes the file to the helper inside the
 scope, not to `systemd-run`. Cede never puts the environment in a receipt, a
 log or an error.
 
-The service accepts up to eight socket connections at once, with at most four
-active run handlers (including queued waiters). When four run handlers are
-active, four connection slots remain available for control queries and
-cancellation. Eight idle connections still reach the socket cap. Each launch
-request sends the working directory, the client's cgroup and start time, the
-arguments and four file descriptors in one packet of at most 64 KiB. The
-environment can be up to 4 MiB. Read-only `status` and `inspect` queries require
-the same user ID so a user can reconnect from another terminal. Cancellation
-requires the same user ID and the service's private `owner.token` verified in
-constant time. For running workloads, the service opens a Linux `pidfd`, records
-`/proc/<pid>/stat` start time, and pins open file descriptors to the job's
-cgroup directory, `cgroup.events`, and `cgroup.kill` before launch.
-Cancellation checks the target identity, reports `cancel_pending`, and sends one
-`SIGTERM` round to every process in the job's cgroup through verified `pidfd`s.
-If the first process exits just as a matching cancel arrives, Cede still accepts
-the cancel and stops any processes that remain in the job's cgroup.
-The job thread then waits a fixed 2 second grace period without sending another
-`SIGTERM` round, and writes to `cgroup.kill` if processes remain. Cancelling a
-job also stops running jobs it submitted in sibling scopes and cancels any
-queued jobs it submitted. The same cgroup teardown runs when a job's first
-process exits while other processes remain in its cgroup. A client disconnect
-does not stop a running job, and stopping the service leaves running scopes
-intact. The receipt records the first
+The service enforces separate bounds on running and waiting work. Running counts
+every job holding a reservation, including adopted jobs and nested children. The
+default bound is 16 running jobs, set with `cede serve --max-running N` from 1
+to 64. Memory still decides first, and the running bound stops excess launches
+when memory is free. Up to 64 feasible requests can wait in the queue without
+using a running place. When 64 requests are waiting, the service refuses another
+request that would wait with exit code 1 and reports how many are waiting
+without starting anything. A nested child whose active ancestor already holds a
+running place may go past `--max-running` by at most 32 in total; beyond that it
+waits or defers as `busy` like any other request. Such a child is never held
+behind a queued request that waits only for a running place and does not use up
+that request's bypass allowance; requests waiting for memory keep the existing
+fairness rule. The socket accept loop reserves 8 connection slots for control
+queries and cancellation above the run-handler cap
+(`max_running + 32 nested + 64 waiting + 8 margin`). Idle connections up to the
+combined handler cap still reach the socket limit. Each launch request sends the
+working directory, the client's cgroup and start time, the arguments and four
+file descriptors in one packet of at most 64 KiB. The environment can be up to 4
+MiB. Read-only `status` and `inspect` queries require the same user ID so a user
+can reconnect from another terminal. Cancellation requires the same user ID and
+the service's private `owner.token` verified in constant time. For running
+workloads, the service opens a Linux `pidfd`, records `/proc/<pid>/stat` start
+time, and pins open file descriptors to the job's cgroup directory,
+`cgroup.events`, and `cgroup.kill` before launch. Cancellation checks the target
+identity, reports `cancel_pending`, and sends one `SIGTERM` round to every
+process in the job's cgroup through verified `pidfd`s. If the first process
+exits just as a matching cancel arrives, Cede still accepts the cancel and stops
+any processes that remain in the job's cgroup. The job thread then waits a fixed
+2 second grace period without sending another `SIGTERM` round, and writes to
+`cgroup.kill` if processes remain. Cancelling a job also stops running jobs it
+submitted in sibling scopes and cancels any queued jobs it submitted. The same
+cgroup teardown runs when a job's first process exits while other processes
+remain in its cgroup. A client disconnect does not stop a running job, and
+stopping the service leaves running scopes intact. The receipt records the first
 process's exit result, and Cede saves the final receipt and releases the
 reservation only once `cgroup.events` confirms `populated 0`. After
 `cgroup.kill`, Cede waits with no deadline, prints one diagnostic after five
 seconds, and leaves the receipt unresolved until empty so a restart adopts the
-populated scope instead of dropping its reservation. For queued workloads, cancellation removes the waiting
-entry immediately before launch, rejects any `--expect-pid` or
-`--expect-start-ticks` filter, writes a final `cancelled` receipt, and reports
-state `cancelled`.
+populated scope instead of dropping its reservation. For queued workloads,
+cancellation removes the waiting entry immediately before launch, rejects any
+`--expect-pid` or `--expect-start-ticks` filter, writes a final `cancelled`
+receipt, and reports state `cancelled`.
 
 The service accepts only run protocol version 8 and control protocol version 6.
 Any other version receives a version mismatch error from either endpoint.
@@ -217,9 +228,10 @@ Any other version receives a version mismatch error from either endpoint.
 On restart the service checks stored receipts before accepting requests. For
 each uncollected receipt from this host and user, Cede checks `cede-<id>.scope`
 under the user slice tree. If populated, Cede adopts it before accepting work.
-It holds full `requested_bytes`, one run slot, and shared `foreground.lock`
-with zero credited memory use until `populated 0`. More adopted jobs than
-`MAX_RUNS` are all counted until a slot is free. `status` shows them.
+It holds full `requested_bytes`, one run slot, and shared `foreground.lock` with
+zero credited memory use until `populated 0`. Adopted jobs above `--max-running`
+are all counted until running jobs drop below the bound, while children of
+adopted jobs can still run up to the nested cap. `status` shows them.
 Unfiltered `cancel` runs one `SIGTERM` round, grace period, and `cgroup.kill`,
 PID and start-time filters are refused, and requests from inside the scope run
 as its children. If the scope is empty or gone with cgroupfs mounted, Cede holds

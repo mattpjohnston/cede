@@ -276,7 +276,7 @@ impl WaitReason {
     pub fn phrase(self) -> &'static str {
         match self {
             Self::Memory => "memory",
-            Self::Busy => "another request holding the slot",
+            Self::Busy => "a free place to run",
             Self::Queue => "an earlier queued request",
         }
     }
@@ -1425,7 +1425,7 @@ impl Receipt {
                 } else {
                     writeln!(
                         f,
-                        "The command did not start. Another request held the slot. Cede did not queue this request."
+                        "The command did not start. Cede had no free place to run it. Cede did not queue this request."
                     )
                 }
             }

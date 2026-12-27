@@ -685,8 +685,13 @@ fn finish_job(
     announce: &mut impl FnMut(RunNotice<'_>),
 ) -> Result<u8> {
     if let Some(reason) = rejected_reason {
+        if reason == "queue full" {
+            anyhow::bail!(
+                "The service already has {} requests waiting. Nothing started.",
+                cede::scheduler::MAX_WAITING
+            );
+        }
         let message = match reason {
-            "max runs" => "The service cannot accept another run request. Nothing started.",
             "parent stopping" | "parent cancelling" => {
                 "The parent workload is stopping. Nothing started."
             }

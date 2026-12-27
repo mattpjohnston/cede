@@ -170,7 +170,7 @@ rc=0
 test "$rc" = 75
 nested=$(awk '/^cede: receipt / {id=$3} END {print id}' "$state/nested")
 "$bin" inspect "$nested" --json | jq -e '.outcome.reason == "busy"' >/dev/null
-"$bin" inspect "$nested" | grep -F 'Another request held the slot.'
+"$bin" inspect "$nested" | grep -F 'Cede had no free place to run it.'
 echo 'PASS: simultaneous admission refused'
 
 # Issue #23: Count memory.high (the memory throttle) alongside memory.max
@@ -1384,14 +1384,16 @@ cleanup_tsvc() {
 }
 trap cleanup_tsvc EXIT
 for _ in {1..400}; do if grep -q ready "$tsvc/owner.log"; then break; fi; sleep .01; done
-"$bin" run --service --need-mib 4 -- python3 -c "import pathlib, time; b = bytearray(6 << 20); b[::4096] = b'1' * (len(b) // 4096); pathlib.Path('$tsvc/sib-ready').touch(); [time.sleep(0.01) for _ in iter(lambda: not pathlib.Path('$tsvc/sib-rel').exists(), False)]" 2>"$tsvc/sib.err" &
+"$bin" run --service --need-mib 4 -- python3 -c "import pathlib, time; pathlib.Path('$tsvc/sib-ready').touch(); [time.sleep(0.01) for _ in iter(lambda: not pathlib.Path('$tsvc/sib-rel').exists(), False)]" 2>"$tsvc/sib.err" &
 sib_pid=$!
 wait_path -e "$tsvc/sib-ready"
 "$bin" run --service --need-mib 1 -- sh -c "echo \$\$ >'$tsvc/k9sib.pid'; sleep 20" 2>"$tsvc/k9sib.err" &
 k9sib_pid=$!
 wait_path -s "$tsvc/k9sib.pid"
 rc=0
-"$bin" run --service --need-mib 4 -- sh -c "sleep 0.3 & exec python3 -c '$oom_py'" 2>"$tsvc/vic.err" || rc=$?
+# Mark the victim before Python starts. If memory runs out while it loads, the
+# kernel must still pick it and not the innocent job.
+"$bin" run --service --need-mib 4 -- sh -c "echo 500 >/proc/self/oom_score_adj; sleep 0.3 & exec python3 -c 'b = bytearray(32 << 20); b[::4096] = b\"1\" * (len(b) // 4096)'" 2>"$tsvc/vic.err" || rc=$?
 test "$rc" = 137
 vic_id=$(rid "$tsvc/vic.err")
 "$bin" inspect "$vic_id" --json | jq -e --arg sl "/$term_slice" '.outcome == {kind:"signaled", signal:9} and .termination.cause == "shared_limit" and (.termination.limit_cgroup | endswith($sl)) and .termination.limit_bytes == 33554432' >/dev/null

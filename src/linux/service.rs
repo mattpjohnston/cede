@@ -15,7 +15,10 @@ use crate::{
     view::{ActionPermission, CancelReport, ServiceHealth, StatusReport, WorkloadView},
 };
 use anyhow::{Context, Result, ensure};
-use cede::{MAX_WAIT_MS, constant_time_eq, is_same_or_descendant};
+use cede::{
+    MAX_WAIT_MS, constant_time_eq, is_same_or_descendant,
+    scheduler::{MAX_NESTED_EXTRA, MAX_WAITING},
+};
 use rustix::{
     event::{PollFd, PollFlags, poll},
     net::{
@@ -57,8 +60,14 @@ const RUN_FDS: usize = 4;
 const VERSION_CONTROL: u8 = 6;
 const VERSION_RUN: u8 = 8;
 const UNSUPPORTED_VERSION_PREFIX: &str = "The service request version is unsupported.";
-const MAX_RUNS: usize = 4;
-const MAX_HANDLERS: usize = 8;
+const CONTROL_SLOTS: usize = 8;
+const EXTRA_RUN_HANDLERS: usize = 8;
+const fn max_run_handlers(max_running: usize) -> usize {
+    max_running + MAX_NESTED_EXTRA + MAX_WAITING + EXTRA_RUN_HANDLERS
+}
+const fn max_handlers(max_running: usize) -> usize {
+    max_run_handlers(max_running) + CONTROL_SLOTS
+}
 
 #[derive(Debug)]
 struct ProtocolVersionMismatch(String);
@@ -550,15 +559,16 @@ struct ServiceState {
     token: String,
     runtime: Runtime,
     active_runs: AtomicUsize,
+    max_run_handlers: usize,
 }
 
 struct RunSlotGuard<'a>(&'a AtomicUsize);
 
 impl<'a> RunSlotGuard<'a> {
-    fn try_acquire(counter: &'a AtomicUsize) -> Option<Self> {
+    fn try_acquire(counter: &'a AtomicUsize, limit: usize) -> Option<Self> {
         let mut current = counter.load(Ordering::Acquire);
         loop {
-            if current >= MAX_RUNS {
+            if current >= limit {
                 return None;
             }
             match counter.compare_exchange_weak(
@@ -771,11 +781,13 @@ fn handle_run(
     connection: &OwnedFd,
     service: &ServiceState,
     peer_pid: i32,
-    payload: &[u8],
+    packet: Vec<u8>,
+    len: usize,
     control: &mut RecvAncillaryBuffer<'_>,
 ) -> Result<u8> {
-    let _run_slot = RunSlotGuard::try_acquire(&service.active_runs)
+    let _run_slot = RunSlotGuard::try_acquire(&service.active_runs, service.max_run_handlers)
         .context("The service cannot accept another run request. Nothing started.")?;
+    let payload = &packet[1..len];
     let (size, rest) = payload
         .split_at_checked(8)
         .context("The service request is missing a memory estimate.")?;
@@ -834,6 +846,7 @@ fn handle_run(
         limit_bytes,
         wait_ms,
     };
+    drop(packet);
     service
         .runtime
         .run_job(bytes, spec, &caller, |notice| match notice {
@@ -905,8 +918,15 @@ fn handle(connection: &OwnedFd, service: &ServiceState) {
         return;
     }
     match &packet[..msg.bytes] {
-        [VERSION_RUN, payload @ ..] => {
-            match handle_run(connection, service, peer_pid, payload, &mut control) {
+        [VERSION_RUN, ..] => {
+            match handle_run(
+                connection,
+                service,
+                peer_pid,
+                packet,
+                msg.bytes,
+                &mut control,
+            ) {
                 Ok(code) => reply(connection, &[code]),
                 Err(error) => reject(connection, format!("cede: {error:#}").as_bytes()),
             }
@@ -1066,7 +1086,7 @@ fn check_recovery(
     Ok((adopted, Some(slot)))
 }
 
-pub fn serve(state: &Path) -> Result<u8> {
+pub fn serve(state: &Path, max_running: usize) -> Result<u8> {
     prepare(state)?;
     let owner = File::options()
         .create(true)
@@ -1099,14 +1119,15 @@ pub fn serve(state: &Path) -> Result<u8> {
     }
     let listener = listener_socket()?;
     net::bind(&listener, &SocketAddrUnix::new(path)?)?;
-    net::listen(&listener, i32::try_from(MAX_HANDLERS)?)?;
-    let runtime = Runtime::start(state.to_owned(), adopted, initial_slot)?;
+    net::listen(&listener, i32::try_from(max_handlers(max_running))?)?;
+    let runtime = Runtime::start(state.to_owned(), adopted, initial_slot, max_running)?;
     eprintln!("cede: service ready");
     let service = Arc::new(ServiceState {
         dir: state.to_owned(),
         token,
         runtime,
         active_runs: AtomicUsize::new(0),
+        max_run_handlers: max_run_handlers(max_running),
     });
     loop {
         if let Some(error) = service.runtime.fatal_error() {
@@ -1146,7 +1167,7 @@ pub fn serve(state: &Path) -> Result<u8> {
             }
         };
         // Bound concurrent active commands, control requests and admission checks.
-        if Arc::strong_count(&service) > MAX_HANDLERS {
+        if Arc::strong_count(&service) > max_handlers(max_running) {
             reject(
                 &connection,
                 b"cede: The service cannot accept another request. Nothing started.",

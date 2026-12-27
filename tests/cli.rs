@@ -1,4 +1,5 @@
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_cede");
@@ -6,6 +7,7 @@ const ID: &str = "e090db56-65b6-4361-82e1-56a379169660";
 
 #[test]
 fn invalid_input_is_not_a_resource_decision() {
+    let state = tempdir().unwrap();
     for args in [
         vec!["inspect", "../outside", "--json"],
         vec!["run", "--need-mib", "0", "--", "true"],
@@ -18,10 +20,28 @@ fn invalid_input_is_not_a_resource_decision() {
         vec!["run", "--need-mib", "1", "--wait", "25h", "--", "true"],
         vec!["run", "--need-mib", "1", "--wait", "5s", "--", "true"],
         vec!["status", "--recent", "0"],
+        vec!["serve", "--max-running", "0"],
+        vec!["serve", "--max-running", "65"],
     ] {
-        let output = Command::new(BIN).args(args).output().unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert_eq!(output.stdout, b"");
+        let mut child = Command::new(BIN)
+            .env("XDG_STATE_HOME", state.path())
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("command did not exit within 5s: {args:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "args={args:?}");
+        assert_eq!(output.stdout, b"", "args={args:?}");
     }
 }
 
@@ -740,7 +760,7 @@ fn status_recent_text_distinguishes_exit_signal_and_deferral_outcomes() {
     assert!(text.contains("Outcome is exited with status 75."));
     assert!(text.contains("Outcome is signaled with signal 9."));
     assert!(text.contains("Outcome is deferred because of memory."));
-    assert!(text.contains("Outcome is deferred because another request held the slot."));
+    assert!(text.contains("Outcome is deferred because Cede had no free place to run it."));
     assert!(!text.contains("direct launch held the slot"));
 
     let busy_explain = run_cede(
@@ -749,7 +769,7 @@ fn status_recent_text_distinguishes_exit_signal_and_deferral_outcomes() {
     );
     assert!(busy_explain.status.success());
     let busy_text = String::from_utf8(busy_explain.stdout).unwrap();
-    assert!(busy_text.contains("Another request held the slot."));
+    assert!(busy_text.contains("Cede had no free place to run it."));
     assert!(!busy_text.contains("direct launch held the slot"));
 }
 
@@ -1101,7 +1121,7 @@ fn inspect_and_explain_render_valid_wait_records() {
     assert!(q_explain.status.success());
     let q_text = String::from_utf8(q_explain.stdout).unwrap();
     assert!(q_text.contains("An earlier queued request has priority in the queue."));
-    assert!(!q_text.contains("Another request held the slot."));
+    assert!(!q_text.contains("Cede had no free place to run it."));
 
     // 6. Deadline expiry where capacity became available at expiry (reason "timeout").
     let timeout_expired = wait_receipt(
@@ -1114,7 +1134,7 @@ fn inspect_and_explain_render_valid_wait_records() {
     assert!(t_explain.status.success());
     let t_text = String::from_utf8(t_explain.stdout).unwrap();
     assert!(t_text.contains("wait deadline expired before Cede could admit the request"));
-    assert!(!t_text.contains("Another request held the slot."));
+    assert!(!t_text.contains("Cede had no free place to run it."));
 }
 
 #[test]
@@ -2636,9 +2656,9 @@ fn inspect_and_explain_handle_tightened_memory_high_during_wait() {
     let bd_inspect = run_cede(state.path(), &["inspect", ID]);
     assert!(bd_inspect.status.success());
     let bd_str = String::from_utf8(bd_inspect.stdout).unwrap();
-    assert!(bd_str.contains("waiting for another request holding the slot."));
+    assert!(bd_str.contains("waiting for a free place to run."));
     let bd_explain = String::from_utf8(run_cede(state.path(), &["explain", ID]).stdout).unwrap();
-    assert!(bd_explain.contains("waiting for another request holding the slot."));
+    assert!(bd_explain.contains("waiting for a free place to run."));
     assert!(bd_explain.contains("Lower --need-mib or raise memory.high"));
 
     // Expired receipt whose memory.high tightened below request advises raising memory.high,
@@ -2675,7 +2695,7 @@ fn inspect_and_explain_handle_tightened_memory_high_during_wait() {
     assert!(busy_str.contains(
         "Lower --need-mib or raise memory.high before submitting a new request. Cede did not queue this request."
     ));
-    assert!(!busy_str.contains("Wait for the active request to exit"));
+    assert!(!busy_str.contains("Wait for active work to finish"));
 
     // Request exceeding both memory.high (64 MiB) and memory.max (128 MiB) must
     // advise raising both limits rather than raising memory.high alone.

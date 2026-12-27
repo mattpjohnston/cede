@@ -28,9 +28,9 @@ Today Cede enforces Linux cgroup v2 memory limits and verified systemd user
 scopes, supervises workloads across client disconnects with atomic in-service
 reservations, authorises live cancellation, scans saved receipts offline on
 Linux, macOS, and Windows, and provides a Linux script to measure
-responsiveness under bounded loads. It queues bounded waits, with up to four
-requests running or waiting at once. Any of your terminals or jobs can use the
-same queue.
+responsiveness under bounded loads. It queues up to 64 waiting requests
+separately from running jobs, with a default bound of 16 running jobs set via
+`cede serve --max-running`. Any of your terminals or jobs can use the same queue.
 
 Cede cannot yet limit work that is never sent to it, such as an agent session or
 a virtual machine. That comes next. Cede will set separate limits for agent sessions,

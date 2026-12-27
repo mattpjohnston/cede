@@ -81,12 +81,12 @@ IDs.
 - `1`: Cede refused the operation or encountered an error, including a missing
   cgroup limit or controller, a failed command launch, an unreachable service on
   `run --service` or `cancel`, a protocol version mismatch with the service, a
-  queued workload cancelled before launch, a missing or invalid receipt on
-  `inspect`, `explain`, or `serve`, or `doctor` when the Linux memory controller
-  is not ready.
+  full wait queue of 64 waiting requests, a queued workload cancelled before
+  launch, a missing or invalid receipt on `inspect`, `explain`, or `serve`, or
+  `doctor` when the Linux memory controller is not ready.
 - `2`: Invalid CLI arguments, such as `--need-mib 0`, `--limit-mib 0`,
-  `--wait` with a nonzero duration without `--service`, `--recent 0`, or a
-  malformed receipt ID.
+  `--max-running` outside `1` to `64`, `--wait` with a nonzero duration without
+  `--service`, `--recent 0`, or a malformed receipt ID.
 - `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout` with
   nothing started, or the started command itself exited 75. This happens
   immediately, when a `--wait` deadline expires, or when a tightened limit
@@ -108,16 +108,18 @@ scope.
 
 Without `--wait` (or with `--wait 0`), deferred means **not queued**. With
 `--service --wait <duration>` (for example `500ms`, `5s`, or `2m`), Cede queues
-a feasible request until capacity returns, its deadline expires, a tightened
-limit makes it unable to fit when idle, or an authorised `cede cancel <id>`
-removes it. Early deferral from a tightened limit or post-wait scope check
-records `wait.resolution: "deferred"` instead of `"expired"`. Cede refuses
-requests upfront when they exceed the tightest `memory.high` throttle,
-`memory.max` hard limit, or host usable memory even when idle. `--need-mib` is
-an estimate. With
-`--limit-mib`, Cede asks systemd to enforce a memory ceiling on a new scope.
-Cede refuses to run if it cannot verify that ceiling or if the new scope would
-leave a bounded caller cgroup behind.
+up to 64 feasible requests separately from running jobs until capacity returns,
+their deadline expires, a tightened limit makes them unable to fit when idle, or
+an authorised `cede cancel <id>` removes them. When 64 requests are already
+waiting, Cede refuses another request that would wait with exit code 1 without
+starting anything. `cede serve --max-running N` sets the running bound from 1 to
+64 (default 16); memory still decides first. Early deferral from a tightened
+limit or post-wait scope check records `wait.resolution: "deferred"` instead of
+`"expired"`. Cede refuses requests upfront when they exceed the tightest
+`memory.high` throttle, `memory.max` hard limit, or host usable memory even when
+idle. `--need-mib` is an estimate. With `--limit-mib`, Cede asks systemd to
+enforce a memory ceiling on a new scope. Cede refuses to run if it cannot verify
+that ceiling or if the new scope would leave a bounded caller cgroup behind.
 
 Cede keeps up to 256 receipts in `$XDG_STATE_HOME/cede` or `~/.local/state/cede`.
 It keeps unresolved attempts even when newer receipts arrive.

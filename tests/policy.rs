@@ -1,11 +1,9 @@
 use cede::{
-    AdmissionAction, Budget, Decision, GroupMemory, HeadroomBound, MAX_QUEUE_BYPASSES, MAX_WAIT_MS,
-    MemoryLimitKind, QueueAction, QueueCandidate, StaticBound, StaticLimits, WaitBlockReason,
-    arrival_can_bypass_queue, competing_reserved_bytes, constant_time_eq, decide_with_wait,
-    effective_cgroup_limits, is_deadline_reached, is_same_or_descendant,
+    AdmissionAction, Budget, Decision, GroupMemory, HeadroomBound, MAX_WAIT_MS, MemoryLimitKind,
+    StaticBound, StaticLimits, WaitBlockReason, competing_reserved_bytes, constant_time_eq,
+    decide_with_wait, effective_cgroup_limits, is_deadline_reached, is_same_or_descendant,
     is_same_or_descendant_limit, is_valid_cgroup_path, is_valid_limit_path, parse_duration_ms,
-    preserves_all_limits, select_queued_to_admit, subtree_reserved_bytes, subtree_used_bytes,
-    target_identity_matches,
+    preserves_all_limits, subtree_reserved_bytes, subtree_used_bytes, target_identity_matches,
 };
 use std::num::NonZeroU64;
 
@@ -292,110 +290,6 @@ fn wait_policy_refuses_impossible_requests_and_matches_immediate() {
             }
         }
     }
-}
-
-#[test]
-fn queue_selection_prevents_starvation_and_deadlock() {
-    let cap = MAX_QUEUE_BYPASSES;
-    assert_eq!(cap, 1);
-
-    // Busy slot admits nobody.
-    let single_fit = [QueueCandidate {
-        fits: true,
-        bypasses: 0,
-        is_zero_delta_nested: false,
-    }];
-    assert_eq!(
-        select_queued_to_admit(&single_fit, false, cap),
-        QueueAction::Wait
-    );
-    assert_eq!(
-        select_queued_to_admit(&single_fit, true, cap),
-        QueueAction::AdmitIndex(0)
-    );
-
-    // Before bypass cap: smaller second waiter can backfill past unfit head.
-    let backfill = [
-        QueueCandidate {
-            fits: false,
-            bypasses: 0,
-            is_zero_delta_nested: false,
-        },
-        QueueCandidate {
-            fits: true,
-            bypasses: 0,
-            is_zero_delta_nested: false,
-        },
-    ];
-    assert_eq!(
-        select_queued_to_admit(&backfill, true, cap),
-        QueueAction::AdmitIndex(1)
-    );
-    assert!(arrival_can_bypass_queue(&[0, 0], false, cap));
-
-    // At bypass cap: fairness barrier stops further bypassing so head cannot starve.
-    let capped = [
-        QueueCandidate {
-            fits: false,
-            bypasses: cap,
-            is_zero_delta_nested: false,
-        },
-        QueueCandidate {
-            fits: true,
-            bypasses: 0,
-            is_zero_delta_nested: false,
-        },
-    ];
-    assert_eq!(
-        select_queued_to_admit(&capped, true, cap),
-        QueueAction::Wait
-    );
-    assert!(!arrival_can_bypass_queue(&[cap, 0], false, cap));
-    assert!(!arrival_can_bypass_queue(&[0, cap], false, cap));
-
-    // Zero-delta nested child of an active parent is allowed through to avoid deadlock.
-    let nested = [
-        QueueCandidate {
-            fits: false,
-            bypasses: cap,
-            is_zero_delta_nested: false,
-        },
-        QueueCandidate {
-            fits: true,
-            bypasses: 0,
-            is_zero_delta_nested: true,
-        },
-    ];
-    assert_eq!(
-        select_queued_to_admit(&nested, true, cap),
-        QueueAction::AdmitIndex(1)
-    );
-    assert!(arrival_can_bypass_queue(&[cap, 0], true, cap));
-
-    // Once the capped head fits, head goes first.
-    let head_ready = [
-        QueueCandidate {
-            fits: true,
-            bypasses: cap,
-            is_zero_delta_nested: false,
-        },
-        QueueCandidate {
-            fits: true,
-            bypasses: 0,
-            is_zero_delta_nested: false,
-        },
-    ];
-    assert_eq!(
-        select_queued_to_admit(&head_ready, true, cap),
-        QueueAction::AdmitIndex(0)
-    );
-
-    // Strict FIFO when max_bypasses == 0.
-    assert_eq!(
-        select_queued_to_admit(&backfill, true, 0),
-        QueueAction::Wait
-    );
-    assert!(!arrival_can_bypass_queue(&[0], false, 0));
 }
 
 #[test]
