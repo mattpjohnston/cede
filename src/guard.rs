@@ -955,6 +955,12 @@ mod tests {
         );
     }
 
+    fn pick_job(mem: &BTreeMap<JobId, u64>, roll: u64) -> JobId {
+        *mem.keys()
+            .nth(usize::try_from(roll % (mem.len() as u64)).unwrap())
+            .unwrap()
+    }
+
     fn run_random_trial(seed: &mut u64) {
         let mut next = || {
             *seed ^= *seed << 13;
@@ -977,12 +983,8 @@ mod tests {
             if op < 8 && ops.mem.len() < 8 {
                 let id = JobId(next_id);
                 next_id += 1;
-                let parent = (!ops.mem.is_empty() && next().is_multiple_of(3)).then(|| {
-                    *ops.mem
-                        .keys()
-                        .nth(usize::try_from(next() % (ops.mem.len() as u64)).unwrap())
-                        .unwrap()
-                });
+                let parent = (!ops.mem.is_empty() && next().is_multiple_of(3))
+                    .then(|| pick_job(&ops.mem, next()));
                 let can_stop = !next().is_multiple_of(5);
                 ops.mem
                     .insert(id, if next().is_multiple_of(2) { BIG } else { SMALL });
@@ -991,11 +993,7 @@ mod tests {
                     paused.insert(p);
                 }
             } else if op < 12 && !ops.mem.is_empty() {
-                let id = *ops
-                    .mem
-                    .keys()
-                    .nth(usize::try_from(next() % (ops.mem.len() as u64)).unwrap())
-                    .unwrap();
+                let id = pick_job(&ops.mem, next());
                 let _ = g.remove_job(id);
                 paused.remove(&id);
                 ops.mem.remove(&id);
