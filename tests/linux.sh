@@ -1412,7 +1412,7 @@ rc=0
 # Mark the victim before Python starts. If memory runs out while it loads, the
 # kernel must still pick it and not the innocent job.
 fill_py='b = bytearray(64 << 20); b[::4096] = b"1" * (len(b) // 4096)'
-"$bin" run --service --need-mib 4 -- sh -c 'echo 500 >/proc/self/oom_score_adj; sleep 5 & exec python3 -c "$1"' _ "$fill_py" 2>"$tsvc/vic.err" || rc=$?
+"$bin" run --service --need-mib 4 -- sh -c 'sleep 5 & echo 500 >/proc/self/oom_score_adj; exec python3 -c "$1"' _ "$fill_py" 2>"$tsvc/vic.err" || rc=$?
 test "$rc" = 137
 vic_id=$(rid "$tsvc/vic.err")
 check_shared() {

@@ -142,6 +142,8 @@ pub struct JobCgroup {
     base_parent_events: MemoryEventCounts,
     base_oomd_kill: u64,
     leaf_max_bytes: Option<u64>,
+    // True only when Cede read `max`. A failed read proves nothing.
+    leaf_unlimited: bool,
     ancestors: Vec<AncestorLimit>,
 }
 
@@ -194,12 +196,12 @@ impl JobCgroup {
             .ok()
         });
         let base_parent_events = read_memory_events_opt(parent_events.as_ref());
+        let leaf_max = parse_cgroup_limit_file(&full.join("memory.max"));
         let cgroup = Self {
             path: cgroup_path.to_owned(),
             base_oomd_kill: read_oomd_kill(&dir),
-            leaf_max_bytes: parse_cgroup_limit_file(&full.join("memory.max"))
-                .ok()
-                .flatten(),
+            leaf_unlimited: matches!(leaf_max, Ok(None)),
+            leaf_max_bytes: leaf_max.ok().flatten(),
             ancestors: snapshot_ancestors(root, &full),
             dir,
             events,
@@ -236,13 +238,14 @@ impl JobCgroup {
         &self,
         cause: TerminationCause,
         parent_delta: Option<MemoryEventCounts>,
+        shared_hits: Option<&[&AncestorLimit]>,
     ) -> Termination {
         // One kill under the parent, plus this unit's journal entry, proves the kill
         // was here. `oom` can be higher: the kernel may count several for one kill.
         if cause == TerminationCause::Memory
             && self.leaf_max_bytes.is_some()
             && parent_delta.is_some_and(|delta| delta.oom >= 1 && delta.oom_kill == 1)
-            && self.ancestor_oom_hits().is_some_and(|hits| hits.is_empty())
+            && shared_hits.is_some_and(<[_]>::is_empty)
         {
             return Termination::limit(
                 TerminationCause::JobLimit,
@@ -253,8 +256,8 @@ impl JobCgroup {
         // Without a limit of its own, the job can only have hit one above it. If
         // exactly one of those ran out since launch, that is the one.
         if cause == TerminationCause::Memory
-            && self.leaf_max_bytes.is_none()
-            && let Some([ancestor]) = self.ancestor_oom_hits().as_deref()
+            && self.leaf_unlimited
+            && let Some([ancestor]) = shared_hits
         {
             return shared_limit(ancestor);
         }
@@ -337,8 +340,11 @@ impl JobCgroup {
         } else {
             JOURNAL_WAIT_OTHER_EXIT
         };
+        // Read these before the wait, so a limit that another job hits while Cede
+        // waits is not blamed for this one.
+        let shared_hits = self.ancestor_oom_hits();
         let cause = query_user_journal_termination(unit, wait)?;
-        Some(self.refine_vanished_cause(cause, parent_delta))
+        Some(self.refine_vanished_cause(cause, parent_delta, shared_hits.as_deref()))
     }
 
     /// Return true only when cgroup.events confirms `populated 0` or the kernel
@@ -726,7 +732,7 @@ mod tests {
         ] {
             fs::write(leaf.join(name), value).unwrap();
         }
-        let cgroup = JobCgroup::open_at(root.path(), &path).unwrap();
+        let mut cgroup = JobCgroup::open_at(root.path(), &path).unwrap();
         let mut watch = MemoryWatch::new(&cgroup);
         fs::write(leaf.join("memory.events"), "oom 0\noom_kill 1\n").unwrap();
         let sig9 = Outcome::Signaled { signal: 9 };
@@ -736,30 +742,29 @@ mod tests {
             Some(memory.clone())
         );
         let delta = |oom, oom_kill| Some(MemoryEventCounts { oom, oom_kill });
+        let refine = |cgroup: &JobCgroup, delta| {
+            let hits = cgroup.ancestor_oom_hits();
+            cgroup.refine_vanished_cause(TerminationCause::Memory, delta, hits.as_deref())
+        };
         let (unique, sibling, counted_twice) = (delta(1, 1), delta(2, 2), delta(2, 1));
         let job_limit =
             Termination::limit(TerminationCause::JobLimit, Some(path), Some(16_777_216));
-        assert_eq!(
-            cgroup.refine_vanished_cause(TerminationCause::Memory, unique),
-            job_limit
-        );
-        assert_eq!(
-            cgroup.refine_vanished_cause(TerminationCause::Memory, counted_twice),
-            job_limit
-        );
-        assert_eq!(
-            cgroup.refine_vanished_cause(TerminationCause::Memory, sibling),
-            memory
-        );
+        assert_eq!(refine(&cgroup, unique), job_limit);
+        assert_eq!(refine(&cgroup, counted_twice), job_limit);
+        assert_eq!(refine(&cgroup, sibling), memory);
         fs::write(
             root.path().join("s.slice/memory.events.local"),
             "oom 1\noom_kill 1\n",
         )
         .unwrap();
-        assert_eq!(
-            cgroup.refine_vanished_cause(TerminationCause::Memory, unique),
-            memory
-        );
+        assert_eq!(refine(&cgroup, unique), memory);
+
+        // The shared limit is named only for a job known to have none of its own.
+        let known_limit = cgroup.leaf_max_bytes.take();
+        assert_eq!(refine(&cgroup, unique), memory);
+        cgroup.leaf_unlimited = true;
+        assert_eq!(refine(&cgroup, unique).cause, TerminationCause::SharedLimit);
+        (cgroup.leaf_max_bytes, cgroup.leaf_unlimited) = (known_limit, false);
 
         // The job reached its own limit and a shared limit also ran out.
         let own_limit = "oom 1\noom_kill 1\n";
@@ -788,9 +793,6 @@ mod tests {
             cgroup.classify_memory_termination(&mut watch, &sig9),
             Some(memory.clone())
         );
-        assert_eq!(
-            cgroup.refine_vanished_cause(TerminationCause::Memory, unique),
-            memory
-        );
+        assert_eq!(refine(&cgroup, unique), memory);
     }
 }
