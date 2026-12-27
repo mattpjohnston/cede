@@ -77,17 +77,22 @@ IDs.
 
 ## Exit codes
 
-- `0`: The command succeeded, or `status`, `inspect`, `explain`, `cancel`, `pause`, `resume`, or a
-  ready `doctor` check succeeded. `status` and `doctor` still exit `0` when
-  some saved receipts fail validation, reporting `receipt_scan_ok: false` and
+- `0`: The command succeeded, `cede serve` stopped cleanly on `SIGTERM`, or
+  `status`, `inspect`, `explain`, `cancel`, `pause`, `resume`, or a ready
+  `doctor` check succeeded. `status` and `doctor` still exit `0` when some
+  saved receipts fail validation, reporting `receipt_scan_ok: false` and
   `receipt_scan_error` (on Linux, `doctor` still exits `1` when the memory
   controller is not ready).
 - `1`: Cede refused the operation or encountered an error, including a missing
-  cgroup limit or controller, a failed command launch, an unreachable service on
-  `run --service` or `cancel`, a protocol version mismatch with the service, a
-  full wait queue of 64 waiting requests, a queued workload cancelled before
-  launch, a state directory error on `pause` or `resume`, a missing or invalid receipt on `inspect`, `explain`, or `serve`, or
-  `doctor` when the Linux memory controller is not ready.
+  cgroup limit or controller on `run`, a failed command launch, an unreachable
+  service on `run --service` or `cancel`, a protocol version mismatch with the
+  service, a full wait queue of 64 waiting requests, a queued workload
+  cancelled before launch, a state directory error on `pause` or `resume`, a
+  missing or invalid receipt on `inspect` or `explain`, or `doctor` when the
+  Linux memory controller is not ready. For `cede serve`, exit `1` covers
+  failures that a restart may fix: an active direct `cede run` holding
+  `foreground.lock`, transient I/O, socket, signal, or thread setup failures,
+  or a fatal runtime error in a service thread.
 - `2`: Invalid CLI arguments, such as `--need-mib 0`, `--limit-mib 0`,
   `--max-running` outside `1` to `64`, `--wait` with a nonzero duration without
   `--service`, `--recent 0`, or a malformed receipt ID.
@@ -98,6 +103,16 @@ IDs.
   immediately, when a `--wait` deadline expires, or when a tightened limit
   makes a queued request unable to fit even when idle. Check `outcome.kind` in
   the receipt to tell which happened.
+- `78`: `cede serve` refused to start for a reason that a restart cannot fix,
+  matching systemd `RestartPreventExitStatus=78`. This covers missing
+  `XDG_STATE_HOME` and home directory, running `cede serve` outside Linux, bad
+  state directory ownership or mode other than `0700`, another `cede serve`
+  holding `owner.lock`, a missing cgroup v2 memory controller or finite
+  `memory.max` limit, and a service cgroup with its own memory limit instead of
+  a bounded slice. It also covers startup recovery refusals on unreadable,
+  invalid, unsupported-schema, wrong-host, wrong-user, non-scope, or
+  self-containing uncollected receipts or unreadable cgroup files, a non-socket
+  at `owner.sock`, and a socket path over the Linux Unix socket limit.
 - Child exit code (`0` to `255`) or `128 + signal`: The command started and
   finished with that status or signal. If the job was killed for memory or
   cancelled, and Cede has proof, `termination.cause` in the receipt says so.
@@ -179,13 +194,22 @@ With `--limit-mib`, that job scope also sets its own `MemoryMax` and
 `MemorySwapMax=0`. If the client's own cgroup has a memory limit that would no
 longer apply, Cede refuses the request.
 
-If `cede serve` stops unexpectedly and restarts on the same host and user, it
-adopts surviving `cede-<id>.scope` jobs before accepting new requests. It holds
-their full requested memory and run slots until each scope empties and accepts
-unfiltered `cede cancel <id>`. If a job's scope is already empty or gone,
-`cede serve` holds nothing and starts. Those receipts stay uncollected because
-the exit status is lost. If `cede serve` cannot verify an uncollected or
-unreadable receipt, it refuses to start without changing files.
+When `NOTIFY_SOCKET` is set, `cede serve` sends `READY=1` only after startup
+recovery finishes and `owner.sock` accepts requests, and sends `STOPPING=1`
+when stopping. On `SIGTERM`, `cede serve` stops taking requests, removes
+`owner.sock`, refuses waiting requests with a plain reason and a final
+`aborted` receipt, leaves running jobs alive in their own scopes, and exits
+`0`. `SIGINT` keeps the default Linux signal termination. If a running job
+outlives the service, its client exits `1`, reports that the outcome is
+unknown, names `cede inspect <id>`, and warns not to retry automatically.
+
+When `cede serve` restarts on the same host and user, it adopts surviving
+`cede-<id>.scope` jobs before accepting new requests. It holds their full
+requested memory and run slots until each scope empties and accepts unfiltered
+`cede cancel <id>`. If a job's scope is already empty or gone, `cede serve`
+holds nothing and starts. Those receipts stay uncollected because the exit
+status is lost. If `cede serve` cannot verify an uncollected or unreadable
+receipt, it exits `78` without changing files.
 
 Closing a terminal can still close a pipe or stop the service itself.
 This test does not install a login service or support terminal reattachment.

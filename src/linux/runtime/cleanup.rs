@@ -199,7 +199,7 @@ pub(super) fn spawn_adopted_watcher(
                 health.record_fatal(message.clone());
                 let _ = owner_tx.send(OwnerMessage::SamplerDied(message));
             };
-            while !watched.is_empty() && health.fatal_error().is_none() {
+            while !watched.is_empty() && !health.is_exiting() {
                 let mut remaining = Vec::with_capacity(watched.len());
                 for (id, cgroup) in watched.drain(..) {
                     match cgroup.is_empty() {

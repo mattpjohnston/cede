@@ -314,7 +314,7 @@ pub(super) fn run_job(
     spec: LaunchSpec,
     caller: &Caller,
     announce: impl FnMut(RunNotice<'_>),
-) -> Result<u8> {
+) -> Result<Option<u8>> {
     let target_cgroup = scope::check_can_create_scope(requested_bytes, spec.limit_bytes, &spec)?;
     caller.check_placement(&target_cgroup)?;
     let ancestors = ancestor_identities(caller.identity);
@@ -382,7 +382,7 @@ pub(super) fn drive_job_commands(
     drop_guard: &mut WorkerDropGuard<'_>,
     mut driver: JobDriverState,
     mut announce: impl FnMut(RunNotice<'_>),
-) -> Result<u8> {
+) -> Result<Option<u8>> {
     let mut announced_id = false;
     let mut last_saved_receipt: Option<Receipt> = None;
     let mut last_error: Option<String> = None;
@@ -398,6 +398,9 @@ pub(super) fn drive_job_commands(
             command
         } else {
             drop_guard.armed = false;
+            if driver.running_child.is_some() {
+                return Ok(None);
+            }
             if let Some(prep) = driver.prepared.take() {
                 prep.abort();
             }
@@ -415,7 +418,7 @@ pub(super) fn drive_job_commands(
                 running_targets,
                 was_queued,
             } => {
-                if health.fatal_error().is_some() {
+                if health.is_exiting() {
                     drop_guard.armed = false;
                     return Err(health.stopped_error());
                 }
@@ -512,7 +515,7 @@ pub(super) fn drive_job_commands(
                 let Some(prep) = driver.prepared.take() else {
                     continue;
                 };
-                if health.fatal_error().is_some() {
+                if health.is_exiting() {
                     prep.abort();
                     drop_guard.armed = false;
                     return Err(health.stopped_error());
@@ -535,7 +538,7 @@ pub(super) fn drive_job_commands(
                 }
                 // Check service health immediately before releasing GO so a
                 // buffered ReleaseGo from a dead owner cannot start a command.
-                if health.fatal_error().is_some() {
+                if health.is_exiting() {
                     prep.abort();
                     drop_guard.armed = false;
                     return Err(health.stopped_error());
@@ -545,7 +548,7 @@ pub(super) fn drive_job_commands(
                         driver.running_child = Some(child);
                         if owner_tx.send(OwnerMessage::LaunchStarted(job_id)).is_err() {
                             drop_guard.armed = false;
-                            return Err(health.stopped_error());
+                            return Ok(None);
                         }
                     }
                     Ok(scope::ScopeOutcome::LaunchFailed {
@@ -597,15 +600,14 @@ pub(super) fn drive_job_commands(
                     sfd,
                     job_rx,
                     owner_tx,
-                    health,
                     pending_teardown.take(),
                     &mut pending_commands,
                     &mut announce,
                 ) {
                     Ok(()) => {}
-                    Err(WatchError::SchedulerStopped(error)) => {
+                    Err(WatchError::SchedulerStopped) => {
                         drop_guard.armed = false;
-                        return Err(error);
+                        return Ok(None);
                     }
                     Err(WatchError::JobLost(error)) => {
                         return Err(error);
@@ -685,7 +687,7 @@ fn finish_job(
     last_saved_receipt: Option<&Receipt>,
     last_error: Option<&str>,
     announce: &mut impl FnMut(RunNotice<'_>),
-) -> Result<u8> {
+) -> Result<Option<u8>> {
     if let Some(reason) = rejected_reason {
         if reason == "queue full" {
             anyhow::bail!(
@@ -713,8 +715,8 @@ fn finish_job(
         announce(RunNotice::Diagnostic(&notice));
     }
     match outcome {
-        SchedOutcome::Exited(code) => Ok(code),
-        SchedOutcome::Signaled(signal) => Ok(u8::try_from(128 + signal)?),
+        SchedOutcome::Exited(code) => Ok(Some(code)),
+        SchedOutcome::Signaled(signal) => Ok(Some(u8::try_from(128 + signal)?)),
         SchedOutcome::Deferred(_) | SchedOutcome::Expired(_) | SchedOutcome::Cancelled => {
             if let Some(receipt) = last_saved_receipt {
                 announce(RunNotice::Receipt {
@@ -722,11 +724,11 @@ fn finish_job(
                     already_announced_id: announced_id,
                 });
             }
-            Ok(if outcome == SchedOutcome::Cancelled {
+            Ok(Some(if outcome == SchedOutcome::Cancelled {
                 1
             } else {
                 75
-            })
+            }))
         }
         SchedOutcome::LaunchFailed => {
             if let Some(receipt) = last_saved_receipt
@@ -751,7 +753,7 @@ fn finish_job(
 }
 
 pub(super) enum WatchError {
-    SchedulerStopped(anyhow::Error),
+    SchedulerStopped,
     JobLost(anyhow::Error),
 }
 
@@ -761,7 +763,6 @@ fn report_child_exit(
     cgroup: &JobCgroup,
     memory_watch: &mut MemoryWatch,
     owner_tx: &mpsc::Sender<OwnerMessage>,
-    health: &RuntimeHealth,
 ) -> std::result::Result<(), WatchError> {
     if let Some(status) = status {
         let outcome = exit_outcome_from_status(status);
@@ -779,7 +780,7 @@ fn report_child_exit(
                 outcome,
                 termination,
             })
-            .map_err(|_| WatchError::SchedulerStopped(health.stopped_error()))
+            .map_err(|_| WatchError::SchedulerStopped)
     } else {
         let _ = owner_tx.send(OwnerMessage::JobExited {
             id: job_id,
@@ -801,7 +802,6 @@ pub(super) fn watch_running_job(
     stop_fd: &OwnedFd,
     job_rx: &mpsc::Receiver<JobCommand>,
     owner_tx: &mpsc::Sender<OwnerMessage>,
-    health: &RuntimeHealth,
     initial_teardown: Option<bool>,
     pending_commands: &mut VecDeque<JobCommand>,
     announce: &mut impl FnMut(RunNotice<'_>),
@@ -816,7 +816,7 @@ pub(super) fn watch_running_job(
     };
 
     let report = |status, watch: &mut MemoryWatch| {
-        report_child_exit(job_id, status, cgroup, watch, owner_tx, health)
+        report_child_exit(job_id, status, cgroup, watch, owner_tx)
     };
 
     if let Some(sigterm) = initial_teardown {
@@ -843,7 +843,7 @@ pub(super) fn watch_running_job(
                 Ok(other) => pending_commands.push_back(other),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    return Err(WatchError::SchedulerStopped(health.stopped_error()));
+                    return Err(WatchError::SchedulerStopped);
                 }
             }
         }
@@ -874,7 +874,7 @@ pub(super) fn watch_running_job(
                 torn_down_sent = true;
                 owner_tx
                     .send(OwnerMessage::ScopeTornDown(job_id))
-                    .map_err(|_| WatchError::SchedulerStopped(health.stopped_error()))?;
+                    .map_err(|_| WatchError::SchedulerStopped)?;
                 if !exit_sent {
                     report(child.wait().ok(), &mut memory_watch)?;
                     exit_sent = true;

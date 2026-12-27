@@ -248,11 +248,11 @@ if [[ $base_has_hard_limit == 0 ]]; then
   grep -F 'memory.high without a finite memory.max hard limit' "$state/high-only.err" >/dev/null
   if grep -F -- '--limit-mib' "$state/high-only.err"; then exit 1; fi
   test ! -e "$state/unexpected"
-  if systemd-run --user --scope --quiet --collect --slice="$base_slice" \
+  rc=0
+  systemd-run --user --scope --quiet --collect --slice="$base_slice" \
       --unit="$unit-high-only-serve" -p MemoryHigh=64M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- \
-      "$bin" serve 2>"$state/high-only-serve.err"; then
-    exit 1
-  fi
+      "$bin" serve 2>"$state/high-only-serve.err" || rc=$?
+  test "$rc" = 78
   grep -F 'memory.high without a finite memory.max hard limit' "$state/high-only-serve.err" >/dev/null
   if grep -F -- '--limit-mib' "$state/high-only-serve.err"; then exit 1; fi
 else
@@ -1000,10 +1000,10 @@ echo 'PASS: verified scope obeyed tighter parent slice, covered ordinary childre
 # startup and instruct the user to place the limit on a slice instead.
 bounded_svc="$state/bounded-svc"
 mkdir -p "$bounded_svc"
-if XDG_STATE_HOME="$bounded_svc" "${scope[@]}" --unit="$unit-bounded-serve" -- \
-    "$bin" serve 2>"$state/bounded-serve.err"; then
-  exit 1
-fi
+rc=0
+XDG_STATE_HOME="$bounded_svc" "${scope[@]}" --unit="$unit-bounded-serve" -- \
+    "$bin" serve 2>"$state/bounded-serve.err" || rc=$?
+test "$rc" = 78
 grep -F 'has its own memory limit' "$state/bounded-serve.err" >/dev/null
 grep -F 'systemctl --user set-property' "$state/bounded-serve.err" >/dev/null
 test ! -e "$bounded_svc/cede/owner.sock"

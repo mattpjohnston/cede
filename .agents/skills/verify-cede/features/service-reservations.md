@@ -33,4 +33,4 @@ Preconditions:
 
 - `cede serve` defaults to 16 running jobs (`--max-running`, 1 to 64) and up to 64 waiting requests while keeping 8 control slots open for `status`, `inspect`, and `cancel`.
 - Peer user ID rejection across different Linux accounts requires a second OS user or elevated privileges and is not covered here.
-- Service crash recovery is verified in `tests/service.sh` and is not exercised on the shared run service here. That suite covers adopting surviving `cede-<id>.scope` jobs on restart, starting cleanly when a scope is empty or gone, and refusing startup when Cede cannot verify a receipt.
+- Service crash recovery, `Type=notify` readiness, `SIGTERM` shutdown with running and waiting jobs, and exit `78` versus `1` startup refusals are verified in `tests/service.sh` and are not exercised on the shared run service here. That suite covers adopting surviving `cede-<id>.scope` jobs on restart, starting cleanly when a scope is empty or gone, refusing waiting requests with final `aborted` receipts on `SIGTERM`, and exiting `78` when Cede cannot verify a receipt.

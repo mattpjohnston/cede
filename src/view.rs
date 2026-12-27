@@ -651,7 +651,7 @@ fn fmt_workload_outcome(
             reason: Reason::Aborted,
         } => write!(
             f,
-            "\nOutcome is deferred because Cede could not recheck host capacity while the request waited. The command did not start."
+            "\nOutcome is deferred because the service stopped or Cede could not recheck host capacity while the request waited. The command did not start."
         ),
         Outcome::Cancelled => write!(
             f,
@@ -1351,8 +1351,8 @@ fn explain_deferred(receipt: &Receipt, reason: Reason) -> (String, String) {
         .is_some_and(|w| w.resolution == WaitResolution::Aborted)
     {
         return (
-            "The command did not start. Cede stopped waiting because it could not recheck host capacity while the request was queued.".to_owned(),
-            "Run cede doctor to check the host cgroup limits and state directory before submitting a new request.".to_owned(),
+            "The command did not start. Cede stopped waiting because the service stopped or could not recheck host capacity while the request was queued.".to_owned(),
+            "Run cede doctor to check the service, host cgroup limits, and state directory before submitting a new request.".to_owned(),
         );
     }
     let expired = receipt
@@ -1415,8 +1415,8 @@ fn explain_deferred(receipt: &Receipt, reason: Reason) -> (String, String) {
             "Submit a new request with a longer --wait deadline if you still need to run the command. Cede removed the expired request from the queue.".to_owned(),
         ),
         Reason::Aborted => (
-            "The command did not start. Cede stopped waiting because it could not recheck host capacity while the request was queued.".to_owned(),
-            "Run cede doctor to check the host cgroup limits and state directory before submitting a new request.".to_owned(),
+            "The command did not start. Cede stopped waiting because the service stopped or could not recheck host capacity while the request was queued.".to_owned(),
+            "Run cede doctor to check the service, host cgroup limits, and state directory before submitting a new request.".to_owned(),
         ),
     }
 }

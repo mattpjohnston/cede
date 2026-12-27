@@ -32,7 +32,7 @@ use rustix::{
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{self, IoSlice, IoSliceMut, Write},
     mem::MaybeUninit,
     num::NonZeroU64,
@@ -46,7 +46,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -62,6 +62,7 @@ const VERSION_RUN: u8 = 8;
 const UNSUPPORTED_VERSION_PREFIX: &str = "The service request version is unsupported.";
 const CONTROL_SLOTS: usize = 8;
 const EXTRA_RUN_HANDLERS: usize = 8;
+const EXIT_CONFIG: u8 = 78;
 const fn max_run_handlers(max_running: usize) -> usize {
     max_running + MAX_NESTED_EXTRA + MAX_WAITING + EXTRA_RUN_HANDLERS
 }
@@ -179,7 +180,7 @@ fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>) -> String {
             .to_owned()
     } else if let Some(id) = receipt_id {
         format!(
-            "Cede lost contact with the service after sending the request. The outcome is unknown. Run cede inspect {id} to check the receipt."
+            "Cede lost contact with the service after sending the request. The outcome is unknown. Run cede inspect {id} to check the receipt. Do not retry automatically."
         )
     } else {
         "Cede lost contact with the service after sending the request. No receipt ID arrived, and the outcome is unknown. Check cede status first. Do not retry automatically."
@@ -348,6 +349,7 @@ mod client_tests {
             .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("unknown") && msg.contains(&format!("cede inspect {id}")));
+        assert!(msg.contains("Do not retry automatically"));
         assert!(!msg.to_lowercase().contains("nothing started"));
 
         let uid_err = pre_delivery(ensure_same_user(Uid::from_raw(getuid().as_raw() ^ 1)));
@@ -792,7 +794,7 @@ fn handle_run(
     packet: Vec<u8>,
     len: usize,
     control: &mut RecvAncillaryBuffer<'_>,
-) -> Result<u8> {
+) -> Result<Option<u8>> {
     let _run_slot = RunSlotGuard::try_acquire(&service.active_runs, service.max_run_handlers)
         .context("The service cannot accept another run request. Nothing started.")?;
     let payload = &packet[1..len];
@@ -935,7 +937,8 @@ fn handle(connection: &OwnedFd, service: &ServiceState) {
                 msg.bytes,
                 &mut control,
             ) {
-                Ok(code) => reply(connection, &[code]),
+                Ok(Some(code)) => reply(connection, &[code]),
+                Ok(None) => {}
                 Err(error) => reject(connection, format!("cede: {error:#}").as_bytes()),
             }
         }
@@ -1072,12 +1075,104 @@ fn check_recovery_in_root(
     Ok(adopted)
 }
 
+enum ServeError {
+    Permanent(anyhow::Error),
+    Transient(anyhow::Error),
+}
+
+fn classify_io_error(error: anyhow::Error) -> ServeError {
+    if let Some(io_err) = error.downcast_ref::<io::Error>()
+        && !matches!(
+            io_err.kind(),
+            io::ErrorKind::PermissionDenied
+                | io::ErrorKind::AlreadyExists
+                | io::ErrorKind::NotADirectory
+                | io::ErrorKind::ReadOnlyFilesystem
+                | io::ErrorKind::InvalidInput
+        )
+    {
+        return ServeError::Transient(error);
+    }
+    ServeError::Permanent(error)
+}
+
+fn notify_socket_to(raw: &OsStr, state: &str) {
+    let bytes = raw.as_bytes();
+    let addr = match bytes.split_first() {
+        Some((b'/', rest)) if !rest.is_empty() => SocketAddrUnix::new(bytes),
+        Some((b'@', rest)) if !rest.is_empty() => SocketAddrUnix::new_abstract_name(rest),
+        _ => return,
+    };
+    let (Ok(addr), Ok(sock)) = (
+        addr,
+        net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC,
+            None,
+        ),
+    ) else {
+        return;
+    };
+    let _ = set_socket_timeout(&sock, Timeout::Send, Some(Duration::from_millis(500)));
+    if let Err(error) = net::sendto(&sock, state.as_bytes(), SendFlags::NOSIGNAL, &addr) {
+        eprintln!("cede: Cannot notify systemd with {state}: {error}");
+    }
+}
+
+fn notify_systemd(state: &str) {
+    if let Some(raw) = std::env::var_os("NOTIFY_SOCKET") {
+        notify_socket_to(&raw, state);
+    }
+}
+
+struct SigTermGuard {
+    flag: Arc<AtomicBool>,
+    read_fd: OwnedFd,
+    ids: [signal_hook::SigId; 2],
+}
+
+impl SigTermGuard {
+    fn install() -> Result<Self> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let (read_fd, write_fd) = net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )?;
+        let flag_id = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&flag))?;
+        let pipe_id =
+            signal_hook::low_level::pipe::register(signal_hook::consts::SIGTERM, write_fd)
+                .inspect_err(|_| {
+                    signal_hook::low_level::unregister(flag_id);
+                })?;
+        Ok(Self {
+            flag,
+            read_fd,
+            ids: [pipe_id, flag_id],
+        })
+    }
+
+    fn triggered(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for SigTermGuard {
+    fn drop(&mut self) {
+        for id in self.ids {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
 fn check_recovery(
     state: &Path,
     service_cgroup: &str,
     slot: File,
-) -> Result<(Vec<AdoptedJob>, Option<File>)> {
-    let host = hostname()?;
+) -> std::result::Result<(Vec<AdoptedJob>, Option<File>), ServeError> {
+    let host = hostname().map_err(ServeError::Transient)?;
     let uid = getuid().as_raw();
     let adopted = check_recovery_in_root(
         state,
@@ -1085,51 +1180,133 @@ fn check_recovery(
         &host,
         uid,
         service_cgroup,
-    )?;
+    )
+    .map_err(ServeError::Permanent)?;
     if adopted.is_empty() {
         return Ok((adopted, None));
     }
     slot.try_lock_shared()
-        .context("Cannot hold the shared slot lock for adopted workloads.")?;
+        .context("Cannot hold the shared slot lock for adopted workloads.")
+        .map_err(ServeError::Transient)?;
     Ok((adopted, Some(slot)))
 }
 
-pub fn serve(state: &Path, max_running: usize) -> Result<u8> {
-    prepare(state)?;
+fn claim_locks(state: &Path) -> std::result::Result<(File, File), ServeError> {
     let owner = File::options()
         .create(true)
         .append(true)
-        .open(state.join("owner.lock"))?;
-    owner
-        .try_lock()
-        .context("Cannot claim this state directory. Check for another service.")?;
+        .open(state.join("owner.lock"))
+        .map_err(|e| classify_io_error(e.into()))?;
+    match owner.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Err(ServeError::Permanent(anyhow::anyhow!(
+                "Cannot claim this state directory. Check for another service."
+            )));
+        }
+        Err(TryLockError::Error(error)) => {
+            return Err(ServeError::Transient(anyhow::Error::from(error).context(
+                "Cannot claim this state directory. Check for another service.",
+            )));
+        }
+    }
     let slot = File::options()
         .create(true)
         .append(true)
-        .open(state.join("foreground.lock"))?;
+        .open(state.join("foreground.lock"))
+        .map_err(|e| classify_io_error(e.into()))?;
     slot.try_lock()
-        .context("Another Cede command is active in this state directory.")?;
-    memory()?;
-    let (service_cgroup, service_limits) = read_cgroup_limits()?;
-    ensure!(
-        scope::can_preserve_limits_for_new_scope(&service_cgroup, &service_limits),
-        "The service cgroup {service_cgroup} has its own memory limit, which sibling job scopes would leave behind. Put MemoryMax and MemorySwapMax=0 on a systemd user slice instead: run 'systemctl --user set-property --runtime app-cede.slice MemoryMax=128M MemorySwapMax=0' and start cede serve inside 'systemd-run --user --scope --collect --slice=app-cede.slice -- cede serve'."
-    );
-    let (adopted, initial_slot) = check_recovery(state, &service_cgroup, slot)?;
-    let token = write_owner_token(state)?;
-    let path = state.join(SOCKET);
+        .context("Another Cede command is active in this state directory.")
+        .map_err(ServeError::Transient)?;
+    Ok((owner, slot))
+}
+
+fn bind_service_socket(
+    path: &Path,
+    max_running: usize,
+) -> std::result::Result<OwnedFd, ServeError> {
     if let Ok(meta) = path.symlink_metadata() {
-        ensure!(
-            meta.file_type().is_socket(),
-            "The service path is not a socket."
-        );
-        fs::remove_file(&path)?;
+        if !meta.file_type().is_socket() {
+            return Err(ServeError::Permanent(anyhow::anyhow!(
+                "The service path is not a socket."
+            )));
+        }
+        fs::remove_file(path).map_err(|e| ServeError::Transient(e.into()))?;
     }
-    let listener = listener_socket()?;
-    net::bind(&listener, &SocketAddrUnix::new(path)?)?;
-    net::listen(&listener, i32::try_from(max_handlers(max_running))?)?;
-    let runtime = Runtime::start(state.to_owned(), adopted, initial_slot, max_running)?;
-    eprintln!("cede: service ready");
+    let addr = SocketAddrUnix::new(path).map_err(|e| {
+        ServeError::Permanent(
+            anyhow::Error::from(e).context("The service socket path is not valid."),
+        )
+    })?;
+    let listener = listener_socket().map_err(ServeError::Transient)?;
+    net::bind(&listener, &addr).map_err(|e| ServeError::Transient(e.into()))?;
+    let backlog =
+        i32::try_from(max_handlers(max_running)).map_err(|e| ServeError::Transient(e.into()))?;
+    net::listen(&listener, backlog).map_err(|e| ServeError::Transient(e.into()))?;
+    Ok(listener)
+}
+
+fn stop_service(
+    listener: OwnedFd,
+    sock_path: &Path,
+    service: &Arc<ServiceState>,
+) -> std::result::Result<u8, ServeError> {
+    notify_systemd("STOPPING=1");
+    let _ = fs::remove_file(sock_path);
+    loop {
+        match net::accept_with(&listener, SocketFlags::CLOEXEC) {
+            Ok(conn) => reject(&conn, b"cede: The service is stopping. Nothing started."),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => break,
+        }
+    }
+    drop(listener);
+    service.runtime.request_stop();
+    while !service.runtime.is_exiting() {
+        let mut fds = [PollFd::new(service.runtime.shutdown_fd(), PollFlags::IN)];
+        if matches!(poll(&mut fds, None), Err(error) if error != rustix::io::Errno::INTR) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    wait_for_handlers(service, Duration::from_secs(5));
+    if let Some(error) = service.runtime.fatal_error() {
+        return Err(ServeError::Transient(anyhow::anyhow!("{error}")));
+    }
+    Ok(0)
+}
+
+pub fn serve(state: &Path, max_running: usize) -> Result<u8> {
+    match serve_inner(state, max_running) {
+        Ok(code) => Ok(code),
+        Err(ServeError::Permanent(error)) => {
+            eprintln!("cede: {error:#}");
+            Ok(EXIT_CONFIG)
+        }
+        Err(ServeError::Transient(error)) => Err(error),
+    }
+}
+
+fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, ServeError> {
+    let term = SigTermGuard::install().map_err(ServeError::Transient)?;
+    prepare(state).map_err(classify_io_error)?;
+    let (_owner, slot) = claim_locks(state)?;
+    memory().map_err(ServeError::Permanent)?;
+    let (service_cgroup, service_limits) = read_cgroup_limits().map_err(ServeError::Permanent)?;
+    if !scope::can_preserve_limits_for_new_scope(&service_cgroup, &service_limits) {
+        return Err(ServeError::Permanent(anyhow::anyhow!(
+            "The service cgroup {service_cgroup} has its own memory limit, which sibling job scopes would leave behind. Put MemoryMax and MemorySwapMax=0 on a systemd user slice instead: run 'systemctl --user set-property --runtime app-cede.slice MemoryMax=128M MemorySwapMax=0' and start cede serve inside 'systemd-run --user --scope --collect --slice=app-cede.slice -- cede serve'."
+        )));
+    }
+    let (adopted, initial_slot) = check_recovery(state, &service_cgroup, slot)?;
+    if term.triggered() {
+        notify_systemd("STOPPING=1");
+        return Ok(0);
+    }
+    let token = write_owner_token(state).map_err(ServeError::Transient)?;
+    let sock_path = state.join(SOCKET);
+    let listener = bind_service_socket(&sock_path, max_running)?;
+    let runtime = Runtime::start(state.to_owned(), adopted, initial_slot, max_running)
+        .map_err(ServeError::Transient)?;
     let service = Arc::new(ServiceState {
         dir: state.to_owned(),
         token,
@@ -1137,15 +1314,25 @@ pub fn serve(state: &Path, max_running: usize) -> Result<u8> {
         active_runs: AtomicUsize::new(0),
         max_run_handlers: max_run_handlers(max_running),
     });
+    if term.triggered() {
+        return stop_service(listener, &sock_path, &service);
+    }
+    notify_systemd("READY=1");
+    eprintln!("cede: service ready");
     loop {
+        if term.triggered() {
+            return stop_service(listener, &sock_path, &service);
+        }
         if let Some(error) = service.runtime.fatal_error() {
+            notify_systemd("STOPPING=1");
             drop(listener);
             wait_for_handlers(&service, Duration::from_secs(2));
-            anyhow::bail!("{error}");
+            return Err(ServeError::Transient(anyhow::anyhow!("{error}")));
         }
         let mut poll_fds = [
             PollFd::new(&listener, PollFlags::IN),
             PollFd::new(service.runtime.shutdown_fd(), PollFlags::IN),
+            PollFd::new(&term.read_fd, PollFlags::IN),
         ];
         match poll(&mut poll_fds, None) {
             Ok(_) => {}
@@ -1156,10 +1343,8 @@ pub fn serve(state: &Path, max_running: usize) -> Result<u8> {
                 continue;
             }
         }
-        if let Some(error) = service.runtime.fatal_error() {
-            drop(listener);
-            wait_for_handlers(&service, Duration::from_secs(2));
-            anyhow::bail!("{error}");
+        if term.triggered() || service.runtime.fatal_error().is_some() {
+            continue;
         }
         if !poll_fds[0].revents().intersects(PollFlags::IN) {
             continue;
@@ -1209,6 +1394,39 @@ fn wait_for_handlers(service: &Arc<ServiceState>, timeout: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notify_socket_sends_pathname_and_abstract_datagrams() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.sock");
+        let abs = format!("cede-notify-unit-{}", Uuid::new_v4().simple());
+        for (addr, target, payload) in [
+            (
+                SocketAddrUnix::new(&path).unwrap(),
+                path.as_os_str().to_os_string(),
+                "READY=1",
+            ),
+            (
+                SocketAddrUnix::new_abstract_name(abs.as_bytes()).unwrap(),
+                OsString::from(format!("@{abs}")),
+                "STOPPING=1",
+            ),
+        ] {
+            let sock = net::socket_with(
+                AddressFamily::UNIX,
+                SocketType::DGRAM,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            net::bind(&sock, &addr).unwrap();
+            set_socket_timeout(&sock, Timeout::Recv, Some(Duration::from_secs(1))).unwrap();
+            notify_socket_to(&target, payload);
+            let mut buf = [0u8; 32];
+            let n = rustix::io::read(&sock, &mut buf).unwrap();
+            assert_eq!(&buf[..n], payload.as_bytes());
+        }
+    }
 
     // A real second user needs privileges the test suite must not have.
     #[test]

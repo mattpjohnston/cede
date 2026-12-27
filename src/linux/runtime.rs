@@ -214,12 +214,19 @@ pub(super) enum OwnerMessage {
     },
     WorkerDied(JobId),
     SamplerDied(String),
+    ServiceStop,
     #[cfg(test)]
     PanicForTest,
 }
 
+enum HealthState {
+    Running,
+    Stopped,
+    Fatal(String),
+}
+
 pub(super) struct RuntimeHealth {
-    fatal_error: Mutex<Option<String>>,
+    state: Mutex<HealthState>,
     shutdown_event: OwnedFd,
 }
 
@@ -228,28 +235,50 @@ impl RuntimeHealth {
         let shutdown_event = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
             .context("Cannot create the service shutdown notifier.")?;
         Ok(Self {
-            fatal_error: Mutex::new(None),
+            state: Mutex::new(HealthState::Running),
             shutdown_event,
         })
     }
 
-    pub(super) fn record_fatal(&self, message: String) {
+    fn transition(&self, next: HealthState) {
         let mut guard = self
-            .fatal_error
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_none() {
-            *guard = Some(message);
+        if matches!(*guard, HealthState::Running) {
+            *guard = next;
         }
         drop(guard);
         let _ = rustix::io::write(&self.shutdown_event, &1u64.to_ne_bytes());
     }
 
+    pub(super) fn record_fatal(&self, message: String) {
+        self.transition(HealthState::Fatal(message));
+    }
+
+    pub(super) fn record_stopped(&self) {
+        self.transition(HealthState::Stopped);
+    }
+
     pub(super) fn fatal_error(&self) -> Option<String> {
-        self.fatal_error
+        let guard = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*guard {
+            HealthState::Fatal(message) => Some(message.clone()),
+            HealthState::Running | HealthState::Stopped => None,
+        }
+    }
+
+    pub(super) fn is_exiting(&self) -> bool {
+        !matches!(
+            *self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            HealthState::Running
+        )
     }
 
     pub(super) fn shutdown_fd(&self) -> &OwnedFd {
@@ -257,10 +286,15 @@ impl RuntimeHealth {
     }
 
     pub(super) fn stopped_error(&self) -> anyhow::Error {
-        self.fatal_error().map_or_else(
-            || anyhow::anyhow!("The service scheduler stopped."),
-            |message| anyhow::anyhow!("{message}"),
-        )
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*guard {
+            HealthState::Fatal(message) => anyhow::anyhow!("{message}"),
+            HealthState::Stopped => anyhow::anyhow!("The service is stopping. Nothing started."),
+            HealthState::Running => anyhow::anyhow!("The service scheduler stopped."),
+        }
     }
 }
 
@@ -371,13 +405,21 @@ impl Runtime {
         self.health.fatal_error()
     }
 
+    pub fn is_exiting(&self) -> bool {
+        self.health.is_exiting()
+    }
+
+    pub fn request_stop(&self) {
+        let _ = self.owner_tx.send(OwnerMessage::ServiceStop);
+    }
+
     fn stopped_error(&self) -> anyhow::Error {
         self.health.stopped_error()
     }
 
     pub fn snapshot(&self, host: &str, actor: u32, now_ms: u64) -> Result<RuntimeStatus> {
-        if let Some(error) = self.fatal_error() {
-            anyhow::bail!("{error}");
+        if self.health.is_exiting() {
+            return Err(self.stopped_error());
         }
         let host_obs = read_host_observation(&self.state_dir, &self.disk_prober);
         let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
@@ -427,8 +469,8 @@ impl Runtime {
         actor: u32,
         now_ms: u64,
     ) -> Result<Option<InspectReply>> {
-        if let Some(error) = self.fatal_error() {
-            anyhow::bail!("{error}");
+        if self.health.is_exiting() {
+            return Err(self.stopped_error());
         }
         let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
         let (control_tx, control_rx) = mpsc::channel();
@@ -463,8 +505,8 @@ impl Runtime {
         actor: u32,
         now_ms: u64,
     ) -> Result<Option<CancelReport>> {
-        if let Some(error) = self.fatal_error() {
-            anyhow::bail!("{error}");
+        if self.health.is_exiting() {
+            return Err(self.stopped_error());
         }
         let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
         let (control_tx, control_rx) = mpsc::channel();
@@ -514,9 +556,9 @@ impl Runtime {
         spec: LaunchSpec,
         caller: &Caller,
         announce: impl FnMut(RunNotice<'_>),
-    ) -> Result<u8> {
-        if let Some(error) = self.fatal_error() {
-            anyhow::bail!("{error}");
+    ) -> Result<Option<u8>> {
+        if self.health.is_exiting() {
+            return Err(self.stopped_error());
         }
         let connection_id = ConnId(self.next_connection_id.fetch_add(1, Ordering::Relaxed) + 1);
         connection::run_job(
