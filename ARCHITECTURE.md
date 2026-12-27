@@ -88,7 +88,9 @@ not block one smaller job and a stream of smaller jobs cannot starve the large
 request. Zero-delta nested children covered by an active ancestor reservation
 can proceed without deadlocking behind unrelated queued requests. For children
 that need extra memory, Cede treats all reserving ancestors of waiting and
-arriving requests as one group. An earlier waiter holds back a child only if
+arriving requests as one group. An arriving request without `--wait` counts only
+while Cede decides that request, since it starts or is refused at once. An
+earlier waiter holds back a child only if
 that waiter could start with nothing running in Cede except those ancestors.
 That check keeps current memory used outside Cede, any parent use above its
 request, the running place limit, and earlier capped waiters. If that waiter

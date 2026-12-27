@@ -1139,11 +1139,15 @@ impl SchedulerState {
         &self,
         s: &Sample,
         eff: EffectiveLimits,
+        cand: Option<JobId>,
     ) -> (BTreeSet<JobId>, (u128, u128), u64, u64) {
         let mut ids = BTreeSet::new();
         for j in self.jobs.values() {
             let r = j.req;
+            // Without a wait, a request starts or is refused at once, so its
+            // parent is never left waiting on it.
             let pend = matches!(j.phase, JobPhase::Pending(_))
+                && (r.wait_ms > 0 || Some(r.id) == cand)
                 && self.ensure_parent_active(r.parent).is_none()
                 && static_limits(s, eff, r.limit_bytes).can_ever_fit(r.requested_bytes);
             if matches!(j.phase, JobPhase::Queued(_)) || pend {
@@ -1189,11 +1193,12 @@ impl SchedulerState {
         base: (u128, u128),
         running: usize,
         boot: u64,
+        cand: Option<JobId>,
     ) -> Vec<QueuedEval> {
         if self.queue.is_empty() {
             return Vec::new();
         }
-        let (a_ids, a_base, a_free, a_avail) = self.ancestor_budget(s, eff);
+        let (a_ids, a_base, a_free, a_avail) = self.ancestor_budget(s, eff, cand);
         let mut out = Vec::with_capacity(self.queue.len());
         let mut any_blk = false;
         for &id in &self.queue {
@@ -1260,7 +1265,7 @@ impl SchedulerState {
         while !self.queue.is_empty() {
             let base = self.subtree(None, (None, 0), None, Some(&s.scope_usage));
             let running = self.running_count();
-            let evals = self.eval_queue(s, eff, base, running, boot);
+            let evals = self.eval_queue(s, eff, base, running, boot, None);
             resample |= evals.iter().any(|q| q.fit == WaitFit::PendingDisk);
             let mut chosen = None;
             if s.slot_free {
@@ -1390,7 +1395,7 @@ impl SchedulerState {
             };
             let base = self.subtree(None, (None, 0), None, Some(&s.scope_usage));
             let running = self.running_count();
-            let evals = self.eval_queue(s, ef, base, running, t);
+            let evals = self.eval_queue(s, ef, base, running, t, Some(id));
             let (comp, zd) = self.cand_info_at(req, &s.scope_usage, base, None);
             let nested = self.has_reserving_ancestor(req);
             let q_ok = zd
