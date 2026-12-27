@@ -221,10 +221,11 @@ impl JobCgroup {
         cause: TerminationCause,
         parent_delta: Option<MemoryEventCounts>,
     ) -> Termination {
-        // Parent delta (1, 1) proves zero siblings had an oom_kill under the parent.
+        // One kill under the parent, plus this unit's journal entry, proves the kill
+        // was here. `oom` can be higher: the kernel may count several for one kill.
         if cause == TerminationCause::Memory
             && self.leaf_max_bytes.is_some()
-            && parent_delta.is_some_and(|delta| delta.oom == 1 && delta.oom_kill == 1)
+            && parent_delta.is_some_and(|delta| delta.oom >= 1 && delta.oom_kill == 1)
             && self.ancestor_oom_hits().is_some_and(|hits| hits.is_empty())
         {
             return Termination::limit(
@@ -247,9 +248,10 @@ impl JobCgroup {
         if events_oom_rose && !shared_hits.is_empty() {
             return Termination::new(TerminationCause::Memory);
         }
-        if local_oom_rose
-            || (self.memory_events[1].is_none() && events_oom_rose && self.leaf_max_bytes.is_some())
-        {
+        // systemd can remove the scope after the first file is read and before the
+        // second, so a missing local count proves nothing.
+        let local_unknown = self.memory_events[1].is_none() || !watch.alive[1];
+        if local_oom_rose || (local_unknown && events_oom_rose && self.leaf_max_bytes.is_some()) {
             return Termination::limit(
                 TerminationCause::JobLimit,
                 Some(self.path.clone()),
@@ -718,10 +720,18 @@ mod tests {
             oom: 2,
             oom_kill: 2,
         });
+        let counted_twice = Some(MemoryEventCounts {
+            oom: 2,
+            oom_kill: 1,
+        });
         let job_limit =
             Termination::limit(TerminationCause::JobLimit, Some(path), Some(16_777_216));
         assert_eq!(
             cgroup.refine_vanished_cause(TerminationCause::Memory, unique),
+            job_limit
+        );
+        assert_eq!(
+            cgroup.refine_vanished_cause(TerminationCause::Memory, counted_twice),
             job_limit
         );
         assert_eq!(
@@ -748,6 +758,13 @@ mod tests {
         );
         let shared_events = root.path().join("s.slice/memory.events.local");
         fs::write(&shared_events, zero).unwrap();
+        // The scope vanished after memory.events was read, before the local file.
+        let mut half_read = MemoryWatch::new(&cgroup);
+        half_read.alive[1] = false;
+        assert_eq!(
+            cgroup.classify_memory_termination(&mut half_read, &sig9),
+            Some(job_limit.clone())
+        );
         assert_eq!(
             cgroup.classify_memory_termination(&mut watch, &sig9),
             Some(job_limit)

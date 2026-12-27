@@ -1279,7 +1279,7 @@ tdir="$state/term"
 report_failure() {
   local line=$1 newest
   echo "Kill cause check failed at script line $line." >&2
-  newest=$(ls -t "$tdir"/cede/*.json "$tdir"/svc/cede/*.json 2>/dev/null | head -n 1)
+  newest=$(ls -t "$tdir"/cede/*.json "$tdir"/svc/cede/*.json 2>/dev/null | head -n 1 || true)
   if [[ -n $newest ]]; then jq -c '{outcome, termination}' "$newest" >&2; fi
 }
 set -o errtrace
