@@ -1820,7 +1820,7 @@ impl fmt::Display for PauseReport {
             (false, _) if self.changed => {
                 write!(
                     f,
-                    "New jobs are resumed on {h} for user ID {a}. Waiting jobs start on the next check."
+                    "New jobs are resumed on {h} for user ID {a}. Waiting jobs can start again unless something else holds them."
                 )
             }
             (false, _) => write!(f, "New jobs are not paused on {h} for user ID {a}.{tail}"),

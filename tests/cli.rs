@@ -3135,7 +3135,8 @@ fn pause_receipts_and_offline_status_doctor() {
     assert!(txt(&["doctor"]).contains("1700000000000"));
     std::fs::write(&pfile, "{bad").unwrap();
     assert!(
-        txt(&["status"]).contains("not valid JSON") && txt(&["doctor"]).contains("not valid JSON")
+        txt(&["status"]).contains("valid pause time")
+            && txt(&["doctor"]).contains("valid pause time")
     );
     #[cfg(target_os = "linux")]
     {

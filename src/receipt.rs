@@ -40,7 +40,10 @@ pub fn read_pause_file(state: &Path) -> std::result::Result<Option<u64>, String>
     let bytes = fs::read(&path).map_err(|e| format!("Cannot read {}: {e}.", path.display()))?;
     match serde_json::from_slice::<PauseFile>(&bytes) {
         Ok(f) if f.paused_at_unix_ms > 0 => Ok(Some(f.paused_at_unix_ms)),
-        _ => Err(format!("Pause file {} is not valid JSON.", path.display())),
+        _ => Err(format!(
+            "Pause file {} does not hold a valid pause time.",
+            path.display()
+        )),
     }
 }
 

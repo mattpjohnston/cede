@@ -537,7 +537,14 @@ pub fn set_pause(state: &Path, pause: bool) -> Result<PauseReport> {
             report.changed = true;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("Cannot remove the pause file. New jobs remain paused."),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "Cannot remove {}. New jobs remain paused.",
+                    state.join(PAUSE_FILE).display()
+                )
+            });
+        }
     }
     Ok(report)
 }
