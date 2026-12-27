@@ -8,7 +8,7 @@ use crate::{
     view::{ActionPermission, QueueWaitView, WorkloadState, WorkloadView},
 };
 use serde::{Deserialize, Serialize};
-use std::num::NonZeroU64;
+use std::{collections::BTreeMap, num::NonZeroU64};
 use uuid::Uuid;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -86,10 +86,20 @@ pub(super) fn live_limits(
         .map_or_else(|| (fallback.to_vec(), false), |limits| (limits, true))
 }
 
-pub(super) fn refresh_view_limits(view: &mut WorkloadView) {
-    let (enforced_limits, live) = live_limits(view.boundary.as_ref(), &view.enforced_limits);
-    view.enforced_limits = enforced_limits;
-    view.stale = !live;
+pub(super) fn refresh_view_limits(
+    view: &mut WorkloadView,
+    cache: &mut BTreeMap<String, Option<Vec<GroupLimit>>>,
+) {
+    let cached = view.boundary.as_ref().and_then(|b| {
+        cache
+            .entry(b.cgroup.clone())
+            .or_insert_with(|| read_limits_for_cgroup_path(&b.cgroup).ok())
+            .as_ref()
+    });
+    if let Some(limits) = cached {
+        view.enforced_limits.clone_from(limits);
+    }
+    view.stale = cached.is_none();
 }
 
 pub(super) fn active_view(

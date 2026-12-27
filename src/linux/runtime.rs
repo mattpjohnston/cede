@@ -30,6 +30,7 @@ use rustix::{
     time::{ClockId, clock_gettime},
 };
 use std::{
+    collections::BTreeMap,
     fs::File,
     num::NonZeroU64,
     os::fd::OwnedFd,
@@ -265,7 +266,12 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    pub fn start(state_dir: PathBuf, adopted: Vec<AdoptedJob>, slot: Option<File>) -> Result<Self> {
+    pub fn start(
+        state_dir: PathBuf,
+        adopted: Vec<AdoptedJob>,
+        slot: Option<File>,
+        max_running: usize,
+    ) -> Result<Self> {
         let host = hostname()?;
         let uid = getuid().as_raw();
         let health = Arc::new(RuntimeHealth::new()?);
@@ -306,6 +312,7 @@ impl Runtime {
                     owner_self_tx,
                     sampler_tx,
                     owner_health,
+                    max_running,
                     Some(startup),
                     #[cfg(test)]
                     cleanup::CleanupTestConfig::default(),
@@ -372,9 +379,10 @@ impl Runtime {
         else {
             anyhow::bail!("Unexpected status reply from scheduler.");
         };
+        let mut limits_cache = BTreeMap::new();
         for (view, needs_refresh) in &mut workloads {
             if *needs_refresh {
-                refresh_view_limits(view);
+                refresh_view_limits(view, &mut limits_cache);
             }
         }
         Ok((
@@ -411,7 +419,7 @@ impl Runtime {
         };
         Ok(found.map(|(mut inspect, needs_refresh)| {
             if needs_refresh {
-                refresh_view_limits(&mut inspect.view);
+                refresh_view_limits(&mut inspect.view, &mut BTreeMap::new());
             }
             *inspect
         }))

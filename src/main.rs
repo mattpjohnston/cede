@@ -30,7 +30,16 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Run commands for clients in any of your sessions, inside this service's memory budget.
-    Serve,
+    Serve {
+        /// Maximum number of running workloads holding reservations, from 1 to 64 (default 16).
+        #[arg(
+            long,
+            default_value_t = 16,
+            value_name = "N",
+            value_parser = clap::value_parser!(u64).range(1..=64)
+        )]
+        max_running: u64,
+    },
     /// Check host cgroup controllers, state directory and service health.
     Doctor {
         #[arg(long)]
@@ -226,13 +235,17 @@ fn execute() -> Result<u8> {
                 anyhow::bail!("Cancelling a workload requires the Linux Cede service.")
             }
         }
-        Action::Serve => {
+        Action::Serve { max_running } => {
             #[cfg(target_os = "linux")]
             {
-                linux::service::serve(&state)
+                let max_running = usize::try_from(max_running)?;
+                linux::service::serve(&state, max_running)
             }
             #[cfg(not(target_os = "linux"))]
-            anyhow::bail!("The Cede service requires Linux.")
+            {
+                let _ = max_running;
+                anyhow::bail!("The Cede service requires Linux.")
+            }
         }
         Action::Run {
             need_mib,

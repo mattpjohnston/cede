@@ -56,8 +56,9 @@ Build these parts in order:
    workload that survived and count what it uses before accepting new work.
    Refuse work when that is unknown, and show the owner how to resolve it.
    Never replay a command.
-7. **Accept more requests** ([#42](https://github.com/mattpjohnston/cede/issues/42)). Four running or waiting requests are too few
-   for a person with 10 to 20 agent sessions.
+7. **Accept more requests** ([#42](https://github.com/mattpjohnston/cede/issues/42)). Done. Running and waiting
+   have separate bounds: 16 running by default (`--max-running`, 1 to 64) and up
+   to 64 waiting.
 8. **Wait for capacity** ([#8](https://github.com/mattpjohnston/cede/issues/8)). The queue is done. The pressure holds and
    pause control below are in [#36](https://github.com/mattpjohnston/cede/issues/36).
 9. **Name a pressure kill** ([#26](https://github.com/mattpjohnston/cede/issues/26)). Record it only when the host reports it, so an
@@ -69,7 +70,9 @@ Build these parts in order:
 ### Wait for capacity
 
 With `--service --wait 10s`, Cede queues a request that could fit later. Up to
-four requests can run or wait at once, and it refuses a fifth immediately.
+64 requests can wait separately from running jobs (default 16, set with
+`cede serve --max-running`), and a request that would wait past 64 is refused
+immediately.
 Without a wait, Cede decides immediately. It checks the limits again before starting
 queued work. If a tighter limit makes the request impossible, Cede defers it
 without waiting for the deadline.

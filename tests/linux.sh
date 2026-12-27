@@ -170,7 +170,7 @@ rc=0
 test "$rc" = 75
 nested=$(awk '/^cede: receipt / {id=$3} END {print id}' "$state/nested")
 "$bin" inspect "$nested" --json | jq -e '.outcome.reason == "busy"' >/dev/null
-"$bin" inspect "$nested" | grep -F 'Another request held the slot.'
+"$bin" inspect "$nested" | grep -F 'No running slot was free.'
 echo 'PASS: simultaneous admission refused'
 
 # Issue #23: Count memory.high (the memory throttle) alongside memory.max

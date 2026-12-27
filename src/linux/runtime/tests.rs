@@ -14,7 +14,9 @@ use crate::{
         WaitResolution,
     },
 };
-use cede::scheduler::{ClientNotice, ConnId, JobId, QueryKind, ReplyId, SavePhase, ScopeInfo};
+use cede::scheduler::{
+    ClientNotice, ConnId, DEFAULT_MAX_RUNNING, JobId, QueryKind, ReplyId, SavePhase, ScopeInfo,
+};
 use rustix::{
     event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll},
     process::{Pid, PidfdFlags, pidfd_open},
@@ -63,6 +65,7 @@ pub(super) fn start_mock_runtime() -> MockRuntime {
                 owner_self_tx,
                 owner_sampler_tx,
                 owner_health,
+                DEFAULT_MAX_RUNNING,
                 None,
                 owner_cleanup_test,
             );
@@ -593,8 +596,7 @@ fn views_stay_stale_on_owner_and_refresh_on_caller_thread() {
 #[test]
 fn owner_thread_death_wakes_shutdown_fd_fails_clients_and_refuses_new_work() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let runtime =
-        Runtime::start(dir.path().to_path_buf(), Vec::new(), None).expect("start runtime");
+    let runtime = Runtime::start(dir.path().to_path_buf(), Vec::new(), None, 16).expect("runtime");
     let uuid = Uuid::new_v4();
     let (_, job_rx) = submit_job(&runtime.owner_tx, 1, uuid, 16, 0, "/user.slice/test.slice");
 
@@ -630,8 +632,7 @@ fn owner_thread_death_wakes_shutdown_fd_fails_clients_and_refuses_new_work() {
 #[test]
 fn sampler_thread_death_wakes_shutdown_fd_stops_owner_and_refuses_new_work() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let runtime =
-        Runtime::start(dir.path().to_path_buf(), Vec::new(), None).expect("start runtime");
+    let runtime = Runtime::start(dir.path().to_path_buf(), Vec::new(), None, 16).expect("runtime");
     let uuid = Uuid::new_v4();
     let (_, job_rx) = submit_job(&runtime.owner_tx, 1, uuid, 16, 0, "/user.slice/test.slice");
 

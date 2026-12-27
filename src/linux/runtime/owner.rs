@@ -248,7 +248,7 @@ impl Owner {
         if now_ns >= target_ns {
             self.armed_timer = None;
             let effects = self.state.step(Event::TimerFired(now_ns));
-            self.dispatch(effects);
+            self.dispatch(effects, false);
             None
         } else {
             Some(Duration::from_nanos(target_ns - now_ns).min(Duration::from_secs(1)))
@@ -256,8 +256,10 @@ impl Owner {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn dispatch(&mut self, effects: Vec<Effect>) {
-        update_queued_snapshots(&self.state, self.latest_sample.as_ref(), &mut self.jobs);
+    fn dispatch(&mut self, effects: Vec<Effect>, refresh_queued: bool) {
+        if refresh_queued {
+            update_queued_snapshots(&self.state, self.latest_sample.as_ref(), &mut self.jobs);
+        }
         let mut pending_sample: Option<u64> = None;
         for effect in effects {
             match effect {
@@ -508,6 +510,7 @@ impl Owner {
 
     #[allow(clippy::too_many_lines)]
     fn handle_message(&mut self, message: OwnerMessage) {
+        let refresh_queued = matches!(message, OwnerMessage::SampleReady { .. });
         let effects = match message {
             OwnerMessage::Submit {
                 connection_id,
@@ -738,7 +741,7 @@ impl Owner {
                 panic!("simulated scheduler owner thread failure");
             }
         };
-        self.dispatch(effects);
+        self.dispatch(effects, refresh_queued);
     }
 }
 
@@ -750,11 +753,15 @@ pub(super) fn owner_loop(
     self_tx: mpsc::Sender<OwnerMessage>,
     sampler_tx: mpsc::Sender<SamplerMessage>,
     health: Arc<RuntimeHealth>,
+    max_running: usize,
     startup: Option<StartupAdoption>,
     #[cfg(test)] cleanup_test: CleanupTestConfig,
 ) {
     let mut owner = Owner {
-        state: SchedulerState::new(SchedulerConfig::default()),
+        state: SchedulerState::new(SchedulerConfig {
+            max_running,
+            ..SchedulerConfig::default()
+        }),
         host,
         uid,
         armed_timer: None,

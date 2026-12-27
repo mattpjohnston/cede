@@ -1,7 +1,7 @@
 use cede::scheduler::{
-    ClientNotice, ConnId, ControlSnapshot, Effect, Event, ExitOutcome, Job, JobId, JobPhase,
-    JobView, Outcome, PoolId, QueryKind, ReplyId, Reserved, RunRequest, Sample, SavePhase,
-    SchedulerConfig, SchedulerState, ScopeInfo, TeardownRunner,
+    ClientNotice, ConnId, ControlSnapshot, DEFAULT_MAX_RUNNING, Effect, Event, ExitOutcome, Job,
+    JobId, JobPhase, JobView, MAX_WAITING, Outcome, PoolId, QueryKind, ReplyId, Reserved,
+    RunRequest, Sample, SavePhase, SchedulerConfig, SchedulerState, ScopeInfo, TeardownRunner,
 };
 use cede::{GroupMemory, MAX_QUEUE_BYPASSES, WaitBlockReason};
 use std::collections::{BTreeMap, BTreeSet};
@@ -198,6 +198,22 @@ impl Driver {
     }
     fn save_ok(&mut self, id: u128, phase: SavePhase) -> Vec<Effect> {
         self.step(Event::ReceiptSaved(JobId(id), phase, Ok(())))
+    }
+    fn finish(&mut self, id: u128) {
+        self.exited(id);
+        self.torn_down(id);
+        self.save_ok(id, SavePhase::Final);
+    }
+    fn def(&mut self, id: u128, mib: u64, w: u64, s: &Sample, t: u64, r: WaitBlockReason) {
+        assert!(saved(
+            &self.q(id, mib * MIB, w, s.clone(), t),
+            id,
+            Outcome::Deferred(r)
+        ));
+        self.save_ok(id, SavePhase::Final);
+    }
+    fn wait_as(&mut self, id: u128, mib: u64, w: u64, s: &Sample, t: u64, r: WaitBlockReason) {
+        assert!(queued_as(&self.q(id, mib * MIB, w, s.clone(), t), id, r));
     }
     fn start(&mut self, id: u128, p: Option<u128>, bytes: u64, pid: u32, s: &Sample, boot: u64) {
         let j = JobId(id);
@@ -414,6 +430,8 @@ impl StepCtx<'_> {
 
 #[derive(Default)]
 struct RefModel {
+    max_running: usize,
+    max_waiting: usize,
     reserving: Nodes,
     adopted: BTreeSet<JobId>,
     admit_gen: BTreeMap<JobId, u64>,
@@ -675,6 +693,10 @@ impl RefModel {
             _ => {}
         }
     }
+    fn slot_ok(&self, r: RunRequest) -> bool {
+        let nested = r.parent.is_some_and(|p| self.reserving.contains_key(&p));
+        self.reserving.len() < self.max_running || nested
+    }
     fn check_admit(&mut self, ctx: &StepCtx<'_>, id: JobId, p: PoolId, q: &mut Vec<(JobId, u32)>) {
         let fresh_id = self.started.insert(id) && !self.never_start.contains(&id);
         let ok = p == PoolId::DEFAULT && !ctx.pre.is_stopping() && fresh_id;
@@ -687,6 +709,7 @@ impl RefModel {
         let usage = sample_usage(sm, pre);
         let (fits, zd) = self.fits_with(sm, &usage, pj.req);
         ctx.ok(fits, "over capacity");
+        ctx.ok(self.slot_ok(pj.req), "over max_running");
         let q_pos = if let JobPhase::Queued(qi) = &pj.phase {
             ctx.ok(u128::from(boot_ns) < qi.deadline_ns, "expired waiter");
             Some(q.iter().position(|(x, _)| *x == id).expect("in live_q"))
@@ -697,8 +720,9 @@ impl RefModel {
         let mut capped = false;
         for &(eid, ebyp) in &q[..end] {
             ctx.ok(zd || ebyp < MAX_QUEUE_BYPASSES, "bypassed capped");
-            let ok = capped || !self.fits_with(sm, &usage, pre[&eid].req).0;
-            ctx.ok(ok, "overtook fitting");
+            let e_req = pre[&eid].req;
+            let e_fits = self.fits_with(sm, &usage, e_req).0 && self.slot_ok(e_req);
+            ctx.ok(capped || !e_fits, "overtook fitting");
             capped |= ebyp >= MAX_QUEUE_BYPASSES;
         }
         if !zd {
@@ -714,7 +738,7 @@ impl RefModel {
         self.reserving.insert(id, (parent, bytes));
         self.admit_gen.insert(id, ctx.pre.sample_gen());
     }
-    fn check_fx(&mut self, ctx: &StepCtx<'_>) {
+    fn check_fx(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>) {
         let pre = ctx.pre.jobs();
         let mut live_q = Vec::new();
         if let Some((sm, boot_ns)) = ctx.fresh {
@@ -763,6 +787,12 @@ impl RefModel {
                     self.announced.insert(*id);
                     live_q.push((*id, 0));
                 }
+                Effect::NotifyClient(_, ClientNotice::Rejected(id, "queue full")) => {
+                    let qlen = st.queue(PoolId::DEFAULT).expect("pool").len();
+                    ctx.ok(qlen == self.max_waiting, "premature queue full");
+                    self.never_start.insert(*id);
+                    self.done.insert(*id);
+                }
                 Effect::SignalScope(_, id, _) => {
                     ctx.ok(self.sigterm_sent.insert(*id), "duplicate SIGTERM round");
                 }
@@ -798,12 +828,16 @@ impl RefModel {
         if !self.on_adopted_ev(&d.st, &ctx) {
             self.on_event(&d.st, &ctx);
         }
-        self.check_fx(&ctx);
+        self.check_fx(&d.st, &ctx);
         let want_res = ref_tree(&self.reserving, None, &BTreeMap::new()).0;
-        let acct = d.st.total_reserved_bytes() == want_res && d.st.total_used_bytes() <= want_res;
+        let acct = d.st.total_reserved_bytes() == want_res
+            && d.st.total_used_bytes() <= want_res
+            && d.st.running_count() == self.reserving.len();
         ctx.ok(acct, "accounting");
+        let cur_q = d.st.queue(PoolId::DEFAULT).expect("pool");
+        ctx.ok(cur_q.len() <= self.max_waiting, "over max_waiting");
         let mut min_dl = None::<u128>;
-        for &qid in d.st.queue(PoolId::DEFAULT).expect("pool") {
+        for &qid in cur_q {
             ctx.ok(!self.reserving.contains_key(&qid), "queued reserved");
             let JobPhase::Queued(q) = &d.st.jobs()[&qid].phase else {
                 return ctx.ok(false, "non-queued");
@@ -860,22 +894,24 @@ impl RefModel {
 
 #[test]
 fn random_traces_match_reference_model() {
-    let cfg = SchedulerConfig {
-        max_runs: 12,
-        ..SchedulerConfig::default()
-    };
     let mut roomy = pool(256 * MIB, 0);
     (roomy.total_memory_bytes, roomy.reserve_bytes) = (216 * MIB, 16 * MIB);
     for seed in 1..=150u64 {
+        let max_running = usize::try_from(1 + (seed % 4)).expect("cap");
+        let max_waiting = usize::try_from(2 + (seed % 5)).expect("qcap");
         let rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
-        let mut tg = TraceGen(rng, 0, 1_000_000, 1);
-        let mut drv = Driver {
-            st: SchedulerState::new(cfg),
-            ..Driver::default()
+        let (mut tg, mut drv) = (
+            TraceGen(rng, 0, 1_000_000, 1),
+            driver_with(max_running, max_waiting),
+        );
+        let mut model = RefModel {
+            max_running,
+            max_waiting,
+            ..RefModel::default()
         };
-        let (mut model, mut trace, stop_seed) = (RefModel::default(), Vec::new(), seed % 10 == 0);
+        let (mut trace, stop_seed) = (Vec::new(), seed % 10 == 0);
         if seed % 3 == 0 {
-            for _ in 0..=tg.range(14) {
+            for _ in 0..=tg.range(6) {
                 tg.1 += 1;
                 let requested_bytes = NonZeroU64::new((tg.range(4) + 1) * 16 * MIB).expect("nz");
                 let scope = format!("/pool/cede-{}.scope", tg.1);
@@ -1667,24 +1703,112 @@ fn adopted_jobs_rules() {
     assert!(no_out(&driver.torn_down(1), 1));
     assert_eq!(driver.st.total_reserved_bytes(), u128::from(50 * MIB));
 
-    let mut driver = Driver::default();
+    let (mut driver, busy) = (driver_with(4, MAX_WAITING), WaitBlockReason::Busy);
     for id in 10..15 {
         adopt(&mut driver, id, 10);
     }
-    assert!(rejected(
-        &driver.submit(1, req(20, None, 10 * MIB, 0)),
-        1,
-        20
-    ));
+    assert_eq!(driver.st.running_count(), 5);
+    driver.def(20, 10, 0, &base, 3_700, busy);
+    driver.wait_as(21, 10, 5_000, &base, 3_800, busy);
+    driver.start(22, Some(12), 10 * MIB, 22, &base, 3_850);
+    driver.finish(22);
     driver.torn_down(10);
-    assert!(rejected(
-        &driver.submit(2, req(21, None, 10 * MIB, 0)),
-        2,
-        21
-    ));
+    assert!(!prepared(&driver.reply(base.clone(), 3_900), 21));
     driver.torn_down(11);
-    assert!(prepared(&driver.q(22, 10 * MIB, 0, base, 4_000), 22));
+    assert!(prepared(&driver.reply(base, 4_000), 21));
     assert!(no_teardown(&driver.step(Event::ServiceStopRequested), 12));
+}
+
+fn driver_with(max_running: usize, max_waiting: usize) -> Driver {
+    let mut cfg = SchedulerConfig::default();
+    (cfg.max_running, cfg.max_waiting) = (max_running, max_waiting);
+    Driver {
+        st: SchedulerState::new(cfg),
+        ..Driver::default()
+    }
+}
+fn qlen(d: &Driver) -> usize {
+    d.st.queue(PoolId::DEFAULT).expect("q").len()
+}
+fn queue_full(fx: &[Effect], id: u128) -> bool {
+    let n = ClientNotice::Rejected(JobId(id), "queue full");
+    fx.contains(&Effect::NotifyClient(
+        ConnId(u64::try_from(id).expect("c")),
+        n,
+    ))
+}
+
+#[test]
+fn running_and_waiting_bounds_are_separate_and_memory_decides_first() {
+    let def = SchedulerConfig::default();
+    assert_eq!(
+        (
+            def.max_running,
+            def.max_waiting,
+            DEFAULT_MAX_RUNNING,
+            MAX_WAITING
+        ),
+        (16, 64, 16, 64)
+    );
+    let (mut d, s, mem, busy) = (
+        driver_with(2, 3),
+        pool(100 * MIB, 0),
+        WaitBlockReason::Memory,
+        WaitBlockReason::Busy,
+    );
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, None, 40 * MIB, 11, &s, 2_000);
+    d.def(3, 50, 0, &s, 2_500, mem);
+    d.def(4, 120, 5_000, &s, 2_600, mem);
+    d.wait_as(5, 50, 5_000, &s, 2_700, mem);
+    d.wait_as(6, 10, 5_000, &s, 2_800, busy);
+    d.wait_as(7, 10, 5_000, &s, 2_900, busy);
+    assert_eq!((d.st.running_count(), qlen(&d)), (2, 3));
+    assert!(queue_full(&d.q(8, 10 * MIB, 5_000, s.clone(), 3_000), 8));
+    d.def(9, 10, 0, &s, 3_100, busy);
+    d.finish(1);
+    assert!(prepared(&d.reply(s, 3_200), 5) && qlen(&d) == 2);
+}
+
+#[test]
+fn nested_child_runs_when_running_and_waiting_are_full() {
+    let (mut d, s, busy) = (driver_with(1, 2), pool(200 * MIB, 0), WaitBlockReason::Busy);
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.wait_as(2, 10, 5_000, &s, 2_000, busy);
+    d.wait_as(3, 10, 5_000, &s, 2_100, busy);
+    d.start(4, Some(1), 20 * MIB, 14, &s, 2_200);
+    d.submit(5, req(5, Some(1), 60 * MIB, 0));
+    assert!(prepared(&d.reply(s.clone(), 2_400), 5) && d.st.running_count() == 3);
+    d.def(6, 10, 0, &s, 2_500, busy);
+    let (id, scope) = (JobId(5), None);
+    d.step(Event::LaunchFailed { id, scope });
+    d.save_ok(5, SavePhase::Final);
+    d.finish(4);
+    d.finish(1);
+    assert!(prepared(&d.reply(s, 3_000), 2));
+}
+
+#[test]
+fn full_queue_fairness_with_64_waiting() {
+    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
+    d.start(1, None, 50 * MIB, 10, &s, 1_000);
+    for id in 2..=65u128 {
+        d.wait_as(
+            id,
+            80,
+            10_000,
+            &s,
+            2_000 + u64::try_from(id).expect("t"),
+            WaitBlockReason::Memory,
+        );
+    }
+    let fx66 = d.q(66, 80 * MIB, 10_000, s.clone(), 3_000);
+    assert!(qlen(&d) == MAX_WAITING && queue_full(&fx66, 66));
+    d.submit(67, req(67, None, 10 * MIB, 0));
+    assert!(prepared(&d.reply(s.clone(), 3_100), 67));
+    d.def(68, 10, 0, &s, 3_200, WaitBlockReason::Queue);
+    d.submit(69, req(69, Some(1), 20 * MIB, 0));
+    assert!(prepared(&d.reply(s, 3_300), 69));
 }
 
 #[test]

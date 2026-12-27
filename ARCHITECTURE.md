@@ -179,12 +179,21 @@ service's own. For a new scope, Cede passes the file to the helper inside the
 scope, not to `systemd-run`. Cede never puts the environment in a receipt, a
 log or an error.
 
-The service accepts up to eight socket connections at once, with at most four
-active run handlers (including queued waiters). When four run handlers are
-active, four connection slots remain available for control queries and
-cancellation. Eight idle connections still reach the socket cap. Each launch
-request sends the working directory, the client's cgroup and start time, the
-arguments and four file descriptors in one packet of at most 64 KiB. The
+The service enforces separate bounds on running and waiting work. Running counts
+every job holding a reservation, including adopted jobs and nested children. The
+default bound is 16 running jobs, set with `cede serve --max-running N` from 1
+to 64. Memory still decides first, and the running bound stops excess launches
+when memory is free. Up to 64 feasible requests can wait in the queue without
+using a running place. When 64 requests are waiting, the service refuses another
+request that would wait with exit code 1 and reports how many are waiting
+without starting anything. A nested child whose active ancestor already holds a
+running place is exempt from `--max-running` so a parent cannot deadlock its own
+child when running is full. The socket accept loop reserves 8 connection slots
+for control queries and cancellation above the run-handler cap
+(`2 * max_running + 72`). Idle connections up to the combined handler cap still
+reach the socket limit. Each launch request sends the working directory, the
+client's cgroup and start time, the arguments and four file descriptors in one
+packet of at most 64 KiB. The
 environment can be up to 4 MiB. Read-only `status` and `inspect` queries require
 the same user ID so a user can reconnect from another terminal. Cancellation
 requires the same user ID and the service's private `owner.token` verified in
@@ -218,8 +227,8 @@ On restart the service checks stored receipts before accepting requests. For
 each uncollected receipt from this host and user, Cede checks `cede-<id>.scope`
 under the user slice tree. If populated, Cede adopts it before accepting work.
 It holds full `requested_bytes`, one run slot, and shared `foreground.lock`
-with zero credited memory use until `populated 0`. More adopted jobs than
-`MAX_RUNS` are all counted until a slot is free. `status` shows them.
+with zero credited memory use until `populated 0`. Adopted jobs above `--max-running` are all counted until running jobs drop below
+the bound, while children of adopted jobs can still run. `status` shows them.
 Unfiltered `cancel` runs one `SIGTERM` round, grace period, and `cgroup.kill`,
 PID and start-time filters are refused, and requests from inside the scope run
 as its children. If the scope is empty or gone with cgroupfs mounted, Cede holds
