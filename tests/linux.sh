@@ -1270,20 +1270,21 @@ else
   "${service_scope[@]}" --unit="$unit-service" -- bash tests/service.sh "$bin"
 fi
 
-# Issue #26: Record host-proven kill causes in small (<=32 MiB, no swap) scopes.
-systemctl --user set-property --runtime "$term_slice" MemoryMax=32M MemorySwapMax=0
+# Issue #26: Record host-proven kill causes in small (<=64 MiB, no swap) scopes.
+systemctl --user set-property --runtime "$term_slice" MemoryMax=64M MemorySwapMax=0
 systemd-run --user --quiet --collect --scope --slice="$term_slice" \
-  --unit="$unit-term" -p RuntimeMaxSec=60s -- \
+  --unit="$unit-term" -p RuntimeMaxSec=60s -p OOMPolicy=continue -- \
   bash -euo pipefail -s -- "$bin" "$state" "$term_slice" <<'TERMSCRIPT'
 bin=$1
 state=$2
 term_slice=$3
 tdir="$state/term"
 report_failure() {
-  local line=$1 newest
+  local line=$1 newest file
   echo "Kill cause check failed at script line $line." >&2
-  newest=$(ls -t "$tdir"/cede/*.json "$tdir"/svc/cede/*.json 2>/dev/null | head -n 1 || true)
-  if [[ -n $newest ]]; then jq -c '{outcome, termination}' "$newest" >&2; fi
+  newest=$(ls -t "$tdir"/cede/*.json "$tdir"/svc/cede/*.json 2>/dev/null | head -n 4 || true)
+  for file in $newest; do jq -c '{id, outcome, termination, boundary}' "$file" >&2; done
+  tail -n 4 "$tdir"/svc/*.err "$tdir"/svc/owner.log >&2 2>/dev/null || true
 }
 set -o errtrace
 trap 'report_failure "$LINENO"' ERR
@@ -1291,7 +1292,7 @@ mkdir -p "$tdir" "$tdir/no-journal" "$tdir/spy-journal"
 export XDG_STATE_HOME="$tdir"
 oom_py='import pathlib; pathlib.Path("/proc/self/oom_score_adj").write_text("500"); b = bytearray(14 << 20); b[::4096] = b"1" * (len(b) // 4096)'
 rid() { awk '/^cede: receipt / {print $3}' "$1"; }
-wait_path() { for _ in {1..400}; do if test "$1" "$2"; then return 0; fi; sleep .01; done; return 1; }
+wait_path() { for _ in {1..2000}; do if test "$1" "$2"; then return 0; fi; sleep .01; done; return 1; }
 
 # 1. Direct scoped job limit (16 MiB): stdout stays clean, stderr prints one notice.
 rc=0
@@ -1379,7 +1380,12 @@ vanish_case vanish-late-child "$tdir/late-journal:" "$child_oom" none job_limit 
 vanish_case vanish-sibling "" "$oom_py" sibling memory 137
 vanish_case vanish-nojournal "$tdir/no-journal:" "$oom_py" none none 137
 
-# 5. Shared 32 MiB slice limit labels victim shared_limit and leaves innocent siblings unlabelled.
+# 5. Shared 64 MiB slice limit labels victim shared_limit and leaves innocent siblings unlabelled.
+# The service, its clients and three jobs share it, so leave room for everything but the victim.
+# The kernel can kill a second process before the first one's memory comes back.
+# These idle processes are its next choice, so it does not take an innocent job.
+decoys=()
+for _ in 1 2 3 4 5 6; do sh -c 'echo 400 >/proc/self/oom_score_adj; exec sleep 60' & decoys+=($!); done
 tsvc="$tdir/svc"
 mkdir -p "$tsvc"
 export XDG_STATE_HOME="$tsvc"
@@ -1389,7 +1395,7 @@ k9sib_pid=''
 tsvc_pid=$!
 cleanup_tsvc() {
   touch "$tsvc/sib-rel" 2>/dev/null || true
-  for p in "$sib_pid" "$k9sib_pid" "$tsvc_pid"; do
+  for p in "$sib_pid" "$k9sib_pid" "$tsvc_pid" "${decoys[@]}"; do
     if [[ -n $p ]]; then kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi
   done
 }
@@ -1402,14 +1408,33 @@ wait_path -e "$tsvc/sib-ready"
 k9sib_pid=$!
 wait_path -s "$tsvc/k9sib.pid"
 rc=0
+# The background sleep keeps the scope there while Cede reads its counters.
 # Mark the victim before Python starts. If memory runs out while it loads, the
 # kernel must still pick it and not the innocent job.
-"$bin" run --service --need-mib 4 -- sh -c "echo 500 >/proc/self/oom_score_adj; sleep 0.3 & exec python3 -c 'b = bytearray(32 << 20); b[::4096] = b\"1\" * (len(b) // 4096)'" 2>"$tsvc/vic.err" || rc=$?
+fill_py='b = bytearray(64 << 20); b[::4096] = b"1" * (len(b) // 4096)'
+"$bin" run --service --need-mib 4 -- sh -c 'echo 500 >/proc/self/oom_score_adj; sleep 5 & exec python3 -c "$1"' _ "$fill_py" 2>"$tsvc/vic.err" || rc=$?
 test "$rc" = 137
 vic_id=$(rid "$tsvc/vic.err")
-"$bin" inspect "$vic_id" --json | jq -e --arg sl "/$term_slice" '.outcome == {kind:"signaled", signal:9} and .termination.cause == "shared_limit" and (.termination.limit_cgroup | endswith($sl)) and .termination.limit_bytes == 33554432' >/dev/null
+check_shared() {
+  "$bin" inspect "$1" --json | jq -e --arg sl "/$term_slice" '.outcome == {kind:"signaled", signal:9} and .termination.cause == "shared_limit" and (.termination.limit_cgroup | endswith($sl)) and .termination.limit_bytes == 67108864' >/dev/null
+}
+check_shared "$vic_id"
 "$bin" explain "$vic_id" | grep -F 'wait or run less at once' >/dev/null
 if "$bin" explain "$vic_id" | grep -F -- '--limit-mib'; then exit 1; fi
+# The same when systemd removes the scope before Cede can read its counters.
+"$bin" run --service --need-mib 4 -- sh -c 'echo 500 >/proc/self/oom_score_adj; cat /proc/self/cgroup >"$2"; while ! test -e "$3"; do sleep .01; done; exec python3 -c "$1"' _ "$fill_py" "$tsvc/gone.cg" "$tsvc/gone.go" 2>"$tsvc/gone.err" &
+gone_pid=$!
+wait_path -s "$tsvc/gone.cg"
+gone_cg=$(sed -n 's/^0:://p' "$tsvc/gone.cg")
+kill -STOP "$tsvc_pid"
+touch "$tsvc/gone.go"
+for _ in {1..400}; do if test ! -e "/sys/fs/cgroup$gone_cg"; then break; fi; sleep .01; done
+kill -CONT "$tsvc_pid"
+test ! -e "/sys/fs/cgroup$gone_cg"
+rc=0
+wait "$gone_pid" || rc=$?
+test "$rc" = 137
+check_shared "$(rid "$tsvc/gone.err")"
 kill -9 "$(<"$tsvc/k9sib.pid")"
 rc=0
 wait "$k9sib_pid" || rc=$?

@@ -44,6 +44,16 @@ struct MemoryEventCounts {
     oom_kill: u64,
 }
 
+fn shared_limit(ancestor: &AncestorLimit) -> Termination {
+    Termination::limit(
+        TerminationCause::SharedLimit,
+        Some(ancestor.path.clone()),
+        parse_cgroup_limit_file(&ancestor.dir.join("memory.max"))
+            .ok()
+            .flatten(),
+    )
+}
+
 struct AncestorLimit {
     path: String,
     dir: PathBuf,
@@ -240,6 +250,14 @@ impl JobCgroup {
                 self.leaf_max_bytes,
             );
         }
+        // Without a limit of its own, the job can only have hit one above it. If
+        // exactly one of those ran out since launch, that is the one.
+        if cause == TerminationCause::Memory
+            && self.leaf_max_bytes.is_none()
+            && let Some([ancestor]) = self.ancestor_oom_hits().as_deref()
+        {
+            return shared_limit(ancestor);
+        }
         Termination::new(cause)
     }
 
@@ -268,13 +286,7 @@ impl JobCgroup {
             return Termination::new(TerminationCause::JobLimit);
         }
         match shared_hits.as_slice() {
-            [ancestor] => Termination::limit(
-                TerminationCause::SharedLimit,
-                Some(ancestor.path.clone()),
-                parse_cgroup_limit_file(&ancestor.dir.join("memory.max"))
-                    .ok()
-                    .flatten(),
-            ),
+            [ancestor] => shared_limit(ancestor),
             [] => Termination::new(TerminationCause::Memory),
             _ => Termination::new(TerminationCause::SharedLimit),
         }
