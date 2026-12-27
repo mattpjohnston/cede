@@ -1886,7 +1886,7 @@ impl Receipt {
     }
 
     pub const fn disconnect_stop_sentence() -> &'static str {
-        "Cede stopped this job because its client disconnected."
+        "Cede told this job to stop because its client disconnected."
     }
 
     pub const fn disconnect_stop_advice() -> &'static str {

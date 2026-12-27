@@ -535,9 +535,11 @@ def cmd_job(args: argparse.Namespace) -> NoReturn:
     rec = state["jobs"][name]
     pid, ticks = int(rec["pid"]), int(rec["start_ticks"])
     if args.action == "kill-client":
-        pids = live_managed_pids(rec)
-        if not pids:
+        # The group match below allows newer processes, so first check that the
+        # recorded client itself is alive. A reused PID must never be killed.
+        if not is_proc_alive(pid, ticks):
             fail(f"Job {name} client process {pid} is no longer running.")
+        pids = live_managed_pids(rec)
         for target_pid in pids:
             try:
                 os.kill(target_pid, signal.SIGKILL)

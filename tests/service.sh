@@ -3191,10 +3191,10 @@ for sig in TERM INT KILL; do
     ' >/dev/null
   }
   wait_for disc_done
-  "$bin" inspect "$disc_id" | grep -F 'Cede stopped this job because its client disconnected.' >/dev/null
+  "$bin" inspect "$disc_id" | grep -F 'Cede told this job to stop because its client disconnected.' >/dev/null
   if "$bin" inspect "$disc_id" | grep -F 'owner cancelled' >/dev/null; then exit 1; fi
   "$bin" explain "$disc_id" --json | jq -e '.stopped_on_disconnect == true and .termination == null' >/dev/null
-  "$bin" explain "$disc_id" | grep -F 'Cede stopped this job because its client disconnected.' >/dev/null
+  "$bin" explain "$disc_id" | grep -F 'Cede told this job to stop because its client disconnected.' >/dev/null
   wait_for no_live_workloads
 done
 echo 'PASS: --stop-on-disconnect stopped the whole job on client TERM, INT, and KILL'

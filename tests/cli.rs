@@ -3090,7 +3090,7 @@ fn stopped_on_disconnect_receipts_validate_and_render_across_views() {
         for cmd in views {
             let out = text(cmd);
             assert!(
-                out.contains("Cede stopped this job because its client disconnected."),
+                out.contains("Cede told this job to stop because its client disconnected."),
                 "{out}"
             );
             assert!(!out.contains("owner cancelled"), "{out}");
