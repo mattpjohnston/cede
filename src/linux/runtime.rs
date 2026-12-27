@@ -10,15 +10,16 @@ mod sampler;
 mod tests;
 
 use super::{
-    LaunchSpec, MemorySample, RunNotice,
+    LaunchSpec, MemorySample, PinnedDir, RunNotice,
     caller::Caller,
     cgroup::JobCgroup,
+    host::{DiskProber, HostObservation, read_host_observation},
     hostname,
     workload::{InspectReply, QueueAnnouncement, live_limits, refresh_view_limits},
 };
 use crate::{
-    receipt::{Boundary, Memory, Receipt, Reserved as ReceiptReserved, Termination},
-    view::{CancelReport, WorkloadView},
+    receipt::{Boundary, HoldRecord, Memory, Receipt, Reserved as ReceiptReserved, Termination},
+    view::{CancelReport, HostChecks, WorkloadView},
 };
 use anyhow::{Context, Result};
 use cede::scheduler::{
@@ -60,11 +61,14 @@ pub(super) struct ScopeTarget {
     pub start_ticks: u64,
 }
 
+pub(super) type DiskTarget = (JobId, Arc<PinnedDir>, PathBuf);
+
 pub(super) enum SamplerMessage {
     AdoptSlot(File),
     Read {
         sample_gen: u64,
         targets: Vec<ScopeTarget>,
+        disk_targets: Vec<DiskTarget>,
     },
     ReleaseSlot {
         hold_id: u64,
@@ -102,10 +106,19 @@ pub(super) enum JobCommand {
     },
 }
 
+pub struct RuntimeStatus {
+    pub total_reserved: ReceiptReserved,
+    pub workloads: Vec<WorkloadView>,
+    pub holds: Vec<HoldRecord>,
+    pub host_checks: Option<HostChecks>,
+}
+
 pub(super) enum ControlAction {
     Status {
         total_reserved: ReceiptReserved,
         workloads: Vec<(WorkloadView, bool)>,
+        holds: Vec<HoldRecord>,
+        host_checks: Option<HostChecks>,
     },
     Inspect(Option<(Box<InspectReply>, bool)>),
     SignalScope {
@@ -140,6 +153,7 @@ pub(super) enum OwnerMessage {
         wait_ms: u64,
         caller_cgroup: String,
         ancestors: Vec<(u32, u64)>,
+        work_dir: Option<(Arc<PinnedDir>, PathBuf)>,
         job_tx: mpsc::Sender<JobCommand>,
     },
     SampleReady {
@@ -147,6 +161,7 @@ pub(super) enum OwnerMessage {
         sample: Sample,
         slot_hold: Option<u64>,
         memory_sample: Box<MemorySample>,
+        host_obs: Option<Box<HostObservation>>,
         sampled_at_unix_ms: u64,
         boot_ns: u64,
     },
@@ -188,6 +203,7 @@ pub(super) enum OwnerMessage {
         reply: ReplyId,
         id: JobId,
     },
+    HostObserved(Box<HostObservation>),
     ControlQuery {
         reply: ReplyId,
         query: QueryKind,
@@ -260,6 +276,7 @@ pub struct Runtime {
     owner_tx: mpsc::Sender<OwnerMessage>,
     #[cfg(test)]
     sampler_tx: mpsc::Sender<SamplerMessage>,
+    disk_prober: Arc<DiskProber>,
     health: Arc<RuntimeHealth>,
     next_connection_id: AtomicU64,
     next_reply_id: AtomicU64,
@@ -287,10 +304,18 @@ impl Runtime {
         let sampler_owner_tx = owner_tx.clone();
         let sampler_health = Arc::clone(&health);
         let sampler_dir = state_dir.clone();
+        let disk_prober = Arc::new(DiskProber::new());
+        let sampler_prober = Arc::clone(&disk_prober);
         thread::Builder::new()
             .name("cede-sampler".to_owned())
             .spawn(move || {
-                sampler::sampler_loop(&sampler_dir, &sampler_rx, &sampler_owner_tx, sampler_health);
+                sampler::sampler_loop(
+                    &sampler_dir,
+                    &sampler_rx,
+                    &sampler_owner_tx,
+                    sampler_health,
+                    &sampler_prober,
+                );
             })
             .context("Cannot start the sampler thread.")?;
         let owner_health = Arc::clone(&health);
@@ -331,6 +356,7 @@ impl Runtime {
             owner_tx,
             #[cfg(test)]
             sampler_tx: test_sampler_tx,
+            disk_prober,
             health,
             next_connection_id: AtomicU64::new(0),
             next_reply_id: AtomicU64::new(0),
@@ -349,17 +375,16 @@ impl Runtime {
         self.health.stopped_error()
     }
 
-    pub fn snapshot(
-        &self,
-        host: &str,
-        actor: u32,
-        now_ms: u64,
-    ) -> Result<(ReceiptReserved, Vec<WorkloadView>)> {
+    pub fn snapshot(&self, host: &str, actor: u32, now_ms: u64) -> Result<RuntimeStatus> {
         if let Some(error) = self.fatal_error() {
             anyhow::bail!("{error}");
         }
+        let host_obs = read_host_observation(&self.state_dir, &self.disk_prober);
         let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
         let (control_tx, control_rx) = mpsc::channel();
+        self.owner_tx
+            .send(OwnerMessage::HostObserved(Box::new(host_obs)))
+            .map_err(|_| self.stopped_error())?;
         self.owner_tx
             .send(OwnerMessage::ControlQuery {
                 reply,
@@ -375,6 +400,8 @@ impl Runtime {
         let ControlAction::Status {
             total_reserved,
             mut workloads,
+            holds,
+            host_checks,
         } = control_rx.recv().map_err(|_| self.stopped_error())?
         else {
             anyhow::bail!("Unexpected status reply from scheduler.");
@@ -385,10 +412,12 @@ impl Runtime {
                 refresh_view_limits(view, &mut limits_cache);
             }
         }
-        Ok((
+        Ok(RuntimeStatus {
             total_reserved,
-            workloads.into_iter().map(|(view, _)| view).collect(),
-        ))
+            workloads: workloads.into_iter().map(|(view, _)| view).collect(),
+            holds,
+            host_checks,
+        })
     }
 
     pub fn find_active(

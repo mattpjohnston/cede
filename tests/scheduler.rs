@@ -1,14 +1,19 @@
 use cede::scheduler::{
-    ClientNotice, ConnId, ControlSnapshot, DEFAULT_MAX_RUNNING, Effect, Event, ExitOutcome, Job,
-    JobId, JobPhase, JobView, MAX_NESTED_EXTRA, MAX_WAITING, Outcome, PoolId, QueryKind, ReplyId,
-    Reserved, RunRequest, Sample, SavePhase, SchedulerConfig, SchedulerState, ScopeInfo,
-    TeardownRunner,
+    ClientNotice, ConnId, ControlSnapshot, DEFAULT_MAX_RUNNING, DEFAULT_PACE_INTERVAL_NS, Effect,
+    Event, ExitOutcome, Job, JobId, JobPhase, JobView, MAX_NESTED_EXTRA, MAX_WAITING, Outcome,
+    PoolId, QueryKind, ReplyId, Reserved, RunRequest, Sample, SavePhase, SchedulerConfig,
+    SchedulerState, ScopeInfo, TeardownRunner,
 };
-use cede::{GroupMemory, MAX_QUEUE_BYPASSES, WaitBlockReason};
+use cede::{
+    ActiveHold, DISK_FLOOR_BYTES, DISK_FLOOR_PCT, DiskReading, DiskSpace, DiskTarget, GroupMemory,
+    HostReadings, IO_HOLD_BPS, IO_RESUME_BPS, MAX_QUEUE_BYPASSES, MEM_HOLD_BPS, MEM_RESUME_BPS,
+    WaitBlockReason,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
 const NS_PER_MS: u128 = 1_000_000;
 
 fn pool(max: u64, cur: u64) -> Sample {
@@ -26,7 +31,29 @@ fn pool(max: u64, cur: u64) -> Sample {
         groups: vec![g],
         slot_free: true,
         scope_usage: BTreeMap::new(),
+        host: HostReadings {
+            mem_pressure_bps: Some(0),
+            io_pressure_bps: Some(0),
+            state_disk: Some(DiskSpace {
+                available_bytes: 50 * GIB,
+                total_bytes: 100 * GIB,
+            }),
+        },
+        host_observed_ns: 0,
+        job_disks: BTreeMap::new(),
     }
+}
+fn ok_disk() -> DiskReading {
+    DiskReading::Available(DiskSpace {
+        available_bytes: 50 * GIB,
+        total_bytes: 100 * GIB,
+    })
+}
+fn low_disk() -> DiskReading {
+    DiskReading::Available(DiskSpace {
+        available_bytes: 100 * MIB,
+        total_bytes: 10 * GIB,
+    })
 }
 fn req(id: u128, parent: Option<u128>, bytes: u64, wait_ms: u64) -> RunRequest {
     RunRequest {
@@ -176,7 +203,15 @@ impl Driver {
         self.submit(u64::try_from(id).expect("c"), req(id, None, b, w));
         self.reply(s, t)
     }
-    fn reply(&mut self, s: Sample, boot: u64) -> Vec<Effect> {
+    fn reply(&mut self, mut s: Sample, boot: u64) -> Vec<Effect> {
+        for (&id, j) in self.st.jobs() {
+            if matches!(j.phase, JobPhase::Pending(_) | JobPhase::Queued(_)) {
+                s.job_disks.entry(id).or_insert_with(ok_disk);
+            }
+        }
+        self.reply_raw(s, boot)
+    }
+    fn reply_raw(&mut self, s: Sample, boot: u64) -> Vec<Effect> {
         let g = self.samples.pop().expect("no RequestSample in flight");
         self.step(ev_sample(g, s, boot))
     }
@@ -257,11 +292,64 @@ impl TraceGen {
             "/pool"
         });
         s.slot_free = self.range(5) != 0;
+        let mem_vals = [
+            None,
+            Some(0),
+            Some(1_000),
+            Some(1_500),
+            Some(2_000),
+            Some(2_500),
+        ];
+        let io_vals = [
+            None,
+            Some(0),
+            Some(3_000),
+            Some(4_500),
+            Some(6_000),
+            Some(6_500),
+        ];
+        let disk_vals = [
+            None,
+            Some(DiskSpace {
+                available_bytes: 2 * GIB,
+                total_bytes: 100 * GIB,
+            }),
+            Some(DiskSpace {
+                available_bytes: 50 * GIB,
+                total_bytes: 100 * GIB,
+            }),
+        ];
+        s.host_observed_ns = if tight && self.range(6) == 0 {
+            self.2.saturating_sub(1_000_000_000)
+        } else {
+            self.2
+        };
+        if tight {
+            s.host = HostReadings {
+                mem_pressure_bps: self.pick(&mem_vals),
+                io_pressure_bps: self.pick(&io_vals),
+                state_disk: self.pick(&disk_vals),
+            };
+        }
         for (&id, j) in st.jobs() {
             if matches!(j.phase, JobPhase::Running { .. } | JobPhase::Draining(_))
                 || is_adopted(&j.phase)
             {
                 s.scope_usage.insert(id, self.range(5) * 12 * MIB);
+            }
+            if matches!(j.phase, JobPhase::Pending(_) | JobPhase::Queued(_)) {
+                match if tight { self.range(6) } else { 5 } {
+                    0 => {}
+                    1 => {
+                        s.job_disks.insert(id, DiskReading::Unreadable);
+                    }
+                    2 => {
+                        s.job_disks.insert(id, low_disk());
+                    }
+                    _ => {
+                        s.job_disks.insert(id, ok_disk());
+                    }
+                }
             }
         }
         s
@@ -270,6 +358,7 @@ impl TraceGen {
         if !d.samples.is_empty() {
             let idx = usize::try_from(self.range(d.samples.len() as u64)).expect("idx");
             let sample_gen = d.samples.remove(idx);
+            self.2 = self.2.saturating_add(self.range(4) * 1_000_000_000);
             if tight && self.range(10) == 0 {
                 let error = String::from("proc error");
                 Event::SampleFailed { sample_gen, error }
@@ -315,7 +404,7 @@ impl TraceGen {
             return Event::CancelSignaled(r, id);
         }
         let ids: Vec<JobId> = d.st.jobs().keys().copied().collect();
-        match self.range(13) {
+        match self.range(14) {
             0..=2 => {
                 self.1 += 1;
                 let parents: Vec<JobId> = ids
@@ -364,6 +453,13 @@ impl TraceGen {
                 Event::TimerFired(self.2)
             }
             11 if !ids.is_empty() => Event::WorkerDied(self.pick(&ids)),
+            12 => {
+                let s = self.sample(&d.st, true);
+                Event::HostReadingsUpdated {
+                    readings: s.host,
+                    observed_ns: s.host_observed_ns,
+                }
+            }
             _ => self.effect_ev(d, false),
         }
     }
@@ -448,10 +544,50 @@ struct RefModel {
     done: BTreeSet<JobId>,
     accepted_cancels: BTreeMap<ReplyId, JobId>,
     sigterm_sent: BTreeSet<JobId>,
+    // [mem_held, io_held, state_disk_held]
+    holds: [bool; 3],
+    last_host_ns: Option<u64>,
+    pace_next_ns: Option<u64>,
     stopped: bool,
     exited: bool,
 }
+fn ref_disk_below_floor(d: DiskSpace) -> bool {
+    let pct = u128::from(d.total_bytes) * u128::from(DISK_FLOOR_PCT) / 100;
+    d.total_bytes > 0 && u128::from(d.available_bytes) < u128::from(DISK_FLOOR_BYTES).min(pct)
+}
 impl RefModel {
+    fn update_holds(&mut self, h: HostReadings, observed_ns: u64) {
+        if self.last_host_ns.is_some_and(|last| observed_ns < last) {
+            return;
+        }
+        self.last_host_ns = Some(observed_ns);
+        self.holds[0] = match h.mem_pressure_bps {
+            None => false,
+            Some(v) if self.holds[0] => v >= MEM_RESUME_BPS,
+            Some(v) => v > MEM_HOLD_BPS,
+        };
+        self.holds[1] = match h.io_pressure_bps {
+            None => false,
+            Some(v) if self.holds[1] => v >= IO_RESUME_BPS,
+            Some(v) => v > IO_HOLD_BPS,
+        };
+        self.holds[2] = h.state_disk.is_some_and(ref_disk_below_floor);
+    }
+    fn any_host_hold(&self) -> bool {
+        self.holds.iter().any(|&b| b)
+    }
+    fn pacing_active(&self, boot_ns: u64) -> bool {
+        self.pace_next_ns.is_some_and(|t| boot_ns < t)
+    }
+    fn work_disk_held(sm: &Sample, id: JobId) -> bool {
+        matches!(sm.job_disks.get(&id), Some(DiskReading::Available(d)) if ref_disk_below_floor(*d))
+    }
+    fn bypass_exempt(&self, sm: &Sample, id: JobId) -> bool {
+        !sm.job_disks.contains_key(&id) || (!self.any_host_hold() && Self::work_disk_held(sm, id))
+    }
+    fn job_held(&self, sm: &Sample, id: JobId, boot_ns: u64) -> bool {
+        self.any_host_hold() || Self::work_disk_held(sm, id) || self.pacing_active(boot_ns)
+    }
     fn without(&self, skip: JobId) -> Nodes {
         let mut copy = self.reserving.clone();
         if let Some((parent, _)) = copy.remove(&skip) {
@@ -606,7 +742,39 @@ impl RefModel {
             _ => {}
         }
     }
+    fn on_hold_event(&mut self, ctx: &StepCtx<'_>) -> bool {
+        let pre = ctx.pre.jobs();
+        match ctx.trace.last().expect("ev") {
+            Event::SampleReady { sample, .. } if !ctx.pre.is_stopping() => {
+                self.update_holds(sample.host, sample.host_observed_ns);
+                if self.any_host_hold() && !ctx.pre.queue(PoolId::DEFAULT).expect("q").is_empty() {
+                    self.pace_next_ns = Some(self.pace_next_ns.unwrap_or(0));
+                }
+                false
+            }
+            Event::HostReadingsUpdated {
+                readings,
+                observed_ns,
+            } if !ctx.pre.is_stopping() => {
+                self.update_holds(*readings, *observed_ns);
+                if self.any_host_hold() && !ctx.pre.queue(PoolId::DEFAULT).expect("q").is_empty() {
+                    self.pace_next_ns = Some(self.pace_next_ns.unwrap_or(0));
+                }
+                let ok = pre.iter().all(|(id, j)| {
+                    !matches!(j.phase, JobPhase::Running { .. } | JobPhase::Adopted { .. })
+                        || (no_teardown(ctx.fx, id.0) && !has_sig(ctx.fx, *id))
+                });
+                ctx.ok(ok, "host reading touched running jobs");
+                true
+            }
+            Event::HostReadingsUpdated { .. } => true,
+            _ => false,
+        }
+    }
     fn on_event(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>) {
+        if self.on_hold_event(ctx) {
+            return;
+        }
         let pre = ctx.pre.jobs();
         let ph = |id| pre.get(id).map(|j| &j.phase);
         match ctx.trace.last().expect("ev") {
@@ -627,8 +795,12 @@ impl RefModel {
                     }
                 }
             }
-            Event::LaunchFailed { id, scope: None } => {
-                if matches!(ph(id), Some(JobPhase::Preparing(_))) {
+            Event::LaunchFailed { id, .. } => {
+                if matches!(
+                    ctx.trace.last(),
+                    Some(Event::LaunchFailed { scope: None, .. })
+                ) && matches!(ph(id), Some(JobPhase::Preparing(_)))
+                {
                     self.reserving = self.without(*id);
                 }
             }
@@ -727,6 +899,11 @@ impl RefModel {
             return ctx.ok(false, "stale admit");
         };
         ctx.ok(sm.slot_free, "busy slot");
+        ctx.ok(
+            sm.job_disks.contains_key(&id),
+            "admitted without disk reading",
+        );
+        ctx.ok(!self.job_held(sm, id, boot_ns), "admitted while held");
         let (pre, pj) = (ctx.pre.jobs(), &ctx.pre.jobs()[&id]);
         let usage = sample_usage(sm, pre);
         let (fits, zd) = self.fits_with(sm, &usage, pj.req);
@@ -742,22 +919,31 @@ impl RefModel {
         let end = q_pos.unwrap_or(q.len());
         let (mut any_capped, mut mem_capped) = (false, false);
         for &(eid, ebyp) in &q[..end] {
+            if self.bypass_exempt(sm, eid) {
+                continue;
+            }
             let e_req = pre[&eid].req;
             let e_nested = self.has_reserving_ancestor(pre, e_req);
+            let e_held = self.job_held(sm, eid, boot_ns);
             let (e_mem, e_zd) = self.fits_with(sm, &usage, e_req);
             let e_slot = self.slot_ok(pre, e_req);
-            let e_slot_only = e_mem && !e_slot;
+            let e_slot_only = !e_held && e_mem && !e_slot;
             let exempt = zd || (nested && e_slot_only);
             ctx.ok(exempt || ebyp < MAX_QUEUE_BYPASSES, "bypassed capped");
             let e_blocked = !e_zd && if e_nested { mem_capped } else { any_capped };
-            ctx.ok(!(e_mem && e_slot && !e_blocked), "overtook fitting");
+            ctx.ok(e_held || !e_mem || !e_slot || e_blocked, "overtook fitting");
             any_capped |= ebyp >= MAX_QUEUE_BYPASSES;
             mem_capped |= !e_slot_only && ebyp >= MAX_QUEUE_BYPASSES;
         }
         if !zd {
             for (eid, b) in &mut q[..end] {
+                if self.bypass_exempt(sm, *eid) {
+                    continue;
+                }
                 let e_req = pre[eid].req;
-                let e_slot_only = self.fits_with(sm, &usage, e_req).0 && !self.slot_ok(pre, e_req);
+                let e_held = self.job_held(sm, *eid, boot_ns);
+                let e_slot_only =
+                    !e_held && self.fits_with(sm, &usage, e_req).0 && !self.slot_ok(pre, e_req);
                 if !(nested && e_slot_only) {
                     *b += 1;
                 }
@@ -765,30 +951,49 @@ impl RefModel {
         }
         if let Some(pos) = q_pos {
             q.remove(pos);
+            if self.pace_next_ns.is_some() {
+                self.pace_next_ns =
+                    (!q.is_empty()).then(|| boot_ns.saturating_add(DEFAULT_PACE_INTERVAL_NS));
+            }
         }
         let parent = pj.req.parent.filter(|k| self.reserving.contains_key(k));
         let bytes = pj.req.requested_bytes.get();
         self.reserving.insert(id, (parent, bytes));
         self.admit_gen.insert(id, ctx.pre.sample_gen());
     }
-    fn check_fx(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>) {
+    fn prepare_live_q(&mut self, ctx: &StepCtx<'_>) -> Vec<(JobId, u32)> {
         let pre = ctx.pre.jobs();
         let mut live_q = Vec::new();
-        if let Some((sm, boot_ns)) = ctx.fresh {
-            for &id in ctx.pre.queue(PoolId::DEFAULT).expect("pool") {
-                if let JobPhase::Queued(q) = &pre[&id].phase
-                    && u128::from(boot_ns) < q.deadline_ns
-                    && q.cgroup == sm.cgroup
-                    && static_ok(sm, pre[&id].req)
-                {
-                    live_q.push((id, q.bypasses));
-                }
+        let Some((sm, boot_ns)) = ctx.fresh else {
+            return live_q;
+        };
+        self.update_holds(sm.host, sm.host_observed_ns);
+        if self.any_host_hold() && !ctx.pre.queue(PoolId::DEFAULT).expect("pool").is_empty() {
+            self.pace_next_ns = Some(self.pace_next_ns.unwrap_or(0));
+        }
+        for &id in ctx.pre.queue(PoolId::DEFAULT).expect("pool") {
+            if let JobPhase::Queued(q) = &pre[&id].phase
+                && u128::from(boot_ns) < q.deadline_ns
+                && q.cgroup == sm.cgroup
+                && static_ok(sm, pre[&id].req)
+            {
+                live_q.push((id, q.bypasses));
             }
         }
+        live_q
+    }
+    fn check_fx(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>) {
+        let pre = ctx.pre.jobs();
+        let mut live_q = self.prepare_live_q(ctx);
+        let mut promoted_q = 0usize;
+        let pace_before = self.pace_next_ns.is_some();
         for e in ctx.fx {
             match e {
                 Effect::PrepareScope(id, p, ..) => {
                     ctx.ok(!self.adopted.contains(id), "adopted re-prepared");
+                    if matches!(pre.get(id).map(|j| &j.phase), Some(JobPhase::Queued(_))) {
+                        promoted_q += 1;
+                    }
                     self.check_admit(ctx, *id, *p, &mut live_q);
                 }
                 Effect::ReleaseGo(id, comp) => {
@@ -818,6 +1023,9 @@ impl RefModel {
                 }
                 Effect::NotifyClient(_, ClientNotice::Queued { id, .. }) => {
                     self.announced.insert(*id);
+                    if self.any_host_hold() {
+                        self.pace_next_ns = Some(self.pace_next_ns.unwrap_or(0));
+                    }
                     live_q.push((*id, 0));
                 }
                 Effect::NotifyClient(_, ClientNotice::Rejected(id, "queue full")) => {
@@ -839,15 +1047,50 @@ impl RefModel {
                 _ => {}
             }
         }
-        if ctx.fresh.is_some() {
+        if let Some((sm, _)) = ctx.fresh {
+            if pace_before {
+                ctx.ok(
+                    promoted_q <= 1,
+                    "promoted more than one waiter while pacing",
+                );
+            }
+            if self.any_host_hold() && !st.queue(PoolId::DEFAULT).expect("pool").is_empty() {
+                self.pace_next_ns = Some(self.pace_next_ns.unwrap_or(0));
+            }
+            for (&id, pj) in pre {
+                if matches!(pj.phase, JobPhase::Pending(_))
+                    && !sm.job_disks.contains_key(&id)
+                    && let Some(cur) = st.jobs().get(&id)
+                {
+                    ctx.ok(
+                        matches!(cur.phase, JobPhase::Pending(_)),
+                        "pending without disk reading left pending",
+                    );
+                }
+            }
             for &(qid, want_byp) in &live_q {
                 if let Some(JobPhase::Queued(q)) = st.jobs().get(&qid).map(|j| &j.phase) {
                     ctx.ok(q.bypasses == want_byp, "bypasses mismatch");
                 }
             }
         }
+        let work_dir_only = |id: &JobId| matches!(&st.jobs()[id].phase, JobPhase::Queued(q) if q.reason.is_work_dir_hold());
+        if st
+            .queue(PoolId::DEFAULT)
+            .expect("pool")
+            .iter()
+            .all(work_dir_only)
+        {
+            self.pace_next_ns = None;
+        }
     }
-    fn check_no_runnable_waiter(&self, st: &SchedulerState, ctx: &StepCtx<'_>, sm: &Sample) {
+    fn check_no_runnable_waiter(
+        &self,
+        st: &SchedulerState,
+        ctx: &StepCtx<'_>,
+        sm: &Sample,
+        boot_ns: u64,
+    ) {
         if !sm.slot_free || !sm.groups.iter().any(|g| g.max_bytes.is_some()) {
             return;
         }
@@ -858,12 +1101,19 @@ impl RefModel {
             let JobPhase::Queued(q) = &job.phase else {
                 continue;
             };
+            if self.bypass_exempt(sm, qid) {
+                continue;
+            }
+            let held = self.job_held(sm, qid, boot_ns);
             let nested = self.has_reserving_ancestor(st.jobs(), job.req);
             let (mem, zd) = self.fits_with(sm, &usage, job.req);
             let slot = self.slot_ok(st.jobs(), job.req);
-            let slot_only = mem && !slot;
+            let slot_only = !held && mem && !slot;
             let blocked = !zd && if nested { mem_capped } else { any_capped };
-            ctx.ok(!(mem && slot && !blocked), "runnable waiter left queued");
+            ctx.ok(
+                held || !mem || !slot || blocked,
+                "runnable waiter left queued",
+            );
             any_capped |= q.bypasses >= MAX_QUEUE_BYPASSES;
             mem_capped |= !slot_only && q.bypasses >= MAX_QUEUE_BYPASSES;
         }
@@ -910,14 +1160,17 @@ impl RefModel {
                 ctx.ok(ok, "stale waiter");
             }
         }
-        if let Some((sm, _)) = fresh {
-            self.check_no_runnable_waiter(&d.st, &ctx, sm);
+        if let Some((sm, boot_ns)) = fresh {
+            self.check_no_runnable_waiter(&d.st, &ctx, sm, boot_ns);
         }
         if let (Some((_, boot_ns)), Some(dl_ns)) = (fresh, min_dl) {
             let poll = SchedulerConfig::default().poll_interval_ns;
-            let wake = u64::try_from(dl_ns)
-                .unwrap_or(u64::MAX)
-                .saturating_sub(poll);
+            let dl = u64::try_from(dl_ns).unwrap_or(u64::MAX);
+            let wake = if sampled(&fx) {
+                dl
+            } else {
+                dl.saturating_sub(poll)
+            };
             let ok = boot_ns >= wake || d.timer.is_some_and(|at| at <= wake);
             ctx.ok(ok, "timer wake");
         }
@@ -931,13 +1184,17 @@ impl RefModel {
                 total_reserved: rb,
                 total_used: ub,
                 jobs,
+                holds,
                 ..
             },
         )) = reply
         else {
             return ctx.ok(false, "missing status");
         };
-        let st_ok = rb == u64::try_from(want_res).unwrap_or(u64::MAX) && ub <= rb;
+        let want_holds = self.holds.iter().filter(|&&b| b).count();
+        let st_ok = rb == u64::try_from(want_res).unwrap_or(u64::MAX)
+            && ub <= rb
+            && holds.len() == want_holds;
         ctx.ok(st_ok, "status");
         for id in self.announced.difference(&self.done) {
             ctx.ok(jobs.iter().any(|(jid, _)| jid == id), "announced missing");
@@ -1009,7 +1266,14 @@ fn random_traces_match_reference_model() {
                     Event::CancelSignaled(r, jid)
                 } else if let Some(g) = drv.samples.pop() {
                     tg.2 = tg.2.saturating_add(1_000_000);
-                    ev_sample(g, roomy.clone(), tg.2)
+                    let mut s = roomy.clone();
+                    s.host_observed_ns = tg.2;
+                    for (&jid, job) in drv.st.jobs() {
+                        if matches!(job.phase, JobPhase::Pending(_) | JobPhase::Queued(_)) {
+                            s.job_disks.insert(jid, ok_disk());
+                        }
+                    }
+                    ev_sample(g, s, tg.2)
                 } else if let Some(at) = drv.timer {
                     tg.2 = tg.2.max(at);
                     Event::TimerFired(tg.2)
@@ -2096,4 +2360,281 @@ fn nested_cancel_gives_each_job_at_most_one_sigterm_round() {
     assert!(repeat_ok(&d.cancel(8, 6, 3_300), 8, 6));
     d.step(Event::JobExited(JobId(6), ExitOutcome::Lost));
     assert!(detached(&d.step(Event::WorkerDied(JobId(6))), 6, false));
+}
+
+#[test]
+fn holds_hysteresis_child_and_paced_release() {
+    let sec = 1_000_000_000u64;
+    let (mut d, ok) = (Driver::default(), pool(200 * MIB, 0));
+    // Running parent carries on when a hold starts; its zero-delta child is held too.
+    d.start(1, None, 40 * MIB, 10, &ok, sec);
+    let mut mem_hi = ok.clone();
+    mem_hi.host.mem_pressure_bps = Some(2_500);
+    let fx = d.step(Event::HostReadingsUpdated {
+        readings: mem_hi.host,
+        observed_ns: 2 * sec,
+    });
+    assert!(no_teardown(&fx, 1) && !has_sig(&fx, JobId(1)));
+    let st_fx = d.step(Event::ControlQuery(
+        ReplyId(1),
+        QueryKind::Status {
+            include_queued: true,
+        },
+    ));
+    assert!(st_fx.iter().any(|e| matches!(
+        e,
+        Effect::ReplyControl(ReplyId(1), ControlSnapshot::Status { holds, .. }) if holds.len() == 1
+    )));
+
+    mem_hi.host_observed_ns = 3 * sec;
+    d.submit(2, req(2, Some(1), 20 * MIB, 0));
+    let fx = d.reply(mem_hi.clone(), 3 * sec);
+    assert!(saved(
+        &fx,
+        2,
+        Outcome::Deferred(WaitBlockReason::Hold(ActiveHold::MemoryPressure(2_500)))
+    ));
+    d.save_ok(2, SavePhase::Final);
+
+    // Waiting jobs queue under hold, stay queued inside hysteresis, then release 2s apart.
+    d.submit(3, req(3, None, 20 * MIB, 60_000));
+    d.submit(4, req(4, None, 20 * MIB, 60_000));
+    let fx = d.reply(mem_hi, 4 * sec);
+    assert!(!prepared(&fx, 3) && !prepared(&fx, 4));
+    let mut mid = ok.clone();
+    mid.host.mem_pressure_bps = Some(1_500);
+    mid.host_observed_ns = 5 * sec;
+    d.step(Event::TimerFired(5 * sec));
+    let fx = d.reply(mid, 5 * sec);
+    assert!(!prepared(&fx, 3) && !prepared(&fx, 4));
+
+    // Hold clears at 10s: job 3 promotes; job 4 stays held for 2s even after LaunchStarted(3).
+    let mut clear = ok.clone();
+    clear.host_observed_ns = 10 * sec;
+    d.step(Event::TimerFired(10 * sec));
+    let fx = d.reply(clear.clone(), 10 * sec);
+    assert!(prepared(&fx, 3) && !prepared(&fx, 4));
+    assert!(d.timer.is_some_and(|at| at <= 12 * sec));
+    d.step(ev_prep(JobId(3), 13, ok.clone()));
+    d.save_ok(3, SavePhase::Uncollected);
+    d.reply(clear.clone(), 10 * sec + 100_000_000);
+    d.step(Event::LaunchStarted(JobId(3)));
+
+    // At 11s (< 12s): arrivals get Pacing (true reason), and job 4 still waits.
+    clear.host_observed_ns = 11 * sec;
+    d.submit(5, req(5, None, 20 * MIB, 0));
+    let fx = d.reply(clear.clone(), 11 * sec);
+    assert!(!prepared(&fx, 4));
+    assert!(saved(
+        &fx,
+        5,
+        Outcome::Deferred(WaitBlockReason::Hold(ActiveHold::Pacing))
+    ));
+    d.save_ok(5, SavePhase::Final);
+
+    // At 12s: if disk pressure spikes above 60%, job 4 stays held and job 6 queues behind it.
+    let mut io_hi = ok.clone();
+    io_hi.host.io_pressure_bps = Some(6_500);
+    io_hi.host_observed_ns = 12 * sec;
+    d.submit(6, req(6, None, 20 * MIB, 60_000));
+    d.step(Event::TimerFired(12 * sec));
+    let fx = d.reply(io_hi, 12 * sec);
+    assert!(!prepared(&fx, 4) && !prepared(&fx, 6));
+
+    // Unreadable PSI clears the hold; job 4 promotes at 13s and job 6 at 15s even without LaunchStarted(4).
+    let mut unread = ok.clone();
+    unread.host.io_pressure_bps = None;
+    unread.host_observed_ns = 13 * sec;
+    d.step(Event::TimerFired(13 * sec));
+    let fx = d.reply(unread.clone(), 13 * sec);
+    assert!(prepared(&fx, 4) && !prepared(&fx, 6));
+    unread.host_observed_ns = 15 * sec;
+    d.step(Event::TimerFired(15 * sec));
+    let fx = d.reply(unread, 15 * sec);
+    assert!(prepared(&fx, 6));
+}
+
+#[test]
+fn work_dir_disk_hold_does_not_block_other_jobs_or_pace() {
+    let sec = 1_000_000_000u64;
+    let (mut d, ok) = (Driver::default(), pool(300 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &ok, sec);
+
+    // Job 2 queues on its own working-dir disk only.
+    let mut low2 = ok.clone();
+    low2.job_disks.insert(JobId(2), low_disk());
+    d.submit(2, req(2, None, 20 * MIB, 60_000));
+    let fx = d.reply(low2.clone(), 2 * sec);
+    assert!(queued_as(
+        &fx,
+        2,
+        WaitBlockReason::Hold(ActiveHold::DiskSpace {
+            target: DiskTarget::WorkingDir,
+            disk: DiskSpace {
+                available_bytes: 100 * MIB,
+                total_bytes: 10 * GIB,
+            },
+        })
+    ));
+
+    // Multiple healthy arrivals and a nested child pass job 2 without using or hitting a bypass cap.
+    for (id, parent) in [(3, None), (4, None), (5, Some(1))] {
+        d.submit(id, req(u128::from(id), parent, 20 * MIB, 0));
+        let fx = d.reply(low2.clone(), (2 + id) * sec);
+        assert!(
+            prepared(&fx, u128::from(id)),
+            "job {id} blocked behind work-dir waiter"
+        );
+    }
+    assert!(matches!(d.phase(2), JobPhase::Queued(q) if q.bypasses == 0));
+
+    // Two jobs queued behind job 2 promote together when memory frees (no pacing from work-dir hold).
+    let mut tight = pool(100 * MIB, 0);
+    tight.job_disks.insert(JobId(2), low_disk());
+    d.submit(6, req(6, None, 30 * MIB, 60_000));
+    d.submit(7, req(7, None, 30 * MIB, 60_000));
+    let fx = d.reply(tight, 6 * sec);
+    assert!(!prepared(&fx, 6) && !prepared(&fx, 7));
+    d.step(Event::TimerFired(7 * sec));
+    let fx = d.reply(low2, 7 * sec);
+    assert!(prepared(&fx, 6) && prepared(&fx, 7));
+
+    // Once job 2's working-dir disk recovers, job 2 keeps its place ahead of later waiters.
+    let mut tight_all = pool(150 * MIB, 0);
+    tight_all.job_disks.insert(JobId(2), low_disk());
+    d.submit(8, req(8, None, 20 * MIB, 60_000));
+    let fx = d.reply(tight_all, 8 * sec);
+    assert!(!prepared(&fx, 8));
+    d.step(Event::TimerFired(9 * sec));
+    let fx = d.reply(pool(160 * MIB, 0), 9 * sec);
+    assert!(prepared(&fx, 2) && !prepared(&fx, 8));
+
+    // Even if a waiter already hit the bypass cap during a memory wait, a later working-dir
+    // disk hold on it must not block queued waiters behind it.
+    let (mut d2, ok2) = (Driver::default(), pool(100 * MIB, 0));
+    d2.start(1, None, 60 * MIB, 10, &ok2, sec);
+    d2.submit(2, req(2, None, 50 * MIB, 60_000));
+    d2.reply(ok2.clone(), 2 * sec);
+    d2.submit(3, req(3, None, 20 * MIB, 0));
+    assert!(prepared(&d2.reply(ok2.clone(), 3 * sec), 3));
+    assert!(matches!(d2.phase(2), JobPhase::Queued(q) if q.bypasses == 1));
+    d2.submit(4, req(4, None, 30 * MIB, 60_000));
+    d2.reply(ok2, 4 * sec);
+    let mut low2_free = pool(200 * MIB, 0);
+    low2_free.job_disks.insert(JobId(2), low_disk());
+    d2.step(Event::TimerFired(5 * sec));
+    let fx = d2.reply(low2_free, 5 * sec);
+    assert!(!prepared(&fx, 2) && prepared(&fx, 4));
+}
+
+#[test]
+fn pending_job_waits_for_its_own_disk_reading_while_unreadable_runs() {
+    let sec = 1_000_000_000u64;
+    let (mut d, ok) = (Driver::default(), pool(200 * MIB, 0));
+    d.submit(1, req(1, None, 20 * MIB, 0));
+    // Job 2 arrives while sample 1 is already in flight and has no entry in sample 1.
+    d.submit(2, req(2, None, 20 * MIB, 0));
+    let mut s1 = ok.clone();
+    s1.job_disks.insert(JobId(1), ok_disk());
+    let fx = d.reply_raw(s1, sec);
+    assert!(prepared(&fx, 1) && !prepared(&fx, 2));
+    assert!(matches!(d.phase(2), JobPhase::Pending(_)));
+    assert!(sampled(&fx));
+
+    // Sample 2 supplies job 2's low working-dir disk and defers it.
+    let mut s2 = ok.clone();
+    s2.job_disks.insert(JobId(2), low_disk());
+    let fx = d.reply_raw(s2, 2 * sec);
+    assert!(saved(
+        &fx,
+        2,
+        Outcome::Deferred(WaitBlockReason::Hold(ActiveHold::DiskSpace {
+            target: DiskTarget::WorkingDir,
+            disk: DiskSpace {
+                available_bytes: 100 * MIB,
+                total_bytes: 10 * GIB,
+            },
+        }))
+    ));
+    d.save_ok(2, SavePhase::Final);
+
+    // An explicit Unreadable reading carries on and admits job 3.
+    d.submit(3, req(3, None, 20 * MIB, 0));
+    let mut s3 = ok;
+    s3.job_disks.insert(JobId(3), DiskReading::Unreadable);
+    let fx = d.reply_raw(s3, 3 * sec);
+    assert!(prepared(&fx, 3));
+}
+
+#[test]
+fn out_of_date_sample_still_starts_a_hold() {
+    let sec = 1_000_000_000u64;
+    let (mut d, ok) = (Driver::default(), pool(200 * MIB, 0));
+    d.submit(1, req(1, None, 20 * MIB, 0));
+    assert!(prepared(&d.reply(ok.clone(), sec), 1));
+    d.step(ev_prep(JobId(1), 10, ok.clone()));
+    // Saving job 1's receipt makes the sample asked for by job 2 out of date.
+    d.submit(2, req(2, None, 20 * MIB, 0));
+    d.save_ok(1, SavePhase::Uncollected);
+    let mut peak = ok.clone();
+    (peak.host.io_pressure_bps, peak.host_observed_ns) = (Some(6_500), 2 * sec);
+    let old = d.samples.remove(0);
+    assert!(old < d.st.sample_gen());
+    let fx = d.step(ev_sample(old, peak, 2 * sec));
+    assert!(!prepared(&fx, 2) && no_out(&fx, 2));
+    // 45% is below the level that starts a hold but above the level that ends one.
+    let mut easing = ok;
+    (easing.host.io_pressure_bps, easing.host_observed_ns) = (Some(4_500), 3 * sec);
+    let fx = d.reply(easing, 3 * sec);
+    let hold = WaitBlockReason::Hold(ActiveHold::DiskPressure(4_500));
+    assert!(saved(&fx, 2, Outcome::Deferred(hold)));
+}
+
+#[test]
+fn work_dir_waiter_does_not_keep_spacing_out_starts() {
+    let sec = 1_000_000_000u64;
+    let (mut d, mut low) = (Driver::default(), pool(300 * MIB, 0));
+    low.job_disks.insert(JobId(1), low_disk());
+    let mut held = low.clone();
+    (held.host.mem_pressure_bps, held.host_observed_ns) = (Some(2_500), sec);
+    d.submit(1, req(1, None, 20 * MIB, 600_000));
+    d.reply(held.clone(), sec);
+    d.submit(2, req(2, None, 20 * MIB, 600_000));
+    d.reply(held, sec);
+    // The host recovers. Job 2 starts and only job 1, on a full disk, still waits.
+    low.host_observed_ns = 5 * sec;
+    d.step(Event::TimerFired(5 * sec));
+    assert!(prepared(&d.reply(low.clone(), 5 * sec), 2));
+    d.submit(3, req(3, None, 20 * MIB, 0));
+    assert!(prepared(&d.reply(low, 5 * sec + 1_000), 3));
+}
+
+#[test]
+fn older_host_reading_cannot_clear_newer_hold() {
+    let sec = 1_000_000_000u64;
+    let (mut d, ok) = (Driver::default(), pool(200 * MIB, 0));
+    let mut hi = ok.host;
+    hi.mem_pressure_bps = Some(2_500);
+    d.step(Event::HostReadingsUpdated {
+        readings: hi,
+        observed_ns: 200,
+    });
+    // An older sample (observed_ns 100 < 200) with 0% pressure must not turn the hold off.
+    d.submit(1, req(1, None, 20 * MIB, 0));
+    let mut older = ok.clone();
+    older.host_observed_ns = 100;
+    let fx = d.reply(older, sec);
+    assert!(saved(
+        &fx,
+        1,
+        Outcome::Deferred(WaitBlockReason::Hold(ActiveHold::MemoryPressure(2_500)))
+    ));
+    d.save_ok(1, SavePhase::Final);
+
+    // A newer sample (observed_ns 300 >= 200) with 0% pressure clears the hold and admits job 2.
+    d.submit(2, req(2, None, 20 * MIB, 0));
+    let mut newer = ok;
+    newer.host_observed_ns = 300;
+    let fx = d.reply(newer, 2 * sec);
+    assert!(prepared(&fx, 2));
 }

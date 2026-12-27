@@ -329,6 +329,7 @@ pub(super) fn run_job(
         id: job_id,
         armed: false,
     };
+    let work_dir = spec.dir_pin.clone().zip(spec.dir.clone());
     owner_tx
         .send(OwnerMessage::Submit {
             connection_id,
@@ -339,6 +340,7 @@ pub(super) fn run_job(
             wait_ms: spec.wait_ms,
             caller_cgroup: caller.cgroup.clone(),
             ancestors,
+            work_dir,
             job_tx,
         })
         .map_err(|_| health.stopped_error())?;

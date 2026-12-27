@@ -204,8 +204,15 @@ def stop_slice_unit(unit: str | None) -> str:
     return active_state()
 
 
-def probe_service_health(state_root: Path, limit_bytes: int) -> tuple[bool, bool, Any, Any]:
-    env, out = {**os.environ, "XDG_STATE_HOME": str(state_root)}, []
+def host_env(state_root: Path, host_readings: str | None) -> dict[str, str]:
+    env = {**os.environ, "XDG_STATE_HOME": str(state_root)}
+    if host_readings and "CEDE_TEST_HOST_READINGS" not in env:
+        env["CEDE_TEST_HOST_READINGS"] = host_readings
+    return env
+
+
+def probe_service_health(state_root: Path, limit_bytes: int, host_readings: str | None = None) -> tuple[bool, bool, Any, Any]:
+    env, out = host_env(state_root, host_readings), []
     for subcmd in ("doctor", "status"):
         res = subprocess.run([str(CEDE_BIN), subcmd, "--json"], env=env, capture_output=True, text=True, check=False)
         try:
@@ -303,6 +310,8 @@ def cmd_launch(args: argparse.Namespace) -> NoReturn:
         fail(f"Systemd scope unit is already active: {scope_unit}")
     for sub in (state_root, run_dir / "scratch/logs", run_dir / "scratch/work", run_dir / "evidence"):
         sub.mkdir(parents=True, exist_ok=True)
+    quiet_host = run_dir / "scratch/quiet-host.json"
+    quiet_host.write_text('{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n', encoding="utf-8")
     target_slice, limit_bytes = caller_slice(), int(args.limit_mib) * 1024 * 1024
     service_slice = f"{target_slice[:-6]}-cedeverify_{run_hash}.slice"
     set_prop = subprocess.run(
@@ -314,6 +323,7 @@ def cmd_launch(args: argparse.Namespace) -> NoReturn:
     state: dict[str, Any] = {
         "schema": "cede.verify_state/1", "status": "starting", "repo_root": str(REPO_ROOT), "run_dir": str(run_dir),
         "evidence_dir": str(run_dir / "evidence"), "state_root": str(state_root), "socket_path": str(sock_path),
+        "host_readings": str(quiet_host),
         "scope_unit": scope_unit, "slice": target_slice, "service_slice": service_slice, "limit_mib": int(args.limit_mib), "limit_bytes": limit_bytes,
         "build": fresh, "service": None, "jobs": {},
     }
@@ -332,7 +342,7 @@ def cmd_launch(args: argparse.Namespace) -> NoReturn:
     service_log = run_dir / "scratch/logs/service.log"
     cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--slice={service_slice}", f"--unit={scope_unit}", "-p", "RuntimeMaxSec=600s", "--", str(CEDE_BIN), "serve"]
     with service_log.open("wb") as fh:
-        proc = subprocess.Popen(cmd, cwd="/", env={**os.environ, "XDG_STATE_HOME": str(state_root)}, stdout=fh, stderr=fh, start_new_session=True)
+        proc = subprocess.Popen(cmd, cwd="/", env=host_env(state_root, str(quiet_host)), stdout=fh, stderr=fh, start_new_session=True)
     st = proc_stat(proc.pid)
     if st is None:
         stop_launch("failed")
@@ -348,7 +358,7 @@ def cmd_launch(args: argparse.Namespace) -> NoReturn:
         owners, inodes = socket_owner_pids(sock_path, state["service"])
         cg = proc_cgroup(proc.pid) or ""
         if owners and exe_matches_cede(proc.pid) and "cede: service ready" in tail_file(service_log, 20) and cg.endswith(f"/{scope_unit}"):
-            doc_ok, st_ok, _, _ = probe_service_health(state_root, limit_bytes)
+            doc_ok, st_ok, _, _ = probe_service_health(state_root, limit_bytes, str(quiet_host))
             if doc_ok and st_ok:
                 state.update({"status": "ready", "service_cgroup": cg, "socket_inodes": inodes})
                 write_json_atomic(run_dir / STATE_FILE, state)
@@ -367,7 +377,7 @@ def cmd_doctor(args: argparse.Namespace) -> NoReturn:
     alive = pid > 0 and is_proc_alive(pid, ticks)
     cg = proc_cgroup(pid) if alive else None
     owners, inodes = socket_owner_pids(sock_path, svc) if alive else ([], [])
-    doc_ok, st_ok, doc_out, st_out = probe_service_health(state_root, int(state["limit_bytes"]))
+    doc_ok, st_ok, doc_out, st_out = probe_service_health(state_root, int(state["limit_bytes"]), state.get("host_readings"))
     checks = {
         "build_fresh": bool(fresh["fresh"]), "build_sha_matches": fresh.get("binary_sha256") == state["build"].get("binary_sha256"),
         "service_alive": alive, "service_exe_matches": alive and exe_matches_cede(pid),
@@ -392,7 +402,7 @@ def cmd_cli(args: argparse.Namespace) -> NoReturn:
     cwd = Path(ex(args.cwd)).resolve() if args.cwd else REPO_ROOT
     if args.cwd and cwd.is_relative_to((run_dir / "scratch").resolve()):
         cwd.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "XDG_STATE_HOME": str(state_root), **{k: ex(v) for k, v in (i.split("=", 1) for i in (args.envs or []))}}
+    env = {**host_env(state_root, state.get("host_readings")), **{k: ex(v) for k, v in (i.split("=", 1) for i in (args.envs or []))}}
     cmd = [str(CEDE_BIN), *cede_args]
     if args.scope_max_mib is not None or args.scope_high_mib is not None:
         prefix = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--slice={state['slice']}", "-p", "MemorySwapMax=0", "-p", "RuntimeMaxSec=30s"]
@@ -479,7 +489,7 @@ def cmd_job(args: argparse.Namespace) -> NoReturn:
             spawn_cmd, rc_path = ["sh", "-c", 'rc_f=$1; shift; "$@"; printf "%d\\n" "$?" > "$rc_f"', "_", str(rc_f), *cede_cmd, "--", "touch", str(touch_f)], str(rc_f)
 
         with out_f.open("wb") as out_fh, err_f.open("wb") as err_fh:
-            proc = subprocess.Popen(spawn_cmd, cwd=REPO_ROOT, env={**os.environ, "XDG_STATE_HOME": state["state_root"]}, stdout=out_fh, stderr=err_fh, start_new_session=True)
+            proc = subprocess.Popen(spawn_cmd, cwd=REPO_ROOT, env=host_env(Path(state["state_root"]), state.get("host_readings")), stdout=out_fh, stderr=err_fh, start_new_session=True)
         st = proc_stat(proc.pid)
         if st is None:
             fail(f"Job {name} exited immediately after spawn.", stderr=tail_file(err_f))

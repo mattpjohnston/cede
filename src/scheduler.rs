@@ -8,10 +8,10 @@ use alloc::{string::String, vec, vec::Vec};
 use core::num::NonZeroU64;
 
 use crate::{
-    AdmissionAction, Budget, Decision, EffectiveLimits, GroupMemory, MAX_QUEUE_BYPASSES,
-    MAX_WAIT_MS, StaticLimits, WaitBlockReason, competing_reserved_bytes, decide_with_wait,
-    effective_cgroup_limits, is_deadline_reached, subtree_reserved_bytes, subtree_used_bytes,
-    target_identity_matches,
+    ActiveHold, AdmissionAction, Budget, Decision, DiskReading, DiskTarget, EffectiveLimits,
+    GroupMemory, HoldState, HostReadings, MAX_QUEUE_BYPASSES, MAX_WAIT_MS, StaticLimits,
+    WaitBlockReason, competing_reserved_bytes, decide_with_hold, effective_cgroup_limits,
+    is_deadline_reached, subtree_reserved_bytes, subtree_used_bytes, target_identity_matches,
 };
 
 const NS_PER_MS: u128 = 1_000_000;
@@ -32,6 +32,8 @@ pub const DEFAULT_MAX_RUNNING: usize = 16;
 pub const MAX_NESTED_EXTRA: usize = 32;
 pub const MAX_WAITING: usize = 64;
 
+pub const DEFAULT_PACE_INTERVAL_NS: u64 = 2_000_000_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SchedulerConfig {
     pub max_running: usize,
@@ -40,6 +42,7 @@ pub struct SchedulerConfig {
     pub max_bypasses: u32,
     pub recheck_interval_ns: u64,
     pub poll_interval_ns: u64,
+    pub pace_interval_ns: u64,
 }
 impl Default for SchedulerConfig {
     fn default() -> Self {
@@ -50,6 +53,7 @@ impl Default for SchedulerConfig {
             max_bypasses: MAX_QUEUE_BYPASSES,
             recheck_interval_ns: 500_000_000,
             poll_interval_ns: 50_000_000,
+            pace_interval_ns: DEFAULT_PACE_INTERVAL_NS,
         }
     }
 }
@@ -59,6 +63,8 @@ enum WaitFit {
     Ready,
     Memory,
     Slot,
+    Hold(ActiveHold),
+    PendingDisk,
 }
 #[derive(Clone, Copy)]
 struct QueuedEval {
@@ -71,6 +77,16 @@ struct QueuedEval {
 impl QueuedEval {
     const fn slot_only(self) -> bool {
         matches!(self.fit, WaitFit::Slot)
+    }
+    const fn bypass_exempt(self) -> bool {
+        matches!(
+            self.fit,
+            WaitFit::PendingDisk
+                | WaitFit::Hold(ActiveHold::DiskSpace {
+                    target: DiskTarget::WorkingDir,
+                    ..
+                })
+        )
     }
 }
 
@@ -97,6 +113,9 @@ pub struct Sample {
     pub groups: Vec<GroupMemory>,
     pub slot_free: bool,
     pub scope_usage: BTreeMap<JobId, u64>,
+    pub host: HostReadings,
+    pub host_observed_ns: u64,
+    pub job_disks: BTreeMap<JobId, DiskReading>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopeInfo {
@@ -189,6 +208,7 @@ pub enum ControlSnapshot {
         total_reserved: u64,
         total_used: u64,
         jobs: Vec<(JobId, JobView)>,
+        holds: Vec<ActiveHold>,
     },
     Inspect(Option<JobView>),
     CancelAccepted(JobId, JobView),
@@ -203,6 +223,10 @@ pub enum Event {
     },
     RunSubmitted(ConnId, RunRequest),
     ClientDisconnected(ConnId),
+    HostReadingsUpdated {
+        readings: HostReadings,
+        observed_ns: u64,
+    },
     SampleReady {
         sample_gen: u64,
         sample: Sample,
@@ -357,6 +381,9 @@ pub struct SchedulerState {
     sample_in_flight: Option<u64>,
     last_sample_ns: Option<u64>,
     last_usage: BTreeMap<JobId, u64>,
+    holds: HoldState,
+    last_host_ns: Option<u64>,
+    pace_next_ns: Option<u64>,
     armed_timer: Option<u64>,
     stopping: bool,
     exited: bool,
@@ -417,6 +444,10 @@ impl SchedulerState {
                     j.conn = None;
                 }
             }
+            Event::HostReadingsUpdated {
+                readings,
+                observed_ns,
+            } => self.on_host_readings(readings, observed_ns, &mut fx),
             Event::SampleReady {
                 sample_gen: g,
                 sample,
@@ -586,6 +617,37 @@ impl SchedulerState {
         self.jobs.insert(req.id, job);
         self.request_sample(fx);
     }
+    // A waiter held only by its own folder's disk can wait for hours. It must not
+    // keep spacing out other starts after the host has recovered.
+    fn has_paced_waiter(&self) -> bool {
+        self.queue.iter().any(|id| {
+            !matches!(&self.jobs[id].phase, JobPhase::Queued(q) if q.reason.is_work_dir_hold())
+        })
+    }
+    fn apply_host_readings(&mut self, readings: HostReadings, observed_ns: u64) -> bool {
+        if self.last_host_ns.is_some_and(|last| observed_ns < last) {
+            return false;
+        }
+        self.last_host_ns = Some(observed_ns);
+        self.holds.update(readings);
+        if self.holds.any_host_hold() && !self.queue.is_empty() {
+            self.pace_next_ns = Some(self.pace_next_ns.unwrap_or(0));
+        }
+        true
+    }
+    fn on_host_readings(&mut self, readings: HostReadings, observed_ns: u64, fx: &mut Vec<Effect>) {
+        if self.stopping {
+            return;
+        }
+        let was_held = self.holds.any_host_hold();
+        if self.apply_host_readings(readings, observed_ns)
+            && was_held
+            && !self.holds.any_host_hold()
+            && !self.queue.is_empty()
+        {
+            self.request_sample(fx);
+        }
+    }
     fn on_sample(&mut self, gen_id: u64, s: &Sample, boot: u64, fx: &mut Vec<Effect>) {
         if self.sample_in_flight == Some(gen_id) {
             self.sample_in_flight = None;
@@ -594,6 +656,9 @@ impl SchedulerState {
             return;
         }
         self.expire_all(boot, fx);
+        // Host pressure does not depend on which jobs run, so keep it from a sample
+        // that is out of date for admission. Dropping it could miss a peak.
+        self.apply_host_readings(s.host, s.host_observed_ns);
         if gen_id != self.sample_gen {
             return self.request_sample(fx);
         }
@@ -618,7 +683,8 @@ impl SchedulerState {
                 self.end_queued(id, Outcome::Deferred(WaitBlockReason::Memory), None, fx);
             }
         }
-        let admitted = self.promote_queue(s, eff, fx) | self.admit_new(s, eff, boot, fx);
+        let (p_adm, p_res) = self.promote_queue(s, eff, boot, fx);
+        let (n_adm, n_res) = self.admit_new(s, eff, boot, fx);
         let cancel = false;
         for id in self.jobs.keys().copied().collect::<Vec<_>>() {
             if let JobPhase::Releasing(live) = self.jobs[&id].phase.clone() {
@@ -629,8 +695,11 @@ impl SchedulerState {
                 fx.push(Effect::ReleaseGo(id, comp));
             }
         }
-        if admitted {
+        if p_adm || n_adm {
             self.sample_gen = self.sample_gen.saturating_add(1);
+        }
+        if p_res || n_res {
+            self.request_sample(fx);
         }
     }
     fn on_prepared(&mut self, id: JobId, l: ScopeInfo, s: &Sample, c: bool, fx: &mut Vec<Effect>) {
@@ -944,6 +1013,7 @@ impl SchedulerState {
                     total_reserved,
                     total_used,
                     jobs,
+                    holds: self.holds.host_holds().into_iter().flatten().collect(),
                 }
             }
         };
@@ -1056,12 +1126,24 @@ impl SchedulerState {
         };
         running < limit
     }
+    fn job_hold_for(&self, disk: DiskReading, boot: u64) -> Option<ActiveHold> {
+        let work_disk = match disk {
+            DiskReading::Available(d) => Some(d),
+            DiskReading::Unreadable => None,
+        };
+        self.holds.job_hold(work_disk).or_else(|| {
+            self.pace_next_ns
+                .filter(|&next| boot < next)
+                .map(|_| ActiveHold::Pacing)
+        })
+    }
     fn eval_queue(
         &self,
         s: &Sample,
         eff: EffectiveLimits,
         base: (u128, u128),
         running: usize,
+        boot: u64,
     ) -> Vec<QueuedEval> {
         let mut out = Vec::with_capacity(self.queue.len());
         for &id in &self.queue {
@@ -1074,12 +1156,18 @@ impl SchedulerState {
                 == Decision::Admit;
             let nested = self.has_reserving_ancestor(job.req);
             let slot = self.slot_free_for(running, nested);
-            let fit = if !mem {
-                WaitFit::Memory
-            } else if s.slot_free && !slot {
-                WaitFit::Slot
+            let fit = if let Some(&disk) = s.job_disks.get(&id) {
+                if let Some(hold) = self.job_hold_for(disk, boot) {
+                    WaitFit::Hold(hold)
+                } else if !mem {
+                    WaitFit::Memory
+                } else if s.slot_free && !slot {
+                    WaitFit::Slot
+                } else {
+                    WaitFit::Ready
+                }
             } else {
-                WaitFit::Ready
+                WaitFit::PendingDisk
             };
             out.push(QueuedEval {
                 comp,
@@ -1091,16 +1179,26 @@ impl SchedulerState {
         }
         out
     }
-    fn promote_queue(&mut self, s: &Sample, eff: EffectiveLimits, fx: &mut Vec<Effect>) -> bool {
-        let mut promoted = false;
+    fn promote_queue(
+        &mut self,
+        s: &Sample,
+        eff: EffectiveLimits,
+        boot: u64,
+        fx: &mut Vec<Effect>,
+    ) -> (bool, bool) {
+        let (mut promoted, mut resample) = (false, false);
         while !self.queue.is_empty() {
             let base = self.subtree(None, (None, 0), None, Some(&s.scope_usage));
             let running = self.running_count();
-            let evals = self.eval_queue(s, eff, base, running);
+            let evals = self.eval_queue(s, eff, base, running, boot);
+            resample |= evals.iter().any(|q| q.fit == WaitFit::PendingDisk);
             let mut chosen = None;
             if s.slot_free {
                 let (mut any_blk, mut mem_blk) = (false, false);
                 for (idx, q) in evals.iter().enumerate() {
+                    if q.bypass_exempt() {
+                        continue;
+                    }
                     let blk = !q.zd && if q.nested { mem_blk } else { any_blk };
                     if q.fit == WaitFit::Ready && !blk {
                         chosen = Some(idx);
@@ -1119,32 +1217,47 @@ impl SchedulerState {
                 let id = self.queue.remove(idx).expect("idx");
                 self.start_preparing(id, q.comp, fx);
                 promoted = true;
+                if self.pace_next_ns.is_some() {
+                    self.pace_next_ns = (!self.queue.is_empty())
+                        .then(|| boot.saturating_add(self.config.pace_interval_ns));
+                }
             } else {
                 let (mut any_blk, mut mem_blk) = (false, false);
                 for (&id, q) in self.queue.iter().zip(&evals) {
                     let job = self.jobs.get_mut(&id).expect("q");
                     job.reserved = q.comp;
                     if let JobPhase::Queued(qi) = &mut job.phase {
+                        if q.fit == WaitFit::PendingDisk {
+                            continue;
+                        }
                         let blk = !q.zd && if q.nested { mem_blk } else { any_blk };
                         qi.reason = if s.slot_free {
                             match q.fit {
+                                WaitFit::Hold(hold) => WaitBlockReason::Hold(hold),
                                 WaitFit::Slot => WaitBlockReason::Busy,
                                 WaitFit::Ready if blk => WaitBlockReason::Queue,
-                                WaitFit::Memory | WaitFit::Ready => WaitBlockReason::Memory,
+                                WaitFit::Memory | WaitFit::Ready | WaitFit::PendingDisk => {
+                                    WaitBlockReason::Memory
+                                }
                             }
                         } else {
                             WaitBlockReason::Busy
                         };
                         job.wait_reason = Some(qi.reason);
-                        let capped = qi.bypasses >= self.config.max_bypasses;
-                        any_blk |= capped;
-                        mem_blk |= !q.slot_only() && capped;
+                        if !q.bypass_exempt() {
+                            let capped = qi.bypasses >= self.config.max_bypasses;
+                            any_blk |= capped;
+                            mem_blk |= !q.slot_only() && capped;
+                        }
                     }
                 }
                 break;
             }
         }
-        promoted
+        if !self.has_paced_waiter() {
+            self.pace_next_ns = None;
+        }
+        (promoted, resample)
     }
     fn enqueue_job(
         &mut self,
@@ -1178,7 +1291,13 @@ impl SchedulerState {
         });
         self.queue.push_back(id);
     }
-    fn admit_new(&mut self, s: &Sample, ef: EffectiveLimits, t: u64, fx: &mut Vec<Effect>) -> bool {
+    fn admit_new(
+        &mut self,
+        s: &Sample,
+        ef: EffectiveLimits,
+        t: u64,
+        fx: &mut Vec<Effect>,
+    ) -> (bool, bool) {
         let mut pending: Vec<_> = self
             .jobs
             .values()
@@ -1188,7 +1307,7 @@ impl SchedulerState {
             })
             .collect();
         pending.sort_unstable();
-        let mut admitted = false;
+        let (mut admitted, mut resample) = (false, false);
         let mut cache: Option<((u128, u128), usize, Vec<QueuedEval>)> = None;
         for (_, id) in pending {
             let req = self.jobs[&id].req;
@@ -1196,44 +1315,40 @@ impl SchedulerState {
                 self.reject_pending(id, msg, fx);
                 continue;
             }
+            let Some(&disk) = s.job_disks.get(&id) else {
+                resample = true;
+                continue;
+            };
             let (base_val, run_val) = {
                 let (base, running, _) = cache.get_or_insert_with(|| {
                     let base = self.subtree(None, (None, 0), None, Some(&s.scope_usage));
                     let running = self.running_count();
-                    let evals = self.eval_queue(s, ef, base, running);
-                    (base, running, evals)
+                    (base, running, self.eval_queue(s, ef, base, running, t))
                 });
                 (*base, *running)
             };
             let (comp, zd) = self.cand_info_at(req, &s.scope_usage, base_val);
             let nested = self.has_reserving_ancestor(req);
             let q_ok = zd
-                || cache
-                    .as_ref()
-                    .expect("cache")
-                    .2
-                    .iter()
-                    .all(|q| (nested && q.slot_only()) || q.bypasses < self.config.max_bypasses);
-            let bdg = budget_for(s, ef, comp, None);
-            let lim = static_limits(s, ef, req.limit_bytes);
+                || cache.as_ref().expect("cache").2.iter().all(|q| {
+                    q.bypass_exempt()
+                        || (nested && q.slot_only())
+                        || q.bypasses < self.config.max_bypasses
+                });
             let wait = req.wait_ms > 0;
-            let mut action =
-                decide_with_wait(bdg, lim, req.requested_bytes, s.slot_free, q_ok, wait);
-            if !self.slot_free_for(run_val, nested)
-                && matches!(
-                    action,
-                    AdmissionAction::Admit
-                        | AdmissionAction::Queue(WaitBlockReason::Queue)
-                        | AdmissionAction::Defer(WaitBlockReason::Queue)
-                )
-            {
-                let busy = WaitBlockReason::Busy;
-                action = if wait {
-                    AdmissionAction::Queue(busy)
-                } else {
-                    AdmissionAction::Defer(busy)
-                };
-            }
+            let action = apply_slot_cap(
+                decide_with_hold(
+                    budget_for(s, ef, comp, None),
+                    static_limits(s, ef, req.limit_bytes),
+                    req.requested_bytes,
+                    s.slot_free,
+                    self.job_hold_for(disk, t),
+                    q_ok,
+                    wait,
+                ),
+                self.slot_free_for(run_val, nested),
+                wait,
+            );
             match action {
                 AdmissionAction::Admit => {
                     let evals_snap = cache.take().expect("cache").2;
@@ -1248,18 +1363,14 @@ impl SchedulerState {
                         self.reject_pending(id, "queue full", fx);
                         continue;
                     }
+                    if self.holds.any_host_hold() {
+                        self.pace_next_ns = Some(self.pace_next_ns.unwrap_or(0));
+                    }
                     self.enqueue_job(id, reason, comp, t, &s.cgroup, fx);
                     if let Some((_, _, evals)) = &mut cache {
-                        let fit = if reason == WaitBlockReason::Memory {
-                            WaitFit::Memory
-                        } else if s.slot_free && reason == WaitBlockReason::Busy {
-                            WaitFit::Slot
-                        } else {
-                            WaitFit::Ready
-                        };
                         evals.push(QueuedEval {
                             comp,
-                            fit,
+                            fit: wait_fit_for(reason, s.slot_free),
                             zd,
                             nested,
                             bypasses: 0,
@@ -1272,11 +1383,11 @@ impl SchedulerState {
                 }
             }
         }
-        admitted
+        (admitted, resample)
     }
     fn inc_bypasses(&mut self, count: usize, evals: &[QueuedEval], nested: bool) {
         for (&id, q) in self.queue.iter().zip(evals).take(count) {
-            if nested && q.slot_only() {
+            if q.bypass_exempt() || (nested && q.slot_only()) {
                 continue;
             }
             if let Some(JobPhase::Queued(qi)) = self.jobs.get_mut(&id).map(|j| &mut j.phase) {
@@ -1351,12 +1462,16 @@ impl SchedulerState {
         fx.push(Effect::RequestSample { sample_gen, scopes });
     }
     fn sync_timer(&mut self, fx: &mut Vec<Effect>) {
+        if !self.has_paced_waiter() {
+            self.pace_next_ns = None;
+        }
         let mut min_dl = None::<u128>;
         for id in &self.queue {
             if let JobPhase::Queued(q) = &self.jobs[id].phase {
                 min_dl = Some(min_dl.map_or(q.deadline_ns, |m| m.min(q.deadline_ns)));
             }
         }
+        let next_pace = self.pace_next_ns.filter(|&p| p > 0);
         let desired = (!self.stopping).then_some(min_dl).flatten().map(|ns| {
             let dl = u64::try_from(ns).unwrap_or(u64::MAX);
             let pre = dl.saturating_sub(self.config.poll_interval_ns);
@@ -1365,9 +1480,14 @@ impl SchedulerState {
                 (Some(_), _) => dl,
                 (None, None) => pre,
                 (None, Some(last)) => {
-                    let next = (rec > 0)
+                    let mut next = (rec > 0)
                         .then(|| last.saturating_add(rec))
                         .map_or(dl, |t| dl.min(t));
+                    if let Some(p) = next_pace
+                        && last < p
+                    {
+                        next = next.min(p);
+                    }
                     if last < pre { next.min(pre) } else { next }
                 }
             }
@@ -1441,6 +1561,33 @@ impl SchedulerState {
             subtree_used_bytes(node.req.requested_bytes.get(), c_res, own, c_used)
         });
         (res, used)
+    }
+}
+
+fn apply_slot_cap(action: AdmissionAction, slot_free: bool, wait: bool) -> AdmissionAction {
+    if !slot_free
+        && matches!(
+            action,
+            AdmissionAction::Admit
+                | AdmissionAction::Queue(WaitBlockReason::Queue)
+                | AdmissionAction::Defer(WaitBlockReason::Queue)
+        )
+    {
+        return if wait {
+            AdmissionAction::Queue(WaitBlockReason::Busy)
+        } else {
+            AdmissionAction::Defer(WaitBlockReason::Busy)
+        };
+    }
+    action
+}
+
+const fn wait_fit_for(reason: WaitBlockReason, slot_free: bool) -> WaitFit {
+    match reason {
+        WaitBlockReason::Hold(h) => WaitFit::Hold(h),
+        WaitBlockReason::Memory => WaitFit::Memory,
+        WaitBlockReason::Busy if slot_free => WaitFit::Slot,
+        WaitBlockReason::Busy | WaitBlockReason::Queue => WaitFit::Ready,
     }
 }
 

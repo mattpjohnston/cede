@@ -4,15 +4,18 @@ use super::{
     owner::{ControlWaiter, OwnerJob, PendingControl, SampleSnapshot},
 };
 use crate::{
-    linux::workload::{
-        ActiveWorkload, InspectReply, QueuedWorkload, WaitOutcome, active_view, finalizing_view,
-        queued_snapshot, queued_view, starting_snapshot, wait_receipt,
+    linux::{
+        host::HostObservation,
+        workload::{
+            ActiveWorkload, InspectReply, QueuedWorkload, WaitOutcome, active_view,
+            finalizing_view, queued_snapshot, queued_view, starting_snapshot, wait_receipt,
+        },
     },
     receipt::{
-        Boundary, CURRENT_SCHEMA, Memory, Outcome as ReceiptOutcome, Reason, Receipt,
+        Boundary, CURRENT_SCHEMA, HoldRecord, Memory, Outcome as ReceiptOutcome, Reason, Receipt,
         Reserved as ReceiptReserved, WaitReason, WaitResolution, now_unix_ms,
     },
-    view::{ActionPermission, CancelReport, WorkloadState, WorkloadView},
+    view::{ActionPermission, CancelReport, HostChecks, WorkloadState, WorkloadView},
 };
 use cede::scheduler::{
     ControlSnapshot, JobId, JobPhase, JobView, Outcome as SchedOutcome, PoolId,
@@ -89,6 +92,10 @@ pub(super) fn update_queued_snapshots(
         {
             meta.reading = Some(sample_reading(snapshot, meta.limit_bytes, job.reserved));
             meta.last_wait_reason = Some(WaitReason::from(queued.reason));
+            let new_hold = HoldRecord::from_wait_block(queued.reason);
+            if !matches!(new_hold, Some(HoldRecord::Pacing)) || meta.last_hold.is_none() {
+                meta.last_hold = new_hold;
+            }
         }
     }
 }
@@ -107,11 +114,9 @@ pub(super) fn build_receipt(
 ) -> Option<(Receipt, Option<NonZeroU64>, bool)> {
     let now_ms = now_unix_ms().unwrap_or(0);
     let latest_cgroup = latest_sample.map(|snapshot| snapshot.memory_sample.cgroup.clone());
-    let sched_wait_reason = state
-        .jobs()
-        .get(&id)
-        .and_then(|job| job.wait_reason)
-        .map(WaitReason::from);
+    let sched_wait_reason = state.jobs().get(&id).and_then(|job| job.wait_reason);
+    let sched_hold = sched_wait_reason.and_then(HoldRecord::from_wait_block);
+    let sched_wait_reason = sched_wait_reason.map(WaitReason::from);
     let meta = jobs.get_mut(&id)?;
     let mut refused_scoped_limit = None;
     let started_job = meta.uncollected_receipt.is_some();
@@ -121,6 +126,11 @@ pub(super) fn build_receipt(
             reading
                 .memory
                 .apply_reservation(to_receipt_reserved(reserved), Some(&reading.boundary));
+            let hold = meta
+                .wait_record
+                .as_ref()
+                .filter(|w| w.reason == WaitReason::Busy)
+                .and_then(|_| meta.last_hold.clone());
             let receipt = Receipt {
                 schema: CURRENT_SCHEMA,
                 id: meta.uuid,
@@ -134,6 +144,7 @@ pub(super) fn build_receipt(
                 boundary: Some(reading.boundary.clone()),
                 wait: meta.wait_record.clone(),
                 outcome: ReceiptOutcome::Uncollected,
+                hold,
                 termination: None,
             };
             meta.reading = Some(reading);
@@ -195,6 +206,14 @@ pub(super) fn build_receipt(
                         _ => None,
                     }
                 {
+                    let wait_hold = match outcome {
+                        SchedOutcome::Expired(reason) => HoldRecord::from_wait_block(reason),
+                        SchedOutcome::Cancelled | SchedOutcome::Aborted => {
+                            sched_hold.or_else(|| meta.last_hold.clone())
+                        }
+                        SchedOutcome::Deferred(_) => sched_hold,
+                        _ => None,
+                    };
                     let queued = QueuedWorkload {
                         id: meta.uuid,
                         requested_bytes: meta.requested_bytes,
@@ -204,6 +223,7 @@ pub(super) fn build_receipt(
                         reason: sched_wait_reason
                             .or(meta.last_wait_reason)
                             .unwrap_or(WaitReason::Memory),
+                        hold: wait_hold.as_ref(),
                         sampled_at_unix_ms,
                         memory: &memory,
                         boundary: &boundary,
@@ -233,6 +253,17 @@ pub(super) fn build_receipt(
                     recheck.apply_reservation(recheck_reserved, Some(&boundary));
                     recheck
                 });
+                let hold = match outcome {
+                    SchedOutcome::Deferred(reason) | SchedOutcome::Expired(reason) => {
+                        HoldRecord::from_wait_block(reason)
+                    }
+                    _ => None,
+                }
+                .or_else(|| {
+                    wait.as_ref()
+                        .filter(|w| w.reason == WaitReason::Busy)
+                        .and_then(|_| meta.last_hold.clone())
+                });
                 let receipt = Receipt {
                     schema: CURRENT_SCHEMA,
                     id: meta.uuid,
@@ -246,6 +277,7 @@ pub(super) fn build_receipt(
                     boundary: Some(boundary),
                     wait,
                     outcome: receipt_outcome_from_scheduler(outcome),
+                    hold,
                     termination: None,
                 };
                 meta.finalizing_receipt = Some(receipt.clone());
@@ -276,6 +308,7 @@ pub(super) fn build_job_view(
                 .map_or(1, |idx| idx + 1);
             let reading = meta.reading.as_ref()?;
             let queued_at_unix_ms = meta.queued_at_unix_ms.unwrap_or(now_ms);
+            let hold = HoldRecord::from_wait_block(queued_info.reason);
             let queued = QueuedWorkload {
                 id: meta.uuid,
                 requested_bytes: meta.requested_bytes,
@@ -283,6 +316,7 @@ pub(super) fn build_job_view(
                 deadline_unix_ms: meta.deadline_unix_ms.unwrap_or(queued_at_unix_ms),
                 wait_ms: meta.wait_ms,
                 reason: WaitReason::from(queued_info.reason),
+                hold: hold.as_ref(),
                 sampled_at_unix_ms: reading.sampled_at_unix_ms,
                 memory: &reading.memory,
                 boundary: &reading.boundary,
@@ -311,6 +345,11 @@ pub(super) fn build_job_view(
                 .can_cancel()
                 .then(|| meta.live.as_ref().map(|live| (live.pid, live.start_ticks)))
                 .flatten();
+            let wait_hold = meta
+                .wait_record
+                .as_ref()
+                .filter(|w| w.reason == WaitReason::Busy)
+                .and(meta.last_hold.as_ref());
             let active = ActiveWorkload {
                 id: meta.uuid,
                 state,
@@ -318,6 +357,7 @@ pub(super) fn build_job_view(
                 memory: meta.reading.as_ref().map(|reading| &reading.memory),
                 boundary: meta.reading.as_ref().map(|reading| &reading.boundary),
                 wait: meta.wait_record.as_ref(),
+                hold: wait_hold,
                 child,
                 can_cancel,
             };
@@ -339,6 +379,7 @@ pub(super) fn build_job_view(
 pub(super) fn send_control_reply(
     state: &SchedulerState,
     jobs: &BTreeMap<JobId, OwnerJob>,
+    latest_host_obs: Option<&HostObservation>,
     waiter: ControlWaiter,
     snapshot: ControlSnapshot,
 ) {
@@ -353,6 +394,7 @@ pub(super) fn send_control_reply(
                 total_reserved,
                 total_used,
                 jobs: listed_jobs,
+                holds,
                 ..
             },
         ) => {
@@ -364,12 +406,16 @@ pub(super) fn send_control_reply(
                     workloads.push((view, needs_refresh));
                 }
             }
+            let holds: Vec<HoldRecord> = holds.into_iter().map(HoldRecord::from).collect();
+            let host_checks = latest_host_obs.map(HostChecks::from_observation);
             let _ = waiter.control_tx.send(ControlAction::Status {
                 total_reserved: ReceiptReserved {
                     bytes: total_reserved,
                     used_bytes: total_used,
                 },
                 workloads,
+                holds,
+                host_checks,
             });
         }
         (

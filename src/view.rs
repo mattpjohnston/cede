@@ -1,9 +1,9 @@
 //! Shared CLI and JSON views for doctor, status, inspect, explain and cancel.
 use crate::receipt::{
-    BindingLimit, Boundary, BoundaryKind, GroupLimit, LimitKind, Memory, Outcome, Reason, Receipt,
-    ReceiptScan, Termination, WaitReason, WaitRecord, WaitResolution, format_bytes,
-    format_group_limit_spec, format_group_use, format_held_back, format_recheck_reserved,
-    format_timestamp, format_wait_ms, is_zero, now_unix_ms,
+    BindingLimit, Boundary, BoundaryKind, GroupLimit, HoldRecord, LimitKind, Memory, Outcome,
+    PressurePct, Reason, Receipt, ReceiptScan, Termination, WaitReason, WaitRecord, WaitResolution,
+    format_bytes, format_group_limit_spec, format_group_use, format_held_back,
+    format_recheck_reserved, format_timestamp, format_wait_ms, is_zero, now_unix_ms,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
@@ -95,8 +95,97 @@ impl WorkloadState {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HostChecks {
+    pub memory_pressure_avg10: Option<PressurePct>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_pressure_error: Option<String>,
+    pub disk_pressure_avg10: Option<PressurePct>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_pressure_error: Option<String>,
+    pub state_disk_available_bytes: Option<u64>,
+    pub state_disk_total_bytes: Option<u64>,
+    pub state_disk_floor_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_disk_error: Option<String>,
+}
+
+impl HostChecks {
+    #[cfg(target_os = "linux")]
+    pub fn from_observation(obs: &crate::linux::host::HostObservation) -> Self {
+        let disk = obs.state_disk.as_ref().ok();
+        Self {
+            memory_pressure_avg10: obs.mem_pressure.as_ref().ok().map(|&b| PressurePct(b)),
+            memory_pressure_error: obs.mem_pressure.as_ref().err().cloned(),
+            disk_pressure_avg10: obs.io_pressure.as_ref().ok().map(|&b| PressurePct(b)),
+            disk_pressure_error: obs.io_pressure.as_ref().err().cloned(),
+            state_disk_available_bytes: disk.map(|s| s.available_bytes),
+            state_disk_total_bytes: disk.map(|s| s.total_bytes),
+            state_disk_floor_bytes: disk.map(|s| s.floor_bytes()),
+            state_disk_error: obs.state_disk.as_ref().err().cloned(),
+        }
+    }
+
+    fn fmt_lines(&self, f: &mut fmt::Formatter<'_>, include_readable: bool) -> fmt::Result {
+        let carry = if include_readable {
+            "will carry"
+        } else {
+            "is carrying"
+        };
+        let mut psi = |name, val, err: Option<&str>, hold, resume| match val {
+            Some(pct) if include_readable => writeln!(
+                f,
+                "Host {name} pressure is {pct} full avg10. Hold starts above {} and stops below {}.",
+                PressurePct(hold),
+                PressurePct(resume)
+            ),
+            Some(_) => Ok(()),
+            None => writeln!(
+                f,
+                "Host {name} pressure could not be read. {} Cede {carry} on without the {name} pressure hold.",
+                err.unwrap_or("")
+            ),
+        };
+        psi(
+            "memory",
+            self.memory_pressure_avg10,
+            self.memory_pressure_error.as_deref(),
+            cede::MEM_HOLD_BPS,
+            cede::MEM_RESUME_BPS,
+        )?;
+        psi(
+            "disk",
+            self.disk_pressure_avg10,
+            self.disk_pressure_error.as_deref(),
+            cede::IO_HOLD_BPS,
+            cede::IO_RESUME_BPS,
+        )?;
+        match (
+            self.state_disk_available_bytes,
+            self.state_disk_total_bytes,
+            self.state_disk_floor_bytes,
+        ) {
+            (Some(a), Some(t), Some(fl)) if include_readable => writeln!(
+                f,
+                "Free disk space on the state directory filesystem is {} of {} with a {} floor.",
+                format_bytes(a),
+                format_bytes(t),
+                format_bytes(fl)
+            ),
+            (Some(_), Some(_), Some(_)) => Ok(()),
+            _ => writeln!(
+                f,
+                "Free disk space on the state directory filesystem could not be read. {} Cede {carry} on without that hold.",
+                self.state_disk_error.as_deref().unwrap_or("")
+            ),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct QueueWaitView {
     pub reason: WaitReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<HoldRecord>,
     pub queued_at_unix_ms: u64,
     pub deadline_unix_ms: u64,
     pub wait_ms: u64,
@@ -255,9 +344,12 @@ impl fmt::Display for InspectOutput {
                 f,
                 "\nThis request is queued at position {} waiting for {}. The wait deadline is {}.",
                 q.queue_position,
-                q.reason.phrase(),
+                HoldRecord::wait_phrase(q.reason, q.hold.as_ref()),
                 format_timestamp(q.deadline_unix_ms, now_ms)
             )?;
+            if let Some(hold) = &q.hold {
+                write!(f, "\n{}", hold.sentence(true))?;
+            }
             if q.reason == WaitReason::Memory
                 && let Some(binding) = &q.binding_limit
                 && self.receipt.memory.binding_limit.as_ref() != Some(binding)
@@ -317,6 +409,8 @@ pub struct WorkloadView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Outcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<HoldRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<Termination>,
 }
 
@@ -342,6 +436,7 @@ impl WorkloadView {
             queue: None,
             wait: saved.wait,
             outcome: Some(saved.outcome),
+            hold: saved.hold,
             termination: saved.termination,
         }
     }
@@ -361,6 +456,10 @@ pub struct StatusReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_limit: Option<BindingLimit>,
     pub total_reserved_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<HoldRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_checks: Option<HostChecks>,
     pub receipt_scan_ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_scan_error: Option<String>,
@@ -406,6 +505,8 @@ impl StatusReport {
             enforced_limits: Vec::new(),
             binding_limit: None,
             total_reserved_bytes,
+            holds: Vec::new(),
+            host_checks: None,
             receipt_scan_ok: scan.ok,
             receipt_scan_error: scan.error,
             permissions: vec![
@@ -438,18 +539,56 @@ impl StatusReport {
     }
 }
 
+fn fmt_busy_deferred(
+    f: &mut fmt::Formatter<'_>,
+    wait: Option<&WaitRecord>,
+    hold: Option<&HoldRecord>,
+) -> fmt::Result {
+    let expired = wait.filter(|w| w.resolution == WaitResolution::Expired);
+    if let Some(h) = hold {
+        return write!(
+            f,
+            "\nOutcome is deferred. {}",
+            h.deferred_summary(expired.is_some())
+        );
+    }
+    if let Some(w) = expired {
+        write!(
+            f,
+            "\nOutcome is deferred because the wait deadline expired while waiting for {}. The command did not start.",
+            w.reason.phrase()
+        )
+    } else {
+        write!(
+            f,
+            "\nOutcome is deferred because Cede had no free place to run it. The command did not start."
+        )
+    }
+}
+
 fn fmt_workload_outcome(
     f: &mut fmt::Formatter<'_>,
     outcome: &Outcome,
     wait: Option<&WaitRecord>,
     boundary: Option<&Boundary>,
+    hold: Option<&HoldRecord>,
 ) -> fmt::Result {
     match outcome {
-        Outcome::Queued { reason } => write!(
-            f,
-            "\nOutcome is queued waiting for {}. The command has not started.",
-            reason.phrase()
-        ),
+        Outcome::Queued { reason } => {
+            if let Some(h) = hold {
+                write!(
+                    f,
+                    "\nOutcome is queued {}. The command has not started.",
+                    h.queued_detail()
+                )
+            } else {
+                write!(
+                    f,
+                    "\nOutcome is queued waiting for {}. The command has not started.",
+                    reason.phrase()
+                )
+            }
+        }
         Outcome::Deferred {
             reason: Reason::Memory,
         } => {
@@ -485,20 +624,7 @@ fn fmt_workload_outcome(
         }
         Outcome::Deferred {
             reason: Reason::Busy,
-        } => {
-            if let Some(w) = wait.filter(|w| w.resolution == WaitResolution::Expired) {
-                write!(
-                    f,
-                    "\nOutcome is deferred because the wait deadline expired while waiting for {}. The command did not start.",
-                    w.reason.phrase()
-                )
-            } else {
-                write!(
-                    f,
-                    "\nOutcome is deferred because Cede had no free place to run it. The command did not start."
-                )
-            }
-        }
+        } => fmt_busy_deferred(f, wait, hold),
         Outcome::Deferred {
             reason: Reason::Queue,
         } => {
@@ -574,13 +700,22 @@ fn fmt_workload_view(
             f,
             "\nThis request is queued at position {} waiting for {}. The wait deadline is {}. Headroom at the last check was {}.",
             q.queue_position,
-            q.reason.phrase(),
+            HoldRecord::wait_phrase(q.reason, q.hold.as_ref()),
             format_timestamp(q.deadline_unix_ms, now_ms),
             format_bytes(q.headroom_bytes)
         )?;
+        if let Some(h) = &q.hold {
+            write!(f, "\n{}", h.sentence(true))?;
+        }
     }
     if let Some(outcome) = &w.outcome {
-        fmt_workload_outcome(f, outcome, w.wait.as_ref(), w.boundary.as_ref())?;
+        fmt_workload_outcome(
+            f,
+            outcome,
+            w.wait.as_ref(),
+            w.boundary.as_ref(),
+            w.hold.as_ref(),
+        )?;
         if let Some(termination) = &w.termination {
             write!(f, " {}", termination.sentence())?;
         }
@@ -686,6 +821,15 @@ impl StatusReport {
         if let Some(binding) = &self.binding_limit {
             writeln!(f, "The binding service limit is {}.", binding.phrase())?;
         }
+        if !self.holds.is_empty() {
+            writeln!(f, "New work is held. Running jobs carry on.")?;
+            for hold in &self.holds {
+                writeln!(f, "{}", hold.sentence(true))?;
+            }
+        }
+        if let Some(checks) = &self.host_checks {
+            checks.fmt_lines(f, false)?;
+        }
         for group in &self.enforced_limits {
             writeln!(
                 f,
@@ -784,6 +928,8 @@ pub struct ExplainReport {
     pub wait: Option<WaitRecord>,
     pub outcome: Outcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<HoldRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<Termination>,
     pub summary: String,
     pub next_step: String,
@@ -862,6 +1008,11 @@ impl ExplainReport {
             queue: view.queue.clone(),
             wait: receipt.wait.clone(),
             outcome: receipt.outcome.clone(),
+            hold: view
+                .queue
+                .as_ref()
+                .and_then(|q| q.hold.clone())
+                .or_else(|| receipt.hold.clone()),
             termination: receipt.termination.clone(),
             summary,
             next_step,
@@ -874,7 +1025,17 @@ fn explain_queued(
     can_cancel: bool,
     queue: Option<&QueueWaitView>,
 ) -> (String, String) {
-    let summary = if let Some(q) = queue {
+    let summary = if let Some(q) = queue
+        && let Some(hold) = &q.hold
+    {
+        format!(
+            "The command has not started. It is queued at position {} {} You requested {}. Headroom at the last check was {}.",
+            q.queue_position,
+            hold.queued_detail(),
+            format_bytes(receipt.requested_bytes.get()),
+            format_bytes(q.headroom_bytes)
+        )
+    } else if let Some(q) = queue {
         let req = format_bytes(receipt.requested_bytes.get());
         let headroom = format_bytes(q.headroom_bytes);
         match q.reason {
@@ -905,6 +1066,11 @@ fn explain_queued(
                 q.queue_position
             ),
         }
+    } else if let Some(hold) = &receipt.hold {
+        format!(
+            "The command has not started. It is queued {}",
+            hold.queued_detail()
+        )
     } else {
         format!(
             "The command has not started. It is queued waiting for {}.",
@@ -1195,7 +1361,17 @@ fn explain_deferred(receipt: &Receipt, reason: Reason) -> (String, String) {
     match reason {
         Reason::Memory => explain_deferred_memory(receipt),
         Reason::Busy => {
-            if let Some(wait) = expired {
+            if let Some(hold) = &receipt.hold {
+                let tail = if expired.is_some() {
+                    "Cede removed the expired request from the queue."
+                } else {
+                    "Cede did not queue this request."
+                };
+                (
+                    hold.deferred_summary(expired.is_some()),
+                    format!("{} {tail}", hold.advice()),
+                )
+            } else if let Some(wait) = expired {
                 let next_step = if receipt.static_refusal().is_some() {
                     expired_memory_next_step(receipt)
                 } else {
@@ -1473,7 +1649,7 @@ impl fmt::Display for ExplainReport {
                 "Cede queued this request at {}. It is currently at queue position {} waiting for {}. The wait deadline expires at {}.",
                 format_timestamp(q.queued_at_unix_ms, now_ms),
                 q.queue_position,
-                q.reason.phrase(),
+                HoldRecord::wait_phrase(q.reason, q.hold.as_ref()),
                 format_timestamp(q.deadline_unix_ms, now_ms)
             )?;
         }
@@ -1493,7 +1669,7 @@ impl fmt::Display for ExplainReport {
                 format_timestamp(w.deadline_unix_ms, now_ms),
                 resolution,
                 format_wait_ms(waited_ms),
-                w.reason.phrase()
+                HoldRecord::wait_phrase(w.reason, self.hold.as_ref())
             )?;
         }
         self.fmt_limits(f)
@@ -1611,6 +1787,8 @@ pub struct DoctorReport {
     pub systemd_user_ok: bool,
     pub service_state: ServiceHealth,
     pub enforced_limits: Vec<GroupLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_checks: Option<HostChecks>,
     pub receipt_scan_ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_scan_error: Option<String>,
@@ -1654,6 +1832,9 @@ impl fmt::Display for DoctorReport {
         )?;
         if let Some(cgroup) = &self.cgroup {
             writeln!(f, "Current cgroup is {}.", cgroup.escape_default())?;
+        }
+        if let Some(checks) = &self.host_checks {
+            checks.fmt_lines(f, true)?;
         }
         if !self.receipt_scan_ok {
             let detail = self

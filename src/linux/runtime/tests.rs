@@ -76,6 +76,7 @@ pub(super) fn start_mock_runtime() -> MockRuntime {
         state_dir: PathBuf::from("/tmp"),
         owner_tx,
         sampler_tx,
+        disk_prober: Arc::new(crate::linux::host::DiskProber::new()),
         health,
         next_connection_id: AtomicU64::new(0),
         next_reply_id: AtomicU64::new(0),
@@ -158,6 +159,7 @@ pub(super) fn send_sample_with_hold(
             sample,
             slot_hold,
             memory_sample: Box::new(memory_sample),
+            host_obs: None,
             sampled_at_unix_ms: 1_000,
             boot_ns,
         })
@@ -181,6 +183,7 @@ pub(super) fn send_sample_at(
             sample,
             slot_hold,
             memory_sample: Box::new(memory_sample),
+            host_obs: None,
             sampled_at_unix_ms,
             boot_ns,
         })
@@ -224,6 +227,7 @@ fn raw_status(
     let ControlAction::Status {
         total_reserved,
         workloads,
+        ..
     } = control_rx.recv_timeout(TIMEOUT).expect("status reply")
     else {
         panic!("expected ControlAction::Status");
@@ -283,6 +287,7 @@ pub(super) fn submit_job(
             wait_ms,
             caller_cgroup: caller_cgroup.to_owned(),
             ancestors: Vec::new(),
+            work_dir: None,
             job_tx,
         })
         .expect("submit");
@@ -456,6 +461,7 @@ fn worker_died_on_panic_and_early_return_runs_detached_cleanup_on_third_thread()
                 wait_ms: 0,
                 caller_cgroup: format!("{scope_path}/late"),
                 ancestors: Vec::new(),
+                work_dir: None,
                 job_tx: late_tx,
             })
             .expect("submit from survivor");
@@ -606,10 +612,11 @@ fn views_stay_stale_on_owner_and_refresh_on_caller_thread() {
     assert!(raw_needs_refresh);
 
     // Runtime::snapshot and Runtime::find_active refresh live limits on the caller thread.
-    let (_, refreshed_status) = mock
+    let refreshed_status = mock
         .runtime
         .snapshot("test-host", 1000, 5_000)
-        .expect("snapshot");
+        .expect("snapshot")
+        .workloads;
     assert_eq!(refreshed_status.len(), 1);
     assert!(!refreshed_status[0].stale);
 

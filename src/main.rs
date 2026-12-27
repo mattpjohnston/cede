@@ -347,6 +347,7 @@ fn execute_doctor(state: &Path, json: bool) -> Result<u8> {
             systemd_user_ok: false,
             service_state: view::ServiceHealth::Unsupported,
             enforced_limits: Vec::new(),
+            host_checks: None,
             receipt_scan_ok: scan.ok,
             receipt_scan_error: scan.error,
             unresolved_receipts: scan.unresolved.into_iter().map(|r| r.id).collect(),

@@ -2,7 +2,7 @@
 #[cfg(test)]
 use super::cleanup::CleanupTestConfig;
 use super::{
-    AdoptedJob, ControlAction, JobCommand, OwnerMessage, RuntimeHealth, SamplerMessage,
+    AdoptedJob, ControlAction, DiskTarget, JobCommand, OwnerMessage, RuntimeHealth, SamplerMessage,
     ScopeTarget, StartupAdoption, boottime_nanos,
     cleanup::spawn_detached_cleanup,
     present::{
@@ -11,10 +11,13 @@ use super::{
     },
 };
 use crate::{
-    linux::{MemorySample, cgroup::JobCgroup, workload::QueueAnnouncement},
+    linux::{
+        MemorySample, PinnedDir, cgroup::JobCgroup, host::HostObservation,
+        workload::QueueAnnouncement,
+    },
     receipt::{
-        Boundary, GroupLimit, Memory, Receipt, Termination, TerminationCause, WaitReason,
-        WaitRecord, WaitResolution, now_unix_ms,
+        Boundary, GroupLimit, HoldRecord, Memory, Receipt, Termination, TerminationCause,
+        WaitReason, WaitRecord, WaitResolution, now_unix_ms,
     },
 };
 use cede::{
@@ -28,6 +31,7 @@ use std::{
     collections::BTreeMap,
     num::NonZeroU64,
     os::fd::OwnedFd,
+    path::PathBuf,
     sync::{
         Arc,
         mpsc::{self, RecvTimeoutError},
@@ -50,6 +54,8 @@ pub(super) struct OwnerJob {
     pub queued_at_unix_ms: Option<u64>,
     pub deadline_unix_ms: Option<u64>,
     pub last_wait_reason: Option<WaitReason>,
+    pub last_hold: Option<HoldRecord>,
+    pub work_dir: Option<(Arc<PinnedDir>, PathBuf)>,
     pub reading: Option<JobReading>,
     pub wait_record: Option<WaitRecord>,
     pub recheck_memory: Option<Memory>,
@@ -103,6 +109,7 @@ struct Owner {
     connection_to_job: BTreeMap<ConnId, JobId>,
     controls: BTreeMap<ReplyId, ControlWaiter>,
     latest_sample: Option<SampleSnapshot>,
+    latest_host_obs: Option<HostObservation>,
     active_slot_hold: Option<u64>,
     released_slot_hold: u64,
     fatal_stop: bool,
@@ -160,6 +167,8 @@ impl Owner {
                     queued_at_unix_ms: None,
                     deadline_unix_ms: None,
                     last_wait_reason: None,
+                    last_hold: None,
+                    work_dir: None,
                     reading,
                     wait_record: receipt.wait,
                     recheck_memory: None,
@@ -224,6 +233,18 @@ impl Owner {
                     pid: live.pid,
                     start_ticks: live.start_ticks,
                 })
+            })
+            .collect()
+    }
+
+    fn disk_targets(&self) -> Vec<DiskTarget> {
+        self.state
+            .jobs()
+            .iter()
+            .filter(|(_, job)| matches!(job.phase, JobPhase::Pending(_) | JobPhase::Queued(_)))
+            .filter_map(|(&id, _)| {
+                let (pin, dir) = self.jobs.get(&id)?.work_dir.as_ref()?;
+                Some((id, Arc::clone(pin), dir.clone()))
             })
             .collect()
     }
@@ -429,9 +450,11 @@ impl Owner {
                                 let now_ms = now_unix_ms().unwrap_or(0);
                                 let deadline_unix_ms = now_ms.saturating_add(wait_ms);
                                 let wait_reason = WaitReason::from(reason);
+                                let hold = HoldRecord::from_wait_block(reason);
                                 meta.queued_at_unix_ms = Some(now_ms);
                                 meta.deadline_unix_ms = Some(deadline_unix_ms);
                                 meta.last_wait_reason = Some(wait_reason);
+                                meta.last_hold.clone_from(&hold);
                                 let binding_limit = if wait_reason == WaitReason::Memory {
                                     meta.reading
                                         .as_ref()
@@ -442,6 +465,7 @@ impl Owner {
                                 let _ = meta.job_tx.send(JobCommand::Queued(QueueAnnouncement {
                                     id: meta.uuid,
                                     reason: wait_reason,
+                                    hold,
                                     deadline_unix_ms,
                                     binding_limit,
                                 }));
@@ -454,7 +478,13 @@ impl Owner {
                 }
                 Effect::ReplyControl(reply_id, snapshot) => {
                     if let Some(waiter) = self.controls.remove(&reply_id) {
-                        send_control_reply(&self.state, &self.jobs, waiter, snapshot);
+                        send_control_reply(
+                            &self.state,
+                            &self.jobs,
+                            self.latest_host_obs.as_ref(),
+                            waiter,
+                            snapshot,
+                        );
                     }
                 }
                 Effect::ExitService => {}
@@ -501,9 +531,11 @@ impl Owner {
         }
         if let Some(sample_gen) = pending_sample {
             let targets = self.running_targets(None);
+            let disk_targets = self.disk_targets();
             self.send_sampler(SamplerMessage::Read {
                 sample_gen,
                 targets,
+                disk_targets,
             });
         }
     }
@@ -521,6 +553,7 @@ impl Owner {
                 wait_ms,
                 caller_cgroup,
                 ancestors,
+                work_dir,
                 job_tx,
             } => {
                 let parent = self.resolve_parent(&caller_cgroup, &ancestors);
@@ -536,6 +569,8 @@ impl Owner {
                         queued_at_unix_ms: None,
                         deadline_unix_ms: None,
                         last_wait_reason: None,
+                        last_hold: None,
+                        work_dir,
                         reading: None,
                         wait_record: None,
                         recheck_memory: None,
@@ -566,9 +601,27 @@ impl Owner {
                 mut sample,
                 slot_hold,
                 memory_sample,
+                host_obs,
                 sampled_at_unix_ms,
                 boot_ns,
             } => {
+                if let Some(obs) = host_obs
+                    && self
+                        .latest_host_obs
+                        .as_ref()
+                        .is_none_or(|cur| obs.observed_ns >= cur.observed_ns)
+                {
+                    self.latest_host_obs = Some(*obs);
+                }
+                // Mock runtime tests omit `work_dir`; real requests always pin one.
+                for (&id, meta) in &self.jobs {
+                    if meta.work_dir.is_none() {
+                        sample
+                            .job_disks
+                            .entry(id)
+                            .or_insert(cede::DiskReading::Unreadable);
+                    }
+                }
                 if let Some(hold_id) = slot_hold {
                     if hold_id > self.released_slot_hold {
                         self.active_slot_hold = Some(
@@ -705,6 +758,20 @@ impl Owner {
             OwnerMessage::CancelSignaled { reply, id } => {
                 self.state.step(Event::CancelSignaled(reply, id))
             }
+            OwnerMessage::HostObserved(obs) => {
+                let (readings, observed_ns) = (obs.readings(), obs.observed_ns);
+                if self
+                    .latest_host_obs
+                    .as_ref()
+                    .is_none_or(|cur| observed_ns >= cur.observed_ns)
+                {
+                    self.latest_host_obs = Some(*obs);
+                }
+                self.state.step(Event::HostReadingsUpdated {
+                    readings,
+                    observed_ns,
+                })
+            }
             OwnerMessage::ControlQuery {
                 reply,
                 query,
@@ -772,6 +839,7 @@ pub(super) fn owner_loop(
         connection_to_job: BTreeMap::new(),
         controls: BTreeMap::new(),
         latest_sample: None,
+        latest_host_obs: None,
         active_slot_hold: None,
         released_slot_hold: 0,
         fatal_stop: false,

@@ -1,9 +1,12 @@
 use cede::{
-    AdmissionAction, Budget, Decision, GroupMemory, HeadroomBound, MAX_WAIT_MS, MemoryLimitKind,
-    StaticBound, StaticLimits, WaitBlockReason, competing_reserved_bytes, constant_time_eq,
-    decide_with_wait, effective_cgroup_limits, is_deadline_reached, is_same_or_descendant,
-    is_same_or_descendant_limit, is_valid_cgroup_path, is_valid_limit_path, parse_duration_ms,
-    preserves_all_limits, subtree_reserved_bytes, subtree_used_bytes, target_identity_matches,
+    ActiveHold, AdmissionAction, Budget, DISK_FLOOR_BYTES, Decision, DiskSpace, DiskTarget,
+    GroupMemory, HeadroomBound, HoldState, HostReadings, IO_HOLD_BPS, IO_RESUME_BPS, MAX_WAIT_MS,
+    MEM_HOLD_BPS, MEM_RESUME_BPS, MemoryLimitKind, StaticBound, StaticLimits, WaitBlockReason,
+    competing_reserved_bytes, constant_time_eq, decide_with_hold, decide_with_wait,
+    effective_cgroup_limits, is_deadline_reached, is_same_or_descendant,
+    is_same_or_descendant_limit, is_valid_cgroup_path, is_valid_limit_path, next_pressure_hold,
+    parse_duration_ms, preserves_all_limits, subtree_reserved_bytes, subtree_used_bytes,
+    target_identity_matches,
 };
 use std::num::NonZeroU64;
 
@@ -571,4 +574,97 @@ fn cgroup_limits_count_memory_high_throttle_and_ancestors() {
     assert_eq!(scoped_host.headroom_bound(), HeadroomBound::HostMemory);
 
     assert_exhaustive_two_level_cgroup_limits();
+}
+
+#[test]
+fn hold_hysteresis_and_disk_floor_rules() {
+    assert_eq!((MEM_HOLD_BPS, MEM_RESUME_BPS), (2_000, 1_000));
+    assert_eq!((IO_HOLD_BPS, IO_RESUME_BPS), (6_000, 3_000));
+    let mh = |w, v| next_pressure_hold(w, v, MEM_HOLD_BPS, MEM_RESUME_BPS);
+    let ih = |w, v| next_pressure_hold(w, v, IO_HOLD_BPS, IO_RESUME_BPS);
+    assert!(!mh(false, Some(2_000)) && mh(false, Some(2_001)));
+    assert!(mh(true, Some(1_000)) && !mh(true, Some(999)));
+    assert!(!mh(true, None));
+    assert!(!ih(false, Some(4_500)) && !ih(false, Some(6_000)) && ih(false, Some(6_001)));
+    assert!(ih(true, Some(3_000)) && !ih(true, Some(2_999)));
+
+    let gib = 1024 * 1024 * 1024;
+    let ds = |a, t| DiskSpace {
+        available_bytes: a,
+        total_bytes: t,
+    };
+    assert_eq!(
+        ds(DISK_FLOOR_BYTES, 200 * gib).floor_bytes(),
+        DISK_FLOOR_BYTES
+    );
+    assert!(!ds(DISK_FLOOR_BYTES, 200 * gib).below_floor());
+    assert!(ds(DISK_FLOOR_BYTES - 1, 200 * gib).below_floor());
+    assert_eq!(ds(2 * gib, 40 * gib).floor_bytes(), 2 * gib);
+    assert!(!ds(2 * gib, 40 * gib).below_floor());
+    assert!(ds(2 * gib - 1, 40 * gib).below_floor());
+    assert!(!ds(0, 0).below_floor());
+
+    let mut hs = HoldState::default();
+    let ok = Some(ds(50 * gib, 100 * gib));
+    let rd = |m| HostReadings {
+        mem_pressure_bps: m,
+        io_pressure_bps: Some(0),
+        state_disk: ok,
+    };
+    hs.update(rd(Some(2_500)));
+    assert_eq!(hs.job_hold(None), Some(ActiveHold::MemoryPressure(2_500)));
+    hs.update(rd(Some(1_500)));
+    assert_eq!(hs.job_hold(None), Some(ActiveHold::MemoryPressure(1_500)));
+    hs.update(rd(None));
+    assert_eq!(hs.job_hold(None), None);
+    let low_work = ds(gib, 100 * gib);
+    assert_eq!(
+        hs.job_hold(Some(low_work)),
+        Some(ActiveHold::DiskSpace {
+            target: DiskTarget::WorkingDir,
+            disk: low_work,
+        })
+    );
+
+    let bdg = Budget {
+        available_bytes: 100,
+        reserve_bytes: 0,
+        cgroup_free_bytes: 100,
+        shared_free_bytes: None,
+        reserved_bytes: 0,
+        reserved_used_bytes: 0,
+    };
+    let lim = StaticLimits {
+        total_memory_bytes: 100,
+        reserve_bytes: 0,
+        ceiling_bytes: 100,
+    };
+    let h = ActiveHold::MemoryPressure(2_500);
+    let dec = |r, slot, wait| {
+        decide_with_hold(
+            bdg,
+            lim,
+            NonZeroU64::new(r).unwrap(),
+            slot,
+            Some(h),
+            true,
+            wait,
+        )
+    };
+    assert_eq!(
+        dec(101, true, true),
+        AdmissionAction::Defer(WaitBlockReason::Memory)
+    );
+    assert_eq!(
+        dec(10, false, false),
+        AdmissionAction::Defer(WaitBlockReason::Busy)
+    );
+    assert_eq!(
+        dec(10, true, false),
+        AdmissionAction::Defer(WaitBlockReason::Hold(h))
+    );
+    assert_eq!(
+        dec(10, true, true),
+        AdmissionAction::Queue(WaitBlockReason::Hold(h))
+    );
 }

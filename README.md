@@ -88,7 +88,9 @@ IDs.
   `--max-running` outside `1` to `64`, `--wait` with a nonzero duration without
   `--service`, `--recent 0`, or a malformed receipt ID.
 - `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout` with
-  nothing started, or the started command itself exited 75. This happens
+  nothing started, or the started command itself exited 75. Host memory
+  pressure, host disk pressure, and low free disk space also defer with reason
+  `busy` and record the hold details in the optional `hold` field. This happens
   immediately, when a `--wait` deadline expires, or when a tightened limit
   makes a queued request unable to fit even when idle. Check `outcome.kind` in
   the receipt to tell which happened.
