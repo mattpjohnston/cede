@@ -476,7 +476,15 @@ def cmd_job(args: argparse.Namespace) -> NoReturn:
         ready_f, release_f, caught_f = work_dir / f"{name}.ready", work_dir / f"{name}.release", work_dir / f"{name}.caught"
         out_f, err_f, rc_f = work_dir / f"{name}.out", work_dir / f"{name}.err", work_dir / f"{name}.rc"
         touch_f = Path(args.touch_file) if args.touch_file else None
-        cede_cmd = [str(CEDE_BIN), "run", "--service", "--need-mib", str(args.need_mib), *(["--wait", args.wait] if args.wait else [])]
+        cede_cmd = [
+            str(CEDE_BIN),
+            "run",
+            "--service",
+            "--need-mib",
+            str(args.need_mib),
+            *(["--stop-on-disconnect"] if args.stop_on_disconnect else []),
+            *(["--wait", args.wait] if args.wait else []),
+        ]
         if args.mode in ("hold", "hold-trap"):
             script = work_dir / f"{name}.sh"
             lines = ["#!/bin/sh", *([f"trap 'touch \"{caught_f}\"' TERM"] if args.mode == "hold-trap" else []), f"touch \"{ready_f}\"", f"while [ ! -f \"{release_f}\" ]; do sleep 0.02; done", *([f"printf '%s\\n' '{args.output_text}'"] if args.output_text else []), f"exit {int(args.exit_code)}"]
@@ -527,13 +535,20 @@ def cmd_job(args: argparse.Namespace) -> NoReturn:
     rec = state["jobs"][name]
     pid, ticks = int(rec["pid"]), int(rec["start_ticks"])
     if args.action == "kill-client":
+        # The group match below allows newer processes, so first check that the
+        # recorded client itself is alive. A reused PID must never be killed.
         if not is_proc_alive(pid, ticks):
             fail(f"Job {name} client process {pid} is no longer running.")
-        os.kill(pid, signal.SIGKILL)
-        dead = wait_until(5.0, lambda: not is_proc_alive(pid, ticks))
+        pids = live_managed_pids(rec)
+        for target_pid in pids:
+            try:
+                os.kill(target_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        dead = wait_until(5.0, lambda: not live_managed_pids(rec))
         rec["client_killed"] = dead
         write_json_atomic(run_dir / STATE_FILE, state)
-        payload = {"ok": dead, "action": "kill-client", "name": name, "pid": pid, "client_alive": not dead}
+        payload = {"ok": dead, "action": "kill-client", "name": name, "pid": pid, "killed_pids": pids, "client_alive": not dead}
         write_evidence(run_dir, args.evidence, payload)
         emit(payload, exit_code=0 if dead else 1)
     if args.action == "release":
@@ -616,7 +631,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("launch", "Start an isolated Cede service in a bounded systemd user scope.", cmd_launch, [("--run-dir", {"required": True}), ("--limit-mib", {"type": int, "default": 128}), ("--timeout-s", {"type": int, "default": 30})]),
         ("doctor", "Check build freshness, service health, and socket ownership without writing to disk.", cmd_doctor, [("--run-dir", {"required": True})]),
         ("cli", "Run the built cede binary with assertions and evidence capture.", cmd_cli, [("--run-dir", {"required": True}), ("--state-dir", {}), ("--cwd", {}), ("--scope-max-mib", {"type": int}), ("--scope-high-mib", {"type": int}), ("--env", {"dest": "envs", "action": "append"}), ("--stdin-text", {}), ("--expect-exit", {"type": int, "default": 0}), ("--max-elapsed-ms", {"type": int}), ("--retry-s", {"type": float, "default": 0.0}), ("--assert", {"dest": "asserts", "action": "append"}), ("--assert-absent", {"dest": "absents", "action": "append"}), ("--assert-stdout", {"action": "append"}), ("--assert-not-stdout", {"action": "append"}), ("--assert-stdout-exact", {}), ("--assert-stderr", {"action": "append"}), ("--assert-exists", {"action": "append"}), ("--assert-not-exists", {"action": "append"}), ("--assert-not-in-state", {"action": "append"}), ("--save-receipt-id", {}), ("--extract", {"dest": "extracts", "action": "append"}), ("--evidence", {}), ("cli_args", {"nargs": argparse.REMAINDER})]),
-        ("job", "Start, disconnect, release, or wait on managed background service workloads.", cmd_job, [("--run-dir", {"required": True}), ("action", {"choices": ("start", "kill-client", "release", "wait")}), ("--name", {"required": True}), ("--mode", {"choices": ("hold", "hold-trap", "queued"), "default": "hold"}), ("--need-mib", {"type": int, "default": 16}), ("--wait", {}), ("--exit-code", {"type": int, "default": 0}), ("--output-text", {}), ("--touch-file", {}), ("--timeout-s", {"type": float, "default": 15.0}), ("--expect-exit", {"type": int}), ("--assert-caught", {"action": "store_true"}), ("--assert-exists", {"action": "append"}), ("--assert-not-exists", {"action": "append"}), ("--evidence", {})]),
+        ("job", "Start, disconnect, release, or wait on managed background service workloads.", cmd_job, [("--run-dir", {"required": True}), ("action", {"choices": ("start", "kill-client", "release", "wait")}), ("--name", {"required": True}), ("--mode", {"choices": ("hold", "hold-trap", "queued"), "default": "hold"}), ("--need-mib", {"type": int, "default": 16}), ("--stop-on-disconnect", {"action": "store_true"}), ("--wait", {}), ("--exit-code", {"type": int, "default": 0}), ("--output-text", {}), ("--touch-file", {}), ("--timeout-s", {"type": float, "default": 15.0}), ("--expect-exit", {"type": int}), ("--assert-caught", {"action": "store_true"}), ("--assert-exists", {"action": "append"}), ("--assert-not-exists", {"action": "append"}), ("--evidence", {})]),
         ("seed-offline", "Create synthetic offline receipt fixtures under the run scratch directory.", cmd_seed_offline, [("--run-dir", {"required": True}), ("--state-dir", {"required": True}), ("--corrupt", {"action": "store_true"}), ("--legacy", {"action": "store_true"})]),
         ("cleanup", "Stop managed processes and delete scratch state while preserving evidence.", cmd_cleanup, [("--run-dir", {"required": True})]),
     ]:

@@ -10,7 +10,7 @@ use crate::{
         LaunchSpec, MemorySample, RecheckError, RunNotice,
         caller::Caller,
         cgroup::{JobCgroup, MemoryWatch, TEARDOWN_GRACE, poll_timeout},
-        format_recheck_refusal,
+        format_recheck_refusal, is_peer_disconnected,
         process::{ancestor_identities, process_identity},
         save, scope, verify_inherited_boundary,
     },
@@ -137,7 +137,6 @@ struct PreparedHandles {
     cgroup: Arc<JobCgroup>,
     start_ticks: u64,
     pidfd: Arc<OwnedFd>,
-    stop_fd: Arc<OwnedFd>,
 }
 
 fn open_prepared_handles(
@@ -171,16 +170,10 @@ fn open_prepared_handles(
             recheck_memory: None,
         });
     };
-    let stop_fd = Arc::new(
-        eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
-            .context("Cede could not create a cancellation notifier.")
-            .map_err(PrepareFailure::Fatal)?,
-    );
     Ok(PreparedHandles {
         cgroup,
         start_ticks,
         pidfd,
-        stop_fd,
     })
 }
 
@@ -196,6 +189,7 @@ fn prepare_scope_for_job(
     running_targets: &[super::ScopeTarget],
     was_queued: bool,
     spec: Option<LaunchSpec>,
+    client_conn: Option<&OwnedFd>,
 ) -> std::result::Result<(PreparingScopeGuard, PreparedScopePayload), PrepareFailure> {
     let expected_cgroup = scope::expected_scope_cgroup(uuid).map_err(PrepareFailure::Fatal)?;
     let mut prep_guard = PreparingScopeGuard {
@@ -221,6 +215,7 @@ fn prepare_scope_for_job(
                 requested_bytes,
                 launch_spec.limit_bytes,
                 launch_spec,
+                client_conn,
             )
             .map_err(RecheckError::Other)
         });
@@ -292,7 +287,7 @@ fn prepare_scope_for_job(
             sampled_at_unix_ms,
             cgroup: handles.cgroup,
             pidfd: handles.pidfd,
-            stop_fd: handles.stop_fd,
+            stop_fd: None,
         },
     ))
 }
@@ -306,6 +301,69 @@ pub(super) struct JobDriverState {
     pub(super) running_child: Option<Child>,
 }
 
+fn send_client_disconnected(
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    health: &RuntimeHealth,
+    drop_guard: &mut WorkerDropGuard<'_>,
+    connection_id: ConnId,
+    disconnect_sent: &mut bool,
+) -> Result<()> {
+    if !*disconnect_sent {
+        *disconnect_sent = true;
+        if owner_tx
+            .send(OwnerMessage::ClientDisconnected(connection_id))
+            .is_err()
+        {
+            drop_guard.armed = false;
+            return Err(health.stopped_error());
+        }
+    }
+    Ok(())
+}
+
+fn recv_job_command(
+    job_rx: &mpsc::Receiver<JobCommand>,
+    wake_fd: Option<&OwnedFd>,
+    client_conn: Option<&OwnedFd>,
+    disconnect_sent: &mut bool,
+    connection_id: ConnId,
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+) -> Option<JobCommand> {
+    loop {
+        if let Some(fd) = wake_fd {
+            // Drain before checking job_rx so a send + wake after try_recv
+            // leaves a fresh wakeup for poll.
+            let _ = rustix::io::read(fd, &mut [0u8; 8]);
+        }
+        match job_rx.try_recv() {
+            Ok(command) => return Some(command),
+            Err(TryRecvError::Disconnected) => return None,
+            Err(TryRecvError::Empty) => {}
+        }
+        if !*disconnect_sent && client_conn.is_some_and(is_peer_disconnected) {
+            *disconnect_sent = true;
+            if owner_tx
+                .send(OwnerMessage::ClientDisconnected(connection_id))
+                .is_err()
+            {
+                return None;
+            }
+            continue;
+        }
+        let Some(fd) = wake_fd else {
+            return job_rx.recv().ok();
+        };
+        let mut poll_fds = Vec::with_capacity(2);
+        poll_fds.push(PollFd::new(fd, PollFlags::IN));
+        if !*disconnect_sent && let Some(conn) = client_conn {
+            poll_fds.push(PollFd::new(conn, PollFlags::empty()));
+        }
+        if matches!(poll(&mut poll_fds, None), Err(error) if error != rustix::io::Errno::INTR) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_job(
     state_dir: &Path,
@@ -316,14 +374,22 @@ pub(super) fn run_job(
     requested_bytes: NonZeroU64,
     spec: LaunchSpec,
     caller: &Caller,
+    client_conn: Option<&OwnedFd>,
     announce: impl FnMut(RunNotice<'_>),
 ) -> Result<Option<u8>> {
     let target_cgroup = scope::check_can_create_scope(requested_bytes, spec.limit_bytes, &spec)?;
     caller.check_placement(&target_cgroup)?;
+    if client_conn.is_some_and(is_peer_disconnected) {
+        return Ok(None);
+    }
     let ancestors = ancestor_identities(caller.identity);
     let uuid = Uuid::new_v4();
     let job_id = JobId(uuid.as_u128());
     let (job_tx, job_rx) = mpsc::channel();
+    let wake_fd = Arc::new(
+        eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+            .context("Cede could not create a job wakeup notifier.")?,
+    );
 
     // Declare drop_guard before any scope or child handle so local cleanup
     // always runs before the owner hears of WorkerDied.
@@ -341,9 +407,11 @@ pub(super) fn run_job(
             requested_bytes,
             limit_bytes: spec.limit_bytes,
             wait_ms: spec.wait_ms,
+            stop_on_disconnect: spec.stop_on_disconnect,
             caller_cgroup: caller.cgroup.clone(),
             ancestors,
             work_dir,
+            stop_fd: Some(Arc::clone(&wake_fd)),
             job_tx,
         })
         .map_err(|_| health.stopped_error())?;
@@ -354,7 +422,7 @@ pub(super) fn run_job(
         prepared: None,
         job_cgroup: None,
         child_pidfd: None,
-        stop_fd: None,
+        stop_fd: Some(wake_fd),
         running_child: None,
     };
     drive_job_commands(
@@ -362,10 +430,12 @@ pub(super) fn run_job(
         owner_tx,
         health,
         guard,
+        connection_id,
         job_id,
         uuid,
         requested_bytes,
         caller,
+        client_conn,
         &job_rx,
         &mut drop_guard,
         driver,
@@ -379,10 +449,12 @@ pub(super) fn drive_job_commands(
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: &RuntimeHealth,
     guard: Option<&GuardHandle>,
+    connection_id: ConnId,
     job_id: JobId,
     uuid: Uuid,
     requested_bytes: NonZeroU64,
     caller: &Caller,
+    client_conn: Option<&OwnedFd>,
     job_rx: &mpsc::Receiver<JobCommand>,
     drop_guard: &mut WorkerDropGuard<'_>,
     mut driver: JobDriverState,
@@ -393,13 +465,21 @@ pub(super) fn drive_job_commands(
     let mut last_error: Option<String> = None;
     let mut finished_outcome: Option<SchedOutcome> = None;
     let mut rejected_reason: Option<&'static str> = None;
-    let mut pending_teardown: Option<bool> = None;
+    let mut pending_teardown: Option<(bool, bool)> = None;
     let mut pending_commands: VecDeque<JobCommand> = VecDeque::new();
+    let mut disconnect_sent = false;
 
     loop {
         let command = if let Some(command) = pending_commands.pop_front() {
             command
-        } else if let Ok(command) = job_rx.recv() {
+        } else if let Some(command) = recv_job_command(
+            job_rx,
+            driver.stop_fd.as_deref(),
+            client_conn,
+            &mut disconnect_sent,
+            connection_id,
+            owner_tx,
+        ) {
             command
         } else {
             drop_guard.armed = false;
@@ -427,6 +507,22 @@ pub(super) fn drive_job_commands(
                     drop_guard.armed = false;
                     return Err(health.stopped_error());
                 }
+                if client_conn.is_some()
+                    && (disconnect_sent || client_conn.is_some_and(is_peer_disconnected))
+                {
+                    send_client_disconnected(
+                        owner_tx,
+                        health,
+                        drop_guard,
+                        connection_id,
+                        &mut disconnect_sent,
+                    )?;
+                    let message =
+                        "The client disconnected before launch. Nothing started.".to_owned();
+                    last_error = Some(message.clone());
+                    send_launch_failed(owner_tx, health, drop_guard, job_id, None, None, message)?;
+                    continue;
+                }
                 match prepare_scope_for_job(
                     state_dir,
                     job_id,
@@ -438,11 +534,30 @@ pub(super) fn drive_job_commands(
                     &running_targets,
                     was_queued,
                     driver.spec.take(),
+                    client_conn,
                 ) {
                     Ok((mut prep_guard, payload)) => {
+                        if client_conn.is_some()
+                            && (disconnect_sent || client_conn.is_some_and(is_peer_disconnected))
+                        {
+                            drop(prep_guard);
+                            send_client_disconnected(
+                                owner_tx,
+                                health,
+                                drop_guard,
+                                connection_id,
+                                &mut disconnect_sent,
+                            )?;
+                            let message = "The client disconnected before launch. Nothing started."
+                                .to_owned();
+                            last_error = Some(message.clone());
+                            send_launch_failed(
+                                owner_tx, health, drop_guard, job_id, None, None, message,
+                            )?;
+                            continue;
+                        }
                         let cgroup = Arc::clone(&payload.cgroup);
                         let pidfd = Arc::clone(&payload.pidfd);
-                        let stop_fd = Arc::clone(&payload.stop_fd);
                         if owner_tx
                             .send(OwnerMessage::ScopePrepared(Box::new(payload)))
                             .is_err()
@@ -454,12 +569,23 @@ pub(super) fn drive_job_commands(
                         driver.prepared = prep_guard.prepared.take();
                         driver.job_cgroup = Some(cgroup);
                         driver.child_pidfd = Some(pidfd);
-                        driver.stop_fd = Some(stop_fd);
                     }
                     Err(PrepareFailure::Launch {
                         message,
                         recheck_memory,
                     }) => {
+                        if recheck_memory.is_none()
+                            && client_conn.is_some()
+                            && (disconnect_sent || client_conn.is_some_and(is_peer_disconnected))
+                        {
+                            send_client_disconnected(
+                                owner_tx,
+                                health,
+                                drop_guard,
+                                connection_id,
+                                &mut disconnect_sent,
+                            )?;
+                        }
                         last_error = Some(message.clone());
                         send_launch_failed(
                             owner_tx,
@@ -547,8 +673,36 @@ pub(super) fn drive_job_commands(
                     )?;
                     continue;
                 }
-                // Check service health immediately before releasing GO so a
-                // buffered ReleaseGo from a dead owner cannot start a command.
+                // Check client disconnect and service health immediately before
+                // releasing GO so a dead client or dead owner never starts a command.
+                if client_conn.is_some()
+                    && (disconnect_sent || client_conn.is_some_and(is_peer_disconnected))
+                {
+                    if let Some(cg) = &driver.job_cgroup {
+                        cg.thaw();
+                    }
+                    prep.abort();
+                    send_client_disconnected(
+                        owner_tx,
+                        health,
+                        drop_guard,
+                        connection_id,
+                        &mut disconnect_sent,
+                    )?;
+                    let message =
+                        "The client disconnected before launch. Nothing started.".to_owned();
+                    last_error = Some(message.clone());
+                    send_launch_failed(
+                        owner_tx,
+                        health,
+                        drop_guard,
+                        job_id,
+                        Some(scope_path),
+                        None,
+                        message,
+                    )?;
+                    continue;
+                }
                 if health.is_exiting() {
                     if let Some(cg) = &driver.job_cgroup {
                         cg.thaw();
@@ -609,10 +763,13 @@ pub(super) fn drive_job_commands(
                 match watch_running_job(
                     job_id,
                     uuid,
+                    connection_id,
                     child,
                     pidfd,
                     cgroup,
                     sfd,
+                    client_conn,
+                    &mut disconnect_sent,
                     guard,
                     &cancel_requested,
                     job_rx,
@@ -631,11 +788,15 @@ pub(super) fn drive_job_commands(
                     }
                 }
             }
-            JobCommand::Teardown { sigterm } => {
+            JobCommand::Teardown {
+                sigterm,
+                disconnect,
+            } => {
                 // Once a child is running, only the watcher runs teardown so
                 // Teardown and WatchPidfd can arrive in either order.
                 if driver.running_child.is_some() {
-                    pending_teardown = Some(pending_teardown.unwrap_or(false) || sigterm);
+                    let (prev_sig, prev_disc) = pending_teardown.unwrap_or((false, false));
+                    pending_teardown = Some((prev_sig || sigterm, prev_disc || disconnect));
                     continue;
                 }
                 if let Some(cgroup) = &driver.job_cgroup {
@@ -778,10 +939,12 @@ pub(super) enum WatchError {
     JobLost(anyhow::Error),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn report_child_exit(
     job_id: JobId,
     status: Option<ExitStatus>,
-    cancelled_at_reap: bool,
+    owner_cancelled_at_reap: bool,
+    disconnect_stopped_at_reap: bool,
     guard_unknown: bool,
     cgroup: &JobCgroup,
     memory_watch: &mut MemoryWatch,
@@ -802,7 +965,8 @@ fn report_child_exit(
                 id: job_id,
                 outcome,
                 termination,
-                cancelled_at_reap,
+                owner_cancelled_at_reap,
+                disconnect_stopped_at_reap,
                 guard_unknown,
             })
             .map_err(|_| WatchError::SchedulerStopped)
@@ -811,7 +975,8 @@ fn report_child_exit(
             id: job_id,
             outcome: ExitOutcome::Lost,
             termination: None,
-            cancelled_at_reap,
+            owner_cancelled_at_reap,
+            disconnect_stopped_at_reap,
             guard_unknown,
         });
         Err(WatchError::JobLost(anyhow::anyhow!(
@@ -824,26 +989,32 @@ fn report_child_exit(
 pub(super) fn watch_running_job(
     job_id: JobId,
     uuid: Uuid,
+    connection_id: ConnId,
     mut child: Child,
     child_pidfd: &OwnedFd,
     cgroup: &JobCgroup,
     stop_fd: &OwnedFd,
+    client_conn: Option<&OwnedFd>,
+    disconnect_sent: &mut bool,
     guard: Option<&GuardHandle>,
     cancel_requested: &AtomicBool,
     job_rx: &mpsc::Receiver<JobCommand>,
     owner_tx: &mpsc::Sender<OwnerMessage>,
-    initial_teardown: Option<bool>,
+    initial_teardown: Option<(bool, bool)>,
     pending_commands: &mut VecDeque<JobCommand>,
     announce: &mut impl FnMut(RunNotice<'_>),
 ) -> std::result::Result<(), WatchError> {
     let mut memory_watch = MemoryWatch::new(cgroup);
     let mut exit_sent = false;
+    let mut disconnect_signaled = false;
     let mut guard_remove_wait: Option<RemoveWait> = None;
+    let mut pending_teardown: Option<(bool, bool)> = initial_teardown;
     let mut teardown_deadline: Option<Instant> = None;
     let mut torn_down_sent = false;
 
     let report = |status,
-                  cancelled_at_reap: bool,
+                  owner_cancelled: bool,
+                  disconnect_stopped: bool,
                   watch: &mut MemoryWatch,
                   remove_wait: &mut Option<RemoveWait>| {
         let wait =
@@ -852,28 +1023,14 @@ pub(super) fn watch_running_job(
         report_child_exit(
             job_id,
             status,
-            cancelled_at_reap,
+            owner_cancelled,
+            disconnect_stopped,
             guard_unknown,
             cgroup,
             watch,
             owner_tx,
         )
     };
-
-    let begin_teardown = |sigterm: bool, remove_wait: &mut Option<RemoveWait>| {
-        if remove_wait.is_some() {
-            cgroup.thaw();
-        } else {
-            *remove_wait = Some(remove_and_wait_opt(guard, job_id, uuid, cgroup));
-        }
-        if sigterm && !cgroup.is_empty().unwrap_or(false) {
-            cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
-        }
-        Instant::now() + TEARDOWN_GRACE
-    };
-    if let Some(sigterm) = initial_teardown {
-        teardown_deadline = Some(begin_teardown(sigterm, &mut guard_remove_wait));
-    }
 
     loop {
         if !exit_sent {
@@ -882,9 +1039,14 @@ pub(super) fn watch_running_job(
         loop {
             match job_rx.try_recv() {
                 Ok(JobCommand::Diagnostic(message)) => announce(RunNotice::Diagnostic(&message)),
-                Ok(JobCommand::Teardown { sigterm }) => {
-                    teardown_deadline
-                        .get_or_insert_with(|| begin_teardown(sigterm, &mut guard_remove_wait));
+                Ok(JobCommand::Teardown {
+                    sigterm,
+                    disconnect,
+                }) => {
+                    if teardown_deadline.is_none() {
+                        let (prev_sig, prev_disc) = pending_teardown.unwrap_or((false, false));
+                        pending_teardown = Some((prev_sig || sigterm, prev_disc || disconnect));
+                    }
                 }
                 Ok(other) => pending_commands.push_back(other),
                 Err(TryRecvError::Empty) => break,
@@ -894,10 +1056,11 @@ pub(super) fn watch_running_job(
         if !exit_sent {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    let cancelled_at_reap = cancel_requested.load(Ordering::Acquire);
+                    let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                     report(
                         Some(status),
-                        cancelled_at_reap,
+                        owner_cancelled,
+                        disconnect_signaled,
                         &mut memory_watch,
                         &mut guard_remove_wait,
                     )?;
@@ -905,15 +1068,71 @@ pub(super) fn watch_running_job(
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    let cancelled_at_reap = cancel_requested.load(Ordering::Acquire);
+                    let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                     return report(
                         None,
-                        cancelled_at_reap,
+                        owner_cancelled,
+                        disconnect_signaled,
                         &mut memory_watch,
                         &mut guard_remove_wait,
                     );
                 }
             }
+        }
+        if let Some((sigterm, disconnect)) = pending_teardown.take()
+            && teardown_deadline.is_none()
+        {
+            if guard_remove_wait.is_some() {
+                cgroup.thaw();
+            } else {
+                guard_remove_wait = Some(remove_and_wait_opt(guard, job_id, uuid, cgroup));
+            }
+            // Re-check child exit after waiting for guard removal and thaw so a
+            // command that finished by itself before SIGTERM is never marked as
+            // stopped on disconnect.
+            if !exit_sent {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let owner_cancelled = cancel_requested.load(Ordering::Acquire);
+                        report(
+                            Some(status),
+                            owner_cancelled,
+                            disconnect_signaled,
+                            &mut memory_watch,
+                            &mut guard_remove_wait,
+                        )?;
+                        exit_sent = true;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        let owner_cancelled = cancel_requested.load(Ordering::Acquire);
+                        return report(
+                            None,
+                            owner_cancelled,
+                            disconnect_signaled,
+                            &mut memory_watch,
+                            &mut guard_remove_wait,
+                        );
+                    }
+                }
+            }
+            if sigterm && !cgroup.is_empty().unwrap_or(false) {
+                if disconnect && !exit_sent {
+                    disconnect_signaled = true;
+                }
+                cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
+            }
+            teardown_deadline = Some(Instant::now() + TEARDOWN_GRACE);
+        }
+        if !exit_sent
+            && teardown_deadline.is_none()
+            && !*disconnect_sent
+            && client_conn.is_some_and(is_peer_disconnected)
+        {
+            *disconnect_sent = true;
+            owner_tx
+                .send(OwnerMessage::ClientDisconnected(connection_id))
+                .map_err(|_| WatchError::SchedulerStopped)?;
         }
         if !torn_down_sent && let Some(deadline) = teardown_deadline {
             let empty = if matches!(cgroup.is_empty(), Ok(true)) {
@@ -941,10 +1160,11 @@ pub(super) fn watch_running_job(
                     .map_err(|_| WatchError::SchedulerStopped)?;
                 if !exit_sent {
                     let status = child.wait().ok();
-                    let cancelled_at_reap = cancel_requested.load(Ordering::Acquire);
+                    let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                     report(
                         status,
-                        cancelled_at_reap,
+                        owner_cancelled,
+                        disconnect_signaled,
                         &mut memory_watch,
                         &mut guard_remove_wait,
                     )?;
@@ -957,12 +1177,19 @@ pub(super) fn watch_running_job(
         }
         let timeout =
             teardown_deadline.map(|d| poll_timeout(d.saturating_duration_since(Instant::now())));
-        let mut poll_fds = Vec::with_capacity(5);
+        let mut poll_fds = Vec::with_capacity(6);
         if !exit_sent {
             poll_fds.push(PollFd::new(child_pidfd, PollFlags::IN));
             memory_watch.push_poll_fds(cgroup, &mut poll_fds);
         }
         poll_fds.push(PollFd::new(stop_fd, PollFlags::IN));
+        if !exit_sent
+            && teardown_deadline.is_none()
+            && !*disconnect_sent
+            && let Some(conn) = client_conn
+        {
+            poll_fds.push(PollFd::new(conn, PollFlags::empty()));
+        }
         if teardown_deadline.is_some() && !torn_down_sent {
             poll_fds.push(PollFd::new(
                 cgroup.events_fd(),

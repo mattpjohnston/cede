@@ -96,7 +96,8 @@ IDs.
   error while running.
 - `2`: Invalid CLI arguments, such as `--need-mib 0`, `--limit-mib 0`,
   `--max-running` outside `1` to `64`, `--wait` with a nonzero duration without
-  `--service`, `--recent 0`, or a malformed receipt ID.
+  `--service`, `--stop-on-disconnect` without `--service`, `--recent 0`, or a
+  malformed receipt ID.
 - `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout` with
   nothing started, or the started command itself exited 75. Owner pause, memory
   guard pauses, host memory pressure, host disk pressure, and low free disk
@@ -192,6 +193,15 @@ With `--limit-mib`, that job scope also sets its own `MemoryMax` and
 `MemorySwapMax=0`. If the client's own cgroup has a memory limit that would no
 longer apply, Cede refuses the request.
 
+Add `--stop-on-disconnect` with `--service` when a job should stop if its
+client goes away. If that client closes or dies before the job ends, including
+on `SIGKILL`, the service cancels the whole job with `SIGTERM`, waits the
+existing 2 second grace period, and kills any remaining processes. Cede removes
+a queued request from the queue so it never starts. Receipts record
+`stopped_on_disconnect: true` so they stay distinct from `cede cancel`. Cede
+never records a job that finishes on its own as stopped on disconnect. Without
+`--stop-on-disconnect`, a client disconnect leaves the job running.
+
 When `NOTIFY_SOCKET` is set, `cede serve` sends `READY=1` only after startup
 recovery finishes and `owner.sock` accepts requests, and sends `STOPPING=1`
 when stopping. On `SIGTERM`, `cede serve` stops taking requests, removes
@@ -204,7 +214,9 @@ unknown, names `cede inspect <id>`, and warns not to retry automatically.
 When `cede serve` restarts on the same host and user, it adopts surviving
 `cede-<id>.scope` jobs before accepting new requests, thaws any scope that was
 left frozen, holds their full requested memory and run slots until each scope
-empties, and accepts unfiltered `cede cancel <id>`. If a job's scope is already
+empties, and accepts unfiltered `cede cancel <id>`. Adopted jobs keep running
+even if they were started with `--stop-on-disconnect`, because the restart
+already lost their client connection. If a job's scope is already
 empty or gone, `cede serve` holds nothing and starts. Those receipts stay
 uncollected because the exit status is lost. If `cede serve` cannot verify an
 uncollected or unreadable receipt, it exits `1` without changing any receipt.

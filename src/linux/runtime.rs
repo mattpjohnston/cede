@@ -107,6 +107,7 @@ pub(super) enum JobCommand {
     },
     Teardown {
         sigterm: bool,
+        disconnect: bool,
     },
     JobDone {
         error_detail: Option<String>,
@@ -150,7 +151,7 @@ pub(super) struct PreparedScopePayload {
     pub sampled_at_unix_ms: u64,
     pub cgroup: Arc<JobCgroup>,
     pub pidfd: Arc<OwnedFd>,
-    pub stop_fd: Arc<OwnedFd>,
+    pub stop_fd: Option<Arc<OwnedFd>>,
 }
 
 pub(super) enum OwnerMessage {
@@ -161,11 +162,14 @@ pub(super) enum OwnerMessage {
         requested_bytes: NonZeroU64,
         limit_bytes: Option<NonZeroU64>,
         wait_ms: u64,
+        stop_on_disconnect: bool,
         caller_cgroup: String,
         ancestors: Vec<(u32, u64)>,
         work_dir: Option<(Arc<PinnedDir>, PathBuf)>,
+        stop_fd: Option<Arc<OwnedFd>>,
         job_tx: mpsc::Sender<JobCommand>,
     },
+    ClientDisconnected(ConnId),
     SampleReady {
         sample_gen: u64,
         sample: Sample,
@@ -196,7 +200,8 @@ pub(super) enum OwnerMessage {
         id: JobId,
         outcome: ExitOutcome,
         termination: Option<Termination>,
-        cancelled_at_reap: bool,
+        owner_cancelled_at_reap: bool,
+        disconnect_stopped_at_reap: bool,
         guard_unknown: bool,
     },
     ScopeTornDown(JobId),
@@ -639,6 +644,7 @@ impl Runtime {
         requested_bytes: NonZeroU64,
         spec: LaunchSpec,
         caller: &Caller,
+        client_conn: Option<&OwnedFd>,
         announce: impl FnMut(RunNotice<'_>),
     ) -> Result<Option<u8>> {
         if self.health.is_exiting() {
@@ -654,6 +660,7 @@ impl Runtime {
             requested_bytes,
             spec,
             caller,
+            client_conn,
             announce,
         )
     }

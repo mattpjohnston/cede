@@ -26,7 +26,7 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" 2>/dev/null || true
   if [[ -n ${to_gpid:-} ]]; then
     kill -CONT "$to_gpid" 2>/dev/null || true
   fi
@@ -469,8 +469,9 @@ def unsealed_env():
     os.write(fd, b"PATH=/usr/bin:/bin\0")
     return fd
 
-def submit(s, cgroup, start, fds, expected, version=8):
-    packet = bytes([version]) + struct.pack(">QQQQ", 1024 * 1024, 0, 0, start) + b"\0".join(
+def submit(s, cgroup, start, fds, expected, version=9, flags=0):
+    header = bytes([version, flags]) if version >= 9 else bytes([version])
+    packet = header + struct.pack(">QQQQ", 1024 * 1024, 0, 0, start) + b"\0".join(
         [workdir.encode(), cgroup.encode(), b"touch", b"unexpected"]
     )
     s.sendmsg([packet], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
@@ -531,10 +532,11 @@ submit(connect(), own_cgroup(), own_start(), streams, "environment")
 read_end, write_end = os.pipe()
 submit(connect(), own_cgroup(), own_start(), streams + [read_end], "sealed")
 submit(connect(), own_cgroup(), own_start(), streams + [unsealed_env()], "sealed")
-# Older run protocol versions are refused with a clear version mismatch error.
-for old_version in (2, 4, 7):
+# Older run protocol versions and unknown flags are refused clearly.
+for old_version in (2, 4, 7, 8):
     submit(connect(), own_cgroup(), own_start(), streams, f"version {old_version}", version=old_version)
-    submit(connect(), own_cgroup(), own_start(), streams, "run version 8", version=old_version)
+    submit(connect(), own_cgroup(), own_start(), streams, "run version 9", version=old_version)
+submit(connect(), own_cgroup(), own_start(), streams + [env], "unsupported flags", version=9, flags=2)
 PYEOF
 test ! -e unexpected
 echo 'PASS: refused callers that were bounded elsewhere, exited, moved or sent no environment'
@@ -3136,3 +3138,314 @@ done
 kill_owner
 assert_no_frozen_scopes
 echo 'PASS: service run keeps child exit on broken pipe and cancel handles stdout errors'
+
+# --stop-on-disconnect: client TERM, INT, and KILL stop the whole job (with grace
+# period and kill for SIGTERM-ignoring work), remove queued requests without
+# starting them, thaw and stop guard-paused jobs, work identically for nested
+# jobs, never change default behavior without the flag, and keep adopted jobs
+# running after a service restart.
+start_client_with_int() {
+  exec python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])' "$@"
+}
+
+wait_pid_gone() {
+  local target_pid=$1
+  pid_gone_check() { ! kill -0 "$target_pid" 2>/dev/null; }
+  wait_for pid_gone_check
+}
+
+no_live_workloads() {
+  "$bin" status --json | jq -e '
+    .total_reserved_bytes == 0
+    and ([.workloads[] | select(.state != "unknown")] | length) == 0
+  ' >/dev/null
+}
+
+start
+
+# 1. TERM, INT, and KILL of the client with --stop-on-disconnect stop the whole job.
+for sig in TERM INT KILL; do
+  rm -f "disc-$sig.pids" "disc-$sig.err"
+  # shellcheck disable=SC2016
+  start_client_with_int "$bin" run --service --stop-on-disconnect --need-mib 16 -- \
+    sh -c 'sleep 300 & cpid=$!; printf "%s %s\n" "$$" "$cpid" >"$1"; wait' _ "$state/disc-$sig.pids" \
+    2>"disc-$sig.err" &
+  client=$!
+  wait_for test -s "disc-$sig.pids"
+  wait_for grep -q '^cede: receipt ' "disc-$sig.err"
+  disc_id=$(awk '/^cede: receipt / {print $3}' "disc-$sig.err")
+  read -r main_pid child_pid <"disc-$sig.pids"
+  kill -0 "$main_pid"
+  kill -0 "$child_pid"
+  kill "-$sig" "$client"
+  wait "$client" 2>/dev/null || true
+  client=''
+  wait_pid_gone "$main_pid"
+  wait_pid_gone "$child_pid"
+  disc_done() {
+    "$bin" inspect "$disc_id" --json | jq -e '
+      .outcome == {kind:"signaled", signal:15}
+      and .termination == null
+      and .stopped_on_disconnect == true
+      and .view.state == "completed"
+    ' >/dev/null
+  }
+  wait_for disc_done
+  "$bin" inspect "$disc_id" | grep -F 'Cede told this job to stop because its client disconnected.' >/dev/null
+  if "$bin" inspect "$disc_id" | grep -F 'owner cancelled' >/dev/null; then exit 1; fi
+  "$bin" explain "$disc_id" --json | jq -e '.stopped_on_disconnect == true and .termination == null' >/dev/null
+  "$bin" explain "$disc_id" | grep -F 'Cede told this job to stop because its client disconnected.' >/dev/null
+  wait_for no_live_workloads
+done
+echo 'PASS: --stop-on-disconnect stopped the whole job on client TERM, INT, and KILL'
+
+# 2. A SIGTERM-ignoring job receives grace then cgroup.kill (signal 9) on disconnect.
+rm -f disc-ign.pids disc-ign.err
+# shellcheck disable=SC2016
+"$bin" run --service --stop-on-disconnect --need-mib 16 -- \
+  sh -c 'trap "" TERM; sleep 300 & cpid=$!; printf "%s %s\n" "$$" "$cpid" >"$1"; while :; do sleep 1; done' \
+  _ "$state/disc-ign.pids" 2>disc-ign.err &
+client=$!
+wait_for test -s disc-ign.pids
+wait_for grep -q '^cede: receipt ' disc-ign.err
+ign_id=$(awk '/^cede: receipt / {print $3}' disc-ign.err)
+read -r ign_main ign_child <disc-ign.pids
+kill -KILL "$client"
+wait "$client" 2>/dev/null || true
+client=''
+wait_pid_gone "$ign_main"
+wait_pid_gone "$ign_child"
+ign_done() {
+  "$bin" inspect "$ign_id" --json | jq -e '
+    .outcome == {kind:"signaled", signal:9}
+    and .termination == null
+    and .stopped_on_disconnect == true
+    and .view.state == "completed"
+  ' >/dev/null
+}
+wait_for ign_done
+wait_for no_live_workloads
+echo 'PASS: --stop-on-disconnect used grace and cgroup.kill for a SIGTERM-ignoring job'
+
+# 3. Queued request with --stop-on-disconnect is removed on disconnect, never
+# starts, and unblocks a later waiter behind its bypass barrier.
+rm -f disc-q-hold-ready disc-q-hold-rel disc-q-unexpected disc-q-after-ran
+# The script must expand inside the job, not here.
+# shellcheck disable=SC2016
+"$bin" run --service --need-mib 80 -- sh -c '
+  touch "$1/disc-q-hold-ready"
+  while ! test -f "$1/disc-q-hold-rel"; do sleep .01; done
+' _ "$state" 2>disc-q-hold.err &
+r1=$!
+wait_for test -e disc-q-hold-ready
+
+"$bin" run --service --stop-on-disconnect --need-mib 80 --wait 30s -- \
+  touch "$state/disc-q-unexpected" 2>disc-q-wait.err &
+client=$!
+wait_for grep -q '^cede: queued ' disc-q-wait.err
+dq_id=$(awk '/^cede: receipt / {print $3}' disc-q-wait.err)
+
+# Burn dq_id's one bypass with a small job, then queue a second small waiter behind it.
+"$bin" run --service --need-mib 16 -- true 2>disc-q-bypass.err
+"$bin" run --service --need-mib 16 --wait 20s -- touch "$state/disc-q-after-ran" 2>disc-q-after.err &
+r2=$!
+wait_for grep -q '^cede: queued ' disc-q-after.err
+test ! -e disc-q-after-ran
+
+kill -KILL "$client"
+wait "$client" 2>/dev/null || true
+client=''
+wait_for test -e disc-q-after-ran
+wait "$r2"
+r2=''
+dq_done() {
+  "$bin" inspect "$dq_id" --json | jq -e '
+    .outcome == {kind:"cancelled"}
+    and .wait.resolution == "cancelled"
+    and .termination == null
+    and .stopped_on_disconnect == true
+    and .view.state == "cancelled"
+  ' >/dev/null
+}
+wait_for dq_done
+"$bin" inspect "$dq_id" | grep -F 'Cede removed the queued request because its client disconnected.' >/dev/null
+"$bin" explain "$dq_id" | grep -F 'Cede removed the queued request because its client disconnected.' >/dev/null
+touch disc-q-hold-rel
+wait "$r1"
+r1=''
+test ! -e disc-q-unexpected
+wait_for no_live_workloads
+echo 'PASS: queued --stop-on-disconnect request was removed on disconnect and never started'
+
+# 4. Without --stop-on-disconnect, client TERM, INT, and KILL leave the job running.
+for sig in TERM INT KILL; do
+  rm -f "disc-noflag-$sig.pid" disc-noflag-rel "disc-noflag-$sig.err"
+  # shellcheck disable=SC2016
+  start_client_with_int "$bin" run --service --need-mib 8 -- \
+    sh -c 'echo "$$" >"$1"; while ! test -f "$2"; do sleep .01; done; exit 42' \
+    _ "$state/disc-noflag-$sig.pid" "$state/disc-noflag-rel" 2>"disc-noflag-$sig.err" &
+  client=$!
+  wait_for test -s "disc-noflag-$sig.pid"
+  wait_for grep -q '^cede: receipt ' "disc-noflag-$sig.err"
+  nf_id=$(awk '/^cede: receipt / {print $3}' "disc-noflag-$sig.err")
+  nf_pid=$(<"disc-noflag-$sig.pid")
+  kill "-$sig" "$client"
+  wait "$client" 2>/dev/null || true
+  client=''
+  sleep 0.15
+  kill -0 "$nf_pid"
+  "$bin" inspect "$nf_id" --json | jq -e '.view.state == "running"' >/dev/null
+  touch disc-noflag-rel
+  nf_done() {
+    "$bin" inspect "$nf_id" --json | jq -e '
+      .outcome == {kind:"exited", code:42}
+      and .termination == null
+      and (.stopped_on_disconnect // false) == false
+    ' >/dev/null
+  }
+  wait_for nf_done
+  wait_for no_live_workloads
+done
+echo 'PASS: without --stop-on-disconnect, jobs survived client TERM, INT, and KILL'
+
+# 5. A job paused by the memory guard is thawed and stopped on client disconnect.
+export CEDE_TEST_HOST_READINGS="$guard_host"
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+kill_owner
+start
+rm -f disc-guard.ticks disc-guard-rel disc-guard-done disc-guard.err
+"$bin" run --service --stop-on-disconnect --need-mib 4 -- \
+  python3 "$state/guard-tick.py" 1 "$state/disc-guard.ticks" "$state/disc-guard-rel" "$state/disc-guard-done" normal '' \
+  2>disc-guard.err &
+client=$!
+wait_ticks_started "$state/disc-guard.ticks"
+wait_for grep -q '^cede: receipt ' disc-guard.err
+dg_id=$(awk '/^cede: receipt / {print $3}' disc-guard.err)
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+dg_paused() {
+  "$bin" status --json | jq -e --arg id "$dg_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+}
+wait_for dg_paused
+assert_stopped_progress "$state/disc-guard.ticks"
+kill -KILL "$client"
+wait "$client" 2>/dev/null || true
+client=''
+dg_done() {
+  "$bin" inspect "$dg_id" --json | jq -e '
+    .outcome == {kind:"signaled", signal:15}
+    and .termination == null
+    and .stopped_on_disconnect == true
+    and .guard.stopped == false
+    and .guard.pause_count >= 1
+  ' >/dev/null
+}
+wait_for dg_done
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+wait_for no_live_workloads
+assert_no_frozen_scopes
+export CEDE_TEST_HOST_READINGS="$quiet_host"
+echo 'PASS: --stop-on-disconnect thawed and stopped a guard-paused job with truthful receipt'
+
+# 6. Nested jobs: child with --stop-on-disconnect stops while parent keeps running,
+# and parent with --stop-on-disconnect stops its child too.
+rm -f disc-nest-p-ready disc-nest-p-rel disc-nest-c.pid disc-nest-c.err disc-nest-p.err
+cat >disc-nest-parent.sh <<'SH'
+#!/bin/sh
+bin=$1 state=$2
+"$bin" run --service --stop-on-disconnect --need-mib 8 -- \
+  sh -c 'echo "$$" >"$1"; sleep 300' _ "$state/disc-nest-c.pid" 2>"$state/disc-nest-c.err" &
+cpid=$!
+for _ in $(seq 1 400); do [ -s "$state/disc-nest-c.pid" ] && break; sleep 0.01; done
+kill -KILL "$cpid"
+wait "$cpid" 2>/dev/null || true
+touch "$state/disc-nest-p-ready"
+while [ ! -f "$state/disc-nest-p-rel" ]; do sleep 0.01; done
+exit 0
+SH
+"$bin" run --service --need-mib 16 -- sh "$state/disc-nest-parent.sh" "$bin" "$state" 2>disc-nest-p.err &
+r1=$!
+wait_for test -e disc-nest-p-ready
+wait_for grep -q '^cede: receipt ' disc-nest-c.err
+nc_disc_id=$(awk '/^cede: receipt / {print $3}' disc-nest-c.err)
+nc_disc_pid=$(<disc-nest-c.pid)
+wait_pid_gone "$nc_disc_pid"
+nc_disc_done() {
+  "$bin" inspect "$nc_disc_id" --json | jq -e '
+    .outcome == {kind:"signaled", signal:15}
+    and .termination == null
+    and .stopped_on_disconnect == true
+  ' >/dev/null
+}
+wait_for nc_disc_done
+touch disc-nest-p-rel
+wait "$r1"
+r1=''
+np_disc_id=$(awk '/^cede: receipt / {print $3}' disc-nest-p.err)
+"$bin" inspect "$np_disc_id" --json | jq -e '.outcome == {kind:"exited", code:0} and (.stopped_on_disconnect // false) == false' >/dev/null
+wait_for no_live_workloads
+
+# Parent with --stop-on-disconnect stops a submitted child (without the flag) too.
+rm -f disc-nest2-c.pid disc-nest2-c.err disc-nest2-p.err
+cat >disc-nest2-parent.sh <<'SH'
+#!/bin/sh
+bin=$1 state=$2
+"$bin" run --service --need-mib 8 -- \
+  sh -c 'echo "$$" >"$1"; sleep 300' _ "$state/disc-nest2-c.pid" 2>"$state/disc-nest2-c.err"
+SH
+"$bin" run --service --stop-on-disconnect --need-mib 16 -- \
+  sh "$state/disc-nest2-parent.sh" "$bin" "$state" 2>disc-nest2-p.err &
+client=$!
+wait_for test -s disc-nest2-c.pid
+wait_for grep -q '^cede: receipt ' disc-nest2-p.err
+wait_for grep -q '^cede: receipt ' disc-nest2-c.err
+np2_id=$(awk '/^cede: receipt / {print $3}' disc-nest2-p.err)
+nc2_id=$(awk '/^cede: receipt / {print $3}' disc-nest2-c.err)
+nc2_pid=$(<disc-nest2-c.pid)
+kill -KILL "$client"
+wait "$client" 2>/dev/null || true
+client=''
+wait_pid_gone "$nc2_pid"
+nest2_done() {
+  "$bin" inspect "$np2_id" --json | jq -e '.termination == null and .stopped_on_disconnect == true' >/dev/null \
+    && "$bin" inspect "$nc2_id" --json | jq -e '.termination == null and .stopped_on_disconnect == true' >/dev/null
+}
+wait_for nest2_done
+wait_for no_live_workloads
+echo 'PASS: nested --stop-on-disconnect jobs matched top-level behavior'
+
+# 7. A job with --stop-on-disconnect that exits on its own is never marked cancelled.
+rc=0
+"$bin" run --service --stop-on-disconnect --need-mib 4 -- sh -c 'exit 7' 2>disc-self.err || rc=$?
+test "$rc" = 7
+self_id=$(awk '/^cede: receipt / {print $3}' disc-self.err)
+"$bin" inspect "$self_id" --json | jq -e '
+  .outcome == {kind:"exited", code:7}
+  and .termination == null
+  and (.stopped_on_disconnect // false) == false
+' >/dev/null
+
+# 8. Adopted job started with --stop-on-disconnect keeps running after service restart.
+rm -f disc-adopt.pid disc-adopt-rel disc-adopt.err
+# shellcheck disable=SC2016
+"$bin" run --service --stop-on-disconnect --need-mib 8 -- \
+  sh -c 'echo "$$" >"$1"; while ! test -f "$2"; do sleep .01; done' \
+  _ "$state/disc-adopt.pid" "$state/disc-adopt-rel" 2>disc-adopt.err &
+client=$!
+wait_for test -s disc-adopt.pid
+wait_for grep -q '^cede: receipt ' disc-adopt.err
+da_id=$(awk '/^cede: receipt / {print $3}' disc-adopt.err)
+da_pid=$(<disc-adopt.pid)
+kill -KILL "$owner"
+wait "$owner" 2>/dev/null || true
+owner=''
+wait "$client" 2>/dev/null || true
+client=''
+start
+sleep 0.2
+kill -0 "$da_pid"
+"$bin" status --json | jq -e --arg id "$da_id" 'any(.workloads[]; .id == $id and .state == "running")' >/dev/null
+touch disc-adopt-rel
+wait_for adopted_released "$da_id"
+kill_owner
+assert_no_frozen_scopes
+echo 'PASS: self-exit and adopted restart behavior verified for --stop-on-disconnect'

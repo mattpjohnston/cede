@@ -25,8 +25,8 @@ use crate::{
 use cede::{
     is_same_or_descendant,
     scheduler::{
-        ClientNotice, ConnId, Effect, Event, ExitOutcome, JobId, JobPhase, PoolId, QueryKind,
-        ReplyId, RunRequest, SchedulerConfig, SchedulerState, ScopeInfo, TeardownRunner,
+        CancelSource, ClientNotice, ConnId, Effect, Event, ExitOutcome, JobId, JobPhase, PoolId,
+        QueryKind, ReplyId, RunRequest, SchedulerConfig, SchedulerState, ScopeInfo, TeardownRunner,
     },
 };
 use std::{
@@ -82,6 +82,7 @@ pub(super) struct OwnerJob {
     pub finalizing_receipt: Option<Receipt>,
     pub launch_error: Option<String>,
     pub termination: Option<Termination>,
+    pub stopped_on_disconnect: bool,
     pub cancel_requested: Arc<AtomicBool>,
     pub guard_added: bool,
     pub guard_paused_since_ms: Option<u64>,
@@ -245,6 +246,7 @@ impl Owner {
                     finalizing_receipt: None,
                     launch_error: None,
                     termination: None,
+                    stopped_on_disconnect: false,
                     cancel_requested: Arc::new(AtomicBool::new(false)),
                     guard_added: false,
                     guard_paused_since_ms: None,
@@ -432,13 +434,15 @@ impl Owner {
                 &mut self.jobs,
             );
         }
-        // Publish cancel state before dispatching SignalScope or TeardownScope
+        // Publish owner-cancel state before dispatching SignalScope or TeardownScope
         // so watch_running_job observes the exact state at child reap time.
         for (&id, job) in self.state.jobs() {
-            if matches!(
-                job.phase,
-                JobPhase::Running { cancel: true, .. } | JobPhase::AwaitingExit
-            ) && let Some(meta) = self.jobs.get(&id)
+            if job.cancel_source() == Some(CancelSource::Owner)
+                && matches!(
+                    job.phase,
+                    JobPhase::Running { cancel: true, .. } | JobPhase::AwaitingExit
+                )
+                && let Some(meta) = self.jobs.get(&id)
             {
                 meta.cancel_requested.store(true, Ordering::Release);
             }
@@ -480,20 +484,26 @@ impl Owner {
                             } else {
                                 (None, None)
                             };
-                        let _ = meta.job_tx.send(JobCommand::PrepareScope {
-                            reserved: to_receipt_reserved(reserved),
-                            parent_memory,
-                            parent_cgroup,
-                            running_targets,
-                            was_queued,
-                        });
+                        Self::wake_job(
+                            meta,
+                            JobCommand::PrepareScope {
+                                reserved: to_receipt_reserved(reserved),
+                                parent_memory,
+                                parent_cgroup,
+                                running_targets,
+                                was_queued,
+                            },
+                        );
                     }
                 }
                 Effect::ReleaseGo(id, reserved) => {
                     if let Some(meta) = self.jobs.get(&id) {
-                        let _ = meta.job_tx.send(JobCommand::ReleaseGo {
-                            reserved: to_receipt_reserved(reserved),
-                        });
+                        Self::wake_job(
+                            meta,
+                            JobCommand::ReleaseGo {
+                                reserved: to_receipt_reserved(reserved),
+                            },
+                        );
                     }
                 }
                 Effect::AbortScope(id) => {
@@ -575,13 +585,22 @@ impl Owner {
                     sigterm,
                     runner,
                 } => {
+                    let disconnect = self.state.jobs().get(&id).is_some_and(|job| {
+                        job.cancel_source() == Some(CancelSource::ClientDisconnect)
+                    });
                     if let Some(meta) = self.jobs.get_mut(&id) {
                         meta.clear_guard_tracking();
                     }
                     match runner {
                         TeardownRunner::JobThread => {
                             if let Some(meta) = self.jobs.get(&id) {
-                                Self::wake_job(meta, JobCommand::Teardown { sigterm });
+                                Self::wake_job(
+                                    meta,
+                                    JobCommand::Teardown {
+                                        sigterm,
+                                        disconnect,
+                                    },
+                                );
                             }
                         }
                         TeardownRunner::DetachedCleanup => {
@@ -618,9 +637,12 @@ impl Owner {
                 }
                 Effect::WatchPidfd(id) => {
                     if let Some(meta) = self.jobs.get(&id) {
-                        let _ = meta.job_tx.send(JobCommand::WatchPidfd {
-                            cancel_requested: Arc::clone(&meta.cancel_requested),
-                        });
+                        Self::wake_job(
+                            meta,
+                            JobCommand::WatchPidfd {
+                                cancel_requested: Arc::clone(&meta.cancel_requested),
+                            },
+                        );
                     }
                 }
                 Effect::NotifyClient(connection_id, notice) => {
@@ -650,16 +672,19 @@ impl Owner {
                                 } else {
                                     None
                                 };
-                                let _ = meta.job_tx.send(JobCommand::Queued(QueueAnnouncement {
-                                    id: meta.uuid,
-                                    reason: wait_reason,
-                                    hold,
-                                    deadline_unix_ms,
-                                    binding_limit,
-                                }));
+                                Self::wake_job(
+                                    meta,
+                                    JobCommand::Queued(QueueAnnouncement {
+                                        id: meta.uuid,
+                                        reason: wait_reason,
+                                        hold,
+                                        deadline_unix_ms,
+                                        binding_limit,
+                                    }),
+                                );
                             }
                             other => {
-                                let _ = meta.job_tx.send(JobCommand::Notify(other));
+                                Self::wake_job(meta, JobCommand::Notify(other));
                             }
                         }
                     }
@@ -744,9 +769,11 @@ impl Owner {
                 requested_bytes,
                 limit_bytes,
                 wait_ms,
+                stop_on_disconnect,
                 caller_cgroup,
                 ancestors,
                 work_dir,
+                stop_fd,
                 job_tx,
             } => {
                 let parent = self.resolve_parent(&caller_cgroup, &ancestors);
@@ -770,11 +797,12 @@ impl Owner {
                         live: None,
                         cgroup: None,
                         pidfd: None,
-                        stop_fd: None,
+                        stop_fd,
                         uncollected_receipt: None,
                         finalizing_receipt: None,
                         launch_error: None,
                         termination: None,
+                        stopped_on_disconnect: false,
                         cancel_requested: Arc::new(AtomicBool::new(false)),
                         guard_added: false,
                         guard_paused_since_ms: None,
@@ -792,8 +820,12 @@ impl Owner {
                         requested_bytes,
                         limit_bytes,
                         wait_ms,
+                        stop_on_disconnect,
                     },
                 ))
+            }
+            OwnerMessage::ClientDisconnected(connection_id) => {
+                self.state.step(Event::ClientDisconnected(connection_id))
             }
             OwnerMessage::SampleReady {
                 sample_gen,
@@ -866,7 +898,9 @@ impl Owner {
                     });
                     meta.cgroup = Some(cgroup);
                     meta.pidfd = Some(pidfd);
-                    meta.stop_fd = Some(stop_fd);
+                    if let Some(stop_fd) = stop_fd {
+                        meta.stop_fd = Some(stop_fd);
+                    }
                 }
                 self.state.step(Event::ScopePrepared {
                     id,
@@ -905,7 +939,8 @@ impl Owner {
                 id,
                 outcome,
                 termination,
-                cancelled_at_reap,
+                owner_cancelled_at_reap,
+                disconnect_stopped_at_reap,
                 guard_unknown,
             } => {
                 if let Some(meta) = self.jobs.get_mut(&id) {
@@ -917,17 +952,23 @@ impl Owner {
                     {
                         meta.guard_outcome = GuardOutcome::Unknown;
                     }
+                    let finished =
+                        matches!(outcome, ExitOutcome::Exited(_) | ExitOutcome::Signaled(_));
                     if meta.guard_outcome == GuardOutcome::Stopped {
                         meta.termination = None;
+                        meta.stopped_on_disconnect = false;
+                    } else if let Some(mem_termination) = termination {
+                        meta.termination = Some(mem_termination);
+                        meta.stopped_on_disconnect = false;
+                    } else if owner_cancelled_at_reap && finished {
+                        meta.termination = Some(Termination::new(TerminationCause::OwnerCancel));
+                        meta.stopped_on_disconnect = false;
+                    } else if disconnect_stopped_at_reap && finished {
+                        meta.termination = None;
+                        meta.stopped_on_disconnect = true;
                     } else {
-                        meta.termination = termination.or_else(|| {
-                            (cancelled_at_reap
-                                && matches!(
-                                    outcome,
-                                    ExitOutcome::Exited(_) | ExitOutcome::Signaled(_)
-                                ))
-                            .then_some(Termination::new(TerminationCause::OwnerCancel))
-                        });
+                        meta.termination = None;
+                        meta.stopped_on_disconnect = false;
                     }
                 }
                 self.state.step(Event::JobExited(id, outcome))
@@ -1088,6 +1129,7 @@ impl Owner {
                             .saturating_add(at_ms.saturating_sub(since));
                     }
                     meta.termination = None;
+                    meta.stopped_on_disconnect = false;
                     self.sync_guard_hold();
                 }
                 return;

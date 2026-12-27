@@ -101,6 +101,12 @@ pub struct RunRequest {
     pub requested_bytes: NonZeroU64,
     pub limit_bytes: Option<NonZeroU64>,
     pub wait_ms: u64,
+    pub stop_on_disconnect: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelSource {
+    Owner,
+    ClientDisconnect,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sample {
@@ -369,6 +375,13 @@ pub struct Job {
     pub reserved: Reserved,
     pub phase: JobPhase,
     signaled: bool,
+    cancel_source: Option<CancelSource>,
+}
+impl Job {
+    #[must_use]
+    pub const fn cancel_source(&self) -> Option<CancelSource> {
+        self.cancel_source
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SchedulerState {
@@ -438,11 +451,7 @@ impl SchedulerState {
                 scope,
             } => self.on_adopted(id, requested_bytes, scope, &mut fx),
             Event::RunSubmitted(c, r) => self.on_submit(c, r, &mut fx),
-            Event::ClientDisconnected(c) => {
-                for j in self.jobs.values_mut().filter(|j| j.conn == Some(c)) {
-                    j.conn = None;
-                }
-            }
+            Event::ClientDisconnected(c) => self.on_client_disconnected(c, &mut fx),
             Event::HostReadingsUpdated {
                 readings,
                 observed_ns,
@@ -507,7 +516,7 @@ impl SchedulerState {
             Event::ServiceStopRequested => {
                 self.stopping = true;
                 for id in self.jobs.keys().copied().collect::<Vec<_>>() {
-                    self.abort_job(id, Outcome::Aborted, false, &mut fx);
+                    let _ = self.abort_job(id, Outcome::Aborted, false, None, &mut fx);
                 }
             }
         }
@@ -536,6 +545,13 @@ impl SchedulerState {
     fn mark_signaled(&mut self, id: JobId) {
         if let Some(j) = self.jobs.get_mut(&id) {
             j.signaled = true;
+        }
+    }
+    fn set_cancel_source(&mut self, id: JobId, source: CancelSource) {
+        if let Some(j) = self.jobs.get_mut(&id)
+            && j.cancel_source.is_none()
+        {
+            j.cancel_source = Some(source);
         }
     }
     fn reject_pending(&mut self, id: JobId, msg: &'static str, fx: &mut Vec<Effect>) {
@@ -572,6 +588,7 @@ impl SchedulerState {
             requested_bytes,
             limit_bytes: None,
             wait_ms: 0,
+            stop_on_disconnect: false,
         };
         let phase = JobPhase::Adopted {
             scope,
@@ -586,6 +603,7 @@ impl SchedulerState {
             reserved: Reserved::default(),
             phase,
             signaled: false,
+            cancel_source: None,
         };
         self.jobs.insert(id, job);
         self.sample_gen = self.sample_gen.saturating_add(1);
@@ -613,9 +631,56 @@ impl SchedulerState {
             reserved: Reserved::default(),
             phase,
             signaled: false,
+            cancel_source: None,
         };
         self.jobs.insert(req.id, job);
         self.request_sample(fx);
+    }
+    fn on_client_disconnected(&mut self, conn: ConnId, fx: &mut Vec<Effect>) {
+        let mut to_stop = Vec::new();
+        for j in self.jobs.values_mut().filter(|j| j.conn == Some(conn)) {
+            j.conn = None;
+            if j.req.stop_on_disconnect && !self.stopping {
+                to_stop.push(j.req.id);
+            }
+        }
+        for id in to_stop {
+            self.stop_on_disconnect_job(id, fx);
+        }
+    }
+    fn stop_on_disconnect_job(&mut self, id: JobId, fx: &mut Vec<Effect>) {
+        let Some(phase) = self.phase_of(id) else {
+            return;
+        };
+        let source = CancelSource::ClientDisconnect;
+        let mut stop_descendants = false;
+        let mut resample = false;
+        match phase {
+            JobPhase::Pending(_) => {
+                self.reject_pending(id, "client disconnected", fx);
+            }
+            JobPhase::Queued(_) => {
+                self.set_cancel_source(id, source);
+                self.end_queued(id, Outcome::Cancelled, None, fx);
+                stop_descendants = true;
+                resample = true;
+            }
+            JobPhase::Preparing(None)
+            | JobPhase::Persisting(_, None)
+            | JobPhase::Releasing(_)
+            | JobPhase::Starting { cancel: false, .. }
+            | JobPhase::Running { cancel: false, .. } => {
+                let _ = self.abort_job(id, Outcome::Cancelled, true, Some(source), fx);
+                stop_descendants = true;
+            }
+            _ => {}
+        }
+        if stop_descendants {
+            resample |= self.abort_descendants(id, false, Some(source), fx);
+        }
+        if resample {
+            self.request_sample(fx);
+        }
     }
     // A waiter held only by its own folder's disk can wait for hours. It must not
     // keep spacing out other starts after the host has recovered.
@@ -749,7 +814,7 @@ impl SchedulerState {
                 if let Some(sc) = scope {
                     self.drain(id, sc, Some(out), false, fx);
                 } else {
-                    self.abort_descendants(id, true, fx);
+                    let _ = self.abort_descendants(id, true, None, fx);
                     self.release_res(id, false, fx);
                     self.finalize(id, out, None, fx);
                 }
@@ -819,7 +884,7 @@ impl SchedulerState {
         let lost = || ClientNotice::Error(id, String::from("Exit status lost."));
         match self.phase_of(id) {
             Some(JobPhase::Running { live, cancel }) => {
-                self.abort_descendants(id, true, fx);
+                let _ = self.abort_descendants(id, true, None, fx);
                 let Some(o) = out else {
                     notify(self.jobs[&id].conn, lost(), fx);
                     self.last_usage.remove(&id);
@@ -834,7 +899,7 @@ impl SchedulerState {
                 self.set_phase(id, JobPhase::Draining(DrainingInfo { scope, next, live }));
             }
             Some(JobPhase::AwaitingExit) => {
-                self.abort_descendants(id, true, fx);
+                let _ = self.abort_descendants(id, true, None, fx);
                 if let Some(o) = out {
                     self.finalize(id, o, None, fx);
                 } else {
@@ -865,7 +930,7 @@ impl SchedulerState {
                 self.set_phase(id, JobPhase::AwaitingExit);
             }
             Some(JobPhase::Adopted { .. }) => {
-                self.abort_descendants(id, true, fx);
+                let _ = self.abort_descendants(id, true, None, fx);
                 self.release_res(id, true, fx);
             }
             Some(JobPhase::Uncollected(Some(_))) => self.set_phase(id, JobPhase::Uncollected(None)),
@@ -887,7 +952,7 @@ impl SchedulerState {
                 return self.request_sample(fx);
             }
             Some(JobPhase::Preparing(_) | JobPhase::AwaitingExit | JobPhase::Uncollected(None)) => {
-                self.abort_descendants(id, true, fx);
+                let _ = self.abort_descendants(id, true, None, fx);
                 return self.release_res(id, true, fx);
             }
             Some(JobPhase::Finalizing(_, rep, holds)) => {
@@ -908,7 +973,7 @@ impl SchedulerState {
             Some(JobPhase::Draining(d)) => (d.scope, false),
             Some(JobPhase::Uncollected(Some(s))) => (s, !self.jobs[&id].signaled),
         };
-        self.abort_descendants(id, true, fx);
+        let _ = self.abort_descendants(id, true, None, fx);
         if let Some(j) = self.jobs.get_mut(&id) {
             j.conn = None;
             j.signaled |= sigterm;
@@ -940,8 +1005,9 @@ impl SchedulerState {
             }
             JobPhase::Queued(_) if flt => return rej(r, id, "no pid yet", fx),
             JobPhase::Queued(_) => {
+                self.set_cancel_source(id, CancelSource::Owner);
                 self.end_queued(id, Outcome::Cancelled, Some(r), fx);
-                self.abort_descendants(id, false, fx);
+                let _ = self.abort_descendants(id, false, Some(CancelSource::Owner), fx);
                 return self.request_sample(fx);
             }
             JobPhase::Running { live, cancel } => (live, !cancel),
@@ -951,6 +1017,7 @@ impl SchedulerState {
                     let teardown_effect =
                         teardown_by(id, &scope, false, TeardownRunner::DetachedCleanup);
                     self.mark_signaled(id);
+                    self.set_cancel_source(id, CancelSource::Owner);
                     self.set_phase(
                         id,
                         JobPhase::Adopted {
@@ -963,7 +1030,10 @@ impl SchedulerState {
                 } else {
                     accept_pending(r, id, fx);
                 }
-                return self.abort_descendants(id, false, fx);
+                if self.abort_descendants(id, false, Some(CancelSource::Owner), fx) {
+                    self.request_sample(fx);
+                }
+                return;
             }
             JobPhase::Draining(d) if d.live.is_some() => {
                 let live = d.live.expect("live");
@@ -995,6 +1065,9 @@ impl SchedulerState {
             let scope = live.scope.clone();
             let j = self.jobs.get_mut(&id).expect("r");
             j.signaled = true;
+            if j.cancel_source.is_none() {
+                j.cancel_source = Some(CancelSource::Owner);
+            }
             if let JobPhase::Running { cancel, .. } = &mut j.phase {
                 *cancel = true;
             }
@@ -1003,7 +1076,14 @@ impl SchedulerState {
         } else {
             accept_pending(r, id, fx);
         }
-        self.abort_descendants(id, false, fx);
+        let desc_source = self
+            .jobs
+            .get(&id)
+            .and_then(|j| j.cancel_source)
+            .unwrap_or(CancelSource::Owner);
+        if self.abort_descendants(id, false, Some(desc_source), fx) {
+            self.request_sample(fx);
+        }
     }
     fn on_query(&self, r: ReplyId, query: QueryKind, fx: &mut Vec<Effect>) {
         let vis = |j: &&Job| !matches!(j.phase, JobPhase::Pending(_));
@@ -1032,7 +1112,13 @@ impl SchedulerState {
         };
         fx.push(Effect::ReplyControl(r, snap));
     }
-    fn abort_descendants(&mut self, root: JobId, pending_only: bool, fx: &mut Vec<Effect>) {
+    fn abort_descendants(
+        &mut self,
+        root: JobId,
+        pending_only: bool,
+        source: Option<CancelSource>,
+        fx: &mut Vec<Effect>,
+    ) -> bool {
         let (mut stack, mut seen) = (vec![root], Vec::new());
         while let Some(cur) = stack.pop() {
             for j in self.jobs.values() {
@@ -1042,19 +1128,35 @@ impl SchedulerState {
                 }
             }
         }
+        let mut removed_queued = false;
         for id in seen {
             if !pending_only {
-                self.abort_job(id, Outcome::Cancelled, true, fx);
+                removed_queued |= self.abort_job(id, Outcome::Cancelled, true, source, fx);
             } else if let Some(j) = self.jobs.get(&id)
                 && matches!(j.phase, JobPhase::Pending(_))
             {
                 self.reject_pending(id, "parent exited", fx);
             }
         }
+        removed_queued
     }
-    fn abort_job(&mut self, id: JobId, out: Outcome, live_ok: bool, fx: &mut Vec<Effect>) {
+    fn abort_job(
+        &mut self,
+        id: JobId,
+        out: Outcome,
+        live_ok: bool,
+        source: Option<CancelSource>,
+        fx: &mut Vec<Effect>,
+    ) -> bool {
         let Some(job) = self.jobs.get_mut(&id) else {
-            return;
+            return false;
+        };
+        let set_src = |slot: &mut Option<CancelSource>| {
+            if let Some(s) = source
+                && slot.is_none()
+            {
+                *slot = Some(s);
+            }
         };
         match &mut job.phase {
             JobPhase::Pending(_) => {
@@ -1064,25 +1166,44 @@ impl SchedulerState {
                     "stopping"
                 };
                 self.reject_pending(id, msg, fx);
+                false
             }
-            JobPhase::Queued(_) => self.end_queued(id, out, None, fx),
+            JobPhase::Queued(_) => {
+                set_src(&mut job.cancel_source);
+                self.end_queued(id, out, None, fx);
+                true
+            }
             JobPhase::Preparing(a @ None) => {
+                set_src(&mut job.cancel_source);
                 *a = Some(Outcome::LaunchFailed);
                 fx.push(Effect::AbortScope(id));
+                false
             }
-            JobPhase::Persisting(_, a @ None) => *a = Some(Outcome::LaunchFailed),
+            JobPhase::Persisting(_, a @ None) => {
+                set_src(&mut job.cancel_source);
+                *a = Some(Outcome::LaunchFailed);
+                false
+            }
             JobPhase::Releasing(live) => {
+                set_src(&mut job.cancel_source);
                 let sc = live.scope.clone();
                 self.drain(id, sc, Some(Outcome::LaunchFailed), true, fx);
+                false
             }
-            JobPhase::Starting { cancel, .. } if live_ok => *cancel = true,
+            JobPhase::Starting { cancel, .. } if live_ok && !*cancel => {
+                set_src(&mut job.cancel_source);
+                *cancel = true;
+                false
+            }
             JobPhase::Running { live, cancel } if live_ok && !*cancel => {
+                set_src(&mut job.cancel_source);
                 *cancel = true;
                 let sigterm = !job.signaled;
                 job.signaled = true;
                 fx.push(teardown(id, &live.scope, sigterm));
+                false
             }
-            _ => {}
+            _ => false,
         }
     }
     fn fail_waiting(&mut self, err: &str, fx: &mut Vec<Effect>) {
@@ -1489,7 +1610,7 @@ impl SchedulerState {
         if ab {
             fx.push(Effect::AbortScope(id));
         }
-        self.abort_descendants(id, true, fx);
+        let _ = self.abort_descendants(id, true, None, fx);
         self.mark_signaled(id);
         fx.push(teardown(id, &s, true));
         let (scope, next, live) = (s, o, None);

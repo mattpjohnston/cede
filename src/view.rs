@@ -3,7 +3,7 @@ use crate::receipt::{
     BindingLimit, Boundary, BoundaryKind, GroupLimit, GuardRecord, HoldRecord, LimitKind, Memory,
     Outcome, PressurePct, Reason, Receipt, ReceiptScan, Termination, WaitReason, WaitRecord,
     WaitResolution, format_bytes, format_group_limit_spec, format_group_use, format_held_back,
-    format_recheck_reserved, format_timestamp, format_wait_ms, is_zero, now_unix_ms,
+    format_recheck_reserved, format_timestamp, format_wait_ms, is_false, is_zero, now_unix_ms,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
@@ -460,6 +460,8 @@ pub struct WorkloadView {
     pub termination: Option<Termination>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<GuardRecord>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stopped_on_disconnect: bool,
 }
 
 impl WorkloadView {
@@ -488,6 +490,7 @@ impl WorkloadView {
             hold: saved.hold,
             termination: saved.termination,
             guard: saved.guard,
+            stopped_on_disconnect: saved.stopped_on_disconnect,
         }
     }
 }
@@ -626,6 +629,7 @@ fn fmt_workload_outcome(
     wait: Option<&WaitRecord>,
     boundary: Option<&Boundary>,
     hold: Option<&HoldRecord>,
+    stopped_on_disconnect: bool,
 ) -> fmt::Result {
     match outcome {
         Outcome::Queued { reason } => {
@@ -706,9 +710,17 @@ fn fmt_workload_outcome(
             f,
             "\nOutcome is deferred because the service stopped or Cede could not recheck host capacity while the request waited. The command did not start."
         ),
+        Outcome::Cancelled if stopped_on_disconnect => write!(
+            f,
+            "\nOutcome is cancelled. Cede removed the queued request because its client disconnected."
+        ),
         Outcome::Cancelled => write!(
             f,
             "\nOutcome is cancelled. Cede removed the queued request before it started."
+        ),
+        Outcome::LaunchFailed if stopped_on_disconnect => write!(
+            f,
+            "\nOutcome is launch_failed. Cede stopped the request before launch because its client disconnected."
         ),
         Outcome::LaunchFailed => {
             write!(f, "\nOutcome is launch_failed. The command did not start.")
@@ -778,11 +790,16 @@ fn fmt_workload_view(
             w.wait.as_ref(),
             w.boundary.as_ref(),
             w.hold.as_ref(),
+            w.stopped_on_disconnect,
         )?;
         if let Some(termination) = &w.termination {
             write!(f, " {}", termination.sentence())?;
         } else if w.guard.is_some_and(|g| g.stopped) {
             write!(f, " {}", GuardRecord::stop_sentence())?;
+        } else if w.stopped_on_disconnect
+            && matches!(outcome, Outcome::Exited { .. } | Outcome::Signaled { .. })
+        {
+            write!(f, " {}", Receipt::disconnect_stop_sentence())?;
         }
     }
     fmt_workload_limits(f, w)?;
@@ -1004,6 +1021,8 @@ pub struct ExplainReport {
     pub termination: Option<Termination>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<GuardRecord>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stopped_on_disconnect: bool,
     pub summary: String,
     pub next_step: String,
 }
@@ -1079,6 +1098,7 @@ impl ExplainReport {
                 .or_else(|| receipt.hold.clone()),
             termination: receipt.termination.clone(),
             guard: receipt.guard.or(view.guard),
+            stopped_on_disconnect: receipt.stopped_on_disconnect,
             summary,
             next_step,
         }
@@ -1486,6 +1506,13 @@ fn explain_deferred(receipt: &Receipt, reason: Reason) -> (String, String) {
 }
 
 fn explain_launch_failed(receipt: &Receipt) -> (String, String) {
+    if receipt.stopped_on_disconnect {
+        return (
+            "The command did not start. Cede stopped the request before launch because its client disconnected."
+                .to_owned(),
+            "Submit a new request if you still need to run the command.".to_owned(),
+        );
+    }
     if let Some(recheck) = &receipt.recheck_memory {
         let mut summary = if let Some(binding) = &recheck.binding_limit {
             format!(
@@ -1612,6 +1639,11 @@ fn explain_text(receipt: &Receipt, view: &LiveInfo) -> (String, String) {
         }
         (Outcome::Uncollected, _) => explain_live_uncollected(receipt, view),
         (Outcome::Deferred { reason }, _) => explain_deferred(receipt, *reason),
+        (Outcome::Cancelled, _) if receipt.stopped_on_disconnect => (
+            "The command did not start. Cede removed the queued request because its client disconnected."
+                .to_owned(),
+            "Submit a new request if you still need to run the command.".to_owned(),
+        ),
         (Outcome::Cancelled, _) => (
             "The command did not start. Cede cancelled the queued request before it started."
                 .to_owned(),

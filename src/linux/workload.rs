@@ -145,6 +145,7 @@ pub(super) fn active_view(
         hold: workload.hold.cloned(),
         termination: None,
         guard: workload.guard,
+        stopped_on_disconnect: false,
     }
 }
 
@@ -170,6 +171,7 @@ pub(super) fn starting_snapshot(
         hold: workload.hold.cloned(),
         termination: None,
         guard: None,
+        stopped_on_disconnect: false,
         service: true,
     })
 }
@@ -220,6 +222,7 @@ pub(super) fn queued_snapshot(queued: &QueuedWorkload<'_>, host: &str, actor: u3
         hold: queued.hold.cloned(),
         termination: None,
         guard: None,
+        stopped_on_disconnect: false,
         service: true,
     }
 }
@@ -297,6 +300,7 @@ pub(super) fn wait_receipt(
         hold,
         termination: None,
         guard: None,
+        stopped_on_disconnect: false,
         service: true,
     }
 }

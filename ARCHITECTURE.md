@@ -228,10 +228,25 @@ any processes that remain in the job's cgroup. The job thread then waits a fixed
 `cgroup.kill` if processes remain. Cancelling a job also stops running jobs it
 submitted in sibling scopes and cancels any queued jobs it submitted. The same
 cgroup teardown runs when a job's first process exits while other processes
-remain in its cgroup. A client disconnect does not stop a running job, and
-stopping the service leaves running scopes intact. The receipt records the first
-process's exit result, and Cede saves the final receipt and releases the
-reservation only once `cgroup.events` confirms `populated 0`. After
+remain in its cgroup. By default, a client disconnect does not stop a running
+job, and stopping the service leaves running scopes intact. When a client
+passes `--stop-on-disconnect` with `--service`, the existing connection thread
+watches the client Unix socket for `POLLHUP` or `POLLERR` with no heartbeat,
+signal protocol, or extra thread. If the socket closes while the job is queued,
+Cede removes it from the queue and writes a final `cancelled` receipt with
+`stopped_on_disconnect: true`. If the socket closes while the job is preparing
+or starting before launch, Cede aborts the scope without starting the command
+and records `launch_failed` with `stopped_on_disconnect: true`. If the socket
+closes while the job is running or paused by the memory guard, Cede thaws the
+scope if needed, rechecks whether the command already exited on its own, and
+otherwise runs the same single `SIGTERM` round, 2 second grace period, and
+`cgroup.kill` teardown on the job and any descendants it submitted. Cede never
+records a command that exits by itself before `SIGTERM` as stopped on
+disconnect. Schema 3 receipts record optional `stopped_on_disconnect: true` and
+leave `termination` empty unless a kernel memory kill or guard stop happened,
+so older builds still read the receipt without a new enum value. The receipt
+records the first process's exit result, and Cede saves the final receipt and
+releases the reservation only once `cgroup.events` confirms `populated 0`. After
 `cgroup.kill`, Cede waits with no deadline, prints one diagnostic after five
 seconds, and leaves the receipt unresolved until empty so a restart adopts the
 populated scope instead of dropping its reservation. For queued workloads,
@@ -239,8 +254,10 @@ cancellation removes the waiting entry immediately before launch, rejects any
 `--expect-pid` or `--expect-start-ticks` filter, writes a final `cancelled`
 receipt, and reports state `cancelled`.
 
-The service accepts only run protocol version 8 and control protocol version 6.
-Any other version receives a version mismatch error from either endpoint.
+The service accepts only run protocol version 9 and control protocol version 6.
+Run version 9 carries a 1 byte flags field after the version byte. Bit 0
+selects `--stop-on-disconnect`, and the service refuses unknown flag bits. Any
+other version receives a version mismatch error from either endpoint.
 
 On restart the service checks stored receipts before accepting requests. For
 each uncollected receipt from this host and user, Cede checks `cede-<id>.scope`
@@ -259,7 +276,9 @@ boundary, wrong host or user, unsupported schema, or bad JSON, it changes no
 receipt, names the file and what to do, and exits `1`. A second crash adopts surviving
 scopes again. A restart forgets which job submitted which, so cancelling an
 adopted job does not stop jobs it submitted before the crash. Cancel those by
-their own ID. The lock does not reserve bytes across users.
+their own ID. An adopted job has also lost its client socket, so Cede keeps it
+running even if it was started with `--stop-on-disconnect`. The lock does not
+reserve bytes across users.
 
 When `NOTIFY_SOCKET` is set, `cede serve` sends `READY=1` over a Unix datagram
 socket only after recovery completes and `owner.sock` is listening, and sends
