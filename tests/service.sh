@@ -2091,13 +2091,13 @@ receipt["boundary"]["cgroup"] = f"{parent}/direct.scope"
 pathlib.Path(dst).write_text(json.dumps(receipt) + "\n")
 PYEOF
 cp "$nonscope_file" nonscope.orig
-expect_serve_refused nonscope.err 78
+expect_serve_refused nonscope.err 1
 grep -F "$nonscope_file" nonscope.err >/dev/null
 cmp nonscope.orig "$nonscope_file"
 rm "$nonscope_file"
 bad_file="$state/cede/44444444-4444-4444-8444-444444444444.json"
 printf '{not-json\n' >"$bad_file"
-expect_serve_refused bad-serve.err 78
+expect_serve_refused bad-serve.err 1
 grep -F "$bad_file" bad-serve.err >/dev/null
 rm "$bad_file"
 echo 'PASS: serve refused non-scope and invalid JSON receipts untouched'
@@ -2108,7 +2108,7 @@ old_id='22222222-2222-4222-8222-222222222222'
 old_file="$state/cede/$old_id.json"
 printf '{"schema":1,"id":"%s","host":"old","uid":1000,"sampled_at_unix_ms":1,"recorded_at_unix_ms":2,"requested_bytes":1,"memory":{"available_bytes":10,"reserve_bytes":1,"ceiling_bytes":4,"cgroup_free_bytes":3,"headroom_bytes":3},"outcome":{"kind":"uncollected"}}\n' "$old_id" >"$old_file"
 cp "$old_file" old-receipt.orig
-expect_serve_refused old-serve.err 78
+expect_serve_refused old-serve.err 1
 grep -F "schema 1" old-serve.err >/dev/null
 grep -F "$old_file" old-serve.err >/dev/null
 grep -F "still running" old-serve.err >/dev/null
@@ -2408,12 +2408,12 @@ start_notify_unit() {
 }
 
 # Refusal that a restart cannot fix exits 78 and systemd does not restart it.
-printf '{bad\n' >"$notify_state/cede/55555555-5555-4555-8555-555555555555.json"
+: >"$notify_state/cede/owner.sock"
 if start_notify_unit 2>notify-78.err; then exit 1; fi
 test "$(systemctl --user show "$notify_unit" -p ExecMainStatus --value)" = 78
 test "$(systemctl --user show "$notify_unit" -p NRestarts --value)" = 0
 systemctl --user reset-failed "$notify_unit"
-rm "$notify_state/cede/55555555-5555-4555-8555-555555555555.json"
+rm "$notify_state/cede/owner.sock"
 
 start_notify_unit
 test "$(systemctl --user show "$notify_unit" -p Type --value)" = notify

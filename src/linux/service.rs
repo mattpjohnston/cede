@@ -1080,36 +1080,6 @@ enum ServeError {
     Transient(anyhow::Error),
 }
 
-/// The host ran out of something for a moment. A restart may work.
-fn is_shortage(error: &anyhow::Error) -> bool {
-    use rustix::io::Errno;
-    error.chain().any(|cause| {
-        let raw = cause
-            .downcast_ref::<io::Error>()
-            .and_then(io::Error::raw_os_error)
-            .or_else(|| cause.downcast_ref::<Errno>().map(|e| e.raw_os_error()));
-        raw.is_some_and(|raw| {
-            [
-                Errno::MFILE,
-                Errno::NFILE,
-                Errno::NOMEM,
-                Errno::AGAIN,
-                Errno::INTR,
-            ]
-            .iter()
-            .any(|e| e.raw_os_error() == raw)
-        })
-    })
-}
-
-fn permanent_unless_shortage(error: anyhow::Error) -> ServeError {
-    if is_shortage(&error) {
-        ServeError::Transient(error)
-    } else {
-        ServeError::Permanent(error)
-    }
-}
-
 fn classify_io_error(error: anyhow::Error) -> ServeError {
     if let Some(io_err) = error.downcast_ref::<io::Error>()
         && !matches!(
@@ -1197,6 +1167,8 @@ impl Drop for SigTermGuard {
     }
 }
 
+/// Every failure here counts as brief, because a lack of memory or file handles
+/// can look like a bad receipt. systemd limits how often it tries again.
 fn check_recovery(
     state: &Path,
     service_cgroup: &str,
@@ -1211,7 +1183,7 @@ fn check_recovery(
         uid,
         service_cgroup,
     )
-    .map_err(permanent_unless_shortage)?;
+    .map_err(ServeError::Transient)?;
     if adopted.is_empty() {
         return Ok((adopted, None));
     }
@@ -1285,7 +1257,7 @@ fn stop_service(
     let _ = fs::remove_file(sock_path);
     loop {
         match net::accept_with(&listener, SocketFlags::CLOEXEC) {
-            Ok(conn) => reject(&conn, b"cede: The service is stopping. Nothing started."),
+            Ok(conn) => reject(&conn, b"cede: The service is stopping and did not take this request, so it changed nothing."),
             Err(rustix::io::Errno::INTR) => {}
             Err(_) => break,
         }
@@ -1320,9 +1292,8 @@ fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, Serv
     let term = SigTermGuard::install().map_err(ServeError::Transient)?;
     prepare(state).map_err(classify_io_error)?;
     let (_owner, slot) = claim_locks(state)?;
-    memory().map_err(permanent_unless_shortage)?;
-    let (service_cgroup, service_limits) =
-        read_cgroup_limits().map_err(permanent_unless_shortage)?;
+    memory().map_err(ServeError::Transient)?;
+    let (service_cgroup, service_limits) = read_cgroup_limits().map_err(ServeError::Transient)?;
     if !scope::can_preserve_limits_for_new_scope(&service_cgroup, &service_limits) {
         return Err(ServeError::Permanent(anyhow::anyhow!(
             "The service cgroup {service_cgroup} has its own memory limit, which sibling job scopes would leave behind. Put MemoryMax and MemorySwapMax=0 on a systemd user slice instead: run 'systemctl --user set-property --runtime app-cede.slice MemoryMax=128M MemorySwapMax=0' and start cede serve inside 'systemd-run --user --scope --collect --slice=app-cede.slice -- cede serve'."
@@ -1425,16 +1396,6 @@ fn wait_for_handlers(service: &Arc<ServiceState>, timeout: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_brief_shortage_does_not_switch_the_service_off() {
-        for (errno, transient) in [(24, true), (12, true), (13, false)] {
-            let error = anyhow::Error::from(io::Error::from_raw_os_error(errno))
-                .context("Cannot open the job's cgroup.");
-            let got = matches!(permanent_unless_shortage(error), ServeError::Transient(_));
-            assert_eq!(got, transient, "errno {errno}");
-        }
-    }
 
     #[test]
     fn notify_socket_sends_pathname_and_abstract_datagrams() {

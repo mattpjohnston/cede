@@ -252,7 +252,7 @@ if [[ $base_has_hard_limit == 0 ]]; then
   systemd-run --user --scope --quiet --collect --slice="$base_slice" \
       --unit="$unit-high-only-serve" -p MemoryHigh=64M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- \
       "$bin" serve 2>"$state/high-only-serve.err" || rc=$?
-  test "$rc" = 78
+  test "$rc" = 1
   grep -F 'memory.high without a finite memory.max hard limit' "$state/high-only-serve.err" >/dev/null
   if grep -F -- '--limit-mib' "$state/high-only-serve.err"; then exit 1; fi
 else

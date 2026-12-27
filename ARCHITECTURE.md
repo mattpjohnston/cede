@@ -249,8 +249,8 @@ as its children. If the scope is empty or gone with cgroupfs mounted, Cede holds
 nothing and starts. Cede never writes a new outcome or replays a command, and
 `inspect` and `explain` say the result was lost when the service stopped. If
 Cede cannot tell because of an unreadable cgroup, missing cgroupfs, non-scope
-boundary, wrong host or user, unsupported schema, or bad JSON, it exits `78`
-untouched and names the file and resolution. A second crash adopts surviving
+boundary, wrong host or user, unsupported schema, or bad JSON, it changes no
+receipt, names the file and what to do, and exits `1`. A second crash adopts surviving
 scopes again. A restart forgets which job submitted which, so cancelling an
 adopted job does not stop jobs it submitted before the crash. Cancel those by
 their own ID. The lock does not reserve bytes across users.
@@ -262,9 +262,10 @@ refuses queued requests with a plain reason and final `aborted` receipts,
 leaves running and adopted job scopes alive, and exits `0`. `SIGINT` keeps its
 default OS termination. Clients whose running job outlives the service report
 that the outcome is unknown, name the receipt, and warn not to retry
-automatically. Startup refusals that a restart cannot fix exit `78` to match
-systemd `RestartPreventExitStatus=78`, while transient lock, setup, and runtime
-errors exit `1`.
+automatically. A refusal that a restart certainly cannot fix exits `78`, to match
+systemd `RestartPreventExitStatus=78`. Every other failure exits `1`, including
+any failure to check saved jobs, because a brief lack of memory or file handles
+can look like a bad receipt.
 
 ## Service runtime threads
 
