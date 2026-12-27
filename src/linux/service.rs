@@ -12,7 +12,9 @@ use super::{
 };
 use crate::{
     receipt::{UnsupportedSchema, now_unix_ms, read_receipt_file, receipt_files, scan_receipts},
-    view::{ActionPermission, CancelReport, ServiceHealth, StatusReport, WorkloadView},
+    view::{
+        ActionPermission, CancelReport, GuardHealth, ServiceHealth, StatusReport, WorkloadView,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use cede::{
@@ -115,7 +117,11 @@ enum ControlRequest {
 
 #[derive(Serialize, Deserialize)]
 enum ControlReply {
-    Pong { cancel_authorized: bool },
+    Pong {
+        cancel_authorized: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guard: Option<GuardHealth>,
+    },
     Status(Box<StatusReport>),
     Inspect(Option<Box<WorkloadView>>),
     InspectLive(Option<Box<InspectReply>>),
@@ -497,15 +503,16 @@ fn read_owner_token(state: &Path) -> Result<String> {
     Ok(fs::read_to_string(path)?.trim().to_owned())
 }
 
-pub fn ping_service(state: &Path) -> Result<(ServiceHealth, bool)> {
+pub fn ping_service(state: &Path) -> Result<(ServiceHealth, bool, Option<GuardHealth>)> {
     let token = read_owner_token(state).ok();
     match send_control_optional(state, &ControlRequest::Ping { token }) {
-        Ok(Some(ControlReply::Pong { cancel_authorized })) => {
-            Ok((ServiceHealth::Running, cancel_authorized))
-        }
-        Ok(None) => Ok((ServiceHealth::Stopped, false)),
+        Ok(Some(ControlReply::Pong {
+            cancel_authorized,
+            guard,
+        })) => Ok((ServiceHealth::Running, cancel_authorized, guard)),
+        Ok(None) => Ok((ServiceHealth::Stopped, false, None)),
         Err(error) if is_protocol_version_mismatch(&error) => Err(error),
-        Ok(Some(_)) | Err(_) => Ok((ServiceHealth::Unreachable, false)),
+        Ok(Some(_)) | Err(_) => Ok((ServiceHealth::Unreachable, false, None)),
     }
 }
 
@@ -621,11 +628,12 @@ fn build_live_status(
         Ok(v) => v,
         Err(error) => return ControlReply::Error(format!("{error:#}")),
     };
-    let (total_reserved, mut workloads, holds, host_checks) = (
+    let (total_reserved, mut workloads, holds, host_checks, guard) = (
         snap.total_reserved,
         snap.workloads,
         snap.holds,
         snap.host_checks,
+        snap.guard,
     );
     let (cgroup, enforced_limits) = match read_cgroup_limits() {
         Ok(v) => v,
@@ -681,6 +689,7 @@ fn build_live_status(
         stale: false,
         service_state: ServiceHealth::Running,
         service_cgroup: Some(cgroup),
+        guard,
         enforced_limits,
         binding_limit,
         total_reserved_bytes: Some(total_reserved.bytes),
@@ -755,6 +764,7 @@ fn handle_control(payload: &[u8], service: &ServiceState) -> ControlReply {
     match request {
         ControlRequest::Ping { token } => ControlReply::Pong {
             cancel_authorized: token_matches(token.as_deref()),
+            guard: service.runtime.guard_health(),
         },
         ControlRequest::Status { token } => {
             build_live_status(service, host, uid, now_ms, token_matches(token.as_deref()))
@@ -1288,6 +1298,7 @@ fn stop_service(
         }
     }
     wait_for_handlers(service, Duration::from_secs(5));
+    service.runtime.wait_guard_stopped(Duration::from_secs(2));
     if let Some(error) = service.runtime.fatal_error() {
         return Err(ServeError::Transient(anyhow::anyhow!("{error}")));
     }

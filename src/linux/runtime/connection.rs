@@ -516,12 +516,18 @@ pub(super) fn drive_job_commands(
                     continue;
                 };
                 if health.is_exiting() {
+                    if let Some(cg) = &driver.job_cgroup {
+                        cg.thaw();
+                    }
                     prep.abort();
                     drop_guard.armed = false;
                     return Err(health.stopped_error());
                 }
                 let scope_path = prep.boundary.cgroup.clone();
                 if let Err(error) = caller.recheck_placement(&scope_path) {
+                    if let Some(cg) = &driver.job_cgroup {
+                        cg.thaw();
+                    }
                     prep.abort();
                     let message = format!("{error:#}");
                     last_error = Some(message.clone());
@@ -539,6 +545,9 @@ pub(super) fn drive_job_commands(
                 // Check service health immediately before releasing GO so a
                 // buffered ReleaseGo from a dead owner cannot start a command.
                 if health.is_exiting() {
+                    if let Some(cg) = &driver.job_cgroup {
+                        cg.thaw();
+                    }
                     prep.abort();
                     drop_guard.armed = false;
                     return Err(health.stopped_error());
@@ -636,6 +645,9 @@ pub(super) fn drive_job_commands(
                     drop_guard.armed = false;
                     return Err(health.stopped_error());
                 }
+            }
+            JobCommand::Diagnostic(message) => {
+                announce(RunNotice::Diagnostic(&message));
             }
             JobCommand::Notify(notice) => match notice {
                 ClientNotice::Admitted(_) => {
@@ -810,20 +822,20 @@ pub(super) fn watch_running_job(
     let mut exit_sent = false;
     let mut teardown_deadline: Option<Instant> = None;
     let mut torn_down_sent = false;
-    let mut on_slow = |note: &str| {
-        let _ = writeln!(std::io::stderr(), "{note}");
-        announce(RunNotice::Diagnostic(note));
-    };
 
     let report = |status, watch: &mut MemoryWatch| {
         report_child_exit(job_id, status, cgroup, watch, owner_tx)
     };
 
-    if let Some(sigterm) = initial_teardown {
+    let begin_teardown = |sigterm: bool| {
+        cgroup.thaw();
         if sigterm && !cgroup.is_empty().unwrap_or(false) {
             cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
         }
-        teardown_deadline = Some(Instant::now() + TEARDOWN_GRACE);
+        Instant::now() + TEARDOWN_GRACE
+    };
+    if let Some(sigterm) = initial_teardown {
+        teardown_deadline = Some(begin_teardown(sigterm));
     }
 
     loop {
@@ -832,19 +844,13 @@ pub(super) fn watch_running_job(
         }
         loop {
             match job_rx.try_recv() {
+                Ok(JobCommand::Diagnostic(message)) => announce(RunNotice::Diagnostic(&message)),
                 Ok(JobCommand::Teardown { sigterm }) => {
-                    if teardown_deadline.is_none() {
-                        if sigterm && !cgroup.is_empty().unwrap_or(false) {
-                            cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
-                        }
-                        teardown_deadline = Some(Instant::now() + TEARDOWN_GRACE);
-                    }
+                    teardown_deadline.get_or_insert_with(|| begin_teardown(sigterm));
                 }
                 Ok(other) => pending_commands.push_back(other),
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    return Err(WatchError::SchedulerStopped);
-                }
+                Err(TryRecvError::Disconnected) => return Err(WatchError::SchedulerStopped),
             }
         }
         if !exit_sent {
@@ -861,7 +867,13 @@ pub(super) fn watch_running_job(
             let empty = if matches!(cgroup.is_empty(), Ok(true)) {
                 true
             } else if Instant::now() >= deadline {
-                if cgroup.kill_and_wait_empty(&mut on_slow).is_err() {
+                if cgroup
+                    .kill_and_wait_empty(|note: &str| {
+                        let _ = writeln!(std::io::stderr(), "{note}");
+                        announce(RunNotice::Diagnostic(note));
+                    })
+                    .is_err()
+                {
                     return Err(WatchError::JobLost(anyhow::anyhow!(
                         "Cede could not confirm that the cgroup is empty. Keeping the memory reservation."
                     )));

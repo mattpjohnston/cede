@@ -1,6 +1,7 @@
 //! Single-owner scheduler runtime split into owner loop, connection side, presentation, and sampler.
 mod cleanup;
 mod connection;
+mod guard;
 #[cfg(test)]
 mod ordering_tests;
 mod owner;
@@ -19,7 +20,7 @@ use super::{
 };
 use crate::{
     receipt::{Boundary, HoldRecord, Memory, Receipt, Reserved as ReceiptReserved, Termination},
-    view::{CancelReport, HostChecks, WorkloadView},
+    view::{CancelReport, GuardHealth, HostChecks, WorkloadView},
 };
 use anyhow::{Context, Result};
 use cede::scheduler::{
@@ -50,8 +51,11 @@ pub struct AdoptedJob {
     pub cgroup: Arc<JobCgroup>,
 }
 
-pub(super) struct StartupAdoption {
+struct StartupAdoption {
     pub jobs: Vec<AdoptedJob>,
+    pub guard: Option<guard::GuardHandle>,
+    pub initial_guard_health: Option<GuardHealth>,
+    pub shared_guard_health: Arc<Mutex<Option<GuardHealth>>>,
     pub ready_tx: mpsc::SyncSender<()>,
 }
 
@@ -79,6 +83,7 @@ pub(super) enum SamplerMessage {
 
 pub(super) enum JobCommand {
     Queued(QueueAnnouncement),
+    Diagnostic(String),
     Notify(ClientNotice),
     PrepareScope {
         reserved: ReceiptReserved,
@@ -111,6 +116,7 @@ pub struct RuntimeStatus {
     pub workloads: Vec<WorkloadView>,
     pub holds: Vec<HoldRecord>,
     pub host_checks: Option<HostChecks>,
+    pub guard: Option<GuardHealth>,
 }
 
 pub(super) enum ControlAction {
@@ -119,6 +125,7 @@ pub(super) enum ControlAction {
         workloads: Vec<(WorkloadView, bool)>,
         holds: Vec<HoldRecord>,
         host_checks: Option<HostChecks>,
+        guard: Option<GuardHealth>,
     },
     Inspect(Option<(Box<InspectReply>, bool)>),
     SignalScope {
@@ -214,6 +221,22 @@ pub(super) enum OwnerMessage {
     },
     WorkerDied(JobId),
     SamplerDied(String),
+    GuardHealth(GuardHealth),
+    GuardPaused {
+        id: JobId,
+        at_ms: u64,
+    },
+    GuardResumed {
+        id: JobId,
+        at_ms: u64,
+    },
+    GuardStopped {
+        id: JobId,
+        at_ms: u64,
+    },
+    GuardDied {
+        at_ms: u64,
+    },
     ServiceStop,
     #[cfg(test)]
     PanicForTest,
@@ -315,6 +338,8 @@ pub struct Runtime {
     sampler_tx: mpsc::Sender<SamplerMessage>,
     disk_prober: Arc<DiskProber>,
     health: Arc<RuntimeHealth>,
+    guard_health: Arc<Mutex<Option<GuardHealth>>>,
+    guard_done: Mutex<Option<mpsc::Receiver<()>>>,
     next_connection_id: AtomicU64,
     next_reply_id: AtomicU64,
 }
@@ -328,6 +353,9 @@ impl Runtime {
     ) -> Result<Self> {
         let host = hostname()?;
         let uid = getuid().as_raw();
+        for job in &adopted {
+            job.cgroup.thaw();
+        }
         let health = Arc::new(RuntimeHealth::new()?);
         let (owner_tx, owner_rx) = mpsc::channel();
         let (sampler_tx, sampler_rx) = mpsc::channel();
@@ -355,11 +383,25 @@ impl Runtime {
                 );
             })
             .context("Cannot start the sampler thread.")?;
+
+        let (guard_handle, initial_guard_health, guard_done_rx) = if cfg!(test) {
+            (None, None, None)
+        } else {
+            let exe = std::env::current_exe()
+                .context("Cannot locate the Cede executable for the memory guard.")?;
+            let (handle, initial, done_rx) = guard::start_guard_supervisor(exe, owner_tx.clone())?;
+            (Some(handle), Some(initial), Some(done_rx))
+        };
+        let shared_guard_health = Arc::new(Mutex::new(initial_guard_health.clone()));
+
         let owner_health = Arc::clone(&health);
         let owner_self_tx = owner_tx.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(0);
         let startup = StartupAdoption {
             jobs: adopted,
+            guard: guard_handle,
+            initial_guard_health,
+            shared_guard_health: Arc::clone(&shared_guard_health),
             ready_tx,
         };
         #[cfg(test)]
@@ -395,9 +437,29 @@ impl Runtime {
             sampler_tx: test_sampler_tx,
             disk_prober,
             health,
+            guard_health: shared_guard_health,
+            guard_done: Mutex::new(guard_done_rx),
             next_connection_id: AtomicU64::new(0),
             next_reply_id: AtomicU64::new(0),
         })
+    }
+
+    pub fn guard_health(&self) -> Option<GuardHealth> {
+        self.guard_health
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn wait_guard_stopped(&self, timeout: std::time::Duration) {
+        let rx = self
+            .guard_done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(rx) = rx {
+            let _ = rx.recv_timeout(timeout);
+        }
     }
 
     pub fn shutdown_fd(&self) -> &OwnedFd {
@@ -452,6 +514,7 @@ impl Runtime {
             mut workloads,
             holds,
             host_checks,
+            guard,
         } = control_rx.recv().map_err(|_| self.control_error())?
         else {
             anyhow::bail!("Unexpected status reply from scheduler.");
@@ -467,6 +530,7 @@ impl Runtime {
             workloads: workloads.into_iter().map(|(view, _)| view).collect(),
             holds,
             host_checks,
+            guard,
         })
     }
 

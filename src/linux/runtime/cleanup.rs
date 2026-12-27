@@ -39,6 +39,7 @@ pub(super) fn teardown_cgroup(
     if cgroup.is_empty()? {
         return Ok(());
     }
+    cgroup.thaw();
     if sigterm {
         cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
     }
@@ -171,6 +172,7 @@ pub(super) fn signal_scope_once(
     cgroup: &JobCgroup,
     pidfd: Option<&OwnedFd>,
 ) {
+    cgroup.thaw();
     let others: Vec<u32> = cgroup
         .processes()
         .unwrap_or_default()

@@ -589,6 +589,26 @@ pub struct WaitRecord {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardPauseRecord {
+    pub count: u32,
+    pub total_ms: u64,
+}
+
+impl GuardPauseRecord {
+    pub fn sentence(self) -> String {
+        let times = if self.count == 1 {
+            "1 time".to_owned()
+        } else {
+            format!("{} times", self.count)
+        };
+        format!(
+            "The memory guard paused this job {times} for {}.",
+            format_wait_ms(self.total_ms)
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminationCause {
     JobLimit,
@@ -596,6 +616,7 @@ pub enum TerminationCause {
     SystemdOomd,
     Memory,
     OwnerCancel,
+    MemoryGuard,
 }
 
 impl TerminationCause {
@@ -606,6 +627,7 @@ impl TerminationCause {
                 "Check what changed, then wait or run less at once before you retry."
             }
             Self::OwnerCancel => "Check what changed before you decide whether to run it again.",
+            Self::MemoryGuard => "Check what changed, then run it again when the PC is less busy.",
         }
     }
 }
@@ -667,6 +689,10 @@ impl Termination {
             TerminationCause::OwnerCancel => {
                 "The owner cancelled this job before it exited.".to_owned()
             }
+            TerminationCause::MemoryGuard => {
+                "Cede stopped this job because the PC was still short of memory after pausing it."
+                    .to_owned()
+            }
         }
     }
 }
@@ -692,6 +718,8 @@ pub struct Receipt {
     pub hold: Option<HoldRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<Termination>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_pause: Option<GuardPauseRecord>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -1483,6 +1511,21 @@ impl Receipt {
         Ok(())
     }
 
+    fn validate_guard_pause(&self) -> Result<()> {
+        let Some(gp) = self.guard_pause else {
+            return Ok(());
+        };
+        ensure!(
+            gp.count > 0
+                && matches!(
+                    self.outcome,
+                    Outcome::Exited { .. } | Outcome::Signaled { .. }
+                ),
+            "The guard pause record disagrees with the receipt."
+        );
+        Ok(())
+    }
+
     pub fn validate(&self, id: Uuid) -> Result<()> {
         ensure!(
             self.id == id && self.schema == CURRENT_SCHEMA,
@@ -1495,6 +1538,7 @@ impl Receipt {
         self.validate_recheck_memory()?;
         self.validate_hold()?;
         self.validate_termination()?;
+        self.validate_guard_pause()?;
         // A busy slot takes precedence over headroom.
         let fits = budget.decide(self.requested_bytes, true) == Decision::Admit;
         let consistent = match self.outcome {
@@ -1805,6 +1849,12 @@ impl Receipt {
     #[cfg(target_os = "linux")]
     pub fn format_termination_notice(&self) -> Option<String> {
         let termination = self.termination.as_ref()?;
+        if termination.cause == TerminationCause::MemoryGuard {
+            return Some(
+                "cede: Stopped this job because the PC was still short of memory after pausing it. Files may have changed. Check what changed, then run it again when the PC is less busy."
+                    .to_owned(),
+            );
+        }
         Some(format!(
             "cede: {} Files may have changed. {}",
             termination.sentence(),
@@ -1970,6 +2020,9 @@ impl Receipt {
                 format_wait_ms(waited_ms),
                 HoldRecord::wait_phrase(wait.reason, self.hold.as_ref())
             )?;
+        }
+        if let Some(gp) = self.guard_pause {
+            write!(f, "\n{}", gp.sentence())?;
         }
         if self.memory.reserved_bytes > 0 {
             write!(

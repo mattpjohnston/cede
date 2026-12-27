@@ -114,6 +114,8 @@ enum Action {
     },
     #[command(name = "__enter-scope", hide = true)]
     EnterScope,
+    #[command(name = "__guard", hide = true)]
+    Guard,
 }
 
 fn read_receipt_if_present(state: &Path, id: Uuid) -> Result<Option<Receipt>> {
@@ -190,8 +192,44 @@ fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
     }
 }
 
+fn execute_guard() -> Result<u8> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::guard_proc::run()
+    }
+    #[cfg(not(target_os = "linux"))]
+    anyhow::bail!("The Linux memory guard requires Linux.")
+}
+
+fn execute_cancel(
+    state: &Path,
+    id: Uuid,
+    json: bool,
+    expect_pid: Option<u32>,
+    expect_start_ticks: Option<u64>,
+) -> Result<u8> {
+    #[cfg(target_os = "linux")]
+    {
+        let report = linux::service::request_cancel(state, id, expect_pid, expect_start_ticks)?;
+        if json {
+            println!("{}", serde_json::to_string(&report)?);
+        } else {
+            println!("{report}");
+        }
+        Ok(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, id, json, expect_pid, expect_start_ticks);
+        anyhow::bail!("Cancelling a workload requires the Linux Cede service.")
+    }
+}
+
 fn execute() -> Result<u8> {
     let cli = Cli::parse();
+    if matches!(cli.action, Action::Guard) {
+        return execute_guard();
+    }
     let Some(state_root) = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -236,24 +274,7 @@ fn execute() -> Result<u8> {
             json,
             expect_pid,
             expect_start_ticks,
-        } => {
-            #[cfg(target_os = "linux")]
-            {
-                let report =
-                    linux::service::request_cancel(&state, id, expect_pid, expect_start_ticks)?;
-                if json {
-                    println!("{}", serde_json::to_string(&report)?);
-                } else {
-                    println!("{report}");
-                }
-                Ok(0)
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = (id, json, expect_pid, expect_start_ticks);
-                anyhow::bail!("Cancelling a workload requires the Linux Cede service.")
-            }
-        }
+        } => execute_cancel(&state, id, json, expect_pid, expect_start_ticks),
         Action::Serve { max_running } => {
             #[cfg(target_os = "linux")]
             {
@@ -291,6 +312,7 @@ fn execute() -> Result<u8> {
             #[cfg(not(target_os = "linux"))]
             anyhow::bail!("The Linux scope helper requires Linux.")
         }
+        Action::Guard => unreachable!(),
     }
 }
 
@@ -386,6 +408,7 @@ fn execute_doctor(state: &Path, json: bool) -> Result<u8> {
             swap_controller_ok: false,
             systemd_user_ok: false,
             service_state: view::ServiceHealth::Unsupported,
+            guard: None,
             enforced_limits: Vec::new(),
             pause: receipt::pause_hold_record(&receipt::read_pause_file(state)),
             host_checks: None,

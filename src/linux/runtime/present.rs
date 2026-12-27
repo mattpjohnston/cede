@@ -1,6 +1,6 @@
 //! Pure translation from scheduler state to receipts, workload views, and control replies.
 use super::{
-    ControlAction,
+    ControlAction, boottime_nanos,
     owner::{ControlWaiter, OwnerJob, PendingControl, SampleSnapshot},
 };
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
         Boundary, CURRENT_SCHEMA, HoldRecord, Memory, Outcome as ReceiptOutcome, Reason, Receipt,
         Reserved as ReceiptReserved, WaitReason, WaitResolution, now_unix_ms,
     },
-    view::{ActionPermission, CancelReport, HostChecks, WorkloadState, WorkloadView},
+    view::{ActionPermission, CancelReport, GuardHealth, HostChecks, WorkloadState, WorkloadView},
 };
 use cede::scheduler::{
     ControlSnapshot, JobId, JobPhase, JobView, Outcome as SchedOutcome, PoolId,
@@ -162,6 +162,7 @@ pub(super) fn build_receipt(
                 outcome: ReceiptOutcome::Uncollected,
                 hold,
                 termination: None,
+                guard_pause: None,
             };
             meta.reading = Some(reading);
             meta.uncollected_receipt = Some(receipt.clone());
@@ -173,6 +174,12 @@ pub(super) fn build_receipt(
                 base.recheck_memory.clone_from(&meta.recheck_memory);
                 base.outcome = receipt_outcome_from_scheduler(outcome);
                 base.termination.clone_from(&meta.termination);
+                if matches!(
+                    base.outcome,
+                    ReceiptOutcome::Exited { .. } | ReceiptOutcome::Signaled { .. }
+                ) {
+                    base.guard_pause = meta.guard_pause_record(boottime_nanos() / 1_000_000);
+                }
                 meta.finalizing_receipt = Some(base.clone());
                 base
             } else {
@@ -300,6 +307,7 @@ pub(super) fn build_receipt(
                     outcome: receipt_outcome_from_scheduler(outcome),
                     hold,
                     termination: None,
+                    guard_pause: None,
                 };
                 meta.finalizing_receipt = Some(receipt.clone());
                 receipt
@@ -376,6 +384,8 @@ pub(super) fn build_job_view(
             let active = ActiveWorkload {
                 id: meta.uuid,
                 state,
+                paused: meta.guard_paused_since_ms.is_some(),
+                guard_pause: meta.guard_pause_record(boottime_nanos() / 1_000_000),
                 requested_bytes: meta.requested_bytes,
                 memory: meta.reading.as_ref().map(|reading| &reading.memory),
                 boundary: meta.reading.as_ref().map(|reading| &reading.boundary),
@@ -403,6 +413,7 @@ pub(super) fn send_control_reply(
     state: &SchedulerState,
     jobs: &BTreeMap<JobId, OwnerJob>,
     latest_host_obs: Option<&HostObservation>,
+    guard: Option<GuardHealth>,
     waiter: ControlWaiter,
     snapshot: ControlSnapshot,
 ) {
@@ -444,6 +455,7 @@ pub(super) fn send_control_reply(
                 workloads,
                 holds,
                 host_checks,
+                guard,
             });
         }
         (

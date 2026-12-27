@@ -78,6 +78,8 @@ pub(super) fn start_mock_runtime() -> MockRuntime {
         sampler_tx,
         disk_prober: Arc::new(crate::linux::host::DiskProber::new()),
         health,
+        guard_health: Arc::new(Mutex::new(None)),
+        guard_done: Mutex::new(None),
         next_connection_id: AtomicU64::new(0),
         next_reply_id: AtomicU64::new(0),
     };

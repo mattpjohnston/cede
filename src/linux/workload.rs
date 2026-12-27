@@ -2,8 +2,8 @@
 use super::read_limits_for_cgroup_path;
 use crate::{
     receipt::{
-        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, HoldRecord, Memory, Outcome, Reason,
-        Receipt, WaitReason, WaitRecord, WaitResolution,
+        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, GuardPauseRecord, HoldRecord, Memory,
+        Outcome, Reason, Receipt, WaitReason, WaitRecord, WaitResolution,
     },
     view::{ActionPermission, QueueWaitView, WorkloadState, WorkloadView},
 };
@@ -56,6 +56,8 @@ impl QueueAnnouncement {
 pub(super) struct ActiveWorkload<'a> {
     pub id: Uuid,
     pub state: WorkloadState,
+    pub paused: bool,
+    pub guard_pause: Option<GuardPauseRecord>,
     pub requested_bytes: NonZeroU64,
     pub memory: Option<&'a Memory>,
     pub boundary: Option<&'a Boundary>,
@@ -128,6 +130,7 @@ pub(super) fn active_view(
         observed_at_unix_ms: now_ms,
         stale: true,
         state: workload.state,
+        paused: workload.paused.then_some(true),
         permissions,
         requested_bytes: workload.requested_bytes,
         enforced_limits: workload.memory.map_or_else(Vec::new, |m| m.limits.clone()),
@@ -141,6 +144,7 @@ pub(super) fn active_view(
         outcome: None,
         hold: workload.hold.cloned(),
         termination: None,
+        guard_pause: workload.guard_pause,
     }
 }
 
@@ -165,6 +169,7 @@ pub(super) fn starting_snapshot(
         outcome: Outcome::Uncollected,
         hold: workload.hold.cloned(),
         termination: None,
+        guard_pause: None,
     })
 }
 
@@ -213,6 +218,7 @@ pub(super) fn queued_snapshot(queued: &QueuedWorkload<'_>, host: &str, actor: u3
         },
         hold: queued.hold.cloned(),
         termination: None,
+        guard_pause: None,
     }
 }
 
@@ -288,5 +294,6 @@ pub(super) fn wait_receipt(
         outcome,
         hold,
         termination: None,
+        guard_pause: None,
     }
 }

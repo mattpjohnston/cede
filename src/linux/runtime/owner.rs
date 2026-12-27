@@ -5,6 +5,7 @@ use super::{
     AdoptedJob, ControlAction, DiskTarget, JobCommand, OwnerMessage, RuntimeHealth, SamplerMessage,
     ScopeTarget, StartupAdoption, boottime_nanos,
     cleanup::spawn_detached_cleanup,
+    guard::{GuardCommand, GuardHandle},
     present::{
         JobReading, build_receipt, sample_reading, send_control_reply, to_receipt_reserved,
         update_queued_snapshots,
@@ -16,9 +17,10 @@ use crate::{
         workload::QueueAnnouncement,
     },
     receipt::{
-        Boundary, GroupLimit, HoldRecord, Memory, Receipt, Termination, TerminationCause,
-        WaitReason, WaitRecord, WaitResolution, now_unix_ms,
+        Boundary, GroupLimit, GuardPauseRecord, HoldRecord, Memory, Receipt, Termination,
+        TerminationCause, WaitReason, WaitRecord, WaitResolution, now_unix_ms,
     },
+    view::GuardHealth,
 };
 use cede::{
     is_same_or_descendant,
@@ -33,12 +35,16 @@ use std::{
     os::fd::OwnedFd,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{self, RecvTimeoutError},
     },
     time::Duration,
 };
 use uuid::Uuid;
+
+const GUARD_PAUSED_LINE: &str =
+    "cede: Paused this job because the PC is short of memory. It will carry on by itself.";
+const GUARD_RESUMED_LINE: &str = "cede: Resumed.";
 
 pub(super) struct SampleSnapshot {
     pub memory_sample: MemorySample,
@@ -67,6 +73,26 @@ pub(super) struct OwnerJob {
     pub finalizing_receipt: Option<Receipt>,
     pub launch_error: Option<String>,
     pub termination: Option<Termination>,
+    pub guard_added: bool,
+    pub guard_paused_since_ms: Option<u64>,
+    pub guard_pause_count: u32,
+    pub guard_pause_total_ms: u64,
+    pub guard_stopped: bool,
+}
+
+impl OwnerJob {
+    pub fn guard_pause_record(&self, now_ms: u64) -> Option<GuardPauseRecord> {
+        if self.guard_pause_count == 0 {
+            return None;
+        }
+        let extra = self
+            .guard_paused_since_ms
+            .map_or(0, |since| now_ms.saturating_sub(since));
+        Some(GuardPauseRecord {
+            count: self.guard_pause_count,
+            total_ms: self.guard_pause_total_ms.saturating_add(extra),
+        })
+    }
 }
 
 pub(super) struct ControlWaiter {
@@ -110,6 +136,9 @@ struct Owner {
     controls: BTreeMap<ReplyId, ControlWaiter>,
     latest_sample: Option<SampleSnapshot>,
     latest_host_obs: Option<HostObservation>,
+    guard: Option<GuardHandle>,
+    guard_health: Option<GuardHealth>,
+    shared_guard_health: Option<Arc<Mutex<Option<GuardHealth>>>>,
     active_slot_hold: Option<u64>,
     released_slot_hold: u64,
     fatal_stop: bool,
@@ -120,6 +149,7 @@ struct Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        self.stop_guard();
         // Record health before waking stop_fds or dropping job channels so
         // woken connection threads always see the final state immediately.
         if self.clean_exit {
@@ -182,8 +212,76 @@ impl Owner {
                     finalizing_receipt: None,
                     launch_error: None,
                     termination: None,
+                    guard_added: false,
+                    guard_paused_since_ms: None,
+                    guard_pause_count: 0,
+                    guard_pause_total_ms: 0,
+                    guard_stopped: false,
                 },
             );
+            self.add_to_guard(id);
+        }
+    }
+
+    fn add_to_guard(&mut self, id: JobId) {
+        let Some(ref guard) = self.guard else {
+            return;
+        };
+        let parent = self
+            .state
+            .jobs()
+            .get(&id)
+            .and_then(|j| j.req.parent)
+            .and_then(|pid| self.jobs.get(&pid))
+            .map(|pm| pm.uuid);
+        let Some(meta) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        if meta.guard_added {
+            return;
+        }
+        let scope = meta
+            .live
+            .as_ref()
+            .map(|live| live.scope.clone())
+            .or_else(|| meta.reading.as_ref().map(|r| r.boundary.cgroup.clone()));
+        let (Some(scope), Some(cgroup)) = (scope, meta.cgroup.clone()) else {
+            return;
+        };
+        meta.guard_added = true;
+        guard.send(GuardCommand::Add {
+            id,
+            uuid: meta.uuid,
+            scope,
+            parent,
+            cgroup,
+        });
+    }
+
+    fn remove_from_guard(&mut self, id: JobId) {
+        let Some(meta) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        if meta.guard_added {
+            meta.guard_added = false;
+            if let Some(ref guard) = self.guard {
+                guard.send(GuardCommand::Remove {
+                    id,
+                    uuid: meta.uuid,
+                });
+            }
+        }
+        if let Some(since) = meta.guard_paused_since_ms.take() {
+            let now_ms = boottime_nanos() / 1_000_000;
+            meta.guard_pause_total_ms = meta
+                .guard_pause_total_ms
+                .saturating_add(now_ms.saturating_sub(since));
+        }
+    }
+
+    fn stop_guard(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.send(GuardCommand::Stop);
         }
     }
 
@@ -335,6 +433,7 @@ impl Owner {
                     }
                 }
                 Effect::ReleaseGo(id, reserved) => {
+                    self.add_to_guard(id);
                     if let Some(meta) = self.jobs.get(&id) {
                         let _ = meta.job_tx.send(JobCommand::ReleaseGo {
                             reserved: to_receipt_reserved(reserved),
@@ -342,6 +441,7 @@ impl Owner {
                     }
                 }
                 Effect::AbortScope(id) => {
+                    self.remove_from_guard(id);
                     if let Some(meta) = self.jobs.get(&id) {
                         Self::wake_job(meta, JobCommand::AbortScope);
                     }
@@ -372,6 +472,7 @@ impl Owner {
                     }
                 }
                 Effect::SignalScope(reply_id, id, live) => {
+                    self.remove_from_guard(id);
                     if let Some(waiter) = self.controls.get_mut(&reply_id)
                         && let Some(meta) = self.jobs.get(&id)
                     {
@@ -414,34 +515,37 @@ impl Owner {
                     scope,
                     sigterm,
                     runner,
-                } => match runner {
-                    TeardownRunner::JobThread => {
-                        if let Some(meta) = self.jobs.get(&id) {
-                            Self::wake_job(meta, JobCommand::Teardown { sigterm });
+                } => {
+                    self.remove_from_guard(id);
+                    match runner {
+                        TeardownRunner::JobThread => {
+                            if let Some(meta) = self.jobs.get(&id) {
+                                Self::wake_job(meta, JobCommand::Teardown { sigterm });
+                            }
+                        }
+                        TeardownRunner::DetachedCleanup => {
+                            let (cgroup, pidfd, stop_fd) =
+                                self.jobs.get_mut(&id).map_or((None, None, None), |meta| {
+                                    (meta.cgroup.clone(), meta.pidfd.take(), meta.stop_fd.take())
+                                });
+                            if let Err(message) = spawn_detached_cleanup(
+                                self.self_tx.clone(),
+                                id,
+                                &scope,
+                                cgroup,
+                                pidfd,
+                                stop_fd,
+                                sigterm,
+                                #[cfg(test)]
+                                &self.cleanup_test,
+                            ) {
+                                self.health.record_fatal(message);
+                                self.fatal_stop = true;
+                                return;
+                            }
                         }
                     }
-                    TeardownRunner::DetachedCleanup => {
-                        let (cgroup, pidfd, stop_fd) =
-                            self.jobs.get_mut(&id).map_or((None, None, None), |meta| {
-                                (meta.cgroup.clone(), meta.pidfd.take(), meta.stop_fd.take())
-                            });
-                        if let Err(message) = spawn_detached_cleanup(
-                            self.self_tx.clone(),
-                            id,
-                            &scope,
-                            cgroup,
-                            pidfd,
-                            stop_fd,
-                            sigterm,
-                            #[cfg(test)]
-                            &self.cleanup_test,
-                        ) {
-                            self.health.record_fatal(message);
-                            self.fatal_stop = true;
-                            return;
-                        }
-                    }
-                },
+                }
                 Effect::WatchPidfd(id) => {
                     if let Some(meta) = self.jobs.get(&id) {
                         let _ = meta.job_tx.send(JobCommand::WatchPidfd);
@@ -494,6 +598,7 @@ impl Owner {
                             &self.state,
                             &self.jobs,
                             self.latest_host_obs.as_ref(),
+                            self.guard_health.clone(),
                             waiter,
                             snapshot,
                         );
@@ -514,6 +619,7 @@ impl Owner {
             .filter(|id| !self.state.jobs().contains_key(id))
             .collect();
         for id in removed {
+            self.remove_from_guard(id);
             if let Some(meta) = self.jobs.remove(&id) {
                 let (job_tx, stop_fd, error_detail) = {
                     let OwnerJob {
@@ -596,6 +702,11 @@ impl Owner {
                         finalizing_receipt: None,
                         launch_error: None,
                         termination: None,
+                        guard_added: false,
+                        guard_paused_since_ms: None,
+                        guard_pause_count: 0,
+                        guard_pause_total_ms: 0,
+                        guard_stopped: false,
                     },
                 );
                 self.state.step(Event::RunSubmitted(
@@ -697,6 +808,7 @@ impl Owner {
                 recheck_memory,
                 message,
             } => {
+                self.remove_from_guard(id);
                 if let Some(meta) = self.jobs.get_mut(&id) {
                     meta.recheck_memory = recheck_memory.map(|memory| *memory);
                     meta.launch_error = Some(message);
@@ -711,20 +823,31 @@ impl Owner {
                 outcome,
                 termination,
             } => {
+                self.remove_from_guard(id);
                 let cancel_before_exit = matches!(
                     self.state.jobs().get(&id).map(|job| &job.phase),
                     Some(JobPhase::Running { cancel: true, .. } | JobPhase::AwaitingExit)
                 );
                 if let Some(meta) = self.jobs.get_mut(&id) {
-                    meta.termination = termination.or_else(|| {
-                        (cancel_before_exit
-                            && matches!(outcome, ExitOutcome::Exited(_) | ExitOutcome::Signaled(_)))
-                        .then_some(Termination::new(TerminationCause::OwnerCancel))
-                    });
+                    if meta.guard_stopped {
+                        meta.termination = Some(Termination::new(TerminationCause::MemoryGuard));
+                    } else {
+                        meta.termination = termination.or_else(|| {
+                            (cancel_before_exit
+                                && matches!(
+                                    outcome,
+                                    ExitOutcome::Exited(_) | ExitOutcome::Signaled(_)
+                                ))
+                            .then_some(Termination::new(TerminationCause::OwnerCancel))
+                        });
+                    }
                 }
                 self.state.step(Event::JobExited(id, outcome))
             }
-            OwnerMessage::ScopeTornDown(id) => self.state.step(Event::ScopeTornDown(id)),
+            OwnerMessage::ScopeTornDown(id) => {
+                self.remove_from_guard(id);
+                self.state.step(Event::ScopeTornDown(id))
+            }
             OwnerMessage::CancelRequested {
                 reply,
                 id,
@@ -811,13 +934,92 @@ impl Owner {
                     .insert(reply, ControlWaiter { control_tx, kind });
                 self.state.step(Event::ControlQuery(reply, query))
             }
-            OwnerMessage::WorkerDied(id) => self.state.step(Event::WorkerDied(id)),
+            OwnerMessage::WorkerDied(id) => {
+                self.remove_from_guard(id);
+                self.state.step(Event::WorkerDied(id))
+            }
             OwnerMessage::SamplerDied(reason) => {
                 self.health.record_fatal(reason);
                 self.fatal_stop = true;
                 return;
             }
-            OwnerMessage::ServiceStop => self.state.step(Event::ServiceStopRequested),
+            OwnerMessage::GuardHealth(guard_health) => {
+                if let Some(ref shared) = self.shared_guard_health {
+                    *shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(guard_health.clone());
+                }
+                self.guard_health = Some(guard_health);
+                return;
+            }
+            OwnerMessage::GuardPaused { id, at_ms } => {
+                let live_unpaused = matches!(
+                    self.state.jobs().get(&id).map(|j| &j.phase),
+                    Some(
+                        JobPhase::Starting { cancel: false, .. }
+                            | JobPhase::Running { cancel: false, .. }
+                            | JobPhase::Adopted { cancel: false, .. }
+                    )
+                );
+                if live_unpaused
+                    && let Some(meta) = self.jobs.get_mut(&id)
+                    && meta.guard_added
+                    && !meta.guard_stopped
+                    && meta.guard_paused_since_ms.is_none()
+                {
+                    meta.guard_paused_since_ms = Some(at_ms);
+                    meta.guard_pause_count = meta.guard_pause_count.saturating_add(1);
+                    Self::wake_job(meta, JobCommand::Diagnostic(GUARD_PAUSED_LINE.to_owned()));
+                }
+                return;
+            }
+            OwnerMessage::GuardResumed { id, at_ms } => {
+                if let Some(meta) = self.jobs.get_mut(&id)
+                    && let Some(since) = meta.guard_paused_since_ms.take()
+                {
+                    meta.guard_pause_total_ms = meta
+                        .guard_pause_total_ms
+                        .saturating_add(at_ms.saturating_sub(since));
+                    if !meta.guard_stopped {
+                        Self::wake_job(meta, JobCommand::Diagnostic(GUARD_RESUMED_LINE.to_owned()));
+                    }
+                }
+                return;
+            }
+            OwnerMessage::GuardStopped { id, at_ms } => {
+                if let Some(meta) = self.jobs.get_mut(&id) {
+                    meta.guard_stopped = true;
+                    meta.guard_added = false;
+                    if let Some(since) = meta.guard_paused_since_ms.take() {
+                        meta.guard_pause_total_ms = meta
+                            .guard_pause_total_ms
+                            .saturating_add(at_ms.saturating_sub(since));
+                    }
+                    meta.termination = Some(Termination::new(TerminationCause::MemoryGuard));
+                }
+                return;
+            }
+            OwnerMessage::GuardDied { at_ms } => {
+                for meta in self.jobs.values_mut() {
+                    if let Some(since) = meta.guard_paused_since_ms.take() {
+                        meta.guard_pause_total_ms = meta
+                            .guard_pause_total_ms
+                            .saturating_add(at_ms.saturating_sub(since));
+                        if !meta.guard_stopped {
+                            Self::wake_job(
+                                meta,
+                                JobCommand::Diagnostic(GUARD_RESUMED_LINE.to_owned()),
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+            OwnerMessage::ServiceStop => {
+                self.stop_guard();
+                self.state.step(Event::ServiceStopRequested)
+            }
             #[cfg(test)]
             OwnerMessage::PanicForTest => {
                 panic!("simulated scheduler owner thread failure");
@@ -855,6 +1057,9 @@ pub(super) fn owner_loop(
         controls: BTreeMap::new(),
         latest_sample: None,
         latest_host_obs: None,
+        guard: None,
+        guard_health: None,
+        shared_guard_health: None,
         active_slot_hold: None,
         released_slot_hold: 0,
         fatal_stop: false,
@@ -862,7 +1067,17 @@ pub(super) fn owner_loop(
         #[cfg(test)]
         cleanup_test,
     };
-    if let Some(StartupAdoption { jobs, ready_tx }) = startup {
+    if let Some(StartupAdoption {
+        jobs,
+        guard,
+        initial_guard_health,
+        shared_guard_health,
+        ready_tx,
+    }) = startup
+    {
+        owner.guard = guard;
+        owner.guard_health = initial_guard_health;
+        owner.shared_guard_health = Some(shared_guard_health);
         owner.adopt_jobs(jobs);
         drop(ready_tx);
     }
