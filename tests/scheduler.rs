@@ -1,8 +1,8 @@
 use cede::scheduler::{
-    ClientNotice, ConnId, ControlSnapshot, DEFAULT_MAX_RUNNING, DEFAULT_PACE_INTERVAL_NS, Effect,
-    Event, ExitOutcome, Job, JobId, JobPhase, JobView, MAX_NESTED_EXTRA, MAX_WAITING, Outcome,
-    PoolId, QueryKind, ReplyId, Reserved, RunRequest, Sample, SavePhase, SchedulerConfig,
-    SchedulerState, ScopeInfo, TeardownRunner,
+    CancelSource, ClientNotice, ConnId, ControlSnapshot, DEFAULT_MAX_RUNNING,
+    DEFAULT_PACE_INTERVAL_NS, Effect, Event, ExitOutcome, Job, JobId, JobPhase, JobView,
+    MAX_NESTED_EXTRA, MAX_WAITING, Outcome, PoolId, QueryKind, ReplyId, Reserved, RunRequest,
+    Sample, SavePhase, SchedulerConfig, SchedulerState, ScopeInfo, TeardownRunner,
 };
 use cede::{
     ActiveHold, DISK_FLOOR_BYTES, DISK_FLOOR_PCT, DiskReading, DiskSpace, DiskTarget, GroupMemory,
@@ -64,6 +64,13 @@ fn req(id: u128, parent: Option<u128>, bytes: u64, wait_ms: u64) -> RunRequest {
         requested_bytes: NonZeroU64::new(bytes).expect("nonzero"),
         limit_bytes: None,
         wait_ms,
+        stop_on_disconnect: false,
+    }
+}
+fn req_stop(id: u128, parent: Option<u128>, bytes: u64, wait_ms: u64) -> RunRequest {
+    RunRequest {
+        stop_on_disconnect: true,
+        ..req(id, parent, bytes, wait_ms)
     }
 }
 fn ev_sample(sample_gen: u64, sample: Sample, boot_ns: u64) -> Event {
@@ -442,6 +449,9 @@ impl TraceGen {
                 if self.range(4) == 0 {
                     r.limit_bytes = NonZeroU64::new((self.range(6) + 2) * unit);
                 }
+                if self.range(3) == 0 {
+                    r.stop_on_disconnect = true;
+                }
                 Event::RunSubmitted(ConnId(self.range(8) + 1), r)
             }
             3..=5 => self.effect_ev(d, true),
@@ -804,6 +814,84 @@ impl RefModel {
             _ => false,
         }
     }
+    fn check_disconnect(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>, conn: ConnId) {
+        let pre = ctx.pre.jobs();
+        let roots: Vec<JobId> = pre
+            .iter()
+            .filter(|(_, pj)| {
+                pj.conn == Some(conn) && pj.req.stop_on_disconnect && !ctx.pre.is_stopping()
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        if roots.is_empty() {
+            let same = ctx.fx.is_empty()
+                && st.sample_gen() == ctx.pre.sample_gen()
+                && st.queue(PoolId::DEFAULT) == ctx.pre.queue(PoolId::DEFAULT)
+                && pre.iter().all(|(id, pj)| st.jobs()[id].phase == pj.phase);
+            ctx.ok(same, "disconnect changed state");
+            return;
+        }
+        for id in roots {
+            let cur = st.jobs().get(&id).map(|j| &j.phase);
+            match &pre[&id].phase {
+                JobPhase::Pending(_) => {
+                    ctx.ok(cur.is_none(), "pending stop_on_disconnect stayed");
+                    self.never_start.insert(id);
+                    self.done.insert(id);
+                }
+                JobPhase::Queued(_) => {
+                    ctx.ok(
+                        saved(ctx.fx, id.0, Outcome::Cancelled),
+                        "queued stop_on_disconnect not cancelled",
+                    );
+                    self.check_desc(st, ctx, id, true);
+                }
+                JobPhase::Preparing(None) => {
+                    ctx.ok(
+                        matches!(cur, Some(JobPhase::Preparing(Some(Outcome::LaunchFailed))))
+                            && ctx.fx.contains(&Effect::AbortScope(id)),
+                        "preparing stop_on_disconnect not aborted",
+                    );
+                    self.check_desc(st, ctx, id, true);
+                }
+                JobPhase::Persisting(_, None) => {
+                    ctx.ok(
+                        matches!(
+                            cur,
+                            Some(JobPhase::Persisting(_, Some(Outcome::LaunchFailed)))
+                        ),
+                        "persisting stop_on_disconnect not marked abort",
+                    );
+                    self.check_desc(st, ctx, id, true);
+                }
+                JobPhase::Releasing(_) => {
+                    ctx.ok(
+                        matches!(cur, Some(JobPhase::Draining(_)))
+                            && ctx.fx.contains(&Effect::AbortScope(id))
+                            && teardown(ctx.fx, id.0),
+                        "releasing stop_on_disconnect not drained",
+                    );
+                    self.check_desc(st, ctx, id, true);
+                }
+                JobPhase::Starting { cancel: false, .. } => {
+                    ctx.ok(
+                        matches!(cur, Some(JobPhase::Starting { cancel: true, .. })),
+                        "starting stop_on_disconnect not cancelled",
+                    );
+                    self.check_desc(st, ctx, id, true);
+                }
+                JobPhase::Running { cancel: false, .. } => {
+                    ctx.ok(
+                        matches!(cur, Some(JobPhase::Running { cancel: true, .. }))
+                            && teardown(ctx.fx, id.0),
+                        "running stop_on_disconnect not torn down",
+                    );
+                    self.check_desc(st, ctx, id, true);
+                }
+                _ => {}
+            }
+        }
+    }
     fn on_event(&mut self, st: &SchedulerState, ctx: &StepCtx<'_>) {
         if self.on_hold_event(ctx) {
             return;
@@ -811,13 +899,7 @@ impl RefModel {
         let pre = ctx.pre.jobs();
         let ph = |id| pre.get(id).map(|j| &j.phase);
         match ctx.trace.last().expect("ev") {
-            Event::ClientDisconnected(_) => {
-                let same = ctx.fx.is_empty()
-                    && st.sample_gen() == ctx.pre.sample_gen()
-                    && st.queue(PoolId::DEFAULT) == ctx.pre.queue(PoolId::DEFAULT)
-                    && pre.iter().all(|(id, pj)| st.jobs()[id].phase == pj.phase);
-                ctx.ok(same, "disconnect changed state");
-            }
+            Event::ClientDisconnected(conn) => self.check_disconnect(st, ctx, *conn),
             Event::ScopeTornDown(id) => {
                 if let Some(JobPhase::Draining(d)) = ph(id) {
                     if !(d.next.is_some() && self.uncollected.contains(id)) {
@@ -3007,4 +3089,171 @@ fn guard_pause_holds_new_work_survives_host_updates_and_paces_resume() {
     quiet.host_observed_ns = 6 * sec;
     d.step(Event::TimerFired(6 * sec));
     assert!(prepared(&d.reply(quiet, 6 * sec), 4));
+}
+
+#[test]
+fn stop_on_disconnect_covers_all_phases_and_leaves_default_alone() {
+    let s = pool(200 * MIB, 0);
+
+    // Pending: dropped immediately without starting.
+    let mut d = Driver::default();
+    d.submit(1, req_stop(1, None, 20 * MIB, 0));
+    assert_eq!(d.step(Event::ClientDisconnected(ConnId(1))), Vec::new());
+    assert!(!d.st.jobs().contains_key(&JobId(1)));
+
+    // Queued: removed from queue, saved as Cancelled with ClientDisconnect source,
+    // and resamples so a smaller waiter blocked behind its bypass barrier can run.
+    let mut d = Driver::default();
+    d.start(1, None, 150 * MIB, 10, &s, 1_000);
+    d.submit(2, req_stop(2, None, 80 * MIB, 60_000));
+    assert!(queued_as(
+        &d.reply(s.clone(), 1_100),
+        2,
+        WaitBlockReason::Memory
+    ));
+    // Burn job 2's one bypass with job 3, then queue job 4 behind its barrier.
+    d.start(3, None, 20 * MIB, 30, &s, 1_150);
+    d.finish(3);
+    d.reply(s.clone(), 1_200);
+    d.submit(4, req(4, None, 20 * MIB, 60_000));
+    assert!(queued_as(
+        &d.reply(s.clone(), 1_250),
+        4,
+        WaitBlockReason::Queue
+    ));
+    let fx = d.step(Event::ClientDisconnected(ConnId(2)));
+    assert!(saved(&fx, 2, Outcome::Cancelled) && sampled(&fx));
+    assert_eq!(
+        d.st.jobs()[&JobId(2)].cancel_source(),
+        Some(CancelSource::ClientDisconnect)
+    );
+    d.save_ok(2, SavePhase::Final);
+    assert!(!d.st.jobs().contains_key(&JobId(2)));
+    assert!(prepared(&d.reply(s.clone(), 1_300), 4));
+
+    // Preparing: aborts scope and finalizes as LaunchFailed with ClientDisconnect source.
+    let mut d = Driver::default();
+    d.submit(1, req_stop(1, None, 20 * MIB, 0));
+    assert!(prepared(&d.reply(s.clone(), 1_000), 1));
+    let fx = d.step(Event::ClientDisconnected(ConnId(1)));
+    assert!(fx.contains(&Effect::AbortScope(JobId(1))));
+    assert_eq!(
+        d.st.jobs()[&JobId(1)].cancel_source(),
+        Some(CancelSource::ClientDisconnect)
+    );
+    let fx = d.step(Event::LaunchFailed {
+        id: JobId(1),
+        scope: None,
+    });
+    assert!(saved(&fx, 1, Outcome::LaunchFailed));
+    d.save_ok(1, SavePhase::Final);
+
+    // Persisting: waits for uncollected save, then aborts and drains.
+    let mut d = Driver::default();
+    d.submit(1, req_stop(1, None, 20 * MIB, 0));
+    assert!(prepared(&d.reply(s.clone(), 1_000), 1));
+    d.step(ev_prep(JobId(1), 11, s.clone()));
+    assert_eq!(d.step(Event::ClientDisconnected(ConnId(1))), Vec::new());
+    let fx = d.save_ok(1, SavePhase::Uncollected);
+    assert!(fx.contains(&Effect::AbortScope(JobId(1))) && teardown(&fx, 1));
+    assert!(saved(&d.torn_down(1), 1, Outcome::LaunchFailed));
+    d.save_ok(1, SavePhase::Final);
+
+    // Releasing: aborts and drains immediately.
+    let mut d = Driver::default();
+    d.submit(1, req_stop(1, None, 20 * MIB, 0));
+    assert!(prepared(&d.reply(s.clone(), 1_000), 1));
+    d.step(ev_prep(JobId(1), 11, s.clone()));
+    d.save_ok(1, SavePhase::Uncollected);
+    let fx = d.step(Event::ClientDisconnected(ConnId(1)));
+    assert!(fx.contains(&Effect::AbortScope(JobId(1))) && teardown(&fx, 1));
+    assert!(saved(&d.torn_down(1), 1, Outcome::LaunchFailed));
+    d.save_ok(1, SavePhase::Final);
+
+    // Starting: marks cancel; LaunchStarted immediately sends one SIGTERM teardown.
+    let mut d = Driver::default();
+    d.submit(1, req_stop(1, None, 20 * MIB, 0));
+    assert!(prepared(&d.reply(s.clone(), 1_000), 1));
+    d.step(ev_prep(JobId(1), 11, s.clone()));
+    d.save_ok(1, SavePhase::Uncollected);
+    d.reply(s.clone(), 1_100);
+    assert_eq!(d.step(Event::ClientDisconnected(ConnId(1))), Vec::new());
+    let fx = d.step(Event::LaunchStarted(JobId(1)));
+    assert!(teardown(&fx, 1) && sig_n(&fx, 1) == 1);
+    assert_eq!(
+        d.st.jobs()[&JobId(1)].cancel_source(),
+        Some(CancelSource::ClientDisconnect)
+    );
+
+    // Running: sends one SIGTERM teardown; default job without flag is untouched.
+    let mut d = Driver::default();
+    d.start(1, None, 20 * MIB, 10, &s, 1_000);
+    d.submit(2, req_stop(2, None, 20 * MIB, 0));
+    assert!(prepared(&d.reply(s.clone(), 1_100), 2));
+    d.run_prepared(2, 20, &s, 1_200);
+    assert_eq!(d.step(Event::ClientDisconnected(ConnId(1))), Vec::new());
+    assert!(matches!(
+        d.phase(1),
+        JobPhase::Running { cancel: false, .. }
+    ));
+    let fx = d.step(Event::ClientDisconnected(ConnId(2)));
+    assert!(teardown(&fx, 2) && sig_n(&fx, 2) == 1);
+    assert!(matches!(d.phase(2), JobPhase::Running { cancel: true, .. }));
+    assert_eq!(
+        d.st.jobs()[&JobId(2)].cancel_source(),
+        Some(CancelSource::ClientDisconnect)
+    );
+}
+
+#[test]
+fn stop_on_disconnect_descendants_and_cancel_source_precedence() {
+    let s = pool(200 * MIB, 0);
+
+    // Parent with stop_on_disconnect cancels its running and queued children on disconnect
+    // with ClientDisconnect source (not Owner).
+    let mut d = Driver::default();
+    d.submit(1, req_stop(1, None, 80 * MIB, 0));
+    assert!(prepared(&d.reply(s.clone(), 1_000), 1));
+    d.run_prepared(1, 10, &s, 1_100);
+    d.start(2, Some(1), 40 * MIB, 20, &s, 1_200);
+    d.start(3, None, 100 * MIB, 30, &s, 1_300);
+    d.submit(4, req(4, Some(1), 100 * MIB, 60_000));
+    assert!(queued_as(
+        &d.reply(s.clone(), 1_400),
+        4,
+        WaitBlockReason::Memory
+    ));
+
+    let fx = d.step(Event::ClientDisconnected(ConnId(1)));
+    assert!(teardown(&fx, 1) && teardown(&fx, 2) && saved(&fx, 4, Outcome::Cancelled));
+    for id in [1, 2, 4] {
+        assert_eq!(
+            d.st.jobs()[&JobId(id)].cancel_source(),
+            Some(CancelSource::ClientDisconnect)
+        );
+    }
+    // Subsequent cede cancel during grace does not overwrite ClientDisconnect or re-signal.
+    let fx = d.cancel(1, 1, 1_500);
+    assert!(repeat_ok(&fx, 1, 1));
+    assert_eq!(
+        d.st.jobs()[&JobId(1)].cancel_source(),
+        Some(CancelSource::ClientDisconnect)
+    );
+
+    // Conversely, cede cancel first sets Owner; later disconnect preserves Owner and does not re-signal.
+    let mut d = Driver::default();
+    d.submit(1, req_stop(1, None, 20 * MIB, 0));
+    assert!(prepared(&d.reply(s.clone(), 1_000), 1));
+    d.run_prepared(1, 10, &s, 1_100);
+    let fx = d.cancel(1, 1, 1_200);
+    assert!(has_sig(&fx, JobId(1)) && teardown(&fx, 1));
+    assert_eq!(
+        d.st.jobs()[&JobId(1)].cancel_source(),
+        Some(CancelSource::Owner)
+    );
+    assert_eq!(d.step(Event::ClientDisconnected(ConnId(1))), Vec::new());
+    assert_eq!(
+        d.st.jobs()[&JobId(1)].cancel_source(),
+        Some(CancelSource::Owner)
+    );
 }

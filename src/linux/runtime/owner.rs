@@ -792,6 +792,7 @@ impl Owner {
                         requested_bytes,
                         limit_bytes,
                         wait_ms,
+                        stop_on_disconnect: false,
                     },
                 ))
             }
