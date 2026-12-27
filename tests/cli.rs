@@ -2773,6 +2773,166 @@ fn run_service_pre_delivery_failures_name_service_and_say_nothing_started() {
     assert!(err.contains("Nothing started."), "{err}");
 }
 
+fn termination_base_receipt() -> serde_json::Value {
+    serde_json::from_str(&format!(
+        r#"{{"schema":3,"id":"{ID}","host":"test-host","uid":1000,"sampled_at_unix_ms":1,"recorded_at_unix_ms":2,"requested_bytes":1048576,"memory":{{"available_bytes":134217728,"reserve_bytes":16777216,"ceiling_bytes":16777216,"cgroup_free_bytes":16777216,"headroom_bytes":16777216,"limits":[{{"path":"/pool/job.scope","max_bytes":16777216,"current_bytes":0}},{{"path":"/pool","max_bytes":33554432,"current_bytes":0}}]}},"boundary":{{"kind":"created_scope","cgroup":"/pool/job.scope","requested_limit_bytes":16777216,"covers":["command","ordinary_children"],"leaves_outside":["caller_cgroup","sibling_scopes","other_cgroups","external_services"]}},"outcome":{{"kind":"signaled","signal":9}}}}"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn termination_receipts_render_across_views() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let base = termination_base_receipt();
+    let run = |args: &[&str]| run_cede(state.path(), args);
+    let json = |args| serde_json::from_slice::<serde_json::Value>(&run(args).stdout).unwrap();
+    let text = |args| String::from_utf8(run(args).stdout).unwrap();
+    std::fs::write(&file, base.to_string()).unwrap();
+    assert!(
+        json(&["inspect", ID, "--json"])
+            .get("termination")
+            .is_none()
+    );
+
+    for (out_s, term_s, want, advice, forbid) in [
+        (
+            r#"{"kind":"signaled","signal":9}"#,
+            r#"{"cause":"job_limit","target":"command","limit_cgroup":"/pool/job.scope","limit_bytes":16777216}"#,
+            "hit the job memory limit of 16 MiB (16777216 bytes) on /pool/job.scope",
+            "--limit-mib",
+            "wait or run less",
+        ),
+        (
+            r#"{"kind":"exited","code":0}"#,
+            r#"{"cause":"job_limit","target":"subprocess","limit_cgroup":"/pool/job.scope","limit_bytes":16777216}"#,
+            "exited 0, and the kernel killed another process in the job",
+            "--limit-mib",
+            "succeeded",
+        ),
+        (
+            r#"{"kind":"signaled","signal":9}"#,
+            r#"{"cause":"shared_limit","target":"command","limit_cgroup":"/pool","limit_bytes":33554432}"#,
+            "hit the shared memory limit of 32 MiB (33554432 bytes) on /pool",
+            "wait or run less at once",
+            "--limit-mib",
+        ),
+        (
+            r#"{"kind":"signaled","signal":9}"#,
+            r#"{"cause":"systemd_oomd","target":"command"}"#,
+            "systemd-oomd killed it",
+            "wait or run less at once",
+            "--limit-mib",
+        ),
+        (
+            r#"{"kind":"signaled","signal":9}"#,
+            r#"{"cause":"memory","target":"command"}"#,
+            "could not tell which limit fired",
+            "wait or run less at once",
+            "--limit-mib",
+        ),
+        (
+            r#"{"kind":"signaled","signal":15}"#,
+            r#"{"cause":"owner_cancel","target":"command"}"#,
+            "owner cancelled it",
+            "decide whether to run it again",
+            "--limit-mib",
+        ),
+        (
+            r#"{"kind":"exited","code":0}"#,
+            r#"{"cause":"owner_cancel"}"#,
+            "exited 0 after the owner cancelled it",
+            "decide whether to run it again",
+            "wait or run less",
+        ),
+    ] {
+        let mut r = base.clone();
+        let term: serde_json::Value = serde_json::from_str(term_s).unwrap();
+        r["outcome"] = serde_json::from_str(out_s).unwrap();
+        r["termination"] = term.clone();
+        std::fs::write(&file, r.to_string()).unwrap();
+        assert_eq!(json(&["inspect", ID, "--json"])["termination"], term);
+        assert_eq!(json(&["explain", ID, "--json"])["termination"], term);
+        assert_eq!(
+            json(&["status", "--recent", "1", "--json"])["recent"][0]["termination"],
+            term
+        );
+        let (insp, exp, st) = (
+            text(&["inspect", ID]),
+            text(&["explain", ID]),
+            text(&["status", "--recent", "1"]),
+        );
+        assert!(
+            insp.contains(want) && insp.contains("Files may have changed."),
+            "{insp}"
+        );
+        assert!(
+            exp.contains(want)
+                && exp.contains("Files may have changed.")
+                && exp.contains(advice)
+                && !exp.contains(forbid),
+            "{exp}"
+        );
+        assert!(
+            st.contains("killed it.")
+                || st.contains("killed another process in the job.")
+                || st.contains("killed it for memory.")
+                || st.contains("The owner cancelled it."),
+            "{st}"
+        );
+    }
+}
+
+#[test]
+fn termination_receipts_reject_inconsistent_fields() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let base = termination_base_receipt();
+    for (out_s, term_s) in [
+        (r#"{"kind":"uncollected"}"#, r#"{"cause":"memory"}"#),
+        (r#"{"kind":"launch_failed"}"#, r#"{"cause":"memory"}"#),
+        (
+            r#"{"kind":"signaled","signal":9}"#,
+            r#"{"cause":"job_limit","limit_cgroup":"/pool"}"#,
+        ),
+        (
+            r#"{"kind":"signaled","signal":9}"#,
+            r#"{"cause":"shared_limit","limit_cgroup":"/pool/job.scope"}"#,
+        ),
+        (
+            r#"{"kind":"signaled","signal":9}"#,
+            r#"{"cause":"memory","limit_cgroup":"/pool"}"#,
+        ),
+        (
+            r#"{"kind":"signaled","signal":9}"#,
+            r#"{"cause":"systemd_oomd","limit_bytes":16777216}"#,
+        ),
+        (
+            r#"{"kind":"exited","code":0}"#,
+            r#"{"cause":"job_limit","target":"command"}"#,
+        ),
+        (
+            r#"{"kind":"signaled","signal":11}"#,
+            r#"{"cause":"owner_cancel","target":"command"}"#,
+        ),
+    ] {
+        let mut r = base.clone();
+        r["outcome"] = serde_json::from_str(out_s).unwrap();
+        r["termination"] = serde_json::from_str(term_s).unwrap();
+        std::fs::write(&file, r.to_string()).unwrap();
+        assert!(
+            !run_cede(state.path(), &["inspect", ID, "--json"])
+                .status
+                .success(),
+            "{r}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn run_service_post_delivery_disconnect_reports_unknown_and_id_state() {

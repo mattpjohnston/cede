@@ -13,14 +13,15 @@ use super::{
 use crate::{
     linux::{MemorySample, cgroup::JobCgroup, workload::QueueAnnouncement},
     receipt::{
-        Boundary, GroupLimit, Memory, Receipt, WaitReason, WaitRecord, WaitResolution, now_unix_ms,
+        Boundary, GroupLimit, Memory, Receipt, Termination, TerminationCause, TerminationTarget,
+        WaitReason, WaitRecord, WaitResolution, now_unix_ms,
     },
 };
 use cede::{
     is_same_or_descendant,
     scheduler::{
-        ClientNotice, ConnId, Effect, Event, JobId, JobPhase, PoolId, QueryKind, ReplyId,
-        RunRequest, SchedulerConfig, SchedulerState, ScopeInfo, TeardownRunner,
+        ClientNotice, ConnId, Effect, Event, ExitOutcome, JobId, JobPhase, PoolId, QueryKind,
+        ReplyId, RunRequest, SchedulerConfig, SchedulerState, ScopeInfo, TeardownRunner,
     },
 };
 use std::{
@@ -59,6 +60,7 @@ pub(super) struct OwnerJob {
     pub uncollected_receipt: Option<Receipt>,
     pub finalizing_receipt: Option<Receipt>,
     pub launch_error: Option<String>,
+    pub termination: Option<Termination>,
 }
 
 pub(super) struct ControlWaiter {
@@ -168,6 +170,7 @@ impl Owner {
                     uncollected_receipt: None,
                     finalizing_receipt: None,
                     launch_error: None,
+                    termination: None,
                 },
             );
         }
@@ -540,6 +543,7 @@ impl Owner {
                         uncollected_receipt: None,
                         finalizing_receipt: None,
                         launch_error: None,
+                        termination: None,
                     },
                 );
                 self.state.step(Event::RunSubmitted(
@@ -632,7 +636,33 @@ impl Owner {
             OwnerMessage::ReceiptSaved { id, phase, result } => {
                 self.state.step(Event::ReceiptSaved(id, phase, result))
             }
-            OwnerMessage::JobExited { id, outcome } => {
+            OwnerMessage::JobExited {
+                id,
+                outcome,
+                termination,
+            } => {
+                let cancel_before_exit = matches!(
+                    self.state.jobs().get(&id).map(|job| &job.phase),
+                    Some(JobPhase::Running { cancel: true, .. } | JobPhase::AwaitingExit)
+                );
+                if let Some(meta) = self.jobs.get_mut(&id) {
+                    meta.termination = termination.or_else(|| {
+                        if !cancel_before_exit {
+                            return None;
+                        }
+                        let target = match outcome {
+                            ExitOutcome::Signaled(9 | 15) => Some(TerminationTarget::Command),
+                            ExitOutcome::Exited(_) => None,
+                            ExitOutcome::Signaled(_) | ExitOutcome::Lost => return None,
+                        };
+                        Some(Termination {
+                            cause: TerminationCause::OwnerCancel,
+                            target,
+                            limit_cgroup: None,
+                            limit_bytes: None,
+                        })
+                    });
+                }
                 self.state.step(Event::JobExited(id, outcome))
             }
             OwnerMessage::ScopeTornDown(id) => self.state.step(Event::ScopeTornDown(id)),

@@ -120,6 +120,7 @@ pub(super) fn active_view(
         queue: None,
         wait: workload.wait.cloned(),
         outcome: None,
+        termination: None,
     }
 }
 
@@ -142,6 +143,7 @@ pub(super) fn starting_snapshot(
         boundary: Some(workload.boundary?.clone()),
         wait: workload.wait.cloned(),
         outcome: Outcome::Uncollected,
+        termination: None,
     })
 }
 
@@ -187,6 +189,7 @@ pub(super) fn queued_snapshot(queued: &QueuedWorkload<'_>, host: &str, actor: u3
         outcome: Outcome::Queued {
             reason: queued.reason,
         },
+        termination: None,
     }
 }
 
@@ -253,5 +256,6 @@ pub(super) fn wait_receipt(
         boundary: Some(queued.boundary.clone()),
         wait: Some(wait),
         outcome,
+        termination: None,
     }
 }

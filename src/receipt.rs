@@ -1,8 +1,8 @@
 use anyhow::{Result, ensure};
 use cede::{
     Budget, Decision, EffectiveLimits, GroupMemory, HeadroomBound, MemoryLimitKind, StaticBound,
-    StaticLimits, WaitBlockReason, effective_cgroup_limits, is_same_or_descendant_limit,
-    is_valid_cgroup_path, is_valid_limit_path,
+    StaticLimits, WaitBlockReason, effective_cgroup_limits, is_same_or_descendant,
+    is_same_or_descendant_limit, is_valid_cgroup_path, is_valid_limit_path,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -312,6 +312,143 @@ pub struct WaitRecord {
     pub resolution: WaitResolution,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminationCause {
+    JobLimit,
+    SharedLimit,
+    SystemdOomd,
+    Memory,
+    OwnerCancel,
+}
+
+impl TerminationCause {
+    pub fn advice(self) -> &'static str {
+        match self {
+            Self::JobLimit => "Check what changed before you retry with a higher --limit-mib.",
+            Self::SharedLimit | Self::SystemdOomd | Self::Memory => {
+                "Check what changed, then wait or run less at once before you retry."
+            }
+            Self::OwnerCancel => "Check what changed before you decide whether to run it again.",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminationTarget {
+    Command,
+    Subprocess,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Termination {
+    pub cause: TerminationCause,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TerminationTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_cgroup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<u64>,
+}
+
+impl Termination {
+    pub fn sentence(&self, outcome: &Outcome) -> String {
+        let (lead, exited) = match outcome {
+            Outcome::Signaled { signal } => (format!("Signal {signal} ended the command"), false),
+            Outcome::Exited { code } => (format!("The command exited {code}"), true),
+            _ => ("The workload ended".to_owned(), false),
+        };
+        let sub = self.target == Some(TerminationTarget::Subprocess);
+        let cmd = self.target == Some(TerminationTarget::Command);
+        let detail = match self.cause {
+            TerminationCause::JobLimit | TerminationCause::SharedLimit => {
+                let job = self.cause == TerminationCause::JobLimit;
+                let k = if job {
+                    "the job memory limit"
+                } else {
+                    "the shared memory limit"
+                };
+                let lim = match (&self.limit_cgroup, self.limit_bytes) {
+                    (Some(cg), Some(b)) => {
+                        format!("{k} of {} on {}", format_bytes(b), cg.escape_default())
+                    }
+                    (Some(cg), None) => format!("{k} on {}", cg.escape_default()),
+                    (None, _) => if job { k } else { "a shared memory limit" }.to_owned(),
+                };
+                match (exited, sub, cmd) {
+                    (true, true, _) => format!(
+                        ", and the kernel killed another process in the job after it hit {lim}"
+                    ),
+                    (_, true, _) => format!(" after another process in the job hit {lim}"),
+                    (_, _, true) => format!(" after it hit {lim}"),
+                    _ => format!(" after the job hit {lim}"),
+                }
+            }
+            TerminationCause::SystemdOomd => {
+                let who = match self.target {
+                    Some(TerminationTarget::Command) => "it",
+                    Some(TerminationTarget::Subprocess) => "another process in the job",
+                    None => "a process in the job",
+                };
+                let join = match (exited, sub, cmd) {
+                    (true, true, _) => ", and",
+                    (_, _, true) => " because",
+                    _ => " after",
+                };
+                format!("{join} systemd-oomd killed {who}")
+            }
+            TerminationCause::Memory => {
+                let pre = match (exited, sub, cmd) {
+                    (true, true, _) => {
+                        ", and the host killed another process in the job for memory, though"
+                    }
+                    (_, true, _) => {
+                        " after the host killed another process in the job for memory, though"
+                    }
+                    (_, _, true) => " for memory, though",
+                    _ => " after a memory kill in the job, though",
+                };
+                format!("{pre} Cede could not tell which limit fired")
+            }
+            TerminationCause::OwnerCancel => if !exited && cmd {
+                " because the owner cancelled it"
+            } else {
+                " after the owner cancelled it"
+            }
+            .to_owned(),
+        };
+        format!("{lead}{detail}.")
+    }
+
+    pub fn status_sentence(&self) -> String {
+        if self.cause == TerminationCause::OwnerCancel {
+            return "The owner cancelled it.".to_owned();
+        }
+        let who = match self.target {
+            Some(TerminationTarget::Command) => "it",
+            Some(TerminationTarget::Subprocess) => "another process in the job",
+            None => "a process in the job",
+        };
+        if self.cause == TerminationCause::Memory {
+            return format!("The host killed {who} for memory.");
+        }
+        let by = match (self.cause, self.limit_bytes) {
+            (TerminationCause::JobLimit, Some(b)) => {
+                format!("The job memory limit of {}", format_bytes(b))
+            }
+            (TerminationCause::JobLimit, None) => "The job memory limit".to_owned(),
+            (TerminationCause::SharedLimit, Some(b)) => {
+                format!("A shared memory limit of {}", format_bytes(b))
+            }
+            (TerminationCause::SharedLimit, None) => "A shared memory limit".to_owned(),
+            (TerminationCause::SystemdOomd, _) => "systemd-oomd".to_owned(),
+            (TerminationCause::Memory | TerminationCause::OwnerCancel, _) => unreachable!(),
+        };
+        format!("{by} killed {who}.")
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Receipt {
     pub schema: u8,
@@ -329,6 +466,8 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitRecord>,
     pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination: Option<Termination>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -1033,6 +1172,50 @@ impl Receipt {
         Ok(())
     }
 
+    fn validate_termination(&self) -> Result<()> {
+        let Some(ref t) = self.termination else {
+            return Ok(());
+        };
+        let boundary = self
+            .boundary
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Missing boundary."))?;
+        let limit_ok = t
+            .limit_bytes
+            .is_none_or(|b| b > 0 && t.limit_cgroup.is_some())
+            && t.limit_cgroup.as_deref().is_none_or(is_valid_limit_path)
+            && match (t.cause, t.limit_cgroup.as_deref()) {
+                (TerminationCause::JobLimit, Some(cg)) => {
+                    is_same_or_descendant(cg, &boundary.cgroup)
+                }
+                (TerminationCause::SharedLimit, Some(cg)) => {
+                    cg != boundary.cgroup && is_same_or_descendant_limit(&boundary.cgroup, cg)
+                }
+                (TerminationCause::JobLimit | TerminationCause::SharedLimit, None) => true,
+                (_, None) => t.limit_bytes.is_none(),
+                (_, Some(_)) => false,
+            };
+        let target_ok = match (t.cause, t.target, &self.outcome) {
+            (
+                TerminationCause::OwnerCancel,
+                Some(TerminationTarget::Command),
+                Outcome::Signaled { signal: 9 | 15 },
+            )
+            | (TerminationCause::OwnerCancel, None, Outcome::Exited { .. }) => true,
+            (TerminationCause::OwnerCancel, _, _) => false,
+            (_, Some(TerminationTarget::Command), Outcome::Signaled { signal: 9 })
+            | (_, Some(TerminationTarget::Subprocess), Outcome::Exited { .. })
+            | (_, None, Outcome::Exited { .. } | Outcome::Signaled { .. }) => true,
+            (_, Some(TerminationTarget::Subprocess), Outcome::Signaled { signal }) => *signal != 9,
+            _ => false,
+        };
+        ensure!(
+            limit_ok && target_ok,
+            "The termination details disagree with the receipt."
+        );
+        Ok(())
+    }
+
     pub fn validate(&self, id: Uuid) -> Result<()> {
         ensure!(
             self.id == id && self.schema == CURRENT_SCHEMA,
@@ -1043,6 +1226,7 @@ impl Receipt {
         let budget = Self::validate_memory_budget(&self.memory, self.boundary.as_ref())?;
         self.validate_wait()?;
         self.validate_recheck_memory()?;
+        self.validate_termination()?;
         // A busy slot takes precedence over headroom.
         let fits = budget.decide(self.requested_bytes, true) == Decision::Admit;
         let consistent = match self.outcome {
@@ -1330,7 +1514,24 @@ impl Receipt {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn format_termination_notice(&self) -> Option<String> {
+        let term = self.termination.as_ref()?;
+        Some(format!(
+            "cede: {} Files may have changed. {}",
+            term.sentence(&self.outcome),
+            term.cause.advice()
+        ))
+    }
+
     fn fmt_outcome(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(term) = &self.termination {
+            return writeln!(
+                f,
+                "{} Files may have changed.",
+                term.sentence(&self.outcome)
+            );
+        }
         match self.outcome {
             Outcome::Queued { reason } => writeln!(
                 f,

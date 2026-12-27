@@ -17,7 +17,7 @@ use super::{
     workload::{InspectReply, QueueAnnouncement, live_limits, refresh_view_limits},
 };
 use crate::{
-    receipt::{Boundary, Memory, Receipt, Reserved as ReceiptReserved},
+    receipt::{Boundary, Memory, Receipt, Reserved as ReceiptReserved, Termination},
     view::{CancelReport, WorkloadView},
 };
 use anyhow::{Context, Result};
@@ -169,6 +169,7 @@ pub(super) enum OwnerMessage {
     JobExited {
         id: JobId,
         outcome: ExitOutcome,
+        termination: Option<Termination>,
     },
     ScopeTornDown(JobId),
     CancelRequested {

@@ -134,6 +134,7 @@ pub(super) fn build_receipt(
                 boundary: Some(reading.boundary.clone()),
                 wait: meta.wait_record.clone(),
                 outcome: ReceiptOutcome::Uncollected,
+                termination: None,
             };
             meta.reading = Some(reading);
             meta.uncollected_receipt = Some(receipt.clone());
@@ -144,6 +145,7 @@ pub(super) fn build_receipt(
                 base.recorded_at_unix_ms = now_ms.max(base.sampled_at_unix_ms);
                 base.recheck_memory.clone_from(&meta.recheck_memory);
                 base.outcome = receipt_outcome_from_scheduler(outcome);
+                base.termination.clone_from(&meta.termination);
                 meta.finalizing_receipt = Some(base.clone());
                 base
             } else {
@@ -244,6 +246,7 @@ pub(super) fn build_receipt(
                     boundary: Some(boundary),
                     wait,
                     outcome: receipt_outcome_from_scheduler(outcome),
+                    termination: None,
                 };
                 meta.finalizing_receipt = Some(receipt.clone());
                 receipt
