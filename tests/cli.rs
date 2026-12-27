@@ -2848,8 +2848,10 @@ fn termination_receipts_render_across_views() {
     let oomd = r#"{"cause":"systemd_oomd"}"#;
     let memory = r#"{"cause":"memory"}"#;
     let cancel = r#"{"cause":"owner_cancel"}"#;
+    let guard_stop = r#"{"cause":"memory_guard"}"#;
     let wait = "wait or run less at once";
     let again = "decide whether to run it again";
+    let less_busy = "run it again when the PC is less busy";
     let flag = "--limit-mib";
     let check = |outcome_json, termination_json, expected, advice, forbidden| {
         let mut receipt = base.clone();
@@ -2872,7 +2874,9 @@ fn termination_receipts_render_across_views() {
             explain_text.contains("Files may have changed.") && !explain_text.contains(forbidden)
         );
         assert!(
-            status_text.contains("killed a process") || status_text.contains("owner cancelled")
+            status_text.contains("killed a process")
+                || status_text.contains("owner cancelled")
+                || status_text.contains("Cede stopped this job")
         );
     };
     check(sig9, job, "16 MiB (16777216 bytes)", flag, wait);
@@ -2894,6 +2898,51 @@ fn termination_receipts_render_across_views() {
         again,
         wait,
     );
+    check(
+        sig9,
+        guard_stop,
+        "short of memory after pausing it",
+        less_busy,
+        flag,
+    );
+}
+
+#[test]
+fn guard_pause_receipts_render_across_views() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let mut paused_receipt = termination_base_receipt();
+    paused_receipt["guard_pause"] = serde_json::json!({"count": 2, "total_ms": 4200});
+    std::fs::write(&file, paused_receipt.to_string()).unwrap();
+    let json = |args| {
+        serde_json::from_slice::<serde_json::Value>(&run_cede(state.path(), args).stdout).unwrap()
+    };
+    let text = |args| String::from_utf8(run_cede(state.path(), args).stdout).unwrap();
+    assert_eq!(
+        json(&["inspect", ID, "--json"])["guard_pause"],
+        paused_receipt["guard_pause"]
+    );
+    assert_eq!(
+        json(&["explain", ID, "--json"])["guard_pause"],
+        paused_receipt["guard_pause"]
+    );
+    assert_eq!(
+        json(&["status", "--recent", "1", "--json"])["recent"][0]["guard_pause"],
+        paused_receipt["guard_pause"]
+    );
+    for cmd in [
+        &["inspect", ID][..],
+        &["explain", ID][..],
+        &["status", "--recent", "1"][..],
+    ] {
+        let out = text(cmd);
+        assert!(
+            out.contains("paused this job 2 times for 4s 200ms."),
+            "{out}"
+        );
+    }
 }
 
 #[test]
@@ -2925,6 +2974,26 @@ fn termination_receipts_reject_inconsistent_fields() {
     reject(sig9, r#"{"cause":"memory","limit_cgroup":"/pool"}"#);
     reject(sig9, r#"{"cause":"systemd_oomd","limit_bytes":16777216}"#);
     reject(sig9, r#"{"cause":"job_limit","limit_bytes":16777216}"#);
+    reject(sig9, r#"{"cause":"memory_guard","limit_cgroup":"/pool"}"#);
+
+    for (outcome, gp) in [
+        (sig9, r#"{"count":0,"total_ms":0}"#),
+        (r#"{"kind":"uncollected"}"#, r#"{"count":1,"total_ms":100}"#),
+        (
+            r#"{"kind":"launch_failed"}"#,
+            r#"{"count":1,"total_ms":100}"#,
+        ),
+    ] {
+        let mut receipt = base.clone();
+        receipt["outcome"] = serde_json::from_str(outcome).unwrap();
+        receipt["guard_pause"] = serde_json::from_str(gp).unwrap();
+        std::fs::write(&file, receipt.to_string()).unwrap();
+        assert!(
+            !run_cede(state.path(), &["inspect", ID, "--json"])
+                .status
+                .success()
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

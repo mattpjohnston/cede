@@ -202,12 +202,25 @@ outlives the service, its client exits `1`, reports that the outcome is
 unknown, names `cede inspect <id>`, and warns not to retry automatically.
 
 When `cede serve` restarts on the same host and user, it adopts surviving
-`cede-<id>.scope` jobs before accepting new requests. It holds their full
-requested memory and run slots until each scope empties and accepts unfiltered
-`cede cancel <id>`. If a job's scope is already empty or gone, `cede serve`
-holds nothing and starts. Those receipts stay uncollected because the exit
-status is lost. If `cede serve` cannot verify an uncollected or unreadable
-receipt, it exits `1` without changing any receipt.
+`cede-<id>.scope` jobs before accepting new requests, thaws any scope that was
+left frozen, holds their full requested memory and run slots until each scope
+empties, and accepts unfiltered `cede cancel <id>`. If a job's scope is already
+empty or gone, `cede serve` holds nothing and starts. Those receipts stay
+uncollected because the exit status is lost. If `cede serve` cannot verify an
+uncollected or unreadable receipt, it exits `1` without changing any receipt.
+
+`cede serve` also runs an emergency memory guard child process that watches
+`/proc/pressure/memory` every 100 ms. When memory stalls reach 20% over 1 s, it
+freezes running service jobs and notifies waiting clients on stderr while
+keeping command stdout intact. If the stall stays at 20% or more for 3 s, it
+stops the newest paused job holding at least 64 MiB (exit `137` with
+`termination.cause` set to `memory_guard`) and resumes jobs once pressure
+drops. `status` and `doctor` report whether the guard is running and whether
+its memory is locked. Set `LimitMEMLOCK` in a systemd user unit if the session
+default is too small to lock the guard's memory. `status`, `inspect`, and
+`explain` mark a live paused job as paused without adding a new state value,
+and saved receipts record how many times and how long the job was paused.
+Direct `cede run` without `--service` is not covered by the memory guard.
 
 Closing a terminal can still close a pipe or stop the service itself.
 This test does not install a login service or support terminal reattachment.

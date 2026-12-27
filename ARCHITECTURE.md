@@ -120,6 +120,8 @@ Cede writes it only for a job in its own scope, and only with evidence:
   which limit ran out or whether the whole host did.
 - `owner_cancel`: Cede accepted a cancel before the job exited and found no
   memory kill.
+- `memory_guard`: the emergency memory guard stopped a paused job with
+  `cgroup.kill` after host memory stalls stayed at 20% or higher.
 
 systemd can remove a scope before Cede reads its counters. Cede then checks the
 parent slice's counters, and asks the user journal about this unit only if they
@@ -156,13 +158,16 @@ other valid receipts.
 
 ## What the checks establish
 
-The Rust policy and scheduler rules in `src/lib.rs` and `src/scheduler.rs` have
-no OS dependencies. `tests/policy.rs` compares admission decisions with an
-independent sum in wider integers and checks the bounded-wait rules.
-`tests/scheduler.rs` runs random event traces against a reference model for
-reservations, queueing, fairness, cancellation, teardown, and worker death. Those
-tests say nothing about the accuracy of a kernel reading or a race between
-processes. Linux tests exercise those boundaries with real commands.
+The Rust policy, scheduler, and guard rules in `src/lib.rs`,
+`src/scheduler.rs`, and `src/guard.rs` have no OS dependencies.
+`tests/policy.rs` compares admission decisions with an independent sum in wider
+integers and checks the bounded-wait rules. `tests/scheduler.rs` runs random
+event traces against a reference model for reservations, queueing, fairness,
+cancellation, teardown, and worker death. Unit tests in `src/guard.rs` check
+every boundary and run random sequences against the guard safety and liveness
+invariants. Those tests say nothing about the accuracy of a kernel reading or a
+race between processes. Linux tests exercise those boundaries with real
+commands.
 
 ## Who collects the exit
 
@@ -284,6 +289,11 @@ The sampler thread also holds the shared `foreground.lock` file lock while any
 service workload holds a reservation, and releases that lock once no workload
 holds a reservation. Stale samples from an earlier generation never admit work.
 
+One guard supervisor thread spawns and watches the hidden `cede __guard` child
+process off the owner thread, forwards job additions and removals over
+non-blocking pipes, thaws tracked job scopes if the guard dies, and restarts
+the guard under the per-minute cap.
+
 Each socket connection runs on its own thread and carries out the I/O work that
 the owner thread requests: scope preparation, receipt saves, launch release,
 process watching, single-round cancel signaling, and cgroup teardown. One
@@ -365,6 +375,59 @@ stuck workers. Timed-out mounts return an error right away until the stuck probe
 finishes so a hung network mount cannot block the service or healthy mounts.
 `status` reports any active hold, its reading, and its level even when nothing
 is waiting.
+
+## Emergency memory guard
+
+While host holds stop new launches, `cede serve` also runs a separate hidden
+`cede __guard` child process in the service's own cgroup to protect the PC from
+already-running service jobs. Direct `cede run` without `--service` is not
+covered. The guard uses one thread, no async runtime, pre-allocated bounded
+buffers, and no disk access after startup. Before reporting `ready`, it calls
+`mlockall(CURRENT | FUTURE | ONFAULT)`. If memory locking fails, the guard
+keeps running and `status` and `doctor` report that its memory is not locked.
+
+The service and guard speak a non-blocking line protocol over stdin and stdout.
+After a job's scope exists and before the service releases the command, the
+service sends `add <id> <cgroup_path>` (with an optional parent job ID). When a
+job exits, cancels, or tears down, the service sends `remove <id>`. The guard
+accepts only verified `cede-<id>.scope` paths under the user's slice tree and
+opens `cgroup.freeze`, `cgroup.kill`, and `memory.current` once per scope. It
+never touches agent sessions, virtual machines, or anything outside those
+scopes. When stdout fills, the guard drops repeated notices and never drops a
+`stopped` notice.
+
+Every 100 ms, the guard reads the `full` `total` counter from an already-open
+`/proc/pressure/memory` file and runs the pure state machine in `src/guard.rs`.
+If PSI is missing or unreadable, the guard does nothing and reports why.
+
+- Pause: a memory stall of 20% or more over the last 1 s freezes every tracked
+  job at once. Jobs added while others are paused start paused.
+- Stop: 3 s after a pause, if the last 1 s is still 20% or more, the guard
+  stops the newest paused job holding at least 64 MiB with `cgroup.kill`, and
+  repeats every 3 s while the stall stays at 20% or more. It never stops a job
+  that was not paused first, and never stops a parent job before its tracked
+  children. Order of `add` sets age.
+- Resume: after 3 s below 5%, the guard thaws the oldest paused job, then one
+  more every 2 s while the stall stays below 5%. If the stall stays between 5%
+  and 20% for 30 s, it thaws the oldest paused job anyway.
+- Relapse: a new pause within 10 s of a thaw stops the newest eligible paused
+  job of 64 MiB or more straight away when two or more jobs are paused.
+
+To avoid leaving any job frozen, the guard thaws everything it froze when stdin
+closes, on `SIGTERM`, and before exiting on error. If the guard dies, the
+service immediately thaws all tracked job scopes and restarts the guard at most
+5 times in 60 s, after which the service carries on without it and says so. On
+startup, `cede serve` thaws every scope it adopts before adding it to the
+guard. Cancelling, tearing down, or cleanly stopping the service removes the
+job from the guard and thaws its scope so `SIGTERM` is delivered and the guard
+cannot refreeze it.
+
+Waiting clients receive one stderr line on pause and one on resume while
+keeping command stdout intact. A guard-stopped job exits 137 with a plain
+stderr notice and records `termination.cause` as `memory_guard`. Schema 3
+receipts record optional `guard_pause` (`count` and `total_ms`), and `status`,
+`inspect`, and `explain` show a live paused job via an optional `paused` field
+without adding a new workload state.
 
 ## What Cede does not decide
 

@@ -5,7 +5,7 @@ bin=$(realpath "$1")
 state=$(mktemp -d)
 export XDG_STATE_HOME=$state
 quiet_host="$state/quiet-host.json"
-printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 owner=''
 client=''
@@ -26,7 +26,7 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-release" "$state/guard-sk-release" "$state/guard-adopt-release" "$state/guard-term-release" 2>/dev/null || true
   if [[ -s "$state/trap-pid" ]]; then
     kill -KILL "$(<"$state/trap-pid")" 2>/dev/null || true
   fi
@@ -656,7 +656,7 @@ systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.sli
 bin=$1 state=$2 trap_id=$3 bystander=$4
 export XDG_STATE_HOME=$state
 quiet_host="$state/quiet-host.json"
-printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 
 # 1. Doctor, status, inspect and explain from a reconnected sibling scope agree.
@@ -1354,7 +1354,7 @@ systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.sli
 bin=$1 state=$2 qb_id=$3
 export XDG_STATE_HOME=$state
 quiet_host="$state/quiet-host.json"
-printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 
 # Status shows running + queued with only the running workload reserved (no double count).
@@ -1505,7 +1505,7 @@ systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.sli
 bin=$1 state=$2 qcb_id=$3
 export XDG_STATE_HOME=$state
 quiet_host="$state/quiet-host.json"
-printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 "$bin" cancel "$qcb_id" --json | jq -e --arg id "$qcb_id" '
   .id == $id and .state == "cancelled" and .stale == false and .pid == null and .start_time_ticks == null
@@ -1866,8 +1866,8 @@ socks = []
 try:
     deadline = time.monotonic() + 5.0
     # Wait for prior control handlers to exit so thread count reflects only the
-    # accept thread, cede-owner, cede-sampler, and our sockets.
-    while len(os.listdir(task_dir)) != 3:
+    # accept thread, cede-owner, cede-sampler, cede-guard, and our sockets.
+    while len(os.listdir(task_dir)) != 4:
         assert time.monotonic() < deadline, "timed out waiting for idle service threads"
         time.sleep(0.005)
     while True:
@@ -1880,7 +1880,7 @@ try:
             for s in ready:
                 socks.remove(s)
                 s.close()
-        elif len(os.listdir(task_dir)) >= 131:
+        elif len(os.listdir(task_dir)) >= 132:
             break
         assert time.monotonic() < deadline, "timed out holding 128 handler slots"
     proc = subprocess.run(
@@ -2493,3 +2493,276 @@ systemctl --user stop "$notify_slice"
 systemctl --user revert "$notify_slice"
 notify_slice=''
 echo 'PASS: transient Type=notify user service handled start, SIGTERM, waiting refusal, restart, and memory adoption'
+
+# Emergency memory guard: status/doctor reporting, pause & resume with intact output,
+# stop newest & keep oldest with receipt, cancel while paused, guard SIGKILL recovery,
+# and service SIGKILL + adoption thaw recovery.
+guard_pid_of() {
+  python3 - "$1" <<'PYEOF'
+import pathlib, sys
+ppid = sys.argv[1]
+for p in pathlib.Path("/proc").iterdir():
+    if not p.name.isdigit():
+        continue
+    try:
+        stat = (p / "stat").read_text()
+        after = stat[stat.rfind(")") + 2:].split()
+        if after[1] == ppid and b"__guard" in (p / "cmdline").read_bytes():
+            print(p.name)
+            sys.exit(0)
+    except OSError:
+        pass
+sys.exit(1)
+PYEOF
+}
+
+guard_host="$state/guard-host.json"
+set_guard_host() {
+  printf '%s\n' "$1" >"$guard_host.tmp"
+  mv "$guard_host.tmp" "$guard_host"
+}
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+export CEDE_TEST_HOST_READINGS="$guard_host"
+
+# Guard refuses any path that is not a Cede job scope.
+printf 'add 11111111-1111-4111-8111-111111111111 /user.slice\n' | "$bin" __guard >guard-reject.out
+grep -F 'ready locked=' guard-reject.out >/dev/null
+grep -F 'error Rejected non-job cgroup path.' guard-reject.out >/dev/null
+
+# When memlock fails (ulimit -l 0), the guard still runs and status/doctor report unlocked.
+: >owner.log
+(cd / && ulimit -l 0 && exec "$bin" serve) >owner.log 2>&1 &
+owner=$!
+wait_for grep -q 'ready' owner.log
+"$bin" status --json | jq -e '.guard.running == true and .guard.locked == false' >/dev/null
+"$bin" doctor --json | jq -e '.guard.running == true and .guard.locked == false' >/dev/null
+"$bin" status | grep -F 'memory is not locked' >/dev/null
+"$bin" doctor | grep -F 'memory is not locked' >/dev/null
+kill_owner
+
+# Unreadable PSI makes the guard do nothing and say so in status and doctor.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":{"error":"PSI disabled"},"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+start
+"$bin" status --json | jq -e '.guard.running == true and (.guard.detail | contains("does nothing"))' >/dev/null
+"$bin" doctor --json | jq -e '.guard.running == true and (.guard.detail | contains("does nothing"))' >/dev/null
+kill_owner
+
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+start
+"$bin" status --json | jq -e '.guard.running == true and (.guard.locked | type == "boolean")' >/dev/null
+"$bin" doctor --json | jq -e '.guard.running == true and (.guard.locked | type == "boolean")' >/dev/null
+
+# 1. Pause and resume with command stdout intact, plus live status/inspect/explain paused markers.
+cat >"$state/guard-pr.sh" <<'SH'
+#!/bin/sh
+printf 'before\n'
+touch "$1/guard-pr-ready"
+while ! test -f "$1/guard-pr-release"; do sleep .02; done
+printf 'after\n'
+SH
+"$bin" run --service --need-mib 4 -- sh "$state/guard-pr.sh" "$state" >guard-pr.out 2>guard-pr.err &
+r1=$!
+wait_for test -e "$state/guard-pr-ready"
+wait_for grep -q '^cede: receipt ' guard-pr.err
+pr_id=$(awk '/^cede: receipt / {print $3}' guard-pr.err)
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+pr_paused() {
+  "$bin" status --json | jq -e --arg id "$pr_id" 'any(.workloads[]; .id == $id and .state == "running" and .paused == true)' >/dev/null
+}
+wait_for pr_paused
+"$bin" inspect "$pr_id" --json | jq -e '.view.state == "running" and .view.paused == true' >/dev/null
+"$bin" explain "$pr_id" --json | jq -e '.state == "running" and .paused == true' >/dev/null
+"$bin" status | grep -F 'memory guard paused this job' >/dev/null
+"$bin" inspect "$pr_id" | grep -F 'memory guard paused this job' >/dev/null
+"$bin" explain "$pr_id" | grep -F 'memory guard paused it' >/dev/null
+wait_for grep -Fxq 'cede: Paused this job because the PC is short of memory. It will carry on by itself.' guard-pr.err
+
+# Drop stall below 5%; job resumes after 3 s of calm with stdout intact.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+pr_resumed() {
+  grep -Fx 'cede: Resumed.' guard-pr.err >/dev/null
+}
+wait_for pr_resumed
+touch "$state/guard-pr-release"
+wait "$r1"
+r1=''
+printf 'before\nafter\n' | cmp - guard-pr.out
+"$bin" inspect "$pr_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .guard_pause.count == 1 and .guard_pause.total_ms >= 2000' >/dev/null
+echo 'PASS: guard paused and resumed a job with stdout intact and live paused status'
+
+# 2. Stop the newest and keep the oldest, and verify the stopped job's receipt and exit 137.
+# Restart the service so the previous test's thaw does not trigger the 10 s relapse rule.
+kill_owner
+start
+cat >"$state/guard-alloc.py" <<'PYEOF'
+import pathlib, sys, time
+mb, ready, rel, label = int(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv[4]
+buf = bytearray(mb * 1024 * 1024)
+for i in range(0, len(buf), 4096):
+    buf[i] = 1
+ready.touch()
+while not rel.exists():
+    time.sleep(0.02)
+print(label, flush=True)
+PYEOF
+"$bin" run --service --need-mib 8 -- python3 "$state/guard-alloc.py" 4 "$state/guard-old-ready" "$state/guard-old-release" oldest-ok >guard-old.out 2>guard-old.err &
+r1=$!
+wait_for test -e "$state/guard-old-ready"
+wait_for grep -q '^cede: receipt ' guard-old.err
+old_id=$(awk '/^cede: receipt / {print $3}' guard-old.err)
+
+"$bin" run --service --need-mib 8 -- python3 "$state/guard-alloc.py" 4 "$state/guard-new-ready" "$state/guard-new-release" newest-should-stop >guard-new.out 2>guard-new.err &
+r2=$!
+wait_for test -e "$state/guard-new-ready"
+wait_for grep -q '^cede: receipt ' guard-new.err
+new_id=$(awk '/^cede: receipt / {print $3}' guard-new.err)
+
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_min_stop_bytes":2097152,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+rc=0
+wait "$r2" || rc=$?
+r2=''
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+test "$rc" = 137
+grep -Fx 'cede: Stopped this job because the PC was still short of memory after pausing it. Files may have changed. Check what changed, then run it again when the PC is less busy.' guard-new.err >/dev/null
+"$bin" inspect "$new_id" --json | jq -e '.schema == 3 and .outcome == {kind:"signaled", signal:9} and .termination == {cause:"memory_guard"} and .guard_pause.count >= 1 and .guard_pause.total_ms >= 2000' >/dev/null
+"$bin" explain "$new_id" --json | jq -e '.termination == {cause:"memory_guard"} and .guard_pause.count >= 1' >/dev/null
+
+# Oldest survives, resumes once stall clears, and finishes cleanly.
+old_resumed() {
+  grep -Fx 'cede: Resumed.' guard-old.err >/dev/null
+}
+wait_for old_resumed
+touch "$state/guard-old-release"
+wait "$r1"
+r1=''
+printf 'oldest-ok\n' | cmp - guard-old.out
+"$bin" inspect "$old_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .guard_pause.count == 1 and .guard_pause.total_ms >= 2000' >/dev/null
+echo 'PASS: guard stopped newest job with exit 137 and receipt while keeping oldest alive'
+
+# 3. Cancel while paused: thaws job so SIGTERM is delivered and guard does not refreeze it.
+cat >"$state/guard-cancel.sh" <<'SH'
+#!/bin/sh
+trap 'touch "$1/guard-cancel-caught"; exit 0' TERM
+touch "$1/guard-cancel-ready"
+while :; do sleep .05; done
+SH
+"$bin" run --service --need-mib 4 -- sh "$state/guard-cancel.sh" "$state" 2>guard-cancel.err &
+r1=$!
+wait_for test -e "$state/guard-cancel-ready"
+wait_for grep -q '^cede: receipt ' guard-cancel.err
+gc_id=$(awk '/^cede: receipt / {print $3}' guard-cancel.err)
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+gc_paused() {
+  "$bin" status --json | jq -e --arg id "$gc_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+}
+wait_for gc_paused
+"$bin" cancel "$gc_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+wait "$r1"
+r1=''
+test -e "$state/guard-cancel-caught"
+"$bin" inspect "$gc_id" --json | jq -e '.termination == {cause:"owner_cancel"} and .guard_pause.count == 1' >/dev/null
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+echo 'PASS: cancelling a paused job thawed it for SIGTERM without refreezing'
+
+# 4. Guard killed with SIGKILL while job is paused: service thaws the job and restarts guard.
+cat >"$state/guard-run.sh" <<'SH'
+#!/bin/sh
+touch "$1"
+while ! test -f "$2"; do sleep .02; done
+touch "$3"
+SH
+"$bin" run --service --need-mib 4 -- sh "$state/guard-run.sh" "$state/guard-kill-ready" "$state/guard-kill-release" "$state/guard-kill-done" 2>guard-kill.err &
+r1=$!
+wait_for test -e "$state/guard-kill-ready"
+wait_for grep -q '^cede: receipt ' guard-kill.err
+gk_id=$(awk '/^cede: receipt / {print $3}' guard-kill.err)
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+gk_paused() {
+  "$bin" status --json | jq -e --arg id "$gk_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+}
+wait_for gk_paused
+old_guard_pid=$(guard_pid_of "$owner")
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+touch "$state/guard-kill-release"
+kill -KILL "$old_guard_pid"
+wait "$r1"
+r1=''
+test -e "$state/guard-kill-done"
+grep -Fx 'cede: Resumed.' guard-kill.err >/dev/null
+guard_restarted() {
+  local new_pid
+  new_pid=$(guard_pid_of "$owner" 2>/dev/null) || return 1
+  test "$new_pid" != "$old_guard_pid"
+  "$bin" status --json | jq -e '.guard.running == true' >/dev/null
+}
+wait_for guard_restarted
+echo 'PASS: killing the guard thawed paused jobs and restarted the guard'
+
+# 5. Service killed with SIGKILL while job is paused: guard thaws on stdin close, and
+# restart adoption thaws scopes left frozen if both die together.
+"$bin" run --service --need-mib 4 -- sh "$state/guard-run.sh" "$state/guard-sk-ready" "$state/guard-sk-release" "$state/guard-sk-done" 2>guard-sk.err &
+r1=$!
+wait_for test -e "$state/guard-sk-ready"
+wait_for grep -q '^cede: receipt ' guard-sk.err
+sk_id=$(awk '/^cede: receipt / {print $3}' guard-sk.err)
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+sk_paused() {
+  "$bin" status --json | jq -e --arg id "$sk_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+}
+wait_for sk_paused
+touch "$state/guard-sk-release"
+kill -KILL "$owner"
+wait "$owner" 2>/dev/null || true
+owner=''
+wait "$r1" 2>/dev/null || true
+r1=''
+wait_for test -e "$state/guard-sk-done"
+
+# Also prove adoption thaws a scope left frozen when both guard and service die together.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+start
+"$bin" run --service --need-mib 4 -- sh "$state/guard-run.sh" "$state/guard-adopt-ready" "$state/guard-adopt-release" "$state/guard-adopt-done" 2>guard-adopt.err &
+r1=$!
+wait_for test -e "$state/guard-adopt-ready"
+wait_for grep -q '^cede: receipt ' guard-adopt.err
+ad_id=$(awk '/^cede: receipt / {print $3}' guard-adopt.err)
+ad_cg=$("$bin" inspect "$ad_id" --json | jq -r '.boundary.cgroup')
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+ad_paused() {
+  "$bin" status --json | jq -e --arg id "$ad_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+}
+wait_for ad_paused
+ad_gpid=$(guard_pid_of "$owner")
+kill -STOP "$owner"
+kill -KILL "$ad_gpid"
+kill -KILL "$owner"
+wait "$owner" 2>/dev/null || true
+owner=''
+wait "$r1" 2>/dev/null || true
+r1=''
+test "$(<"/sys/fs/cgroup$ad_cg/cgroup.freeze")" = 1
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+touch "$state/guard-adopt-release"
+start
+wait_for test -e "$state/guard-adopt-done"
+
+# Clean SIGTERM service stop while a job is paused also thaws the job so it keeps running.
+"$bin" run --service --need-mib 4 -- sh "$state/guard-run.sh" "$state/guard-term-ready" "$state/guard-term-release" "$state/guard-term-done" 2>guard-term.err &
+r1=$!
+wait_for test -e "$state/guard-term-ready"
+wait_for grep -q '^cede: receipt ' guard-term.err
+gt_id=$(awk '/^cede: receipt / {print $3}' guard-term.err)
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+gt_paused() {
+  "$bin" status --json | jq -e --arg id "$gt_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+}
+wait_for gt_paused
+touch "$state/guard-term-release"
+kill -TERM "$owner"
+wait "$owner"
+owner=''
+wait "$r1" 2>/dev/null || true
+r1=''
+wait_for test -e "$state/guard-term-done"
+export CEDE_TEST_HOST_READINGS="$quiet_host"
+echo 'PASS: service SIGKILL, restart adoption, and SIGTERM stop all thawed paused jobs'
