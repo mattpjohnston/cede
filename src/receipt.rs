@@ -1735,7 +1735,7 @@ impl Receipt {
         {
             return writeln!(
                 f,
-                "The command did not start. Cede stopped waiting because it could not recheck host capacity while the request was queued."
+                "The command did not start. Cede stopped waiting because the service stopped or could not recheck host capacity while the request was queued."
             );
         }
         let expired = self
@@ -1784,7 +1784,7 @@ impl Receipt {
             ),
             Reason::Aborted => writeln!(
                 f,
-                "The command did not start. Cede stopped waiting because it could not recheck host capacity. Cede removed it from the queue."
+                "The command did not start. Cede stopped waiting because the service stopped or could not recheck host capacity. Cede removed it from the queue."
             ),
         }
     }

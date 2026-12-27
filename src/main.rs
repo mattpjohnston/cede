@@ -16,6 +16,8 @@ use std::{
 use uuid::Uuid;
 use view::{ExplainReport, InspectOutput};
 
+const EXIT_CONFIG: u8 = 78;
+
 fn parse_wait_ms(input: &str) -> Result<u64, &'static str> {
     cede::parse_duration_ms(input)
 }
@@ -190,12 +192,19 @@ fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
 
 fn execute() -> Result<u8> {
     let cli = Cli::parse();
-    let state = env::var_os("XDG_STATE_HOME")
+    let Some(state_root) = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| env::home_dir().map(|p| p.join(".local/state")))
-        .context("Cede cannot find the state directory. Set XDG_STATE_HOME.")?
-        .join("cede");
+    else {
+        let message = "Cede cannot find the state directory. Set XDG_STATE_HOME.";
+        if matches!(cli.action, Action::Serve { .. }) {
+            eprintln!("cede: {message}");
+            return Ok(EXIT_CONFIG);
+        }
+        anyhow::bail!("{message}");
+    };
+    let state = state_root.join("cede");
 
     match cli.action {
         Action::Doctor { json } => execute_doctor(&state, json),
@@ -254,7 +263,8 @@ fn execute() -> Result<u8> {
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = max_running;
-                anyhow::bail!("The Cede service requires Linux.")
+                eprintln!("cede: The Cede service requires Linux.");
+                Ok(EXIT_CONFIG)
             }
         }
         Action::Run {

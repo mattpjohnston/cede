@@ -199,16 +199,19 @@ pub(super) fn build_receipt(
                     boundary,
                     sampled_at_unix_ms,
                 } = reading;
-                if outcome == SchedOutcome::Aborted
-                    && meta.launch_error.is_none()
-                    && latest_cgroup
+                if outcome == SchedOutcome::Aborted && meta.launch_error.is_none() {
+                    if state.is_stopping() {
+                        meta.launch_error =
+                            Some("The service is stopping. Nothing started.".to_owned());
+                    } else if latest_cgroup
                         .as_deref()
                         .is_some_and(|current| current != boundary.cgroup)
-                {
-                    meta.launch_error = Some(format!(
-                        "The service left cgroup {} while the request was waiting. Nothing started.",
-                        boundary.cgroup
-                    ));
+                    {
+                        meta.launch_error = Some(format!(
+                            "The service left cgroup {} while the request was waiting. Nothing started.",
+                            boundary.cgroup
+                        ));
+                    }
                 }
                 if let Some(queued_at) = meta.queued_at_unix_ms
                     && meta.wait_record.is_none()

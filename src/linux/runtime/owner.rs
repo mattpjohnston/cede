@@ -120,9 +120,11 @@ struct Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        // Record fatal health before waking stop_fds or dropping job channels so
-        // woken connection threads always see the fatal error immediately.
-        if !self.clean_exit {
+        // Record health before waking stop_fds or dropping job channels so
+        // woken connection threads always see the final state immediately.
+        if self.clean_exit {
+            self.health.record_stopped();
+        } else {
             self.health.record_fatal(
                 "The service scheduler thread died. Stopping the service.".to_owned(),
             );
@@ -497,7 +499,9 @@ impl Owner {
                         );
                     }
                 }
-                Effect::ExitService => {}
+                Effect::ExitService => {
+                    self.clean_exit = true;
+                }
             }
         }
         // Tell finished connection threads their job is done only after
@@ -813,6 +817,7 @@ impl Owner {
                 self.fatal_stop = true;
                 return;
             }
+            OwnerMessage::ServiceStop => self.state.step(Event::ServiceStopRequested),
             #[cfg(test)]
             OwnerMessage::PanicForTest => {
                 panic!("simulated scheduler owner thread failure");
@@ -862,7 +867,7 @@ pub(super) fn owner_loop(
         drop(ready_tx);
     }
     loop {
-        if owner.fatal_stop {
+        if owner.fatal_stop || owner.clean_exit {
             return;
         }
         let next = match owner.armed_timer {

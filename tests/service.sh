@@ -16,6 +16,8 @@ r2=''
 r3=''
 ext_pid=''
 reader=''
+notify_unit=''
+notify_slice=''
 four_pids=()
 cleaning=0
 cleaned=0
@@ -24,7 +26,7 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" 2>/dev/null || true
   if [[ -s "$state/trap-pid" ]]; then
     kill -KILL "$(<"$state/trap-pid")" 2>/dev/null || true
   fi
@@ -55,6 +57,14 @@ cleanup() {
       wait "$p" 2>/dev/null || true
     done
   fi
+  if [[ -n $notify_unit ]]; then
+    systemctl --user stop "$notify_unit" 2>/dev/null || true
+    systemctl --user reset-failed "$notify_unit" 2>/dev/null || true
+  fi
+  if [[ -n $notify_slice ]]; then
+    systemctl --user stop "$notify_slice" 2>/dev/null || true
+    systemctl --user revert "$notify_slice" 2>/dev/null || true
+  fi
   if [[ -n ${gone_slice:-} ]]; then
     systemctl --user stop "$gone_slice" 2>/dev/null || true
     systemctl --user revert "$gone_slice" 2>/dev/null || true
@@ -81,10 +91,13 @@ start() {
   wait_for grep -q 'ready' owner.log
 }
 expect_serve_refused() {
-  local log=$1 rc=0
+  local log=$1 want=${2:-} rc=0
   timeout 2 "$bin" serve 2>"$log" || rc=$?
   test "$rc" != 0
   test "$rc" != 124
+  if [[ -n $want ]]; then
+    test "$rc" = "$want"
+  fi
 }
 run=("$bin" run --service --need-mib 1 --)
 rc=0
@@ -101,7 +114,7 @@ test ! -e unexpected
 ' 2>direct-err &
 client=$!
 wait_for test -e direct-started
-expect_serve_refused active-direct
+expect_serve_refused active-direct 1
 grep -F 'Another Cede command is active' active-direct
 touch release
 wait "$client"
@@ -111,7 +124,7 @@ rm "cede/$(awk '/^cede: receipt / {print $3}' direct-err).json"
 echo 'PASS: service startup refused an active direct launch'
 
 start
-expect_serve_refused duplicate
+expect_serve_refused duplicate 78
 rc=0
 "$bin" run --service --need-mib 80 -- ./missing-command 2>launch || rc=$?
 test "$rc" = 1
@@ -1934,6 +1947,7 @@ client=
 test "$rc" = 1
 grep -F 'unknown' pending >/dev/null
 grep -F "cede inspect $id" pending >/dev/null
+grep -F 'Do not retry automatically.' pending >/dev/null
 if grep -Fi 'Nothing started' pending; then exit 1; fi
 "$bin" inspect "$id" --json | jq -e '
   .outcome.kind == "uncollected"
@@ -2035,6 +2049,7 @@ client=
 test "$rc" = 1
 grep -F 'unknown' alone.err >/dev/null
 grep -F "cede inspect $alone_id" alone.err >/dev/null
+grep -F 'Do not retry automatically.' alone.err >/dev/null
 if grep -Fi 'Nothing started' alone.err; then exit 1; fi
 start
 "$bin" status --json | jq -e --arg id "$alone_id" '
@@ -2080,13 +2095,13 @@ receipt["boundary"]["cgroup"] = f"{parent}/direct.scope"
 pathlib.Path(dst).write_text(json.dumps(receipt) + "\n")
 PYEOF
 cp "$nonscope_file" nonscope.orig
-expect_serve_refused nonscope.err
+expect_serve_refused nonscope.err 1
 grep -F "$nonscope_file" nonscope.err >/dev/null
 cmp nonscope.orig "$nonscope_file"
 rm "$nonscope_file"
 bad_file="$state/cede/44444444-4444-4444-8444-444444444444.json"
 printf '{not-json\n' >"$bad_file"
-expect_serve_refused bad-serve.err
+expect_serve_refused bad-serve.err 1
 grep -F "$bad_file" bad-serve.err >/dev/null
 rm "$bad_file"
 echo 'PASS: serve refused non-scope and invalid JSON receipts untouched'
@@ -2097,7 +2112,7 @@ old_id='22222222-2222-4222-8222-222222222222'
 old_file="$state/cede/$old_id.json"
 printf '{"schema":1,"id":"%s","host":"old","uid":1000,"sampled_at_unix_ms":1,"recorded_at_unix_ms":2,"requested_bytes":1,"memory":{"available_bytes":10,"reserve_bytes":1,"ceiling_bytes":4,"cgroup_free_bytes":3,"headroom_bytes":3},"outcome":{"kind":"uncollected"}}\n' "$old_id" >"$old_file"
 cp "$old_file" old-receipt.orig
-expect_serve_refused old-serve.err
+expect_serve_refused old-serve.err 1
 grep -F "schema 1" old-serve.err >/dev/null
 grep -F "$old_file" old-serve.err >/dev/null
 grep -F "still running" old-serve.err >/dev/null
@@ -2311,3 +2326,170 @@ grep -F 'could not be read' pause-unread.err >/dev/null
 "$bin" run --service --need-mib 4 -- true 2>pause-after-unread.err
 kill_owner
 echo 'PASS: pause and resume worked across direct runs, children, dual holds, crash restart, and unreadable file'
+
+# Permanent config refusals exit 78; NOTIFY_SOCKET sends READY=1 and STOPPING=1;
+# SIGTERM exits 0 and SIGINT keeps default signal termination.
+mkdir -p "$state/badmode/cede" "$state/nonsock/cede"
+chmod 755 "$state/badmode/cede"
+chmod 700 "$state/nonsock/cede"
+: >"$state/nonsock/cede/owner.sock"
+rc=0; XDG_STATE_HOME="$state/badmode" timeout 2 "$bin" serve 2>badmode.err || rc=$?
+test "$rc" = 78
+rc=0; XDG_STATE_HOME="$state/nonsock" timeout 2 "$bin" serve 2>nonsock.err || rc=$?
+test "$rc" = 78
+
+python3 - "$bin" "$state" "$quiet_host" <<'PYEOF'
+import os, pathlib, signal, socket, subprocess, sys, time
+
+cede_bin, root, host_file = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
+st = root / "notify-direct"
+st.mkdir()
+sock_path = root / "sd-notify.sock"
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+srv.bind(str(sock_path))
+srv.settimeout(5.0)
+env = {
+    **os.environ,
+    "XDG_STATE_HOME": str(st),
+    "CEDE_TEST_HOST_READINGS": host_file,
+    "NOTIFY_SOCKET": str(sock_path),
+}
+proc = subprocess.Popen([cede_bin, "serve"], cwd="/", env=env, stderr=subprocess.PIPE)
+try:
+    assert srv.recv(64) == b"READY=1"
+    # Socket is already listening when READY=1 arrives.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as c:
+        c.settimeout(2.0)
+        c.connect(str(st / "cede" / "owner.sock"))
+    proc.send_signal(signal.SIGTERM)
+    assert srv.recv(64) == b"STOPPING=1"
+    assert proc.wait(timeout=5) == 0
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    srv.close()
+
+# SIGINT keeps default termination (signal 2). Reset SIGINT to SIG_DFL first
+# because non-interactive background shells in tests/linux.sh set SIG_IGN.
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+proc2 = subprocess.Popen([cede_bin, "serve"], cwd="/", env=env, stderr=subprocess.PIPE, text=True)
+try:
+    for line in proc2.stderr:
+        if "cede: service ready" in line:
+            break
+    proc2.send_signal(signal.SIGINT)
+    assert proc2.wait(timeout=5) == -signal.SIGINT
+finally:
+    if proc2.poll() is None:
+        proc2.kill()
+        proc2.wait()
+PYEOF
+echo 'PASS: config refusals exited 78, NOTIFY_SOCKET sent READY=1 and STOPPING=1, SIGTERM exited 0, and SIGINT kept default termination'
+
+# Real transient systemd user service with Type=notify, Restart=on-failure,
+# and RestartPreventExitStatus=78 inside a disposable slice.
+notify_base="${CEDE_TEST_SLICE:-app.slice}"
+notify_slice="${notify_base%.slice}-cedenotify_$$.slice"
+notify_unit="cede-notify-$$.service"
+notify_state="$state/ns"
+mkdir -p "$notify_state/cede"
+chmod 700 "$notify_state/cede"
+systemctl --user set-property --runtime "$notify_slice" MemoryMax=128M MemorySwapMax=0
+
+start_notify_unit() {
+  systemd-run --user --quiet \
+    --unit="$notify_unit" \
+    --slice="$notify_slice" \
+    -p Type=notify \
+    -p Restart=on-failure \
+    -p RestartPreventExitStatus=78 \
+    -p RuntimeMaxSec=60s \
+    -p WorkingDirectory=/ \
+    -E "XDG_STATE_HOME=$notify_state" \
+    -E "CEDE_TEST_HOST_READINGS=$quiet_host" \
+    -- "$bin" serve
+}
+
+# Refusal that a restart cannot fix exits 78 and systemd does not restart it.
+: >"$notify_state/cede/owner.sock"
+if start_notify_unit 2>notify-78.err; then exit 1; fi
+test "$(systemctl --user show "$notify_unit" -p ExecMainStatus --value)" = 78
+test "$(systemctl --user show "$notify_unit" -p NRestarts --value)" = 0
+systemctl --user reset-failed "$notify_unit"
+rm "$notify_state/cede/owner.sock"
+
+start_notify_unit
+test "$(systemctl --user show "$notify_unit" -p Type --value)" = notify
+test "$(systemctl --user show "$notify_unit" -p ActiveState --value)" = active
+XDG_STATE_HOME="$notify_state" "$bin" status --json |
+  jq -e '.service_state == "running" and .total_reserved_bytes == 0' >/dev/null
+
+# Start an 80 MiB running job and an 80 MiB waiting job, then stop via SIGTERM.
+cat >"$notify_state/run.sh" <<'SH'
+#!/bin/sh
+echo "$$" >"$1/run.pid"
+touch "$1/run-ready"
+while ! test -f "$1/run-release"; do sleep .01; done
+SH
+caller_scope -- env "XDG_STATE_HOME=$notify_state" "CEDE_TEST_HOST_READINGS=$quiet_host" \
+  "$bin" run --service --need-mib 80 -- sh "$notify_state/run.sh" "$notify_state" 2>notify-run.err &
+r1=$!
+wait_for test -e "$notify_state/run-ready"
+wait_for grep -q '^cede: receipt ' notify-run.err
+notify_run_id=$(awk '/^cede: receipt / {print $3}' notify-run.err)
+notify_run_pid=$(<"$notify_state/run.pid")
+
+caller_scope -- env "XDG_STATE_HOME=$notify_state" "CEDE_TEST_HOST_READINGS=$quiet_host" \
+  "$bin" run --service --need-mib 80 --wait 30s -- touch "$notify_state/wait-unexpected" 2>notify-wait.err &
+r2=$!
+wait_for grep -q '^cede: queued ' notify-wait.err
+notify_wait_id=$(awk '/^cede: receipt / {print $3}' notify-wait.err)
+
+systemctl --user stop "$notify_unit"
+rc=0; wait "$r1" || rc=$?; r1=''
+test "$rc" = 1
+grep -F 'unknown' notify-run.err >/dev/null
+grep -F "cede inspect $notify_run_id" notify-run.err >/dev/null
+grep -F 'Do not retry automatically.' notify-run.err >/dev/null
+if grep -Fi 'Nothing started' notify-run.err; then exit 1; fi
+kill -0 "$notify_run_pid"
+
+rc=0; wait "$r2" || rc=$?; r2=''
+test "$rc" = 1
+grep -F 'The service is stopping. Nothing started.' notify-wait.err >/dev/null
+test ! -e "$notify_state/wait-unexpected"
+XDG_STATE_HOME="$notify_state" "$bin" inspect "$notify_wait_id" --json |
+  jq -e '.outcome == {kind:"deferred", reason:"aborted"} and .wait.resolution == "aborted"' >/dev/null
+XDG_STATE_HOME="$notify_state" "$bin" status --json | jq -e --arg id "$notify_run_id" '
+  .service_state == "stopped" and any(.workloads[]; .id == $id and .state == "unknown")
+' >/dev/null
+
+# Restart the transient service and confirm the surviving job is adopted and counted.
+start_notify_unit
+XDG_STATE_HOME="$notify_state" "$bin" status --json | jq -e --arg id "$notify_run_id" '
+  .service_state == "running"
+  and .total_reserved_bytes == 83886080
+  and any(.workloads[]; .id == $id and .state == "running" and .stale == false)
+' >/dev/null
+rc=0
+caller_scope -- env "XDG_STATE_HOME=$notify_state" "CEDE_TEST_HOST_READINGS=$quiet_host" \
+  "$bin" run --service --need-mib 80 -- touch "$notify_state/compete-unexpected" 2>notify-comp.err || rc=$?
+test "$rc" = 75
+test ! -e "$notify_state/compete-unexpected"
+XDG_STATE_HOME="$notify_state" "$bin" inspect "$(awk '/^cede: receipt / {print $3}' notify-comp.err)" --json |
+  jq -e '.outcome == {kind:"deferred", reason:"memory"} and .memory.reserved_bytes == 83886080' >/dev/null
+
+touch "$notify_state/run-release"
+notify_adopted_done() {
+  XDG_STATE_HOME="$notify_state" "$bin" status --json | jq -e '.total_reserved_bytes == 0' >/dev/null
+}
+wait_for notify_adopted_done
+caller_scope -- env "XDG_STATE_HOME=$notify_state" "CEDE_TEST_HOST_READINGS=$quiet_host" \
+  "$bin" run --service --need-mib 80 -- true 2>notify-after.err
+systemctl --user stop "$notify_unit"
+notify_unit=''
+systemctl --user stop "$notify_slice"
+systemctl --user revert "$notify_slice"
+notify_slice=''
+echo 'PASS: transient Type=notify user service handled start, SIGTERM, waiting refusal, restart, and memory adoption'

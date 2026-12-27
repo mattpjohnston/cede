@@ -162,7 +162,7 @@ fn connection_handles_teardown_before_watch_pidfd_without_deadlock() {
         .join()
         .expect("driver thread")
         .expect("driver result");
-    assert_eq!(code, 0);
+    assert_eq!(code, Some(0));
 }
 
 #[test]

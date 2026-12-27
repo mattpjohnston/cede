@@ -214,12 +214,22 @@ pub(super) enum OwnerMessage {
     },
     WorkerDied(JobId),
     SamplerDied(String),
+    ServiceStop,
     #[cfg(test)]
     PanicForTest,
 }
 
+const CANCEL_UNKNOWN: &str =
+    "Cede cannot tell whether the cancel worked. Run cede inspect with the job ID.";
+
+enum HealthState {
+    Running,
+    Stopped,
+    Fatal(String),
+}
+
 pub(super) struct RuntimeHealth {
-    fatal_error: Mutex<Option<String>>,
+    state: Mutex<HealthState>,
     shutdown_event: OwnedFd,
 }
 
@@ -228,28 +238,50 @@ impl RuntimeHealth {
         let shutdown_event = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
             .context("Cannot create the service shutdown notifier.")?;
         Ok(Self {
-            fatal_error: Mutex::new(None),
+            state: Mutex::new(HealthState::Running),
             shutdown_event,
         })
     }
 
-    pub(super) fn record_fatal(&self, message: String) {
+    fn transition(&self, next: HealthState) {
         let mut guard = self
-            .fatal_error
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_none() {
-            *guard = Some(message);
+        if matches!(*guard, HealthState::Running) {
+            *guard = next;
         }
         drop(guard);
         let _ = rustix::io::write(&self.shutdown_event, &1u64.to_ne_bytes());
     }
 
+    pub(super) fn record_fatal(&self, message: String) {
+        self.transition(HealthState::Fatal(message));
+    }
+
+    pub(super) fn record_stopped(&self) {
+        self.transition(HealthState::Stopped);
+    }
+
     pub(super) fn fatal_error(&self) -> Option<String> {
-        self.fatal_error
+        let guard = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*guard {
+            HealthState::Fatal(message) => Some(message.clone()),
+            HealthState::Running | HealthState::Stopped => None,
+        }
+    }
+
+    pub(super) fn is_exiting(&self) -> bool {
+        !matches!(
+            *self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            HealthState::Running
+        )
     }
 
     pub(super) fn shutdown_fd(&self) -> &OwnedFd {
@@ -257,10 +289,15 @@ impl RuntimeHealth {
     }
 
     pub(super) fn stopped_error(&self) -> anyhow::Error {
-        self.fatal_error().map_or_else(
-            || anyhow::anyhow!("The service scheduler stopped."),
-            |message| anyhow::anyhow!("{message}"),
-        )
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*guard {
+            HealthState::Fatal(message) => anyhow::anyhow!("{message}"),
+            HealthState::Stopped => anyhow::anyhow!("The service is stopping. Nothing started."),
+            HealthState::Running => anyhow::anyhow!("The service scheduler stopped."),
+        }
     }
 }
 
@@ -371,20 +408,33 @@ impl Runtime {
         self.health.fatal_error()
     }
 
-    fn stopped_error(&self) -> anyhow::Error {
-        self.health.stopped_error()
+    pub fn is_exiting(&self) -> bool {
+        self.health.is_exiting()
+    }
+
+    pub fn request_stop(&self) {
+        let _ = self.owner_tx.send(OwnerMessage::ServiceStop);
+    }
+
+    /// For status, inspect and cancel. They must not say that nothing started,
+    /// because the job they ask about may be running.
+    fn control_error(&self) -> anyhow::Error {
+        if self.fatal_error().is_some() {
+            return self.health.stopped_error();
+        }
+        anyhow::anyhow!("The service is stopping. Jobs that are already running carry on.")
     }
 
     pub fn snapshot(&self, host: &str, actor: u32, now_ms: u64) -> Result<RuntimeStatus> {
-        if let Some(error) = self.fatal_error() {
-            anyhow::bail!("{error}");
+        if self.health.is_exiting() {
+            return Err(self.control_error());
         }
         let host_obs = read_host_observation(&self.state_dir, &self.disk_prober);
         let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
         let (control_tx, control_rx) = mpsc::channel();
         self.owner_tx
             .send(OwnerMessage::HostObserved(Box::new(host_obs)))
-            .map_err(|_| self.stopped_error())?;
+            .map_err(|_| self.control_error())?;
         self.owner_tx
             .send(OwnerMessage::ControlQuery {
                 reply,
@@ -396,13 +446,13 @@ impl Runtime {
                 now_ms,
                 control_tx,
             })
-            .map_err(|_| self.stopped_error())?;
+            .map_err(|_| self.control_error())?;
         let ControlAction::Status {
             total_reserved,
             mut workloads,
             holds,
             host_checks,
-        } = control_rx.recv().map_err(|_| self.stopped_error())?
+        } = control_rx.recv().map_err(|_| self.control_error())?
         else {
             anyhow::bail!("Unexpected status reply from scheduler.");
         };
@@ -427,8 +477,8 @@ impl Runtime {
         actor: u32,
         now_ms: u64,
     ) -> Result<Option<InspectReply>> {
-        if let Some(error) = self.fatal_error() {
-            anyhow::bail!("{error}");
+        if self.health.is_exiting() {
+            return Err(self.control_error());
         }
         let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
         let (control_tx, control_rx) = mpsc::channel();
@@ -441,8 +491,8 @@ impl Runtime {
                 now_ms,
                 control_tx,
             })
-            .map_err(|_| self.stopped_error())?;
-        let ControlAction::Inspect(found) = control_rx.recv().map_err(|_| self.stopped_error())?
+            .map_err(|_| self.control_error())?;
+        let ControlAction::Inspect(found) = control_rx.recv().map_err(|_| self.control_error())?
         else {
             anyhow::bail!("Unexpected inspect reply from scheduler.");
         };
@@ -463,8 +513,8 @@ impl Runtime {
         actor: u32,
         now_ms: u64,
     ) -> Result<Option<CancelReport>> {
-        if let Some(error) = self.fatal_error() {
-            anyhow::bail!("{error}");
+        if self.health.is_exiting() {
+            return Err(self.control_error());
         }
         let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
         let (control_tx, control_rx) = mpsc::channel();
@@ -480,9 +530,12 @@ impl Runtime {
                 now_ms,
                 control_tx,
             })
-            .map_err(|_| self.stopped_error())?;
+            .map_err(|_| self.control_error())?;
         loop {
-            match control_rx.recv().map_err(|_| self.stopped_error())? {
+            match control_rx
+                .recv()
+                .map_err(|_| self.control_error().context(CANCEL_UNKNOWN))?
+            {
                 ControlAction::SignalScope {
                     job_id,
                     live,
@@ -492,7 +545,7 @@ impl Runtime {
                     cleanup::signal_scope_once(live.as_ref(), &cgroup, pidfd.as_deref());
                     self.owner_tx
                         .send(OwnerMessage::CancelSignaled { reply, id: job_id })
-                        .map_err(|_| self.stopped_error())?;
+                        .map_err(|_| self.control_error().context(CANCEL_UNKNOWN))?;
                 }
                 ControlAction::CancelDone(result) => {
                     return Ok(result?.map(|(mut report, boundary)| {
@@ -514,9 +567,9 @@ impl Runtime {
         spec: LaunchSpec,
         caller: &Caller,
         announce: impl FnMut(RunNotice<'_>),
-    ) -> Result<u8> {
-        if let Some(error) = self.fatal_error() {
-            anyhow::bail!("{error}");
+    ) -> Result<Option<u8>> {
+        if self.health.is_exiting() {
+            return Err(self.health.stopped_error());
         }
         let connection_id = ConnId(self.next_connection_id.fetch_add(1, Ordering::Relaxed) + 1);
         connection::run_job(

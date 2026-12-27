@@ -897,7 +897,6 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
             Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("eventfd"));
         let (job_tx, job_rx) = mpsc::channel();
         let (owner_tx, owner_rx) = mpsc::channel();
-        let health = RuntimeHealth::new().expect("health");
         let events_file = cg_dir.join("cgroup.events");
         let stop_fd_driver = Arc::clone(&stop_fd);
         let release_driver = release.clone();
@@ -939,7 +938,6 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
             &stop_fd,
             &job_rx,
             &owner_tx,
-            &health,
             None,
             &mut pending,
             &mut announce,
@@ -1152,4 +1150,93 @@ fn queued_after_earlier_sample_shows_fresh_details_in_status() {
         (q3.queue_position, q3.sampled_at_unix_ms, q3.headroom_bytes),
         (1, 3_000, 16 * MIB)
     );
+}
+
+#[test]
+fn service_stop_aborts_waiter_leaves_running_job_and_exits_cleanly() {
+    let mock = start_mock_runtime();
+    let fake_root = tempfile::tempdir().expect("tempdir");
+    let (running_rx, running_stop_fd) = drive_job_to_running(
+        &mock,
+        fake_root.path(),
+        1,
+        Uuid::new_v4(),
+        80,
+        "/user.slice/cede-stop-running.scope",
+    );
+    let (waiter_id, waiter_rx) = submit_job(
+        &mock.runtime.owner_tx,
+        2,
+        Uuid::new_v4(),
+        80,
+        10_000,
+        "/user.slice/test-slice.slice",
+    );
+    let sample_gen = recv_sample_gen(&mock.sampler_rx);
+    send_sample(
+        &mock.runtime.owner_tx,
+        sample_gen,
+        make_memory_sample("/user.slice/test-slice.slice", 128, None, 8),
+        true,
+        boottime_nanos(),
+    );
+    assert!(matches!(
+        waiter_rx.recv_timeout(TIMEOUT).expect("queued"),
+        JobCommand::Queued(_)
+    ));
+
+    mock.runtime.request_stop();
+    let JobCommand::SaveReceipt {
+        phase: SavePhase::Final,
+        receipt,
+        ..
+    } = waiter_rx.recv_timeout(TIMEOUT).expect("save aborted")
+    else {
+        panic!("expected final SaveReceipt for aborted waiter");
+    };
+    assert_eq!(
+        receipt.outcome,
+        ReceiptOutcome::Deferred {
+            reason: Reason::Aborted
+        }
+    );
+    assert_eq!(
+        receipt.wait.as_ref().map(|w| w.resolution),
+        Some(WaitResolution::Aborted)
+    );
+    assert!(!mock.runtime.is_exiting());
+
+    mock.runtime
+        .owner_tx
+        .send(OwnerMessage::ReceiptSaved {
+            id: waiter_id,
+            phase: SavePhase::Final,
+            result: Ok(()),
+        })
+        .expect("receipt saved");
+    assert!(matches!(
+        waiter_rx.recv_timeout(TIMEOUT).expect("finished"),
+        JobCommand::Notify(ClientNotice::Finished(_, cede::scheduler::Outcome::Aborted))
+    ));
+    assert!(matches!(
+        waiter_rx.recv_timeout(TIMEOUT).expect("done"),
+        JobCommand::JobDone { error_detail: Some(msg) }
+            if msg == "The service is stopping. Nothing started."
+    ));
+    assert!(wait_for_fd_readable(mock.runtime.shutdown_fd(), TIMEOUT));
+    assert!(mock.runtime.is_exiting() && mock.runtime.fatal_error().is_none());
+    let id = uuid::Uuid::from_u128(1);
+    for error in [
+        mock.runtime.cancel(id, None, None, "host", 0, 0).err(),
+        mock.runtime.find_active(id, "host", 0, 0).err(),
+        mock.runtime.snapshot("host", 0, 0).err(),
+    ] {
+        let text = format!("{:#}", error.expect("the service is stopping"));
+        assert!(!text.contains("Nothing started"), "{text}");
+    }
+    assert!(wait_for_fd_readable(&running_stop_fd, TIMEOUT));
+    assert!(matches!(
+        running_rx.recv_timeout(TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
 }
