@@ -1,20 +1,23 @@
-//! Pin a service job's cgroup v2 directory for process teardown and empty checks.
-use super::process_cgroup_path;
+//! Pin a job's cgroup v2 directory for teardown, empty checks, and termination evidence.
+use super::{parse_cgroup_limit_file, process_cgroup_path};
+use crate::receipt::{Outcome, Termination, TerminationCause};
 use anyhow::{Context, Result, ensure};
 use cede::{is_same_or_descendant, is_valid_cgroup_path};
 use rustix::{
     event::{PollFd, PollFlags, poll},
-    fs::{FileType, Mode, OFlags, RawDir, open, openat},
-    io::{Errno, pread, write},
+    fs::{FileType, Mode, OFlags, RawDir, fgetxattr, open, openat},
+    io::{Errno, pread, read, write},
     process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
     time::Timespec,
 };
+use serde::Deserialize;
 use std::{
-    fs::File,
+    fs::{self, File},
     io::Read,
     mem::MaybeUninit,
     os::fd::OwnedFd,
-    path::Path,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -22,6 +25,64 @@ use std::{
 pub const TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 /// Delay after cgroup.kill before printing one diagnostic while continuing to wait.
 pub const SLOW_KILL_NOTICE: Duration = Duration::from_secs(5);
+/// journald can write a kill some time after the process ends.
+const JOURNAL_TIMEOUT: Duration = Duration::from_secs(2);
+const JOURNAL_RETRY: Duration = Duration::from_millis(50);
+const MAX_JOURNAL_BYTES: usize = 64 * 1024;
+const MSG_KERNEL_OOM: &str = "fe6faa94e7774663a0da52717891d8ef";
+const MSG_OOMD_KILL: &str = "d989611b15e44c9dbf31e3c81256e4ed";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MemoryEventCounts {
+    oom: u64,
+    oom_kill: u64,
+}
+
+struct AncestorLimit {
+    path: String,
+    dir: PathBuf,
+    base_local_oom: u64,
+}
+
+/// Tracks live `memory.events` and `memory.events.local` peak counters.
+pub struct MemoryWatch {
+    alive: [bool; 2],
+    peak: [MemoryEventCounts; 2],
+}
+
+impl MemoryWatch {
+    pub fn new(cgroup: &JobCgroup) -> Self {
+        Self {
+            alive: cgroup.memory_events.each_ref().map(Option::is_some),
+            peak: cgroup.base_events,
+        }
+    }
+
+    pub fn push_poll_fds<'a>(&self, cgroup: &'a JobCgroup, poll_fds: &mut Vec<PollFd<'a>>) {
+        for (alive, fd) in self.alive.iter().zip(&cgroup.memory_events) {
+            if *alive && let Some(fd) = fd {
+                poll_fds.push(PollFd::new(fd, PollFlags::PRI | PollFlags::ERR));
+            }
+        }
+    }
+
+    pub fn sample(&mut self, cgroup: &JobCgroup) {
+        for index in 0..2 {
+            if self.alive[index]
+                && let Some(fd) = &cgroup.memory_events[index]
+            {
+                match read_memory_events_fd(fd) {
+                    Ok(Some(counts)) => {
+                        self.peak[index].oom = self.peak[index].oom.max(counts.oom);
+                        self.peak[index].oom_kill = self.peak[index].oom_kill.max(counts.oom_kill);
+                    }
+                    Err(Errno::NODEV) => self.alive[index] = false,
+                    Ok(None) | Err(_) => {}
+                }
+            }
+        }
+    }
+}
 
 pub enum ScopeProbe {
     Populated(JobCgroup),
@@ -58,6 +119,14 @@ pub struct JobCgroup {
     dir: OwnedFd,
     events: OwnedFd,
     kill: OwnedFd,
+    // [0] = memory.events, [1] = memory.events.local
+    memory_events: [Option<OwnedFd>; 2],
+    base_events: [MemoryEventCounts; 2],
+    parent_events: Option<OwnedFd>,
+    base_parent_events: MemoryEventCounts,
+    base_oomd_kill: u64,
+    leaf_max_bytes: Option<u64>,
+    ancestors: Vec<AncestorLimit>,
 }
 
 impl JobCgroup {
@@ -93,11 +162,36 @@ impl JobCgroup {
         let events = open_ctl("cgroup.events", OFlags::RDONLY)?;
         let kill = open_ctl("cgroup.kill", OFlags::WRONLY)?;
         let _procs = open_ctl("cgroup.procs", OFlags::RDONLY)?;
+        let memory_events = [
+            open_ctl("memory.events", OFlags::RDONLY).ok(),
+            open_ctl("memory.events.local", OFlags::RDONLY).ok(),
+        ];
+        let base_events = memory_events
+            .each_ref()
+            .map(|file| read_memory_events_opt(file.as_ref()));
+        let parent_events = full.parent().and_then(|parent_dir| {
+            open(
+                parent_dir.join("memory.events"),
+                OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()
+        });
+        let base_parent_events = read_memory_events_opt(parent_events.as_ref());
         let cgroup = Self {
             path: cgroup_path.to_owned(),
+            base_oomd_kill: read_oomd_kill(&dir),
+            leaf_max_bytes: parse_cgroup_limit_file(&full.join("memory.max"))
+                .ok()
+                .flatten(),
+            ancestors: snapshot_ancestors(root, &full),
             dir,
             events,
             kill,
+            memory_events,
+            base_events,
+            parent_events,
+            base_parent_events,
         };
         let _ = cgroup.is_empty().with_context(|| {
             format!("Cede could not read cgroup.events for {cgroup_path}. Nothing started.")
@@ -107,6 +201,120 @@ impl JobCgroup {
 
     pub fn events_fd(&self) -> &OwnedFd {
         &self.events
+    }
+
+    /// List the limits above this job that ran out since launch, or `None` when
+    /// Cede cannot read one of them and so cannot rule it out.
+    fn ancestor_oom_hits(&self) -> Option<Vec<&AncestorLimit>> {
+        let mut hits = Vec::new();
+        for ancestor in &self.ancestors {
+            let text = fs::read_to_string(ancestor.dir.join("memory.events.local")).ok()?;
+            if parse_memory_events(&text)?.oom > ancestor.base_local_oom {
+                hits.push(ancestor);
+            }
+        }
+        Some(hits)
+    }
+
+    fn refine_vanished_cause(
+        &self,
+        cause: TerminationCause,
+        parent_delta: Option<MemoryEventCounts>,
+    ) -> Termination {
+        // Parent delta (1, 1) proves zero siblings had an oom_kill under the parent.
+        if cause == TerminationCause::Memory
+            && self.leaf_max_bytes.is_some()
+            && parent_delta.is_some_and(|delta| delta.oom == 1 && delta.oom_kill == 1)
+            && self.ancestor_oom_hits().is_some_and(|hits| hits.is_empty())
+        {
+            return Termination::limit(
+                TerminationCause::JobLimit,
+                Some(self.path.clone()),
+                self.leaf_max_bytes,
+            );
+        }
+        Termination::new(cause)
+    }
+
+    fn classify_leaf_kill(&self, watch: &MemoryWatch) -> Termination {
+        let events_oom_rose = watch.peak[0].oom > self.base_events[0].oom;
+        let local_oom_rose = watch.peak[1].oom > self.base_events[1].oom;
+        let Some(shared_hits) = self.ancestor_oom_hits() else {
+            return Termination::new(TerminationCause::Memory);
+        };
+        // The kernel counts `oom` before it picks a victim, so a job can reach its
+        // own limit, recover, and later be killed for a shared limit.
+        if events_oom_rose && !shared_hits.is_empty() {
+            return Termination::new(TerminationCause::Memory);
+        }
+        if local_oom_rose
+            || (self.memory_events[1].is_none() && events_oom_rose && self.leaf_max_bytes.is_some())
+        {
+            return Termination::limit(
+                TerminationCause::JobLimit,
+                Some(self.path.clone()),
+                self.leaf_max_bytes,
+            );
+        }
+        if events_oom_rose {
+            return Termination::new(TerminationCause::JobLimit);
+        }
+        match shared_hits.as_slice() {
+            [ancestor] => Termination::limit(
+                TerminationCause::SharedLimit,
+                Some(ancestor.path.clone()),
+                parse_cgroup_limit_file(&ancestor.dir.join("memory.max"))
+                    .ok()
+                    .flatten(),
+            ),
+            [] => Termination::new(TerminationCause::Memory),
+            _ => Termination::new(TerminationCause::SharedLimit),
+        }
+    }
+
+    /// Classify a host-proven memory kill for this job's scope. Must run off
+    /// the scheduler owner thread because the `ENODEV` fallback calls `journalctl`.
+    pub fn classify_memory_termination(
+        &self,
+        watch: &mut MemoryWatch,
+        outcome: &Outcome,
+    ) -> Option<Termination> {
+        if !matches!(outcome, Outcome::Exited { .. } | Outcome::Signaled { .. }) {
+            return None;
+        }
+        watch.sample(self);
+        if read_oomd_kill(&self.dir) > self.base_oomd_kill {
+            return Some(Termination::new(TerminationCause::SystemdOomd));
+        }
+        if watch.peak[0].oom_kill > self.base_events[0].oom_kill
+            || watch.peak[1].oom_kill > self.base_events[1].oom_kill
+        {
+            return Some(self.classify_leaf_kill(watch));
+        }
+        if self.memory_events[0].is_none() || watch.alive[0] {
+            return None;
+        }
+        let parent_delta = self
+            .parent_events
+            .as_ref()
+            .and_then(|file| read_memory_events_fd(file).ok().flatten())
+            .map(|counts| MemoryEventCounts {
+                oom: counts.oom.saturating_sub(self.base_parent_events.oom),
+                oom_kill: counts
+                    .oom_kill
+                    .saturating_sub(self.base_parent_events.oom_kill),
+            });
+        if parent_delta.is_none_or(|delta| delta.oom_kill == 0) {
+            return None;
+        }
+        let unit = self
+            .path
+            .rsplit('/')
+            .next()
+            .filter(|name| name.strip_suffix(".scope").is_some())?;
+        let retry = matches!(outcome, Outcome::Signaled { signal: 9 });
+        let cause = query_user_journal_termination(unit, retry)?;
+        Some(self.refine_vanished_cause(cause, parent_delta))
     }
 
     /// Return true only when cgroup.events confirms `populated 0` or the kernel
@@ -270,11 +478,150 @@ fn collect_tree_pids(root: &OwnedFd) -> Result<Vec<u32>> {
     Ok(pids)
 }
 
-fn parse_populated(text: &str) -> Option<u64> {
+fn parse_kv_u64(text: &str, name: &str) -> Option<u64> {
     text.lines().find_map(|line| {
         let (key, value) = line.split_once(' ')?;
-        (key == "populated").then(|| value.trim().parse::<u64>().ok())?
+        (key == name).then(|| value.trim().parse::<u64>().ok())?
     })
+}
+
+fn parse_populated(text: &str) -> Option<u64> {
+    parse_kv_u64(text, "populated")
+}
+
+fn parse_memory_events(text: &str) -> Option<MemoryEventCounts> {
+    Some(MemoryEventCounts {
+        oom: parse_kv_u64(text, "oom")?,
+        oom_kill: parse_kv_u64(text, "oom_kill")?,
+    })
+}
+
+fn read_memory_events_fd(fd: &OwnedFd) -> rustix::io::Result<Option<MemoryEventCounts>> {
+    let mut buf = [0u8; 512];
+    let count = pread(fd, &mut buf, 0)?;
+    Ok(std::str::from_utf8(&buf[..count])
+        .ok()
+        .and_then(parse_memory_events))
+}
+
+fn read_memory_events_opt(file: Option<&OwnedFd>) -> MemoryEventCounts {
+    file.and_then(|fd| read_memory_events_fd(fd).ok().flatten())
+        .unwrap_or_default()
+}
+
+fn read_oomd_kill(dir: &OwnedFd) -> u64 {
+    let mut buf = [0u8; 64];
+    fgetxattr(dir, c"user.oomd_kill", &mut buf[..])
+        .ok()
+        .and_then(|count| std::str::from_utf8(&buf[..count]).ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn snapshot_ancestors(root: &Path, leaf: &Path) -> Vec<AncestorLimit> {
+    let mut ancestors = Vec::new();
+    for dir in leaf.ancestors().skip(1) {
+        let path = if dir == root {
+            "/".to_owned()
+        } else if let Ok(relative) = dir.strip_prefix(root) {
+            format!("/{}", relative.display())
+        } else {
+            break;
+        };
+        if let Ok(text) = fs::read_to_string(dir.join("memory.events.local"))
+            && let Some(counts) = parse_memory_events(&text)
+        {
+            ancestors.push(AncestorLimit {
+                path,
+                dir: dir.to_path_buf(),
+                base_local_oom: counts.oom,
+            });
+        }
+        if dir == root {
+            break;
+        }
+    }
+    ancestors
+}
+
+#[derive(Deserialize)]
+struct JournalEntry {
+    #[serde(rename = "USER_UNIT")]
+    user_unit: Option<String>,
+    #[serde(rename = "MESSAGE_ID")]
+    message_id: Option<String>,
+    #[serde(rename = "UNIT_RESULT")]
+    unit_result: Option<String>,
+}
+
+fn parse_journal_termination(bytes: &[u8], unit: &str) -> Option<TerminationCause> {
+    let mut saw_memory = false;
+    for entry in bytes
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<JournalEntry>(line).ok())
+        .filter(|entry| entry.user_unit.as_deref() == Some(unit))
+    {
+        if entry.message_id.as_deref() == Some(MSG_OOMD_KILL) {
+            return Some(TerminationCause::SystemdOomd);
+        }
+        saw_memory |= entry.message_id.as_deref() == Some(MSG_KERNEL_OOM)
+            || entry.unit_result.as_deref() == Some("oom-kill");
+    }
+    saw_memory.then_some(TerminationCause::Memory)
+}
+
+fn run_journalctl_once(unit: &str, deadline: Instant) -> Option<Vec<u8>> {
+    let mut child = Command::new("journalctl")
+        .args(["--user", "--no-pager", "-o", "json", "-n", "16"])
+        .arg(format!("USER_UNIT={unit}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (mut output, mut chunk, mut complete) = (Vec::new(), [0u8; 4096], false);
+    while Instant::now() < deadline {
+        let wait = poll_timeout(deadline.saturating_duration_since(Instant::now()));
+        match poll(&mut [PollFd::new(&stdout, PollFlags::IN)], Some(&wait)) {
+            Ok(0) | Err(Errno::INTR) => continue,
+            Ok(_) => match read(&stdout, &mut chunk[..]) {
+                Ok(0) => complete = true,
+                Ok(bytes) => {
+                    output.extend_from_slice(&chunk[..bytes.min(MAX_JOURNAL_BYTES - output.len())]);
+                    complete = output.len() >= MAX_JOURNAL_BYTES;
+                }
+                Err(Errno::INTR) => continue,
+                Err(_) => break,
+            },
+            Err(_) => break,
+        }
+        if complete {
+            break;
+        }
+    }
+    drop(stdout);
+    while complete && Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return status.success().then_some(output);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+fn query_user_journal_termination(unit: &str, retry: bool) -> Option<TerminationCause> {
+    let deadline = Instant::now() + JOURNAL_TIMEOUT;
+    loop {
+        let output = run_journalctl_once(unit, deadline)?;
+        let cause = parse_journal_termination(&output, unit);
+        if cause.is_some() || !retry || Instant::now() + JOURNAL_RETRY >= deadline {
+            return cause;
+        }
+        std::thread::sleep(JOURNAL_RETRY);
+    }
 }
 
 #[cfg(test)]
@@ -317,5 +664,103 @@ mod tests {
         );
         assert!(err.is_err());
         assert_eq!(notices, 1);
+    }
+
+    #[test]
+    fn parses_journal_and_host_only_memory_kill() {
+        let unit = "cede-11111111-1111-4111-8111-111111111111.scope";
+        let oom = format!(
+            "{{\"USER_UNIT\":\"other.scope\",\"MESSAGE_ID\":\"{MSG_KERNEL_OOM}\"}}\n{{\"USER_UNIT\":\"{unit}\",\"MESSAGE_ID\":\"{MSG_KERNEL_OOM}\"}}\n"
+        );
+        let oomd = format!("{{\"USER_UNIT\":\"{unit}\",\"MESSAGE_ID\":\"{MSG_OOMD_KILL}\"}}\n");
+        let other =
+            format!("{{\"USER_UNIT\":\"other.scope\",\"MESSAGE_ID\":\"{MSG_KERNEL_OOM}\"}}\n");
+        assert_eq!(
+            parse_journal_termination(oom.as_bytes(), unit),
+            Some(TerminationCause::Memory)
+        );
+        assert_eq!(
+            parse_journal_termination(oomd.as_bytes(), unit),
+            Some(TerminationCause::SystemdOomd)
+        );
+        assert_eq!(parse_journal_termination(other.as_bytes(), unit), None);
+
+        let root = tempfile::tempdir().unwrap();
+        let path = format!("/s.slice/{unit}");
+        let leaf = root.path().join("s.slice").join(unit);
+        fs::create_dir_all(&leaf).unwrap();
+        let zero = "oom 0\noom_kill 0\n";
+        fs::write(root.path().join("s.slice/memory.events.local"), zero).unwrap();
+        for (name, value) in [
+            ("cgroup.events", "populated 1\n"),
+            ("cgroup.kill", ""),
+            ("cgroup.procs", ""),
+            ("memory.events", zero),
+            ("memory.events.local", zero),
+            ("memory.max", "16777216\n"),
+        ] {
+            fs::write(leaf.join(name), value).unwrap();
+        }
+        let cgroup = JobCgroup::open_at(root.path(), &path).unwrap();
+        let mut watch = MemoryWatch::new(&cgroup);
+        fs::write(leaf.join("memory.events"), "oom 0\noom_kill 1\n").unwrap();
+        let sig9 = Outcome::Signaled { signal: 9 };
+        let memory = Termination::new(TerminationCause::Memory);
+        assert_eq!(
+            cgroup.classify_memory_termination(&mut watch, &sig9),
+            Some(memory.clone())
+        );
+        let unique = Some(MemoryEventCounts {
+            oom: 1,
+            oom_kill: 1,
+        });
+        let sibling = Some(MemoryEventCounts {
+            oom: 2,
+            oom_kill: 2,
+        });
+        let job_limit =
+            Termination::limit(TerminationCause::JobLimit, Some(path), Some(16_777_216));
+        assert_eq!(
+            cgroup.refine_vanished_cause(TerminationCause::Memory, unique),
+            job_limit
+        );
+        assert_eq!(
+            cgroup.refine_vanished_cause(TerminationCause::Memory, sibling),
+            memory
+        );
+        fs::write(
+            root.path().join("s.slice/memory.events.local"),
+            "oom 1\noom_kill 1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cgroup.refine_vanished_cause(TerminationCause::Memory, unique),
+            memory
+        );
+
+        // The job reached its own limit and a shared limit also ran out.
+        let own_limit = "oom 1\noom_kill 1\n";
+        fs::write(leaf.join("memory.events"), own_limit).unwrap();
+        fs::write(leaf.join("memory.events.local"), own_limit).unwrap();
+        assert_eq!(
+            cgroup.classify_memory_termination(&mut watch, &sig9),
+            Some(memory.clone())
+        );
+        let shared_events = root.path().join("s.slice/memory.events.local");
+        fs::write(&shared_events, zero).unwrap();
+        assert_eq!(
+            cgroup.classify_memory_termination(&mut watch, &sig9),
+            Some(job_limit)
+        );
+        // An unreadable shared limit cannot be ruled out.
+        fs::remove_file(&shared_events).unwrap();
+        assert_eq!(
+            cgroup.classify_memory_termination(&mut watch, &sig9),
+            Some(memory.clone())
+        );
+        assert_eq!(
+            cgroup.refine_vanished_cause(TerminationCause::Memory, unique),
+            memory
+        );
     }
 }

@@ -8,12 +8,12 @@ use crate::{
     linux::{
         LaunchSpec, MemorySample, RecheckError, RunNotice,
         caller::Caller,
-        cgroup::{JobCgroup, TEARDOWN_GRACE, poll_timeout},
+        cgroup::{JobCgroup, MemoryWatch, TEARDOWN_GRACE, poll_timeout},
         format_recheck_refusal,
         process::{ancestor_identities, process_identity},
         save, scope, verify_inherited_boundary,
     },
-    receipt::{BoundaryKind, Receipt, now_unix_ms},
+    receipt::{BoundaryKind, Outcome as ReceiptOutcome, Receipt, now_unix_ms},
 };
 use anyhow::{Context, Result};
 use cede::{
@@ -700,6 +700,11 @@ fn finish_job(
         let message = last_error.unwrap_or("The service request failed. Nothing started.");
         anyhow::bail!("{message}");
     };
+    if matches!(outcome, SchedOutcome::Exited(_) | SchedOutcome::Signaled(_))
+        && let Some(notice) = last_saved_receipt.and_then(Receipt::format_termination_notice)
+    {
+        announce(RunNotice::Diagnostic(&notice));
+    }
     match outcome {
         SchedOutcome::Exited(code) => Ok(code),
         SchedOutcome::Signaled(signal) => Ok(u8::try_from(128 + signal)?),
@@ -746,20 +751,33 @@ pub(super) enum WatchError {
 fn report_child_exit(
     job_id: JobId,
     status: Option<ExitStatus>,
+    cgroup: &JobCgroup,
+    memory_watch: &mut MemoryWatch,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: &RuntimeHealth,
 ) -> std::result::Result<(), WatchError> {
     if let Some(status) = status {
+        let outcome = exit_outcome_from_status(status);
+        let receipt_outcome = match outcome {
+            ExitOutcome::Exited(code) => Some(ReceiptOutcome::Exited { code }),
+            ExitOutcome::Signaled(signal) => Some(ReceiptOutcome::Signaled { signal }),
+            ExitOutcome::Lost => None,
+        };
+        let termination = receipt_outcome
+            .as_ref()
+            .and_then(|outcome| cgroup.classify_memory_termination(memory_watch, outcome));
         owner_tx
             .send(OwnerMessage::JobExited {
                 id: job_id,
-                outcome: exit_outcome_from_status(status),
+                outcome,
+                termination,
             })
             .map_err(|_| WatchError::SchedulerStopped(health.stopped_error()))
     } else {
         let _ = owner_tx.send(OwnerMessage::JobExited {
             id: job_id,
             outcome: ExitOutcome::Lost,
+            termination: None,
         });
         Err(WatchError::JobLost(anyhow::anyhow!(
             "Cede lost the exit status. Check the command before you retry."
@@ -781,12 +799,17 @@ pub(super) fn watch_running_job(
     pending_commands: &mut VecDeque<JobCommand>,
     announce: &mut impl FnMut(RunNotice<'_>),
 ) -> std::result::Result<(), WatchError> {
+    let mut memory_watch = MemoryWatch::new(cgroup);
     let mut exit_sent = false;
     let mut teardown_deadline: Option<Instant> = None;
     let mut torn_down_sent = false;
     let mut on_slow = |note: &str| {
         let _ = writeln!(std::io::stderr(), "{note}");
         announce(RunNotice::Diagnostic(note));
+    };
+
+    let report = |status, watch: &mut MemoryWatch| {
+        report_child_exit(job_id, status, cgroup, watch, owner_tx, health)
     };
 
     if let Some(sigterm) = initial_teardown {
@@ -797,6 +820,9 @@ pub(super) fn watch_running_job(
     }
 
     loop {
+        if !exit_sent {
+            memory_watch.sample(cgroup);
+        }
         loop {
             match job_rx.try_recv() {
                 Ok(JobCommand::Teardown { sigterm }) => {
@@ -817,11 +843,11 @@ pub(super) fn watch_running_job(
         if !exit_sent {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    report_child_exit(job_id, Some(status), owner_tx, health)?;
+                    report(Some(status), &mut memory_watch)?;
                     exit_sent = true;
                 }
                 Ok(None) => {}
-                Err(_) => return report_child_exit(job_id, None, owner_tx, health),
+                Err(_) => return report(None, &mut memory_watch),
             }
         }
         if !torn_down_sent && let Some(deadline) = teardown_deadline {
@@ -843,7 +869,7 @@ pub(super) fn watch_running_job(
                     .send(OwnerMessage::ScopeTornDown(job_id))
                     .map_err(|_| WatchError::SchedulerStopped(health.stopped_error()))?;
                 if !exit_sent {
-                    report_child_exit(job_id, child.wait().ok(), owner_tx, health)?;
+                    report(child.wait().ok(), &mut memory_watch)?;
                     exit_sent = true;
                 }
             }
@@ -853,19 +879,24 @@ pub(super) fn watch_running_job(
         }
         let timeout =
             teardown_deadline.map(|d| poll_timeout(d.saturating_duration_since(Instant::now())));
-        let mut fds = Vec::with_capacity(3);
+        let mut poll_fds = Vec::with_capacity(5);
         if !exit_sent {
-            fds.push(PollFd::new(child_pidfd, PollFlags::IN));
+            poll_fds.push(PollFd::new(child_pidfd, PollFlags::IN));
+            memory_watch.push_poll_fds(cgroup, &mut poll_fds);
         }
-        fds.push(PollFd::new(stop_fd, PollFlags::IN));
+        poll_fds.push(PollFd::new(stop_fd, PollFlags::IN));
         if teardown_deadline.is_some() && !torn_down_sent {
-            fds.push(PollFd::new(
+            poll_fds.push(PollFd::new(
                 cgroup.events_fd(),
                 PollFlags::PRI | PollFlags::ERR,
             ));
         }
-        if matches!(poll(&mut fds, timeout.as_ref()), Err(e) if e != rustix::io::Errno::INTR) {
+        if matches!(poll(&mut poll_fds, timeout.as_ref()), Err(error) if error != rustix::io::Errno::INTR)
+        {
             thread::sleep(Duration::from_millis(10));
+        }
+        if !exit_sent {
+            memory_watch.sample(cgroup);
         }
         let _ = rustix::io::read(stop_fd, &mut [0u8; 8]);
     }

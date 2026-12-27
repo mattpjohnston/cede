@@ -2773,6 +2773,118 @@ fn run_service_pre_delivery_failures_name_service_and_say_nothing_started() {
     assert!(err.contains("Nothing started."), "{err}");
 }
 
+fn termination_base_receipt() -> serde_json::Value {
+    serde_json::from_str(&format!(
+        r#"{{"schema":3,"id":"{ID}","host":"test-host","uid":1000,"sampled_at_unix_ms":1,"recorded_at_unix_ms":2,"requested_bytes":1048576,"memory":{{"available_bytes":134217728,"reserve_bytes":16777216,"ceiling_bytes":16777216,"cgroup_free_bytes":16777216,"headroom_bytes":16777216,"limits":[{{"path":"/pool/job.scope","max_bytes":16777216,"current_bytes":0}},{{"path":"/pool","max_bytes":33554432,"current_bytes":0}}]}},"boundary":{{"kind":"created_scope","cgroup":"/pool/job.scope","requested_limit_bytes":16777216,"covers":["command","ordinary_children"],"leaves_outside":["caller_cgroup","sibling_scopes","other_cgroups","external_services"]}},"outcome":{{"kind":"signaled","signal":9}}}}"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn termination_receipts_render_across_views() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let base = termination_base_receipt();
+    let json = |args| {
+        serde_json::from_slice::<serde_json::Value>(&run_cede(state.path(), args).stdout).unwrap()
+    };
+    let text = |args| String::from_utf8(run_cede(state.path(), args).stdout).unwrap();
+    std::fs::write(&file, base.to_string()).unwrap();
+    assert!(
+        json(&["inspect", ID, "--json"])
+            .get("termination")
+            .is_none()
+    );
+
+    let sig9 = r#"{"kind":"signaled","signal":9}"#;
+    let sig15 = r#"{"kind":"signaled","signal":15}"#;
+    let exit0 = r#"{"kind":"exited","code":0}"#;
+    let job = r#"{"cause":"job_limit","limit_cgroup":"/pool/job.scope","limit_bytes":16777216}"#;
+    let shared = r#"{"cause":"shared_limit","limit_cgroup":"/pool","limit_bytes":33554432}"#;
+    let oomd = r#"{"cause":"systemd_oomd"}"#;
+    let memory = r#"{"cause":"memory"}"#;
+    let cancel = r#"{"cause":"owner_cancel"}"#;
+    let wait = "wait or run less at once";
+    let again = "decide whether to run it again";
+    let flag = "--limit-mib";
+    let check = |outcome_json, termination_json, expected, advice, forbidden| {
+        let mut receipt = base.clone();
+        let termination: serde_json::Value = serde_json::from_str(termination_json).unwrap();
+        receipt["outcome"] = serde_json::from_str(outcome_json).unwrap();
+        receipt["termination"] = termination.clone();
+        std::fs::write(&file, receipt.to_string()).unwrap();
+        assert_eq!(json(&["inspect", ID, "--json"])["termination"], termination);
+        assert_eq!(json(&["explain", ID, "--json"])["termination"], termination);
+        let recent = &json(&["status", "--recent", "1", "--json"])["recent"][0];
+        assert_eq!(recent["termination"], termination);
+        let inspect_text = text(&["inspect", ID]);
+        let explain_text = text(&["explain", ID]);
+        let status_text = text(&["status", "--recent", "1"]);
+        assert!(
+            inspect_text.contains(expected) && inspect_text.contains("Files may have changed.")
+        );
+        assert!(explain_text.contains(expected) && explain_text.contains(advice));
+        assert!(
+            explain_text.contains("Files may have changed.") && !explain_text.contains(forbidden)
+        );
+        assert!(
+            status_text.contains("killed a process") || status_text.contains("owner cancelled")
+        );
+    };
+    check(sig9, job, "16 MiB (16777216 bytes)", flag, wait);
+    check(
+        exit0,
+        job,
+        "The command exited 0. The kernel",
+        flag,
+        "succeeded",
+    );
+    check(sig9, shared, "32 MiB (33554432 bytes)", wait, flag);
+    check(sig9, oomd, "systemd-oomd killed a process", wait, flag);
+    check(sig9, memory, "could not tell which limit fired", wait, flag);
+    check(sig15, cancel, "The owner cancelled this job", again, flag);
+    check(
+        exit0,
+        cancel,
+        "The command exited 0. The owner",
+        again,
+        wait,
+    );
+}
+
+#[test]
+fn termination_receipts_reject_inconsistent_fields() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let base = termination_base_receipt();
+    let sig9 = r#"{"kind":"signaled","signal":9}"#;
+    let reject = |outcome_json, termination_json| {
+        let mut receipt = base.clone();
+        receipt["outcome"] = serde_json::from_str(outcome_json).unwrap();
+        receipt["termination"] = serde_json::from_str(termination_json).unwrap();
+        std::fs::write(&file, receipt.to_string()).unwrap();
+        assert!(
+            !run_cede(state.path(), &["inspect", ID, "--json"])
+                .status
+                .success()
+        );
+    };
+    reject(r#"{"kind":"uncollected"}"#, r#"{"cause":"memory"}"#);
+    reject(r#"{"kind":"launch_failed"}"#, r#"{"cause":"memory"}"#);
+    reject(sig9, r#"{"cause":"job_limit","limit_cgroup":"/pool"}"#);
+    reject(
+        sig9,
+        r#"{"cause":"shared_limit","limit_cgroup":"/pool/job.scope"}"#,
+    );
+    reject(sig9, r#"{"cause":"memory","limit_cgroup":"/pool"}"#);
+    reject(sig9, r#"{"cause":"systemd_oomd","limit_bytes":16777216}"#);
+    reject(sig9, r#"{"cause":"job_limit","limit_bytes":16777216}"#);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn run_service_post_delivery_disconnect_reports_unknown_and_id_state() {

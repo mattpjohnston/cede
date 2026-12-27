@@ -195,6 +195,7 @@ fn stale_sample_does_not_release_later_jobs_slot_lock() {
         .send(OwnerMessage::JobExited {
             id: id1,
             outcome: ExitOutcome::Exited(0),
+            termination: None,
         })
         .expect("exited");
     assert!(matches!(

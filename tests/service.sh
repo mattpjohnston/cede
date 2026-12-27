@@ -201,7 +201,7 @@ kill -TERM "$(cat cancel-pid)"
 rc=0; wait "$client" || rc=$?
 client=
 test "$rc" = 143
-"$bin" inspect "$cancel_id" --json | jq -e '.outcome == {kind:"signaled", signal:15}' >/dev/null
+"$bin" inspect "$cancel_id" --json | jq -e '.outcome == {kind:"signaled", signal:15} and .termination == null' >/dev/null
 "$bin" run --service --need-mib 80 -- true 2>after-cancel.err
 rm "cede/$cancel_id.json" "cede/$(awk '/^cede: receipt / {print $3}' after-cancel.err).json"
 echo 'PASS: signalled workload released its memory reservation'
@@ -752,7 +752,7 @@ RECONNECT
 
 touch trap-release
 trap_done() {
-  "$bin" inspect "$trap_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .view.state == "completed"' >/dev/null
+  "$bin" inspect "$trap_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .view.state == "completed" and .termination == {cause:"owner_cancel"}' >/dev/null
 }
 wait_for trap_done
 rm -f trap-pid
@@ -917,7 +917,8 @@ for mode in plain scoped; do
   rc=0; wait "$client" || rc=$?; client=''
   test "$rc" = 143
   assert_dead "$td_pid" "background child ($mode)"
-  "$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"signaled", signal:15}' >/dev/null
+  "$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"signaled", signal:15} and .termination == {cause:"owner_cancel"}' >/dev/null
+  grep -F 'The owner cancelled this job before it exited. Files may have changed.' "td-child-$mode.err" >/dev/null
   wait_for service_idle
 done
 echo 'PASS: cancel stopped the job and its background child'
@@ -1771,6 +1772,7 @@ assert_dead "$(<td-crash.pid)" "adopted child"
 rm -f td-crash.pid
 "$bin" inspect "$id" --json | jq -e '
   .outcome.kind == "uncollected"
+  and .termination == null
   and .view.state == "unknown"
 ' >/dev/null
 "$bin" run --need-mib 1 -- true

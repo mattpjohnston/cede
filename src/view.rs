@@ -1,9 +1,9 @@
 //! Shared CLI and JSON views for doctor, status, inspect, explain and cancel.
 use crate::receipt::{
     BindingLimit, Boundary, BoundaryKind, GroupLimit, LimitKind, Memory, Outcome, Reason, Receipt,
-    ReceiptScan, WaitReason, WaitRecord, WaitResolution, format_bytes, format_group_limit_spec,
-    format_group_use, format_held_back, format_recheck_reserved, format_timestamp, format_wait_ms,
-    is_zero, now_unix_ms,
+    ReceiptScan, Termination, WaitReason, WaitRecord, WaitResolution, format_bytes,
+    format_group_limit_spec, format_group_use, format_held_back, format_recheck_reserved,
+    format_timestamp, format_wait_ms, is_zero, now_unix_ms,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
@@ -316,6 +316,8 @@ pub struct WorkloadView {
     pub wait: Option<WaitRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Outcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination: Option<Termination>,
 }
 
 impl WorkloadView {
@@ -340,6 +342,7 @@ impl WorkloadView {
             queue: None,
             wait: saved.wait,
             outcome: Some(saved.outcome),
+            termination: saved.termination,
         }
     }
 }
@@ -578,6 +581,9 @@ fn fmt_workload_view(
     }
     if let Some(outcome) = &w.outcome {
         fmt_workload_outcome(f, outcome, w.wait.as_ref(), w.boundary.as_ref())?;
+        if let Some(termination) = &w.termination {
+            write!(f, " {}", termination.sentence())?;
+        }
     }
     let live_limits = w.state.is_live() && !w.stale;
     if let Some(binding) = &w.binding_limit {
@@ -777,6 +783,8 @@ pub struct ExplainReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitRecord>,
     pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination: Option<Termination>,
     pub summary: String,
     pub next_step: String,
 }
@@ -786,13 +794,18 @@ impl ExplainReport {
         let receipt = &output.receipt;
         let view = &output.view;
         let can_cancel = view.permissions.contains(&ActionPermission::Cancel);
-        let (summary, next_step) = explain_text(
-            receipt,
-            view.state,
-            view.stale,
-            can_cancel,
-            view.pid.is_none(),
-            view.queue.as_ref(),
+        let (summary, next_step) = receipt.termination_summary().map_or_else(
+            || {
+                explain_text(
+                    receipt,
+                    view.state,
+                    view.stale,
+                    can_cancel,
+                    view.pid.is_none(),
+                    view.queue.as_ref(),
+                )
+            },
+            |(summary, advice)| (summary, advice.to_owned()),
         );
         let (
             sampled_at_unix_ms,
@@ -849,6 +862,7 @@ impl ExplainReport {
             queue: view.queue.clone(),
             wait: receipt.wait.clone(),
             outcome: receipt.outcome.clone(),
+            termination: receipt.termination.clone(),
             summary,
             next_step,
         }

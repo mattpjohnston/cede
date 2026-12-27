@@ -1,8 +1,8 @@
 use anyhow::{Result, ensure};
 use cede::{
     Budget, Decision, EffectiveLimits, GroupMemory, HeadroomBound, MemoryLimitKind, StaticBound,
-    StaticLimits, WaitBlockReason, effective_cgroup_limits, is_same_or_descendant_limit,
-    is_valid_cgroup_path, is_valid_limit_path,
+    StaticLimits, WaitBlockReason, effective_cgroup_limits, is_same_or_descendant,
+    is_same_or_descendant_limit, is_valid_cgroup_path, is_valid_limit_path,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -312,6 +312,89 @@ pub struct WaitRecord {
     pub resolution: WaitResolution,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminationCause {
+    JobLimit,
+    SharedLimit,
+    SystemdOomd,
+    Memory,
+    OwnerCancel,
+}
+
+impl TerminationCause {
+    pub fn advice(self) -> &'static str {
+        match self {
+            Self::JobLimit => "Check what changed before you retry with a higher --limit-mib.",
+            Self::SharedLimit | Self::SystemdOomd | Self::Memory => {
+                "Check what changed, then wait or run less at once before you retry."
+            }
+            Self::OwnerCancel => "Check what changed before you decide whether to run it again.",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Termination {
+    pub cause: TerminationCause,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_cgroup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<u64>,
+}
+
+impl Termination {
+    #[cfg(target_os = "linux")]
+    pub const fn new(cause: TerminationCause) -> Self {
+        Self {
+            cause,
+            limit_cgroup: None,
+            limit_bytes: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub const fn limit(
+        cause: TerminationCause,
+        cgroup: Option<String>,
+        bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            cause,
+            limit_cgroup: cgroup,
+            limit_bytes: bytes,
+        }
+    }
+
+    pub fn sentence(&self) -> String {
+        let limit = match (&self.limit_cgroup, self.limit_bytes) {
+            (Some(cgroup), Some(bytes)) => {
+                format!(" of {} on {}", format_bytes(bytes), cgroup.escape_default())
+            }
+            (Some(cgroup), None) => format!(" on {}", cgroup.escape_default()),
+            (None, _) => String::new(),
+        };
+        let prefix = "The kernel killed a process in this job after";
+        match self.cause {
+            TerminationCause::JobLimit => format!("{prefix} the job hit its memory limit{limit}."),
+            TerminationCause::SharedLimit if limit.is_empty() => {
+                format!("{prefix} a shared memory limit ran out.")
+            }
+            TerminationCause::SharedLimit => {
+                format!("{prefix} the shared memory limit{limit} ran out.")
+            }
+            TerminationCause::SystemdOomd => "systemd-oomd killed a process in this job.".to_owned(),
+            TerminationCause::Memory => {
+                "The host killed a process in this job for memory, though Cede could not tell which limit fired."
+                    .to_owned()
+            }
+            TerminationCause::OwnerCancel => {
+                "The owner cancelled this job before it exited.".to_owned()
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Receipt {
     pub schema: u8,
@@ -329,6 +412,8 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitRecord>,
     pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination: Option<Termination>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -1033,6 +1118,43 @@ impl Receipt {
         Ok(())
     }
 
+    fn validate_termination(&self) -> Result<()> {
+        let Some(ref termination) = self.termination else {
+            return Ok(());
+        };
+        let boundary = self
+            .boundary
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Missing boundary."))?;
+        let limit_ok = termination
+            .limit_bytes
+            .is_none_or(|bytes| bytes > 0 && termination.limit_cgroup.is_some())
+            && termination
+                .limit_cgroup
+                .as_deref()
+                .is_none_or(is_valid_limit_path)
+            && match (termination.cause, termination.limit_cgroup.as_deref()) {
+                (TerminationCause::JobLimit, Some(cgroup)) => {
+                    is_same_or_descendant(cgroup, &boundary.cgroup)
+                }
+                (TerminationCause::SharedLimit, Some(cgroup)) => {
+                    cgroup != boundary.cgroup
+                        && is_same_or_descendant_limit(&boundary.cgroup, cgroup)
+                }
+                (TerminationCause::JobLimit | TerminationCause::SharedLimit, None) => true,
+                (_, None) => termination.limit_bytes.is_none(),
+                (_, Some(_)) => false,
+            };
+        ensure!(
+            matches!(
+                self.outcome,
+                Outcome::Exited { .. } | Outcome::Signaled { .. }
+            ) && limit_ok,
+            "The termination details disagree with the receipt."
+        );
+        Ok(())
+    }
+
     pub fn validate(&self, id: Uuid) -> Result<()> {
         ensure!(
             self.id == id && self.schema == CURRENT_SCHEMA,
@@ -1043,6 +1165,7 @@ impl Receipt {
         let budget = Self::validate_memory_budget(&self.memory, self.boundary.as_ref())?;
         self.validate_wait()?;
         self.validate_recheck_memory()?;
+        self.validate_termination()?;
         // A busy slot takes precedence over headroom.
         let fits = budget.decide(self.requested_bytes, true) == Decision::Admit;
         let consistent = match self.outcome {
@@ -1330,7 +1453,33 @@ impl Receipt {
         }
     }
 
+    pub fn termination_summary(&self) -> Option<(String, &'static str)> {
+        let termination = self.termination.as_ref()?;
+        let lead = match self.outcome {
+            Outcome::Exited { code } => format!("The command exited {code}. "),
+            Outcome::Signaled { signal } => format!("Signal {signal} ended the command. "),
+            _ => return None,
+        };
+        Some((
+            format!("{lead}{} Files may have changed.", termination.sentence()),
+            termination.cause.advice(),
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn format_termination_notice(&self) -> Option<String> {
+        let termination = self.termination.as_ref()?;
+        Some(format!(
+            "cede: {} Files may have changed. {}",
+            termination.sentence(),
+            termination.cause.advice()
+        ))
+    }
+
     fn fmt_outcome(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some((summary, _)) = self.termination_summary() {
+            return writeln!(f, "{summary}");
+        }
         match self.outcome {
             Outcome::Queued { reason } => writeln!(
                 f,

@@ -917,3 +917,56 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
         );
     }
 }
+
+#[test]
+fn memory_termination_wins_over_accepted_cancel_before_exit() {
+    use crate::receipt::{Termination, TerminationCause};
+    use cede::scheduler::ExitOutcome;
+
+    let mock = start_mock_runtime();
+    let fake_root = tempfile::tempdir().unwrap();
+    let (uuid, scope) = (Uuid::new_v4(), "/user.slice/cede-m.scope");
+    let id = JobId(uuid.as_u128());
+    let (job_rx, _stop) = drive_job_to_running(&mock, fake_root.path(), 1, uuid, 16, scope);
+    let (control_tx, _control_rx) = mpsc::channel();
+    let owner_tx = &mock.runtime.owner_tx;
+    owner_tx
+        .send(OwnerMessage::CancelRequested {
+            reply: ReplyId(7),
+            id,
+            pid: None,
+            start_ticks: None,
+            boot_ns: boottime_nanos(),
+            host: "test-host".to_owned(),
+            actor: 1000,
+            now_ms: 5_000,
+            control_tx,
+        })
+        .unwrap();
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::Teardown { .. }
+    ));
+    let memory_termination = Termination::limit(
+        TerminationCause::JobLimit,
+        Some(scope.to_owned()),
+        Some(16 * MIB),
+    );
+    owner_tx
+        .send(OwnerMessage::JobExited {
+            id,
+            outcome: ExitOutcome::Signaled(9),
+            termination: Some(memory_termination.clone()),
+        })
+        .unwrap();
+    owner_tx.send(OwnerMessage::ScopeTornDown(id)).unwrap();
+    let JobCommand::SaveReceipt {
+        phase: SavePhase::Final,
+        receipt,
+        ..
+    } = job_rx.recv_timeout(TIMEOUT).unwrap()
+    else {
+        panic!("expected final SaveReceipt");
+    };
+    assert_eq!(receipt.termination, Some(memory_termination));
+}

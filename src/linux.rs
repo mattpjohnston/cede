@@ -112,7 +112,7 @@ fn hostname() -> Result<String> {
         .to_owned())
 }
 
-fn parse_cgroup_limit_file(path: &Path) -> Result<Option<u64>> {
+pub(super) fn parse_cgroup_limit_file(path: &Path) -> Result<Option<u64>> {
     let raw = fs::read_to_string(path).context("cannot verify memory controller")?;
     let trimmed = raw.trim();
     if trimmed == "max" {
@@ -536,12 +536,21 @@ fn decision_outcome(decision: Decision) -> Outcome {
     }
 }
 
-fn finish_receipt(state: &Path, receipt: &mut Receipt, status: ExitStatus) -> Result<u8> {
+fn finish_receipt(
+    state: &Path,
+    receipt: &mut Receipt,
+    status: ExitStatus,
+    termination: Option<crate::receipt::Termination>,
+) -> Result<u8> {
     let (outcome, exit) = outcome_from_status(status)?;
     receipt.outcome = outcome;
+    receipt.termination = termination;
     receipt.recorded_at_unix_ms = now_unix_ms()?;
     save(state, receipt)
         .context("The command ran. Cede could not save the result. Check before you retry.")?;
+    if let Some(notice) = receipt.format_termination_notice() {
+        eprintln!("{notice}");
+    }
     Ok(exit)
 }
 
@@ -584,7 +593,40 @@ fn build_receipt_at(
         boundary: Some(boundary),
         wait: None,
         outcome,
+        termination: None,
     })
+}
+
+fn watch_direct_scoped_child(
+    mut child: std::process::Child,
+    pidfd: Option<OwnedFd>,
+    cgroup: &cgroup::JobCgroup,
+) -> Result<(ExitStatus, cgroup::MemoryWatch)> {
+    let mut memory_watch = cgroup::MemoryWatch::new(cgroup);
+    let Some(pidfd) = pidfd else {
+        let status = child.wait()?;
+        memory_watch.sample(cgroup);
+        return Ok((status, memory_watch));
+    };
+    loop {
+        memory_watch.sample(cgroup);
+        if let Some(status) = child.try_wait()? {
+            memory_watch.sample(cgroup);
+            return Ok((status, memory_watch));
+        }
+        let mut poll_fds = Vec::with_capacity(3);
+        poll_fds.push(rustix::event::PollFd::new(
+            &pidfd,
+            rustix::event::PollFlags::IN,
+        ));
+        memory_watch.push_poll_fds(cgroup, &mut poll_fds);
+        if matches!(
+            rustix::event::poll(&mut poll_fds, None),
+            Err(error) if error != rustix::io::Errno::INTR
+        ) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 }
 
 fn supervise_direct_scoped(
@@ -617,12 +659,25 @@ fn supervise_direct_scoped(
         announce(&receipt);
         return Ok(75);
     }
+    let cgroup = match cgroup::JobCgroup::open(&prepared.boundary.cgroup) {
+        Ok(cgroup) => cgroup,
+        Err(error) => {
+            prepared.abort();
+            return Err(error);
+        }
+    };
+    let pidfd = i32::try_from(prepared.child_pid())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .and_then(|pid| {
+            rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
+        });
     if let Err(error) = save(state, &receipt) {
         prepared.abort();
         return Err(error).context("Cede could not save the receipt. The command did not start.");
     }
     announce(&receipt);
-    let mut child = match prepared.launch(Reserved::default()) {
+    let child = match prepared.launch(Reserved::default()) {
         Ok(scope::ScopeOutcome::Running(child)) => child,
         Ok(scope::ScopeOutcome::LaunchFailed {
             message,
@@ -635,10 +690,11 @@ fn supervise_direct_scoped(
             return Err(error);
         }
     };
-    let status = child
-        .wait()
+    let (status, mut memory_watch) = watch_direct_scoped_child(child, pidfd, &cgroup)
         .context("Cede lost the exit status. Check the command before you retry.")?;
-    finish_receipt(state, &mut receipt, status)
+    let (outcome, _) = outcome_from_status(status)?;
+    let termination = cgroup.classify_memory_termination(&mut memory_watch, &outcome);
+    finish_receipt(state, &mut receipt, status, termination)
 }
 
 fn supervise_direct(
@@ -743,7 +799,7 @@ fn supervise_direct(
     let status = child
         .wait()
         .context("Cede lost the exit status. Check the command before you retry.")?;
-    finish_receipt(state, &mut receipt, status)
+    finish_receipt(state, &mut receipt, status, None)
 }
 
 pub fn status(state: &Path, recent_limit: Option<usize>) -> Result<StatusReport> {
