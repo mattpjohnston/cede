@@ -98,12 +98,12 @@ IDs.
   `--max-running` outside `1` to `64`, `--wait` with a nonzero duration without
   `--service`, `--recent 0`, or a malformed receipt ID.
 - `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout` with
-  nothing started, or the started command itself exited 75. Owner pause, host memory
-  pressure, host disk pressure, and low free disk space also defer with reason
-  `busy` and record the hold details in the optional `hold` field. This happens
-  immediately, when a `--wait` deadline expires, or when a tightened limit
-  makes a queued request unable to fit even when idle. Check `outcome.kind` in
-  the receipt to tell which happened.
+  nothing started, or the started command itself exited 75. Owner pause, memory
+  guard pauses, host memory pressure, host disk pressure, and low free disk
+  space also defer with reason `busy` and record the hold details in the
+  optional `hold` field. This happens immediately, when a `--wait` deadline
+  expires, or when a tightened limit makes a queued request unable to fit even
+  when idle. Check `outcome.kind` in the receipt to tell which happened.
 - `78`: `cede serve` refused to start for a reason that a restart cannot fix,
   matching systemd `RestartPreventExitStatus=78`. This covers missing
   `XDG_STATE_HOME` and home directory, running `cede serve` outside Linux, bad
@@ -211,16 +211,20 @@ uncollected or unreadable receipt, it exits `1` without changing any receipt.
 
 `cede serve` also runs an emergency memory guard child process that watches
 `/proc/pressure/memory` every 100 ms. When memory stalls reach 20% over 1 s, it
-freezes running service jobs and notifies waiting clients on stderr while
-keeping command stdout intact. If the stall stays at 20% or more for 3 s, it
-stops the newest paused job holding at least 64 MiB (exit `137` with
-`termination.cause` set to `memory_guard`) and resumes jobs once pressure
-drops. `status` and `doctor` report whether the guard is running and whether
-its memory is locked. Set `LimitMEMLOCK` in a systemd user unit if the session
-default is too small to lock the guard's memory. `status`, `inspect`, and
-`explain` mark a live paused job as paused without adding a new state value,
-and saved receipts record how many times and how long the job was paused.
-Direct `cede run` without `--service` is not covered by the memory guard.
+freezes running service jobs, holds new starts until they resume, and notifies
+waiting clients on stderr while keeping command stdout intact. If the stall
+stays at 20% or more for 3 s, it stops the newest eligible paused job holding
+at least 64 MiB (exit `137` with `guard.stopped` set to `true` in the receipt)
+and resumes jobs once pressure drops. Adopted service jobs may be paused and
+resumed, never stopped. If pressure readings fail for 1 s, the guard thaws
+paused jobs and reports that it cannot act until readings return. `status` and
+`doctor` report whether the guard is running, whether its memory is locked, and
+whether pressure readings are working. Set `LimitMEMLOCK` in a systemd user
+unit if the session default is too small to lock the guard's memory. `status`,
+`inspect`, and `explain` mark a live paused job as paused without adding a new
+state value, and saved receipts record `guard` (`stopped`, `pause_count`, and
+`pause_total_ms`). Direct `cede run` without `--service` is not covered by the
+memory guard.
 
 Closing a terminal can still close a pipe or stop the service itself.
 This test does not install a login service or support terminal reattachment.
