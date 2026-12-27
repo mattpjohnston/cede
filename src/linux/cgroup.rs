@@ -25,8 +25,9 @@ use std::{
 pub const TEARDOWN_GRACE: Duration = Duration::from_secs(2);
 /// Delay after cgroup.kill before printing one diagnostic while continuing to wait.
 pub const SLOW_KILL_NOTICE: Duration = Duration::from_secs(5);
-/// journald can write a kill some time after the process ends.
-const JOURNAL_TIMEOUT: Duration = Duration::from_secs(2);
+/// journald can write a kill some time after the process ends. On a busy disk it
+/// took 1.7 seconds, so allow for a much slower one.
+const JOURNAL_TIMEOUT: Duration = Duration::from_secs(10);
 const JOURNAL_RETRY: Duration = Duration::from_millis(50);
 /// A shorter wait when the main process was not killed. The kill may belong to
 /// another job in the same slice, and this job should not end late because of it.
