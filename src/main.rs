@@ -18,6 +18,39 @@ use view::{ExplainReport, InspectOutput};
 
 const EXIT_CONFIG: u8 = 78;
 
+mod stdout {
+    use anyhow::{Context, Result};
+    use std::{
+        fmt,
+        io::{self, Write},
+    };
+
+    fn finish(result: io::Result<()>) -> Result<()> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            Err(error) => Err(error).context("Cannot write to stdout."),
+        }
+    }
+
+    pub(super) fn write_report<T: fmt::Display + serde::Serialize>(
+        value: &T,
+        json: bool,
+    ) -> Result<()> {
+        let encoded = json.then(|| serde_json::to_string(value)).transpose()?;
+        let mut out = io::stdout().lock();
+        let result = match encoded {
+            Some(encoded) => writeln!(out, "{encoded}"),
+            None => writeln!(out, "{value}"),
+        };
+        finish(result.and_then(|()| out.flush()))
+    }
+
+    pub(super) fn write_clap(error: &clap::Error) -> Result<()> {
+        finish(error.print().and_then(|()| io::stdout().flush()))
+    }
+}
+
 fn parse_wait_ms(input: &str) -> Result<u64, &'static str> {
     cede::parse_duration_ms(input)
 }
@@ -211,11 +244,7 @@ fn execute_cancel(
     #[cfg(target_os = "linux")]
     {
         let report = linux::service::request_cancel(state, id, expect_pid, expect_start_ticks)?;
-        if json {
-            println!("{}", serde_json::to_string(&report)?);
-        } else {
-            println!("{report}");
-        }
+        stdout::write_report(&report, json)?;
         Ok(0)
     }
     #[cfg(not(target_os = "linux"))]
@@ -226,7 +255,17 @@ fn execute_cancel(
 }
 
 fn execute() -> Result<u8> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            if error.use_stderr() {
+                let _ = error.print();
+                return Ok(u8::try_from(error.exit_code()).unwrap_or(2));
+            }
+            stdout::write_clap(&error)?;
+            return Ok(0);
+        }
+    };
     if matches!(cli.action, Action::Guard) {
         return execute_guard();
     }
@@ -252,21 +291,13 @@ fn execute() -> Result<u8> {
         }
         Action::Inspect { id, json } => {
             let output = load_inspect(&state, id)?;
-            if json {
-                println!("{}", serde_json::to_string(&output)?);
-            } else {
-                println!("{output}");
-            }
+            stdout::write_report(&output, json)?;
             Ok(0)
         }
         Action::Explain { id, json } => {
             let output = load_inspect(&state, id)?;
             let report = ExplainReport::from_inspect(&output);
-            if json {
-                println!("{}", serde_json::to_string(&report)?);
-            } else {
-                println!("{report}");
-            }
+            stdout::write_report(&report, json)?;
             Ok(0)
         }
         Action::Cancel {
@@ -366,11 +397,7 @@ fn execute_pause(state: &Path, pause: bool, json: bool) -> Result<u8> {
     #[cfg(target_os = "linux")]
     {
         let report = linux::set_pause(state, pause)?;
-        if json {
-            println!("{}", serde_json::to_string(&report)?);
-        } else {
-            println!("{report}");
-        }
+        stdout::write_report(&report, json)?;
         Ok(0)
     }
     #[cfg(not(target_os = "linux"))]
@@ -382,17 +409,13 @@ fn execute_pause(state: &Path, pause: bool, json: bool) -> Result<u8> {
 
 fn execute_doctor(state: &Path, json: bool) -> Result<u8> {
     #[cfg(target_os = "linux")]
-    {
+    let (report, exit) = {
         let report = linux::doctor(state)?;
-        if json {
-            println!("{}", serde_json::to_string(&report)?);
-        } else {
-            println!("{report}");
-        }
-        Ok(u8::from(!report.memory_controller_ok))
-    }
+        let exit = u8::from(!report.memory_controller_ok);
+        (report, exit)
+    };
     #[cfg(not(target_os = "linux"))]
-    {
+    let (report, exit) = {
         let observed_at_unix_ms = receipt::now_unix_ms()?;
         let scan = receipt::scan_receipts(state);
         let report = view::DoctorReport {
@@ -422,31 +445,20 @@ fn execute_doctor(state: &Path, json: bool) -> Result<u8> {
                 view::ActionPermission::Explain,
             ],
         };
-        if json {
-            println!("{}", serde_json::to_string(&report)?);
-        } else {
-            println!("{report}");
-        }
-        Ok(0)
-    }
+        (report, 0)
+    };
+    stdout::write_report(&report, json)?;
+    Ok(exit)
 }
 
 fn execute_status(state: &Path, json: bool, recent_limit: Option<usize>) -> Result<u8> {
     #[cfg(target_os = "linux")]
-    {
-        let report = linux::status(state, recent_limit)?;
-        if json {
-            println!("{}", serde_json::to_string(&report)?);
-        } else {
-            println!("{report}");
-        }
-        Ok(0)
-    }
+    let report = linux::status(state, recent_limit)?;
     #[cfg(not(target_os = "linux"))]
-    {
+    let report = {
         let observed_at_unix_ms = receipt::now_unix_ms()?;
         let scan = receipt::scan_receipts(state);
-        let report = view::StatusReport::offline(
+        view::StatusReport::offline(
             fallback_hostname(),
             None,
             observed_at_unix_ms,
@@ -454,14 +466,10 @@ fn execute_status(state: &Path, json: bool, recent_limit: Option<usize>) -> Resu
             scan,
             recent_limit,
             receipt::pause_hold_record(&receipt::read_pause_file(state)),
-        );
-        if json {
-            println!("{}", serde_json::to_string(&report)?);
-        } else {
-            println!("{report}");
-        }
-        Ok(0)
-    }
+        )
+    };
+    stdout::write_report(&report, json)?;
+    Ok(0)
 }
 
 fn main() -> ExitCode {

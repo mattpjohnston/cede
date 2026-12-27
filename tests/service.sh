@@ -3070,3 +3070,69 @@ kill_owner
 assert_no_frozen_scopes
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 echo 'PASS: removed timeout warned once on stderr, thawed job, and omitted unknown guard receipt field'
+
+# Service runs keep child SIGPIPE and exit code on a broken pipe; cancel exits
+# quietly on broken pipe and reports non-pipe stdout write errors with exit 1.
+start
+set +e
+"$bin" run --service --need-mib 1 -- yes 2>svc-pipe-sig.err | head -1 >svc-pipe-sig.out
+svc_sig_rc=${PIPESTATUS[0]}
+set -e
+test "$svc_sig_rc" = 141
+test "$(<svc-pipe-sig.out)" = y
+svc_sig_id=$(awk '/^cede: receipt / {print $3}' svc-pipe-sig.err)
+"$bin" inspect "$svc_sig_id" --json | jq -e '.outcome == {kind:"signaled", signal:13}' >/dev/null
+
+rc=0
+python3 - "$bin" <<'PYEOF' 2>svc-pipe-exit.err || rc=$?
+import os, subprocess, sys
+r, w = os.pipe()
+os.close(r)
+p = subprocess.run(
+    [sys.argv[1], "run", "--service", "--need-mib", "1", "--", "sh", "-c", 'trap "" PIPE; printf "a\nb\n" 2>/dev/null; exit 42'],
+    stdout=w,
+)
+os.close(w)
+sys.exit(p.returncode)
+PYEOF
+test "$rc" = 42
+svc_exit_id=$(awk '/^cede: receipt / {print $3}' svc-pipe-exit.err)
+"$bin" inspect "$svc_exit_id" --json | jq -e '.outcome == {kind:"exited", code:42}' >/dev/null
+
+for mode in pipe-text pipe-json full-text full-json; do
+  rm -f "cancel-$mode.started" "cancel-$mode.err"
+  "$bin" run --service --need-mib 1 -- sh -c "touch 'cancel-$mode.started'; sleep 20" 2>"cancel-$mode.err" &
+  client=$!
+  wait_for test -e "cancel-$mode.started"
+  wait_for grep -q '^cede: receipt ' "cancel-$mode.err"
+  cid=$(awk '/^cede: receipt / {print $3}' "cancel-$mode.err")
+  cancel_args=("$bin" cancel "$cid")
+  case $mode in
+    *-json) cancel_args+=(--json) ;;
+  esac
+  case $mode in
+    pipe-*)
+      python3 - "${cancel_args[@]}" <<'PYEOF'
+import os, subprocess, sys
+r, w = os.pipe()
+os.close(r)
+p = subprocess.run(sys.argv[1:], stdout=w, stderr=subprocess.PIPE)
+os.close(w)
+assert p.returncode == 0, (p.returncode, p.stderr)
+assert p.stderr == b"", p.stderr
+PYEOF
+      ;;
+    full-*)
+      rc=0
+      "${cancel_args[@]}" >/dev/full 2>"cancel-$mode.cerr" || rc=$?
+      test "$rc" = 1
+      grep -Fq 'No space left on device' "cancel-$mode.cerr"
+      if grep -Fq 'panicked' "cancel-$mode.cerr"; then exit 1; fi
+      ;;
+  esac
+  wait "$client" 2>/dev/null || true
+  client=''
+done
+kill_owner
+assert_no_frozen_scopes
+echo 'PASS: service run keeps child exit on broken pipe and cancel handles stdout errors'
