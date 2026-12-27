@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+pub mod guard;
 pub mod scheduler;
 
 use core::num::NonZeroU64;
