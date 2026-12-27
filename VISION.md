@@ -32,14 +32,13 @@ responsiveness under bounded loads. It queues up to 64 waiting requests
 separately from running jobs, with a default bound of 16 running jobs set via
 `cede serve --max-running`. Any of your terminals or jobs can use the same queue.
 
-Cede cannot yet limit work that is never sent to it, such as an agent session or
-a virtual machine. That comes next. Cede will set separate limits for agent sessions,
-the builds they start and virtual machines, inside one budget for the computer. The
-owner turns this on and can undo it. Then replace `bg-compute` and the
-separate capacity checks in the website test runner and review scripts. Then
-compare measured interactive delay against a fixed policy before tuning desktop
-protection. Test each operating
-system before promising enforcement there.
+Cede cannot yet protect the computer from work that is never sent to it, such as
+an agent session or a virtual machine. That comes next. Cede will keep one budget
+for the whole computer and count everything that holds memory. A guard will pause
+jobs within about a second when the computer stalls, and stop one only if that is
+not enough. It will never pause or stop an agent session. Virtual machines will
+ask before they start. Measure interactive delay before and after each step. Test
+each operating system before promising protection there.
 
 ## What belongs elsewhere
 
