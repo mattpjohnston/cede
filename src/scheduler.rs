@@ -1238,7 +1238,10 @@ impl SchedulerState {
                     reserved_bytes: ac.bytes,
                     reserved_used_bytes: ac.used_bytes,
                 };
-                ev.blocks_nested = (nested || !any_blk)
+                // A running place frees when any job ends, which can take hours, so
+                // a waiter that lacks only a place never holds back a child.
+                ev.blocks_nested = !matches!(fit, WaitFit::Slot)
+                    && (nested || !any_blk)
                     && self.slot_free_for(a_ids.len(), nested)
                     && ab.decide(job.req.requested_bytes, true) == Decision::Admit;
                 any_blk |= qi.bypasses >= self.config.max_bypasses;

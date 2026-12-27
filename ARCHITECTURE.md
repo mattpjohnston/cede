@@ -196,12 +196,13 @@ using a running place. When 64 requests are waiting, the service refuses another
 request that would wait with exit code 1 and reports how many are waiting
 without starting anything. A nested child whose active ancestor already holds a
 running place may go past `--max-running` by at most 32 in total; beyond that it
-waits or defers as `busy` like any other request. The same ancestor rule covers
-running places. An earlier waiter holds back a child only when that waiter could
-still take a running place and fit in memory with only those ancestors running.
-When it could not, the child passes without using a bypass. The socket accept
-loop reserves 8 connection slots for control queries and cancellation above the
-run-handler cap (`max_running + 32 nested + 64 waiting + 8 margin`). Idle connections up to the
+waits or defers as `busy` like any other request. Such a child is never held
+behind a queued request that lacks only a running place, and does not use up
+that request's bypass allowance. A place frees when any job ends, which can take
+hours. Requests waiting for memory follow the ancestor rule above. The socket
+accept loop reserves 8 connection slots for control queries and cancellation
+above the run-handler cap
+(`max_running + 32 nested + 64 waiting + 8 margin`). Idle connections up to the
 combined handler cap still reach the socket limit. Each launch request sends the
 working directory, the client's cgroup and start time, the arguments and four
 file descriptors in one packet of at most 64 KiB. The environment can be up to 4

@@ -1009,7 +1009,10 @@ impl RefModel {
             let e_held = self.job_held(sm, eid, boot_ns);
             let (e_mem, e_zd) = self.fits_with(sm, &usage, e_req);
             let e_slot = self.slot_ok(pre, e_req);
-            let e_blk = (e_nested || !any_capped) && self.fits_a(sm, &usage, &anc, e_req, e_nested);
+            let e_slot_only = !e_held && e_mem && !e_slot;
+            let e_blk = !e_slot_only
+                && (e_nested || !any_capped)
+                && self.fits_a(sm, &usage, &anc, e_req, e_nested);
             blks.push(e_blk);
             let exempt = zd || (nested && !e_blk);
             ctx.ok(exempt || ebyp < MAX_QUEUE_BYPASSES, "bypassed capped");
@@ -1196,7 +1199,10 @@ impl RefModel {
                 held || !mem || !slot || blocked,
                 "runnable waiter left queued",
             );
-            let blocks = (nested || !any_capped) && self.fits_a(sm, &usage, &anc, job.req, nested);
+            let slot_only = !held && mem && !slot;
+            let blocks = !slot_only
+                && (nested || !any_capped)
+                && self.fits_a(sm, &usage, &anc, job.req, nested);
             any_capped |= q.bypasses >= MAX_QUEUE_BYPASSES;
             mem_capped |= blocks && q.bypasses >= MAX_QUEUE_BYPASSES;
         }
@@ -2287,21 +2293,23 @@ fn nested_child_does_not_deadlock_behind_running_place_waiter() {
     d.finish(1);
     assert!(prepared(&d.reply(s.clone(), 3_000), 2));
 
-    // With max_running=2, Q fits beside P1 while R2 runs, then unblocks once R2 waits too.
-    let mut d = driver_with(2, MAX_WAITING);
-    d.start(10, None, 40 * MIB, 10, &s, 1_000);
-    d.start(11, None, 40 * MIB, 11, &s, 1_100);
-    d.wait_as(12, 10, 10_000, &s, 2_000, WaitBlockReason::Busy);
-    d.start(13, Some(10), 50 * MIB, 13, &s, 2_100);
+    // The same holds when an unrelated job has the other place. A waiter short
+    // of memory holds the child back until all it lacks is a running place.
+    let (mut d, tight) = (driver_with(2, MAX_WAITING), pool(130 * MIB, 0));
+    d.start(10, None, 40 * MIB, 10, &tight, 1_000);
+    d.start(11, None, 40 * MIB, 11, &tight, 1_100);
+    d.wait_as(12, 60, 10_000, &tight, 2_000, WaitBlockReason::Memory);
+    d.start(13, Some(10), 50 * MIB, 13, &tight, 2_100);
     assert!(matches!(d.phase(12), JobPhase::Queued(q) if q.bypasses == 1));
     d.finish(13);
-    d.reply(s.clone(), 2_200);
+    d.reply(tight.clone(), 2_200);
     assert!(queued_as(
-        &d.sub(14, 10, 50, &s, 2_300),
+        &d.sub(14, 10, 50, &tight, 2_300),
         14,
         WaitBlockReason::Queue
     ));
-    assert!(prepared(&d.sub(15, 11, 50, &s, 2_400), 14));
+    d.step(Event::TimerFired(d.timer.expect("timer")));
+    assert!(prepared(&d.reply(s.clone(), 2_400), 14));
     assert!(matches!(d.phase(12), JobPhase::Queued(q) if q.bypasses == 1));
     d.run_prepared(14, 14, &s, 2_450);
     for id in [14, 11] {
