@@ -1,6 +1,9 @@
 //! Read host PSI pressure and filesystem free space off the owner thread.
 use super::PinnedDir;
-use cede::{ActiveHold, DiskReading, DiskSpace, HoldState, HostReadings, scheduler::JobId};
+use crate::receipt::read_pause_file;
+use cede::{
+    ActiveHold, DiskReading, DiskSpace, HoldState, HostReadings, PauseReading, scheduler::JobId,
+};
 use rustix::time::{ClockId, clock_gettime};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -40,6 +43,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone, Debug)]
 pub struct HostObservation {
     pub observed_ns: u64,
+    pub pause: Result<Option<u64>, String>,
     pub mem_pressure: Result<u16, String>,
     pub io_pressure: Result<u16, String>,
     pub state_disk: Result<DiskSpace, String>,
@@ -48,6 +52,11 @@ pub struct HostObservation {
 impl HostObservation {
     pub fn readings(&self) -> HostReadings {
         HostReadings {
+            paused: match &self.pause {
+                Ok(None) => PauseReading::NotPaused,
+                Ok(Some(ts)) => PauseReading::Paused(Some(*ts)),
+                Err(_) => PauseReading::Paused(None),
+            },
             mem_pressure_bps: self.mem_pressure.as_ref().ok().copied(),
             io_pressure_bps: self.io_pressure.as_ref().ok().copied(),
             state_disk: self.state_disk.as_ref().ok().copied(),
@@ -279,11 +288,13 @@ mod test_override {
 
 pub fn read_host_observation(state_dir: &Path, prober: &DiskProber) -> HostObservation {
     let observed_ns = next_observed_ns();
+    let pause = read_pause_file(state_dir);
     #[cfg(debug_assertions)]
     let (mem_ov, io_ov, disk_ov) = match test_override::load() {
         Some(Err(e)) => {
             return HostObservation {
                 observed_ns,
+                pause,
                 mem_pressure: Err(e.clone()),
                 io_pressure: Err(e.clone()),
                 state_disk: Err(e),
@@ -314,6 +325,7 @@ pub fn read_host_observation(state_dir: &Path, prober: &DiskProber) -> HostObser
     };
     HostObservation {
         observed_ns,
+        pause,
         mem_pressure,
         io_pressure,
         state_disk,
@@ -362,10 +374,14 @@ pub fn read_job_disks(
     out
 }
 
-/// Evaluate all three holds once for a direct `cede run` without `--service`.
-pub fn check_direct_hold(state_dir: &Path, work_dir: &Path) -> Option<ActiveHold> {
+/// Evaluate all holds once for a direct `cede run` without `--service`.
+pub fn check_direct_hold(
+    state_dir: &Path,
+    work_dir: &Path,
+) -> (Option<ActiveHold>, Option<String>) {
     let prober = DiskProber::new();
     let obs = read_host_observation(state_dir, &prober);
+    let pause_error = obs.pause.as_ref().err().cloned();
     let mut state = HoldState::default();
     state.update(obs.readings());
     #[cfg(debug_assertions)]
@@ -385,7 +401,7 @@ pub fn check_direct_hold(state_dir: &Path, work_dir: &Path) -> Option<ActiveHold
             .ok()
             .map(|(s, _)| s)
     };
-    state.job_hold(work_disk)
+    (state.job_hold(work_disk), pause_error)
 }
 
 #[cfg(test)]

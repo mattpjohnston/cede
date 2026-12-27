@@ -78,9 +78,21 @@ pub(super) fn sample_reading(
     }
 }
 
+fn pause_error_for<'a>(
+    obs: Option<&'a HostObservation>,
+    last: Option<&'a HoldRecord>,
+) -> Option<&'a str> {
+    obs.and_then(|o| o.pause.as_ref().err().map(String::as_str))
+        .or(match last {
+            Some(HoldRecord::Paused { error, .. }) => error.as_deref(),
+            _ => None,
+        })
+}
+
 pub(super) fn update_queued_snapshots(
     state: &SchedulerState,
     latest_sample: Option<&SampleSnapshot>,
+    latest_host_obs: Option<&HostObservation>,
     jobs: &mut BTreeMap<JobId, OwnerJob>,
 ) {
     let Some(snapshot) = latest_sample else {
@@ -92,7 +104,8 @@ pub(super) fn update_queued_snapshots(
         {
             meta.reading = Some(sample_reading(snapshot, meta.limit_bytes, job.reserved));
             meta.last_wait_reason = Some(WaitReason::from(queued.reason));
-            let new_hold = HoldRecord::from_wait_block(queued.reason);
+            let pause_error = pause_error_for(latest_host_obs, meta.last_hold.as_ref());
+            let new_hold = HoldRecord::from_wait_block(queued.reason, pause_error);
             if !matches!(new_hold, Some(HoldRecord::Pacing)) || meta.last_hold.is_none() {
                 meta.last_hold = new_hold;
             }
@@ -104,6 +117,7 @@ pub(super) fn update_queued_snapshots(
 pub(super) fn build_receipt(
     state: &SchedulerState,
     latest_sample: Option<&SampleSnapshot>,
+    latest_host_obs: Option<&HostObservation>,
     host: &str,
     uid: u32,
     jobs: &mut BTreeMap<JobId, OwnerJob>,
@@ -115,9 +129,11 @@ pub(super) fn build_receipt(
     let now_ms = now_unix_ms().unwrap_or(0);
     let latest_cgroup = latest_sample.map(|snapshot| snapshot.memory_sample.cgroup.clone());
     let sched_wait_reason = state.jobs().get(&id).and_then(|job| job.wait_reason);
-    let sched_hold = sched_wait_reason.and_then(HoldRecord::from_wait_block);
-    let sched_wait_reason = sched_wait_reason.map(WaitReason::from);
     let meta = jobs.get_mut(&id)?;
+    let pause_error = pause_error_for(latest_host_obs, meta.last_hold.as_ref()).map(str::to_owned);
+    let sched_hold =
+        sched_wait_reason.and_then(|r| HoldRecord::from_wait_block(r, pause_error.as_deref()));
+    let sched_wait_reason = sched_wait_reason.map(WaitReason::from);
     let mut refused_scoped_limit = None;
     let started_job = meta.uncollected_receipt.is_some();
     let receipt = match phase {
@@ -207,7 +223,9 @@ pub(super) fn build_receipt(
                     }
                 {
                     let wait_hold = match outcome {
-                        SchedOutcome::Expired(reason) => HoldRecord::from_wait_block(reason),
+                        SchedOutcome::Expired(reason) => {
+                            HoldRecord::from_wait_block(reason, pause_error.as_deref())
+                        }
                         SchedOutcome::Cancelled | SchedOutcome::Aborted => {
                             sched_hold.or_else(|| meta.last_hold.clone())
                         }
@@ -255,7 +273,7 @@ pub(super) fn build_receipt(
                 });
                 let hold = match outcome {
                     SchedOutcome::Deferred(reason) | SchedOutcome::Expired(reason) => {
-                        HoldRecord::from_wait_block(reason)
+                        HoldRecord::from_wait_block(reason, pause_error.as_deref())
                     }
                     _ => None,
                 }
@@ -291,6 +309,7 @@ pub(super) fn build_receipt(
 pub(super) fn build_job_view(
     state: &SchedulerState,
     jobs: &BTreeMap<JobId, OwnerJob>,
+    latest_host_obs: Option<&HostObservation>,
     id: JobId,
     host: &str,
     actor: u32,
@@ -308,7 +327,8 @@ pub(super) fn build_job_view(
                 .map_or(1, |idx| idx + 1);
             let reading = meta.reading.as_ref()?;
             let queued_at_unix_ms = meta.queued_at_unix_ms.unwrap_or(now_ms);
-            let hold = HoldRecord::from_wait_block(queued_info.reason);
+            let pause_error = pause_error_for(latest_host_obs, meta.last_hold.as_ref());
+            let hold = HoldRecord::from_wait_block(queued_info.reason, pause_error);
             let queued = QueuedWorkload {
                 id: meta.uuid,
                 requested_bytes: meta.requested_bytes,
@@ -401,12 +421,17 @@ pub(super) fn send_control_reply(
             let mut workloads = Vec::with_capacity(listed_jobs.len());
             for (id, _) in listed_jobs {
                 if let Some((view, _, needs_refresh)) =
-                    build_job_view(state, jobs, id, &host, actor, now_ms)
+                    build_job_view(state, jobs, latest_host_obs, id, &host, actor, now_ms)
                 {
                     workloads.push((view, needs_refresh));
                 }
             }
-            let holds: Vec<HoldRecord> = holds.into_iter().map(HoldRecord::from).collect();
+            let pause_error =
+                latest_host_obs.and_then(|o| o.pause.as_ref().err().map(String::as_str));
+            let holds: Vec<HoldRecord> = holds
+                .into_iter()
+                .map(|h| HoldRecord::from_active(h, pause_error))
+                .collect();
             let host_checks = latest_host_obs.map(HostChecks::from_observation);
             let _ = waiter.control_tx.send(ControlAction::Status {
                 total_reserved: ReceiptReserved {
@@ -428,7 +453,7 @@ pub(super) fn send_control_reply(
             ControlSnapshot::Inspect(found),
         ) => {
             let reply = found.and_then(|_| {
-                build_job_view(state, jobs, id, &host, actor, now_ms).map(
+                build_job_view(state, jobs, latest_host_obs, id, &host, actor, now_ms).map(
                     |(view, snapshot, needs_refresh)| {
                         (Box::new(InspectReply { view, snapshot }), needs_refresh)
                     },

@@ -340,8 +340,16 @@ pub enum DiskTarget {
     WorkingDir,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PauseReading {
+    #[default]
+    NotPaused,
+    Paused(Option<u64>),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveHold {
+    Paused { since_unix_ms: Option<u64> },
     MemoryPressure(u16),
     DiskPressure(u16),
     DiskSpace { target: DiskTarget, disk: DiskSpace },
@@ -350,6 +358,7 @@ pub enum ActiveHold {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostReadings {
+    pub paused: PauseReading,
     pub mem_pressure_bps: Option<u16>,
     pub io_pressure_bps: Option<u16>,
     pub state_disk: Option<DiskSpace>,
@@ -392,11 +401,18 @@ impl HoldState {
     }
     #[must_use]
     pub const fn any_host_hold(self) -> bool {
-        self.mem_held || self.io_held || self.state_disk_held
+        matches!(self.last.paused, PauseReading::Paused(_))
+            || self.mem_held
+            || self.io_held
+            || self.state_disk_held
     }
     #[must_use]
-    pub fn host_holds(self) -> [Option<ActiveHold>; 3] {
+    pub fn host_holds(self) -> [Option<ActiveHold>; 4] {
         [
+            match self.last.paused {
+                PauseReading::NotPaused => None,
+                PauseReading::Paused(since_unix_ms) => Some(ActiveHold::Paused { since_unix_ms }),
+            },
             self.mem_held
                 .then_some(self.last.mem_pressure_bps)
                 .flatten()

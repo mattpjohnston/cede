@@ -17,6 +17,49 @@ use uuid::Uuid;
 #[cfg(target_os = "linux")]
 pub const MAX_RECEIPTS: usize = 256;
 pub const CURRENT_SCHEMA: u8 = 3;
+pub const PAUSE_FILE: &str = "paused.json";
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PauseFile {
+    pub paused_at_unix_ms: u64,
+}
+
+pub fn read_pause_file(state: &Path) -> std::result::Result<Option<u64>, String> {
+    let path = state.join(PAUSE_FILE);
+    let meta = match path.symlink_metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Cannot inspect {}: {e}.", path.display())),
+    };
+    if !meta.is_file() {
+        return Err(format!(
+            "Pause file {} is not a regular file.",
+            path.display()
+        ));
+    }
+    let bytes = fs::read(&path).map_err(|e| format!("Cannot read {}: {e}.", path.display()))?;
+    match serde_json::from_slice::<PauseFile>(&bytes) {
+        Ok(f) if f.paused_at_unix_ms > 0 => Ok(Some(f.paused_at_unix_ms)),
+        _ => Err(format!(
+            "Pause file {} does not hold a valid pause time.",
+            path.display()
+        )),
+    }
+}
+
+pub fn pause_hold_record(pause: &std::result::Result<Option<u64>, String>) -> Option<HoldRecord> {
+    match pause {
+        Ok(None) => None,
+        Ok(Some(ts)) => Some(HoldRecord::Paused {
+            since_unix_ms: Some(*ts),
+            error: None,
+        }),
+        Err(e) => Some(HoldRecord::Paused {
+            since_unix_ms: None,
+            error: Some(e.clone()),
+        }),
+    }
+}
 
 #[derive(Deserialize)]
 struct SchemaProbe {
@@ -351,6 +394,12 @@ pub struct PressureReading {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HoldRecord {
+    Paused {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_unix_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     MemoryPressure(PressureReading),
     DiskPressure(PressureReading),
     DiskSpace {
@@ -370,6 +419,10 @@ impl From<cede::ActiveHold> for HoldRecord {
             resume_below: PressurePct(r),
         };
         match hold {
+            cede::ActiveHold::Paused { since_unix_ms } => Self::Paused {
+                since_unix_ms,
+                error: None,
+            },
             cede::ActiveHold::MemoryPressure(a) => {
                 Self::MemoryPressure(pr(a, cede::MEM_HOLD_BPS, cede::MEM_RESUME_BPS))
             }
@@ -392,9 +445,21 @@ impl From<cede::ActiveHold> for HoldRecord {
 
 impl HoldRecord {
     #[cfg(target_os = "linux")]
-    pub fn from_wait_block(reason: WaitBlockReason) -> Option<Self> {
+    pub fn from_active(hold: cede::ActiveHold, pause_error: Option<&str>) -> Self {
+        match hold {
+            cede::ActiveHold::Paused {
+                since_unix_ms: None,
+            } => Self::Paused {
+                since_unix_ms: None,
+                error: pause_error.map(str::to_owned),
+            },
+            other => Self::from(other),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    pub fn from_wait_block(reason: WaitBlockReason, pause_error: Option<&str>) -> Option<Self> {
         match reason {
-            WaitBlockReason::Hold(h) => Some(Self::from(h)),
+            WaitBlockReason::Hold(h) => Some(Self::from_active(h, pause_error)),
             _ => None,
         }
     }
@@ -403,6 +468,7 @@ impl HoldRecord {
     }
     pub fn phrase(&self) -> &'static str {
         match self {
+            Self::Paused { .. } => "new jobs to resume",
             Self::MemoryPressure(_) => "host memory pressure to fall",
             Self::DiskPressure(_) => "host disk pressure to fall",
             Self::DiskSpace {
@@ -418,7 +484,21 @@ impl HoldRecord {
     }
     pub fn sentence(&self, live: bool) -> String {
         let verb = if live { "is" } else { "was" };
+        let are = if live { "are" } else { "were" };
         match self {
+            Self::Paused {
+                since_unix_ms: Some(ts),
+                ..
+            } => format!(
+                "New jobs {are} paused since {}. Run cede resume to allow new jobs.",
+                format_timestamp(*ts, now_unix_ms().ok())
+            ),
+            Self::Paused { error, .. } => {
+                let d = error.as_deref().map_or(String::new(), |e| format!(" {e}"));
+                format!(
+                    "New jobs {are} paused because the pause file could not be read.{d} Run cede resume to clear it and allow new jobs."
+                )
+            }
             Self::MemoryPressure(r) | Self::DiskPressure(r) => {
                 let kind = if matches!(self, Self::MemoryPressure(_)) {
                     "memory"
@@ -468,6 +548,7 @@ impl HoldRecord {
     }
     pub fn advice(&self) -> &'static str {
         match self {
+            Self::Paused { .. } => "Run cede resume to allow new jobs, then submit a new request.",
             Self::MemoryPressure(_) => {
                 "Wait for host memory pressure to fall, then submit a new request."
             }
@@ -1357,6 +1438,15 @@ impl Receipt {
             return Ok(());
         };
         let readings_ok = match hold {
+            HoldRecord::Paused {
+                since_unix_ms,
+                error,
+            } => match (since_unix_ms, error) {
+                (Some(ts), None) => *ts > 0,
+                (None, Some(err)) => !err.trim().is_empty(),
+                (None, None) => true,
+                (Some(_), Some(_)) => false,
+            },
             HoldRecord::MemoryPressure(r) | HoldRecord::DiskPressure(r) => {
                 r.avg10.0 <= 10_000
                     && r.hold_above.0 <= 10_000

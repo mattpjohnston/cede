@@ -3093,3 +3093,57 @@ fn doctor_reports_unreadable_host_readings_without_low_false_positive() {
     assert!(v["host_checks"]["disk_pressure_avg10"].is_null());
     assert!(v["host_checks"]["state_disk_available_bytes"].is_null());
 }
+
+#[test]
+fn pause_receipts_and_offline_status_doctor() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let txt = |a: &[&str]| String::from_utf8(run_cede(state.path(), a).stdout).unwrap();
+    let mut base = termination_base_receipt();
+    base["outcome"] = serde_json::json!({"kind": "deferred", "reason": "busy"});
+    for (h, want) in [
+        (
+            r#"{"kind":"paused","since_unix_ms":1700000000000}"#,
+            "cede resume",
+        ),
+        (r#"{"kind":"paused","error":"bad json"}"#, "bad json"),
+    ] {
+        base["hold"] = serde_json::from_str(h).unwrap();
+        std::fs::write(&file, base.to_string()).unwrap();
+        assert!(txt(&["inspect", ID]).contains(want) && txt(&["explain", ID]).contains(want));
+    }
+    for bad in [
+        r#"{"kind":"paused","since_unix_ms":0}"#,
+        r#"{"kind":"paused","error":"  "}"#,
+        r#"{"kind":"paused","since_unix_ms":1,"error":"x"}"#,
+    ] {
+        base["hold"] = serde_json::from_str(bad).unwrap();
+        std::fs::write(&file, base.to_string()).unwrap();
+        assert!(
+            !run_cede(state.path(), &["inspect", ID, "--json"])
+                .status
+                .success()
+        );
+    }
+    std::fs::remove_file(&file).unwrap();
+    let pfile = dir.join("paused.json");
+    std::fs::write(&pfile, r#"{"paused_at_unix_ms":1700000000000}"#).unwrap();
+    let sv: serde_json::Value = serde_json::from_str(&txt(&["status", "--json"])).unwrap();
+    assert_eq!(sv["holds"][0]["since_unix_ms"], 1_700_000_000_000u64);
+    assert!(txt(&["doctor"]).contains("1700000000000"));
+    std::fs::write(&pfile, "{bad").unwrap();
+    assert!(
+        txt(&["status"]).contains("valid pause time")
+            && txt(&["doctor"]).contains("valid pause time")
+    );
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(run_cede(state.path(), &["pause"]).status.code(), Some(1));
+        assert_eq!(run_cede(state.path(), &["resume"]).status.code(), Some(1));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}

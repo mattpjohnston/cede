@@ -7,7 +7,7 @@ use cede::scheduler::{
 use cede::{
     ActiveHold, DISK_FLOOR_BYTES, DISK_FLOOR_PCT, DiskReading, DiskSpace, DiskTarget, GroupMemory,
     HostReadings, IO_HOLD_BPS, IO_RESUME_BPS, MAX_QUEUE_BYPASSES, MEM_HOLD_BPS, MEM_RESUME_BPS,
-    WaitBlockReason,
+    PauseReading, WaitBlockReason,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -32,6 +32,7 @@ fn pool(max: u64, cur: u64) -> Sample {
         slot_free: true,
         scope_usage: BTreeMap::new(),
         host: HostReadings {
+            paused: PauseReading::NotPaused,
             mem_pressure_bps: Some(0),
             io_pressure_bps: Some(0),
             state_disk: Some(DiskSpace {
@@ -319,6 +320,13 @@ impl TraceGen {
                 total_bytes: 100 * GIB,
             }),
         ];
+        let pause_vals = [
+            PauseReading::NotPaused,
+            PauseReading::NotPaused,
+            PauseReading::NotPaused,
+            PauseReading::Paused(Some(1_700_000_000_000)),
+            PauseReading::Paused(None),
+        ];
         s.host_observed_ns = if tight && self.range(6) == 0 {
             self.2.saturating_sub(1_000_000_000)
         } else {
@@ -326,6 +334,7 @@ impl TraceGen {
         };
         if tight {
             s.host = HostReadings {
+                paused: self.pick(&pause_vals),
                 mem_pressure_bps: self.pick(&mem_vals),
                 io_pressure_bps: self.pick(&io_vals),
                 state_disk: self.pick(&disk_vals),
@@ -544,8 +553,8 @@ struct RefModel {
     done: BTreeSet<JobId>,
     accepted_cancels: BTreeMap<ReplyId, JobId>,
     sigterm_sent: BTreeSet<JobId>,
-    // [mem_held, io_held, state_disk_held]
-    holds: [bool; 3],
+    // [paused, mem_held, io_held, state_disk_held]
+    holds: [bool; 4],
     last_host_ns: Option<u64>,
     pace_next_ns: Option<u64>,
     stopped: bool,
@@ -561,17 +570,18 @@ impl RefModel {
             return;
         }
         self.last_host_ns = Some(observed_ns);
-        self.holds[0] = match h.mem_pressure_bps {
+        self.holds[0] = matches!(h.paused, PauseReading::Paused(_));
+        self.holds[1] = match h.mem_pressure_bps {
             None => false,
-            Some(v) if self.holds[0] => v >= MEM_RESUME_BPS,
+            Some(v) if self.holds[1] => v >= MEM_RESUME_BPS,
             Some(v) => v > MEM_HOLD_BPS,
         };
-        self.holds[1] = match h.io_pressure_bps {
+        self.holds[2] = match h.io_pressure_bps {
             None => false,
-            Some(v) if self.holds[1] => v >= IO_RESUME_BPS,
+            Some(v) if self.holds[2] => v >= IO_RESUME_BPS,
             Some(v) => v > IO_HOLD_BPS,
         };
-        self.holds[2] = h.state_disk.is_some_and(ref_disk_below_floor);
+        self.holds[3] = h.state_disk.is_some_and(ref_disk_below_floor);
     }
     fn any_host_hold(&self) -> bool {
         self.holds.iter().any(|&b| b)
@@ -2637,4 +2647,68 @@ fn older_host_reading_cannot_clear_newer_hold() {
     newer.host_observed_ns = 300;
     let fx = d.reply(newer, 2 * sec);
     assert!(prepared(&fx, 2));
+}
+
+#[test]
+fn pause_holds_new_work_and_children_paces_resume_and_lists_both_holds() {
+    let sec = 1_000_000_000u64;
+    let (mut d, ok) = (Driver::default(), pool(200 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &ok, sec);
+    d.submit(2, req(2, None, 20 * MIB, 0));
+    assert!(prepared(&d.reply(ok.clone(), 2 * sec), 2));
+    d.step(ev_prep(JobId(2), 12, ok.clone()));
+    d.save_ok(2, SavePhase::Uncollected);
+
+    let mut paused = ok.clone();
+    (
+        paused.host.paused,
+        paused.host.mem_pressure_bps,
+        paused.host_observed_ns,
+    ) = (PauseReading::Paused(Some(42)), Some(2_500), 3 * sec);
+    let fx = d.reply(paused.clone(), 3 * sec);
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::ReleaseGo(JobId(2), _)))
+    );
+    assert!(no_teardown(&fx, 1) && no_teardown(&fx, 2));
+    let q = QueryKind::Status {
+        include_queued: true,
+    };
+    let want_p = ActiveHold::Paused {
+        since_unix_ms: Some(42),
+    };
+    assert!(
+        d.step(Event::ControlQuery(ReplyId(1), q))
+            .iter()
+            .any(|e| matches!(
+                e,
+                Effect::ReplyControl(ReplyId(1), ControlSnapshot::Status { holds, .. })
+                    if holds == &[want_p, ActiveHold::MemoryPressure(2_500)]
+            ))
+    );
+    paused.host_observed_ns = 4 * sec;
+    d.submit(3, req(3, Some(1), 20 * MIB, 0));
+    assert!(saved(
+        &d.reply(paused, 4 * sec),
+        3,
+        Outcome::Deferred(WaitBlockReason::Hold(want_p))
+    ));
+    d.save_ok(3, SavePhase::Final);
+
+    let mut unread = ok.clone();
+    (unread.host.paused, unread.host_observed_ns) = (PauseReading::Paused(None), 5 * sec);
+    d.submit(4, req(4, None, 20 * MIB, 60_000));
+    d.submit(5, req(5, None, 20 * MIB, 60_000));
+    let fx = d.reply(unread, 5 * sec);
+    assert!(!prepared(&fx, 4) && !prepared(&fx, 5));
+    let mut clear = ok;
+    clear.host_observed_ns = 6 * sec;
+    d.step(Event::TimerFired(6 * sec));
+    assert!(prepared(&d.reply(clear.clone(), 6 * sec), 4));
+    clear.host_observed_ns = 7 * sec;
+    d.step(Event::TimerFired(7 * sec));
+    assert!(!prepared(&d.reply(clear.clone(), 7 * sec), 5));
+    clear.host_observed_ns = 8 * sec;
+    d.step(Event::TimerFired(8 * sec));
+    assert!(prepared(&d.reply(clear, 8 * sec), 5));
 }

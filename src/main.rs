@@ -100,6 +100,16 @@ enum Action {
         #[arg(long)]
         expect_start_ticks: Option<u64>,
     },
+    /// Pause new launches while letting running and starting workloads carry on.
+    Pause {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Allow new launches again after a pause.
+    Resume {
+        #[arg(long)]
+        json: bool,
+    },
     #[command(name = "__enter-scope", hide = true)]
     EnterScope,
 }
@@ -261,6 +271,8 @@ fn execute() -> Result<u8> {
             service,
             wait.unwrap_or(0),
         ),
+        Action::Pause { json } => execute_pause(&state, true, json),
+        Action::Resume { json } => execute_pause(&state, false, json),
         Action::EnterScope => {
             #[cfg(target_os = "linux")]
             {
@@ -318,6 +330,24 @@ fn fallback_hostname() -> String {
         .unwrap_or_else(|_| "unknown".to_owned())
 }
 
+fn execute_pause(state: &Path, pause: bool, json: bool) -> Result<u8> {
+    #[cfg(target_os = "linux")]
+    {
+        let report = linux::set_pause(state, pause)?;
+        if json {
+            println!("{}", serde_json::to_string(&report)?);
+        } else {
+            println!("{report}");
+        }
+        Ok(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, pause, json);
+        anyhow::bail!("Pausing or resuming launches requires Linux.")
+    }
+}
+
 fn execute_doctor(state: &Path, json: bool) -> Result<u8> {
     #[cfg(target_os = "linux")]
     {
@@ -347,6 +377,7 @@ fn execute_doctor(state: &Path, json: bool) -> Result<u8> {
             systemd_user_ok: false,
             service_state: view::ServiceHealth::Unsupported,
             enforced_limits: Vec::new(),
+            pause: receipt::pause_hold_record(&receipt::read_pause_file(state)),
             host_checks: None,
             receipt_scan_ok: scan.ok,
             receipt_scan_error: scan.error,
@@ -389,6 +420,7 @@ fn execute_status(state: &Path, json: bool, recent_limit: Option<usize>) -> Resu
             view::ServiceHealth::Unsupported,
             scan,
             recent_limit,
+            receipt::pause_hold_record(&receipt::read_pause_file(state)),
         );
         if json {
             println!("{}", serde_json::to_string(&report)?);
