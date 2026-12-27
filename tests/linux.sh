@@ -1306,7 +1306,7 @@ rc=0
 test "$rc" = 137
 "$bin" inspect "$(rid "$tdir/k9.err")" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == null' >/dev/null
 rc=0
-systemd-run --user --quiet --collect --scope --slice="$term_slice" -p MemoryMax=16M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- "$bin" run --need-mib 1 -- python3 -c "$oom_py" 2>"$tdir/noscope.err" || rc=$?
+systemd-run --user --quiet --collect --scope --slice="$term_slice" -p OOMPolicy=continue -p MemoryMax=16M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- "$bin" run --need-mib 1 -- python3 -c "$oom_py" 2>"$tdir/noscope.err" || rc=$?
 test "$rc" = 137
 "$bin" inspect "$(rid "$tdir/noscope.err")" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == null' >/dev/null
 rc=0
