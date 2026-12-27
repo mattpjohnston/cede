@@ -1745,7 +1745,6 @@ finally:
 PYEOF
 locker=$!
 wait_for test -e qfin-lock-held
-can_start=$EPOCHREALTIME
 "$bin" cancel "$qfin_can_id" --json >qfin-can-reply.json 2>qfin-can-cmd.err &
 can_pid=$!
 qfin_can_visible() {
@@ -1755,6 +1754,7 @@ qfin_can_visible() {
   ' >/dev/null
 }
 wait_for qfin_can_visible
+can_start=$EPOCHREALTIME
 "$bin" inspect "$qfin_can_id" --json | jq -e '
   .outcome == {kind:"cancelled"} and .view.state == "cancelled" and .view.stale == true
   and (.view.permissions | index("cancel") == null)
