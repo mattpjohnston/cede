@@ -2954,3 +2954,57 @@ fn ancestor_check_external_memory_overuse_chain_and_slots() {
     d.start(5, Some(1), 40 * MIB, 15, &ext20, 2_400);
     assert!(prepared(&d.sub(6, 4, 40, &s, 2_500), 6));
 }
+
+#[test]
+fn guard_pause_holds_new_work_survives_host_updates_and_paces_resume() {
+    let sec = 1_000_000_000u64;
+    let (mut d, ok) = (Driver::default(), pool(200 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &ok, sec);
+
+    assert_eq!(d.step(Event::GuardPauseChanged(true)), Vec::new());
+    let q = QueryKind::Status {
+        include_queued: true,
+    };
+    assert!(
+        d.step(Event::ControlQuery(ReplyId(1), q))
+            .iter()
+            .any(|e| matches!(
+                e,
+                Effect::ReplyControl(ReplyId(1), ControlSnapshot::Status { holds, .. })
+                    if holds == &[ActiveHold::MemoryGuard]
+            ))
+    );
+
+    // Non-waiting job (and child job) are deferred while guard pause is active,
+    // even after fresh quiet host readings arrive.
+    let mut quiet = ok.clone();
+    quiet.host_observed_ns = 2 * sec;
+    d.submit(2, req(2, Some(1), 20 * MIB, 0));
+    assert!(saved(
+        &d.reply(quiet.clone(), 2 * sec),
+        2,
+        Outcome::Deferred(WaitBlockReason::Hold(ActiveHold::MemoryGuard))
+    ));
+    d.save_ok(2, SavePhase::Final);
+
+    // Waiting jobs queue with MemoryGuard hold and resume paced 2 s apart once cleared.
+    d.submit(3, req(3, None, 20 * MIB, 60_000));
+    d.submit(4, req(4, None, 20 * MIB, 60_000));
+    quiet.host_observed_ns = 3 * sec;
+    let fx = d.reply(quiet.clone(), 3 * sec);
+    assert!(
+        queued_as(&fx, 3, WaitBlockReason::Hold(ActiveHold::MemoryGuard))
+            && queued_as(&fx, 4, WaitBlockReason::Hold(ActiveHold::MemoryGuard))
+    );
+
+    let fx = d.step(Event::GuardPauseChanged(false));
+    assert!(fx.iter().any(|e| matches!(e, Effect::RequestSample { .. })));
+    quiet.host_observed_ns = 4 * sec;
+    assert!(prepared(&d.reply(quiet.clone(), 4 * sec), 3));
+    quiet.host_observed_ns = 5 * sec;
+    d.step(Event::TimerFired(5 * sec));
+    assert!(!prepared(&d.reply(quiet.clone(), 5 * sec), 4));
+    quiet.host_observed_ns = 6 * sec;
+    d.step(Event::TimerFired(6 * sec));
+    assert!(prepared(&d.reply(quiet, 6 * sec), 4));
+}

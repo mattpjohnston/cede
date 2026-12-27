@@ -162,7 +162,8 @@ pub(super) fn build_receipt(
                 outcome: ReceiptOutcome::Uncollected,
                 hold,
                 termination: None,
-                guard_pause: None,
+                guard: None,
+                service: true,
             };
             meta.reading = Some(reading);
             meta.uncollected_receipt = Some(receipt.clone());
@@ -178,7 +179,10 @@ pub(super) fn build_receipt(
                     base.outcome,
                     ReceiptOutcome::Exited { .. } | ReceiptOutcome::Signaled { .. }
                 ) {
-                    base.guard_pause = meta.guard_pause_record(boottime_nanos() / 1_000_000);
+                    base.guard = meta.guard_record(boottime_nanos() / 1_000_000);
+                    if base.guard.is_some_and(|g| g.stopped) {
+                        base.termination = None;
+                    }
                 }
                 meta.finalizing_receipt = Some(base.clone());
                 base
@@ -307,7 +311,8 @@ pub(super) fn build_receipt(
                     outcome: receipt_outcome_from_scheduler(outcome),
                     hold,
                     termination: None,
-                    guard_pause: None,
+                    guard: None,
+                    service: true,
                 };
                 meta.finalizing_receipt = Some(receipt.clone());
                 receipt
@@ -385,7 +390,7 @@ pub(super) fn build_job_view(
                 id: meta.uuid,
                 state,
                 paused: meta.guard_paused_since_ms.is_some(),
-                guard_pause: meta.guard_pause_record(boottime_nanos() / 1_000_000),
+                guard: meta.guard_record(boottime_nanos() / 1_000_000),
                 requested_bytes: meta.requested_bytes,
                 memory: meta.reading.as_ref().map(|reading| &reading.memory),
                 boundary: meta.reading.as_ref().map(|reading| &reading.boundary),

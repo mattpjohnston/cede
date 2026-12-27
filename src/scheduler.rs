@@ -225,6 +225,7 @@ pub enum Event {
         readings: HostReadings,
         observed_ns: u64,
     },
+    GuardPauseChanged(bool),
     SampleReady {
         sample_gen: u64,
         sample: Sample,
@@ -446,6 +447,7 @@ impl SchedulerState {
                 readings,
                 observed_ns,
             } => self.on_host_readings(readings, observed_ns, &mut fx),
+            Event::GuardPauseChanged(paused) => self.on_guard_pause_changed(paused, &mut fx),
             Event::SampleReady {
                 sample_gen: g,
                 sample,
@@ -643,6 +645,19 @@ impl SchedulerState {
             && !self.holds.any_host_hold()
             && !self.queue.is_empty()
         {
+            self.request_sample(fx);
+        }
+    }
+    fn on_guard_pause_changed(&mut self, paused: bool, fx: &mut Vec<Effect>) {
+        if self.stopping {
+            return;
+        }
+        let was_held = self.holds.any_host_hold();
+        self.holds.set_guard_paused(paused);
+        if self.holds.any_host_hold() && !self.queue.is_empty() {
+            self.pace_next_ns = Some(self.pace_next_ns.unwrap_or(0));
+        }
+        if was_held && !self.holds.any_host_hold() && !self.queue.is_empty() {
             self.request_sample(fx);
         }
     }

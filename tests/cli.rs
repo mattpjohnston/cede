@@ -2848,12 +2848,10 @@ fn termination_receipts_render_across_views() {
     let oomd = r#"{"cause":"systemd_oomd"}"#;
     let memory = r#"{"cause":"memory"}"#;
     let cancel = r#"{"cause":"owner_cancel"}"#;
-    let guard_stop = r#"{"cause":"memory_guard"}"#;
     let wait = "wait or run less at once";
     let again = "decide whether to run it again";
-    let less_busy = "run it again when the PC is less busy";
     let flag = "--limit-mib";
-    let check = |outcome_json, termination_json, expected, advice, forbidden| {
+    let check = |outcome_json, termination_json, expected, advice, forbidden, status_want| {
         let mut receipt = base.clone();
         let termination: serde_json::Value = serde_json::from_str(termination_json).unwrap();
         receipt["outcome"] = serde_json::from_str(outcome_json).unwrap();
@@ -2873,64 +2871,85 @@ fn termination_receipts_render_across_views() {
         assert!(
             explain_text.contains("Files may have changed.") && !explain_text.contains(forbidden)
         );
-        assert!(
-            status_text.contains("killed a process")
-                || status_text.contains("owner cancelled")
-                || status_text.contains("Cede stopped this job")
-        );
+        assert!(status_text.contains(status_want), "{status_text}");
     };
-    check(sig9, job, "16 MiB (16777216 bytes)", flag, wait);
+    let (killed, cancelled) = ("killed a process", "owner cancelled");
+    check(sig9, job, "16 MiB (16777216 bytes)", flag, wait, killed);
     check(
         exit0,
         job,
         "The command exited 0. The kernel",
         flag,
         "succeeded",
+        killed,
     );
-    check(sig9, shared, "32 MiB (33554432 bytes)", wait, flag);
-    check(sig9, oomd, "systemd-oomd killed a process", wait, flag);
-    check(sig9, memory, "could not tell which limit fired", wait, flag);
-    check(sig15, cancel, "The owner cancelled this job", again, flag);
+    check(sig9, shared, "32 MiB (33554432 bytes)", wait, flag, killed);
+    check(
+        sig9,
+        oomd,
+        "systemd-oomd killed a process",
+        wait,
+        flag,
+        killed,
+    );
+    check(
+        sig9,
+        memory,
+        "could not tell which limit fired",
+        wait,
+        flag,
+        killed,
+    );
+    check(
+        sig15,
+        cancel,
+        "The owner cancelled this job",
+        again,
+        flag,
+        cancelled,
+    );
     check(
         exit0,
         cancel,
         "The command exited 0. The owner",
         again,
         wait,
-    );
-    check(
-        sig9,
-        guard_stop,
-        "short of memory after pausing it",
-        less_busy,
-        flag,
+        cancelled,
     );
 }
 
 #[test]
-fn guard_pause_receipts_render_across_views() {
+fn guard_receipts_render_across_views() {
     let state = tempdir().unwrap();
     let dir = state.path().join("cede");
     std::fs::create_dir(&dir).unwrap();
     let file = dir.join(format!("{ID}.json"));
-    let mut paused_receipt = termination_base_receipt();
-    paused_receipt["guard_pause"] = serde_json::json!({"count": 2, "total_ms": 4200});
-    std::fs::write(&file, paused_receipt.to_string()).unwrap();
     let json = |args| {
         serde_json::from_slice::<serde_json::Value>(&run_cede(state.path(), args).stdout).unwrap()
     };
     let text = |args| String::from_utf8(run_cede(state.path(), args).stdout).unwrap();
+
+    // Paused only: guard record without stop keeps termination absent.
+    let mut paused_receipt = termination_base_receipt();
+    paused_receipt["guard"] =
+        serde_json::json!({"stopped": false, "pause_count": 2, "pause_total_ms": 4200});
+    std::fs::write(&file, paused_receipt.to_string()).unwrap();
     assert_eq!(
-        json(&["inspect", ID, "--json"])["guard_pause"],
-        paused_receipt["guard_pause"]
+        json(&["inspect", ID, "--json"])["guard"],
+        paused_receipt["guard"]
+    );
+    assert!(
+        json(&["inspect", ID, "--json"])
+            .get("termination")
+            .is_none()
     );
     assert_eq!(
-        json(&["explain", ID, "--json"])["guard_pause"],
-        paused_receipt["guard_pause"]
+        json(&["explain", ID, "--json"])["guard"],
+        paused_receipt["guard"]
     );
     assert_eq!(
-        json(&["status", "--recent", "1", "--json"])["recent"][0]["guard_pause"],
-        paused_receipt["guard_pause"]
+        json(&["status", "--recent", "1", "--json"])["recent"][0]["guard"],
+        paused_receipt["guard"]
     );
     for cmd in [
         &["inspect", ID][..],
@@ -2943,6 +2962,47 @@ fn guard_pause_receipts_render_across_views() {
             "{out}"
         );
     }
+
+    // Stopped by guard: recorded in optional guard field, no termination cause enum value.
+    let mut stopped_receipt = termination_base_receipt();
+    stopped_receipt["guard"] =
+        serde_json::json!({"stopped": true, "pause_count": 1, "pause_total_ms": 3000});
+    std::fs::write(&file, stopped_receipt.to_string()).unwrap();
+    assert_eq!(
+        json(&["inspect", ID, "--json"])["guard"],
+        stopped_receipt["guard"]
+    );
+    assert!(
+        json(&["inspect", ID, "--json"])
+            .get("termination")
+            .is_none()
+    );
+    let inspect_text = text(&["inspect", ID]);
+    let explain_text = text(&["explain", ID]);
+    let status_text = text(&["status", "--recent", "1"]);
+    assert!(
+        inspect_text.contains("short of memory after pausing it")
+            && inspect_text.contains("Files may have changed.")
+            && inspect_text.contains("paused this job 1 time for 3s.")
+    );
+    assert!(
+        explain_text.contains("short of memory after pausing it")
+            && explain_text.contains("run it again when the PC is less busy")
+            && explain_text.contains("Files may have changed.")
+    );
+    assert!(status_text.contains("Cede stopped this job"));
+
+    // Deferred while memory guard paused running jobs.
+    let mut held_receipt = termination_base_receipt();
+    held_receipt["outcome"] = serde_json::json!({"kind": "deferred", "reason": "busy"});
+    held_receipt["hold"] = serde_json::json!({"kind": "memory_guard"});
+    std::fs::write(&file, held_receipt.to_string()).unwrap();
+    assert_eq!(
+        json(&["inspect", ID, "--json"])["hold"],
+        held_receipt["hold"]
+    );
+    assert!(text(&["inspect", ID]).contains("memory guard had paused running jobs"));
+    assert!(text(&["explain", ID]).contains("Wait for paused jobs to resume"));
 }
 
 #[test]
@@ -2974,19 +3034,40 @@ fn termination_receipts_reject_inconsistent_fields() {
     reject(sig9, r#"{"cause":"memory","limit_cgroup":"/pool"}"#);
     reject(sig9, r#"{"cause":"systemd_oomd","limit_bytes":16777216}"#);
     reject(sig9, r#"{"cause":"job_limit","limit_bytes":16777216}"#);
-    reject(sig9, r#"{"cause":"memory_guard","limit_cgroup":"/pool"}"#);
 
-    for (outcome, gp) in [
-        (sig9, r#"{"count":0,"total_ms":0}"#),
-        (r#"{"kind":"uncollected"}"#, r#"{"count":1,"total_ms":100}"#),
+    for (outcome, guard, term) in [
+        (
+            sig9,
+            r#"{"stopped":false,"pause_count":0,"pause_total_ms":0}"#,
+            None,
+        ),
+        (
+            sig9,
+            r#"{"stopped":true,"pause_count":0,"pause_total_ms":100}"#,
+            None,
+        ),
+        (
+            r#"{"kind":"uncollected"}"#,
+            r#"{"stopped":false,"pause_count":1,"pause_total_ms":100}"#,
+            None,
+        ),
         (
             r#"{"kind":"launch_failed"}"#,
-            r#"{"count":1,"total_ms":100}"#,
+            r#"{"stopped":false,"pause_count":1,"pause_total_ms":100}"#,
+            None,
+        ),
+        (
+            sig9,
+            r#"{"stopped":true,"pause_count":1,"pause_total_ms":100}"#,
+            Some(r#"{"cause":"memory"}"#),
         ),
     ] {
         let mut receipt = base.clone();
         receipt["outcome"] = serde_json::from_str(outcome).unwrap();
-        receipt["guard_pause"] = serde_json::from_str(gp).unwrap();
+        receipt["guard"] = serde_json::from_str(guard).unwrap();
+        if let Some(t) = term {
+            receipt["termination"] = serde_json::from_str(t).unwrap();
+        }
         std::fs::write(&file, receipt.to_string()).unwrap();
         assert!(
             !run_cede(state.path(), &["inspect", ID, "--json"])

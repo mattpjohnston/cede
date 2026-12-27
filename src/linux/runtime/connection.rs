@@ -2,6 +2,7 @@
 use super::{
     JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth,
     cleanup::teardown_cgroup,
+    guard::{GuardHandle, remove_and_wait_opt},
     sampler::{measure_targets, to_scheduler_sample},
 };
 use crate::{
@@ -309,6 +310,7 @@ pub(super) fn run_job(
     state_dir: &Path,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: &RuntimeHealth,
+    guard: Option<&GuardHandle>,
     connection_id: ConnId,
     requested_bytes: NonZeroU64,
     spec: LaunchSpec,
@@ -358,6 +360,7 @@ pub(super) fn run_job(
         state_dir,
         owner_tx,
         health,
+        guard,
         job_id,
         uuid,
         requested_bytes,
@@ -374,6 +377,7 @@ pub(super) fn drive_job_commands(
     state_dir: &Path,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: &RuntimeHealth,
+    guard: Option<&GuardHandle>,
     job_id: JobId,
     uuid: Uuid,
     requested_bytes: NonZeroU64,
@@ -603,10 +607,12 @@ pub(super) fn drive_job_commands(
                 };
                 match watch_running_job(
                     job_id,
+                    uuid,
                     child,
                     pidfd,
                     cgroup,
                     sfd,
+                    guard,
                     job_rx,
                     owner_tx,
                     pending_teardown.take(),
@@ -631,6 +637,7 @@ pub(super) fn drive_job_commands(
                     continue;
                 }
                 if let Some(cgroup) = &driver.job_cgroup {
+                    remove_and_wait_opt(guard, job_id, uuid, cgroup);
                     let mut on_slow = |note: &str| {
                         let _ = writeln!(std::io::stderr(), "{note}");
                         announce(RunNotice::Diagnostic(note));
@@ -805,13 +812,15 @@ fn report_child_exit(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn watch_running_job(
     job_id: JobId,
+    uuid: Uuid,
     mut child: Child,
     child_pidfd: &OwnedFd,
     cgroup: &JobCgroup,
     stop_fd: &OwnedFd,
+    guard: Option<&GuardHandle>,
     job_rx: &mpsc::Receiver<JobCommand>,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     initial_teardown: Option<bool>,
@@ -820,22 +829,32 @@ pub(super) fn watch_running_job(
 ) -> std::result::Result<(), WatchError> {
     let mut memory_watch = MemoryWatch::new(cgroup);
     let mut exit_sent = false;
+    let mut guard_removed = false;
     let mut teardown_deadline: Option<Instant> = None;
     let mut torn_down_sent = false;
 
-    let report = |status, watch: &mut MemoryWatch| {
+    let report = |status, watch: &mut MemoryWatch, removed: &mut bool| {
+        if !*removed {
+            remove_and_wait_opt(guard, job_id, uuid, cgroup);
+            *removed = true;
+        }
         report_child_exit(job_id, status, cgroup, watch, owner_tx)
     };
 
-    let begin_teardown = |sigterm: bool| {
-        cgroup.thaw();
+    let begin_teardown = |sigterm: bool, removed: &mut bool| {
+        if *removed {
+            cgroup.thaw();
+        } else {
+            remove_and_wait_opt(guard, job_id, uuid, cgroup);
+            *removed = true;
+        }
         if sigterm && !cgroup.is_empty().unwrap_or(false) {
             cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
         }
         Instant::now() + TEARDOWN_GRACE
     };
     if let Some(sigterm) = initial_teardown {
-        teardown_deadline = Some(begin_teardown(sigterm));
+        teardown_deadline = Some(begin_teardown(sigterm, &mut guard_removed));
     }
 
     loop {
@@ -846,7 +865,8 @@ pub(super) fn watch_running_job(
             match job_rx.try_recv() {
                 Ok(JobCommand::Diagnostic(message)) => announce(RunNotice::Diagnostic(&message)),
                 Ok(JobCommand::Teardown { sigterm }) => {
-                    teardown_deadline.get_or_insert_with(|| begin_teardown(sigterm));
+                    teardown_deadline
+                        .get_or_insert_with(|| begin_teardown(sigterm, &mut guard_removed));
                 }
                 Ok(other) => pending_commands.push_back(other),
                 Err(TryRecvError::Empty) => break,
@@ -856,11 +876,11 @@ pub(super) fn watch_running_job(
         if !exit_sent {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    report(Some(status), &mut memory_watch)?;
+                    report(Some(status), &mut memory_watch, &mut guard_removed)?;
                     exit_sent = true;
                 }
                 Ok(None) => {}
-                Err(_) => return report(None, &mut memory_watch),
+                Err(_) => return report(None, &mut memory_watch, &mut guard_removed),
             }
         }
         if !torn_down_sent && let Some(deadline) = teardown_deadline {
@@ -888,7 +908,7 @@ pub(super) fn watch_running_job(
                     .send(OwnerMessage::ScopeTornDown(job_id))
                     .map_err(|_| WatchError::SchedulerStopped)?;
                 if !exit_sent {
-                    report(child.wait().ok(), &mut memory_watch)?;
+                    report(child.wait().ok(), &mut memory_watch, &mut guard_removed)?;
                     exit_sent = true;
                 }
             }

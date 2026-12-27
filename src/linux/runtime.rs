@@ -130,6 +130,7 @@ pub(super) enum ControlAction {
     Inspect(Option<(Box<InspectReply>, bool)>),
     SignalScope {
         job_id: JobId,
+        uuid: Uuid,
         live: Option<ScopeInfo>,
         cgroup: Arc<JobCgroup>,
         pidfd: Option<Arc<OwnedFd>>,
@@ -338,6 +339,7 @@ pub struct Runtime {
     sampler_tx: mpsc::Sender<SamplerMessage>,
     disk_prober: Arc<DiskProber>,
     health: Arc<RuntimeHealth>,
+    guard: Option<guard::GuardHandle>,
     guard_health: Arc<Mutex<Option<GuardHealth>>>,
     guard_done: Mutex<Option<mpsc::Receiver<()>>>,
     next_connection_id: AtomicU64,
@@ -399,7 +401,7 @@ impl Runtime {
         let (ready_tx, ready_rx) = mpsc::sync_channel(0);
         let startup = StartupAdoption {
             jobs: adopted,
-            guard: guard_handle,
+            guard: guard_handle.clone(),
             initial_guard_health,
             shared_guard_health: Arc::clone(&shared_guard_health),
             ready_tx,
@@ -437,6 +439,7 @@ impl Runtime {
             sampler_tx: test_sampler_tx,
             disk_prober,
             health,
+            guard: guard_handle,
             guard_health: shared_guard_health,
             guard_done: Mutex::new(guard_done_rx),
             next_connection_id: AtomicU64::new(0),
@@ -602,10 +605,12 @@ impl Runtime {
             {
                 ControlAction::SignalScope {
                     job_id,
+                    uuid,
                     live,
                     cgroup,
                     pidfd,
                 } => {
+                    guard::remove_and_wait_opt(self.guard.as_ref(), job_id, uuid, &cgroup);
                     cleanup::signal_scope_once(live.as_ref(), &cgroup, pidfd.as_deref());
                     self.owner_tx
                         .send(OwnerMessage::CancelSignaled { reply, id: job_id })
@@ -640,6 +645,7 @@ impl Runtime {
             &self.state_dir,
             &self.owner_tx,
             &self.health,
+            self.guard.as_ref(),
             connection_id,
             requested_bytes,
             spec,

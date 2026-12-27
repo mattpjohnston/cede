@@ -1,10 +1,9 @@
 //! Shared CLI and JSON views for doctor, status, inspect, explain and cancel.
 use crate::receipt::{
-    BindingLimit, Boundary, BoundaryKind, GroupLimit, GuardPauseRecord, HoldRecord, LimitKind,
-    Memory, Outcome, PressurePct, Reason, Receipt, ReceiptScan, Termination, WaitReason,
-    WaitRecord, WaitResolution, format_bytes, format_group_limit_spec, format_group_use,
-    format_held_back, format_recheck_reserved, format_timestamp, format_wait_ms, is_zero,
-    now_unix_ms,
+    BindingLimit, Boundary, BoundaryKind, GroupLimit, GuardRecord, HoldRecord, LimitKind, Memory,
+    Outcome, PressurePct, Reason, Receipt, ReceiptScan, Termination, WaitReason, WaitRecord,
+    WaitResolution, format_bytes, format_group_limit_spec, format_group_use, format_held_back,
+    format_recheck_reserved, format_timestamp, format_wait_ms, is_zero, now_unix_ms,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
@@ -254,7 +253,7 @@ pub struct LiveInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guard_pause: Option<GuardPauseRecord>,
+    pub guard: Option<GuardRecord>,
     pub permissions: Vec<ActionPermission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
@@ -293,7 +292,7 @@ impl InspectOutput {
                 stale: active.stale,
                 state: active.state,
                 paused: active.paused,
-                guard_pause: active.guard_pause,
+                guard: active.guard,
                 permissions: active.permissions,
                 pid: active.pid,
                 start_time_ticks: active.start_time_ticks,
@@ -309,7 +308,7 @@ impl InspectOutput {
                 stale: is_stale,
                 state,
                 paused: None,
-                guard_pause: None,
+                guard: None,
                 permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
                 pid: None,
                 start_time_ticks: None,
@@ -365,10 +364,10 @@ impl fmt::Display for InspectOutput {
                 "\nThe memory guard paused this job because the PC is short of memory."
             )?;
         }
-        if self.receipt.guard_pause.is_none()
-            && let Some(gp) = view.guard_pause
+        if self.receipt.guard.is_none()
+            && let Some(sentence) = view.guard.and_then(GuardRecord::pause_sentence)
         {
-            write!(f, "\n{}", gp.sentence())?;
+            write!(f, "\n{sentence}")?;
         }
         if let (Some(pid), Some(start)) = (view.pid, view.start_time_ticks) {
             write!(
@@ -460,7 +459,7 @@ pub struct WorkloadView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<Termination>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guard_pause: Option<GuardPauseRecord>,
+    pub guard: Option<GuardRecord>,
 }
 
 impl WorkloadView {
@@ -488,7 +487,7 @@ impl WorkloadView {
             outcome: Some(saved.outcome),
             hold: saved.hold,
             termination: saved.termination,
-            guard_pause: saved.guard_pause,
+            guard: saved.guard,
         }
     }
 }
@@ -756,8 +755,8 @@ fn fmt_workload_view(
             "\nThe memory guard paused this job because the PC is short of memory."
         )?;
     }
-    if let Some(gp) = w.guard_pause {
-        write!(f, "\n{}", gp.sentence())?;
+    if let Some(sentence) = w.guard.and_then(GuardRecord::pause_sentence) {
+        write!(f, "\n{sentence}")?;
     }
     if let Some(q) = &w.queue {
         write!(
@@ -782,6 +781,8 @@ fn fmt_workload_view(
         )?;
         if let Some(termination) = &w.termination {
             write!(f, " {}", termination.sentence())?;
+        } else if w.guard.is_some_and(|g| g.stopped) {
+            write!(f, " {}", GuardRecord::stop_sentence())?;
         }
     }
     fmt_workload_limits(f, w)?;
@@ -882,7 +883,15 @@ impl StatusReport {
             writeln!(f, "The binding service limit is {}.", binding.phrase())?;
         }
         if !self.holds.is_empty() {
-            writeln!(f, "New work is held. Running jobs carry on.")?;
+            if self
+                .holds
+                .iter()
+                .any(|hold| matches!(hold, HoldRecord::MemoryGuard))
+            {
+                writeln!(f, "New work is held.")?;
+            } else {
+                writeln!(f, "New work is held. Running jobs carry on.")?;
+            }
             for hold in &self.holds {
                 writeln!(f, "{}", hold.sentence(true))?;
             }
@@ -994,7 +1003,7 @@ pub struct ExplainReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<Termination>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guard_pause: Option<GuardPauseRecord>,
+    pub guard: Option<GuardRecord>,
     pub summary: String,
     pub next_step: String,
 }
@@ -1069,7 +1078,7 @@ impl ExplainReport {
                 .and_then(|q| q.hold.clone())
                 .or_else(|| receipt.hold.clone()),
             termination: receipt.termination.clone(),
-            guard_pause: receipt.guard_pause.or(view.guard_pause),
+            guard: receipt.guard.or(view.guard),
             summary,
             next_step,
         }
@@ -1744,8 +1753,8 @@ impl fmt::Display for ExplainReport {
                 HoldRecord::wait_phrase(w.reason, self.hold.as_ref())
             )?;
         }
-        if let Some(gp) = self.guard_pause {
-            writeln!(f, "{}", gp.sentence())?;
+        if let Some(sentence) = self.guard.and_then(GuardRecord::pause_sentence) {
+            writeln!(f, "{sentence}")?;
         }
         self.fmt_limits(f)
     }

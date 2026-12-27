@@ -78,6 +78,7 @@ pub(super) fn start_mock_runtime() -> MockRuntime {
         sampler_tx,
         disk_prober: Arc::new(crate::linux::host::DiskProber::new()),
         health,
+        guard: None,
         guard_health: Arc::new(Mutex::new(None)),
         guard_done: Mutex::new(None),
         next_connection_id: AtomicU64::new(0),
@@ -934,10 +935,12 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
         let mut announce = |_: crate::linux::RunNotice<'_>| {};
         let result = watch_running_job(
             JobId(1),
+            Uuid::from_u128(1),
             child,
             &pidfd,
             &cgroup,
             &stop_fd,
+            None,
             &job_rx,
             &owner_tx,
             None,

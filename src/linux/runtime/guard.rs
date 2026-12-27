@@ -7,7 +7,7 @@ use rustix::{
     event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
     io::{Errno, read, write},
-    process::{Pid, Signal, kill_process},
+    process::{Pid, Signal, kill_process, setpgid},
     time::Timespec,
 };
 use std::{
@@ -27,6 +27,7 @@ use uuid::Uuid;
 const RESTART_BACKOFF: Duration = Duration::from_millis(100);
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+const REMOVE_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) enum GuardCommand {
     Add {
@@ -34,32 +35,76 @@ pub(super) enum GuardCommand {
         uuid: Uuid,
         scope: String,
         parent: Option<Uuid>,
+        can_stop: bool,
         cgroup: Arc<JobCgroup>,
     },
     Remove {
         id: JobId,
         uuid: Uuid,
+        ack: Option<mpsc::SyncSender<()>>,
     },
     Stop,
 }
 
+#[derive(Clone)]
 pub(super) struct GuardHandle {
     tx: mpsc::Sender<GuardCommand>,
-    wake_fd: OwnedFd,
+    wake_fd: Arc<OwnedFd>,
 }
 
 impl GuardHandle {
     pub(super) fn send(&self, cmd: GuardCommand) {
         let _ = self.tx.send(cmd);
-        let _ = write(&self.wake_fd, &1u64.to_ne_bytes());
+        let _ = write(&*self.wake_fd, &1u64.to_ne_bytes());
+    }
+
+    /// Ask the guard to thaw and forget this job, wait up to 1 s for `removed`
+    /// (ending at once if the guard is dead), then thaw the scope from the service.
+    /// Never call this on the owner thread.
+    pub(super) fn remove_and_wait(&self, id: JobId, uuid: Uuid, cgroup: &JobCgroup) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(GuardCommand::Remove {
+                id,
+                uuid,
+                ack: Some(ack_tx),
+            })
+            .is_ok()
+        {
+            let _ = write(&*self.wake_fd, &1u64.to_ne_bytes());
+            let _ = ack_rx.recv_timeout(REMOVE_WAIT_TIMEOUT);
+        }
+        cgroup.thaw();
+    }
+}
+
+pub(super) fn remove_and_wait_opt(
+    guard: Option<&GuardHandle>,
+    id: JobId,
+    uuid: Uuid,
+    cgroup: &JobCgroup,
+) {
+    if let Some(handle) = guard {
+        handle.remove_and_wait(id, uuid, cgroup);
+    } else {
+        cgroup.thaw();
     }
 }
 
 struct TrackedJob {
+    added_seq: u64,
     uuid: Uuid,
     scope: String,
     parent: Option<Uuid>,
+    can_stop: bool,
+    stopped: bool,
     cgroup: Arc<JobCgroup>,
+}
+
+struct PendingRemoval {
+    cgroup: Option<Arc<JobCgroup>>,
+    acks: Vec<mpsc::SyncSender<()>>,
 }
 
 struct GuardChild {
@@ -69,7 +114,6 @@ struct GuardChild {
     write_buf: VecDeque<u8>,
     read_buf: Vec<u8>,
     ready: bool,
-    psi_ok: bool,
 }
 
 impl GuardChild {
@@ -81,6 +125,10 @@ impl GuardChild {
             .stderr(Stdio::inherit())
             .spawn()
             .context("Cannot start the memory guard process.")?;
+        // Also called inside `cede __guard`; calling here narrows the startup window.
+        if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+            let _ = setpgid(Some(pid), Some(pid));
+        }
         let stdin: OwnedFd = child.stdin.take().context("Missing guard stdin")?.into();
         let stdout: OwnedFd = child.stdout.take().context("Missing guard stdout")?.into();
         for fd in [&stdin, &stdout] {
@@ -93,14 +141,16 @@ impl GuardChild {
             write_buf: VecDeque::new(),
             read_buf: Vec::new(),
             ready: false,
-            psi_ok: true,
         })
     }
 
     fn queue_add(&mut self, job: &TrackedJob) {
-        let line = match job.parent {
-            Some(p) => format!("add {} {} {p}\n", job.uuid, job.scope),
-            None => format!("add {} {}\n", job.uuid, job.scope),
+        let line = if !job.can_stop {
+            format!("add {} {} adopted\n", job.uuid, job.scope)
+        } else if let Some(p) = job.parent {
+            format!("add {} {} {p}\n", job.uuid, job.scope)
+        } else {
+            format!("add {} {}\n", job.uuid, job.scope)
         };
         self.write_buf.extend(line.as_bytes());
     }
@@ -158,6 +208,17 @@ fn thaw_all(tracked: &BTreeMap<JobId, TrackedJob>) {
     }
 }
 
+fn drain_pending_removals(pending_removals: &mut BTreeMap<JobId, PendingRemoval>) {
+    for (_, pending) in std::mem::take(pending_removals) {
+        if let Some(cgroup) = pending.cgroup {
+            cgroup.thaw();
+        }
+        for tx in pending.acks {
+            let _ = tx.send(());
+        }
+    }
+}
+
 fn poll_ts(dur: Duration) -> Timespec {
     Timespec {
         tv_sec: i64::try_from(dur.as_secs()).unwrap_or(1),
@@ -170,6 +231,7 @@ fn handle_guard_line(
     child: &mut GuardChild,
     health: &mut GuardHealth,
     tracked: &mut BTreeMap<JobId, TrackedJob>,
+    pending_removals: &mut BTreeMap<JobId, PendingRemoval>,
     owner_tx: &mpsc::Sender<OwnerMessage>,
 ) {
     let at_ms = now_boot_ms();
@@ -183,17 +245,27 @@ fn handle_guard_line(
             }
         }
         if let Some(locked) = locked {
-            (child.ready, child.psi_ok) = (true, psi_ok);
+            child.ready = true;
             *health = GuardHealth {
                 running: true,
                 locked,
                 detail: (!psi_ok).then(|| {
-                    "The memory guard cannot read /proc/pressure/memory and does nothing."
-                        .to_owned()
+                    "The memory guard cannot read /proc/pressure/memory and cannot act.".to_owned()
                 }),
             };
             let _ = owner_tx.send(OwnerMessage::GuardHealth(health.clone()));
         }
+    } else if let Some(msg) = line.strip_prefix("psi unavailable") {
+        let msg = msg.trim();
+        health.detail = Some(if msg.is_empty() {
+            "The memory guard cannot read /proc/pressure/memory and cannot act.".to_owned()
+        } else {
+            format!("{msg} The memory guard cannot act.")
+        });
+        let _ = owner_tx.send(OwnerMessage::GuardHealth(health.clone()));
+    } else if line.trim() == "psi ok" {
+        health.detail = None;
+        let _ = owner_tx.send(OwnerMessage::GuardHealth(health.clone()));
     } else if let Some(id) = line
         .strip_prefix("paused ")
         .and_then(|s| Uuid::parse_str(s.trim()).ok())
@@ -215,16 +287,24 @@ fn handle_guard_line(
         .and_then(|s| Uuid::parse_str(s.trim()).ok())
     {
         let id = JobId(id.as_u128());
-        tracked.remove(&id);
-        let _ = owner_tx.send(OwnerMessage::GuardStopped { id, at_ms });
-    } else if let Some(msg) = line.strip_prefix("error ") {
-        let msg = msg.trim();
-        if child.psi_ok {
-            eprintln!("cede: guard: {msg}");
-        } else {
-            health.detail = Some(format!("{msg} The memory guard does nothing."));
-            let _ = owner_tx.send(OwnerMessage::GuardHealth(health.clone()));
+        // Keep tracking the scope until teardown removes it so a guard crash
+        // before teardown still thaws the scope.
+        if let Some(job) = tracked.get_mut(&id) {
+            job.stopped = true;
         }
+        let _ = owner_tx.send(OwnerMessage::GuardStopped { id, at_ms });
+    } else if let Some(id) = line
+        .strip_prefix("removed ")
+        .and_then(|s| Uuid::parse_str(s.trim()).ok())
+    {
+        let id = JobId(id.as_u128());
+        if let Some(pending) = pending_removals.remove(&id) {
+            for tx in pending.acks {
+                let _ = tx.send(());
+            }
+        }
+    } else if let Some(msg) = line.strip_prefix("error ") {
+        eprintln!("cede: guard: {}", msg.trim());
     }
 }
 
@@ -232,11 +312,11 @@ pub(super) fn start_guard_supervisor(
     exe: PathBuf,
     owner_tx: mpsc::Sender<OwnerMessage>,
 ) -> Result<(GuardHandle, GuardHealth, mpsc::Receiver<()>)> {
-    let wake_fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
-        .context("Cannot create the guard wakeup notifier.")?;
-    let worker_wake = wake_fd
-        .try_clone()
-        .context("Cannot clone the guard wakeup notifier.")?;
+    let wake_fd = Arc::new(
+        eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+            .context("Cannot create the guard wakeup notifier.")?,
+    );
+    let worker_wake = Arc::clone(&wake_fd);
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (init_tx, init_rx) = mpsc::sync_channel::<GuardHealth>(1);
     let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
@@ -270,9 +350,13 @@ fn supervisor_loop(
     owner_tx: &mpsc::Sender<OwnerMessage>,
     init_tx: mpsc::SyncSender<GuardHealth>,
 ) {
-    let (mut init_tx, mut tracked, mut limiter) =
-        (Some(init_tx), BTreeMap::new(), RestartLimiter::new());
-    let (mut disabled, mut restart_at) = (false, None::<Instant>);
+    let (mut init_tx, mut tracked, mut pending_removals, mut limiter) = (
+        Some(init_tx),
+        BTreeMap::new(),
+        BTreeMap::<JobId, PendingRemoval>::new(),
+        RestartLimiter::new(),
+    );
+    let (mut disabled, mut restart_at, mut next_seq) = (false, None::<Instant>, 0u64);
     let mut health = GuardHealth {
         running: false,
         locked: false,
@@ -293,6 +377,9 @@ fn supervisor_loop(
     let mut ready_deadline = child.as_ref().map(|_| Instant::now() + READY_TIMEOUT);
 
     loop {
+        // Drain the event counter BEFORE reading the command queue so a command
+        // enqueued during draining leaves a fresh wakeup for the next poll.
+        let _ = read(wake_fd, &mut [0u8; 8]);
         loop {
             match cmd_rx.try_recv() {
                 Ok(GuardCommand::Add {
@@ -300,12 +387,18 @@ fn supervisor_loop(
                     uuid,
                     scope,
                     parent,
+                    can_stop,
                     cgroup,
                 }) => {
+                    let added_seq = next_seq;
+                    next_seq = next_seq.saturating_add(1);
                     let job = TrackedJob {
+                        added_seq,
                         uuid,
                         scope,
                         parent,
+                        can_stop,
+                        stopped: false,
                         cgroup,
                     };
                     if let Some(ref mut c) = child {
@@ -313,12 +406,29 @@ fn supervisor_loop(
                     }
                     tracked.insert(id, job);
                 }
-                Ok(GuardCommand::Remove { id, uuid }) => {
-                    if let Some(removed) = tracked.remove(&id) {
-                        removed.cgroup.thaw();
-                    }
+                Ok(GuardCommand::Remove { id, uuid, ack }) => {
+                    let removed = tracked.remove(&id);
                     if let Some(ref mut c) = child {
-                        c.queue_remove(uuid);
+                        let entry = pending_removals.entry(id).or_insert_with(|| {
+                            c.queue_remove(uuid);
+                            PendingRemoval {
+                                cgroup: None,
+                                acks: Vec::new(),
+                            }
+                        });
+                        if entry.cgroup.is_none() {
+                            entry.cgroup = removed.map(|job| job.cgroup);
+                        }
+                        if let Some(tx) = ack {
+                            entry.acks.push(tx);
+                        }
+                    } else {
+                        if let Some(job) = removed {
+                            job.cgroup.thaw();
+                        }
+                        if let Some(tx) = ack {
+                            let _ = tx.send(());
+                        }
                     }
                 }
                 Ok(GuardCommand::Stop) | Err(TryRecvError::Disconnected) => {
@@ -326,6 +436,7 @@ fn supervisor_loop(
                         c.stop_and_reap();
                     }
                     thaw_all(&tracked);
+                    drain_pending_removals(&mut pending_removals);
                     if let Some(tx) = init_tx.take() {
                         let _ = tx.send(health);
                     }
@@ -334,14 +445,16 @@ fn supervisor_loop(
                 Err(TryRecvError::Empty) => break,
             }
         }
-        let _ = read(wake_fd, &mut [0u8; 8]);
 
         if child.is_none() && !disabled && restart_at.is_some_and(|at| Instant::now() >= at) {
             restart_at = None;
             if limiter.allow(now_boot_ms()) {
                 match GuardChild::spawn(exe) {
                     Ok(mut fresh) => {
-                        for job in tracked.values() {
+                        let mut active: Vec<&TrackedJob> =
+                            tracked.values().filter(|job| !job.stopped).collect();
+                        active.sort_by_key(|job| job.added_seq);
+                        for job in active {
                             fresh.queue_add(job);
                         }
                         ready_deadline = Some(Instant::now() + READY_TIMEOUT);
@@ -429,6 +542,7 @@ fn supervisor_loop(
                                         c,
                                         &mut health,
                                         &mut tracked,
+                                        &mut pending_removals,
                                         owner_tx,
                                     );
                                 }
@@ -457,6 +571,7 @@ fn supervisor_loop(
             }
             ready_deadline = None;
             thaw_all(&tracked);
+            drain_pending_removals(&mut pending_removals);
             let _ = owner_tx.send(OwnerMessage::GuardDied {
                 at_ms: now_boot_ms(),
             });
@@ -471,5 +586,215 @@ fn supervisor_loop(
             }
             restart_at = Some(Instant::now() + RESTART_BACKOFF);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    fn fake_guard_script(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("fake-guard.sh");
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    fn fake_cgroup(root: &Path, name: &str) -> Arc<JobCgroup> {
+        let rel = format!("/fake/{name}");
+        let dir = root.join(rel.trim_start_matches('/'));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        fs::write(dir.join("cgroup.freeze"), "1").unwrap();
+        fs::write(dir.join("cgroup.kill"), "").unwrap();
+        fs::write(dir.join("cgroup.procs"), "").unwrap();
+        Arc::new(JobCgroup::open_at(root, &rel).unwrap())
+    }
+
+    #[test]
+    fn remove_and_wait_delivers_prior_stop_and_waits_for_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001);
+        let id = JobId(uuid.as_u128());
+        let cgroup = fake_cgroup(dir.path(), "job1");
+        let script = fake_guard_script(
+            dir.path(),
+            &format!(
+                r#"printf 'ready locked=false psi=ok\n'
+while IFS= read -r line; do
+  case "$line" in
+    remove\ *)
+      sleep 0.15
+      printf 'stopped {uuid}\n'
+      printf 'removed {uuid}\n'
+      ;;
+  esac
+done"#
+            ),
+        );
+        let (owner_tx, owner_rx) = mpsc::channel();
+        let (handle, health, done_rx) = start_guard_supervisor(script, owner_tx).unwrap();
+        assert!(health.running);
+        handle.send(GuardCommand::Add {
+            id,
+            uuid,
+            scope: "/fake/job1".to_owned(),
+            parent: None,
+            can_stop: true,
+            cgroup: Arc::clone(&cgroup),
+        });
+        let started = Instant::now();
+        handle.remove_and_wait(id, uuid, &cgroup);
+        // Must have waited for the delayed `removed` reply, not returned at once.
+        assert!(started.elapsed() >= Duration::from_millis(120));
+        // `stopped` arrived on owner_rx BEFORE remove_and_wait returned!
+        let mut saw_stopped = false;
+        while let Ok(msg) = owner_rx.try_recv() {
+            if matches!(msg, OwnerMessage::GuardStopped { id: sid, .. } if sid == id) {
+                saw_stopped = true;
+            }
+        }
+        assert!(
+            saw_stopped,
+            "expected GuardStopped before remove_and_wait returned"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("fake/job1/cgroup.freeze")).unwrap(),
+            "0"
+        );
+        handle.send(GuardCommand::Stop);
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn remove_and_wait_ends_at_once_when_guard_dies() {
+        let dir = tempfile::tempdir().unwrap();
+        let uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0009);
+        let id = JobId(uuid.as_u128());
+        let cgroup = fake_cgroup(dir.path(), "dead1");
+        let script = fake_guard_script(
+            dir.path(),
+            r#"printf 'ready locked=false psi=ok\n'
+while IFS= read -r line; do
+  case "$line" in
+    remove\ *) exit 1 ;;
+  esac
+done"#,
+        );
+        let (owner_tx, _owner_rx) = mpsc::channel();
+        let (handle, health, done_rx) = start_guard_supervisor(script, owner_tx).unwrap();
+        assert!(health.running);
+        handle.send(GuardCommand::Add {
+            id,
+            uuid,
+            scope: "/fake/dead1".to_owned(),
+            parent: None,
+            can_stop: true,
+            cgroup: Arc::clone(&cgroup),
+        });
+        let started = Instant::now();
+        handle.remove_and_wait(id, uuid, &cgroup);
+        // Must end right away when guard dies, well before the 1 s bound.
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let freeze_val = fs::read_to_string(dir.path().join("fake/dead1/cgroup.freeze")).unwrap();
+        assert!(
+            !freeze_val.is_empty() && freeze_val.bytes().all(|b| b == b'0'),
+            "expected thawed cgroup.freeze, got {freeze_val:?}"
+        );
+        handle.send(GuardCommand::Stop);
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn restart_readds_in_original_add_order_and_skips_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("adds.log");
+        let count = dir.path().join("runs");
+        // Choose UUIDs whose numeric order is REVERSE of add order!
+        let u_first = Uuid::from_u128(0xffff_ffff_ffff_4000_8000_0000_0000_0003);
+        let u_stopped = Uuid::from_u128(0x8888_8888_8888_4000_8000_0000_0000_0002);
+        let u_last = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001);
+        let cg1 = fake_cgroup(dir.path(), "j1");
+        let cg2 = fake_cgroup(dir.path(), "j2");
+        let cg3 = fake_cgroup(dir.path(), "j3");
+        let script = fake_guard_script(
+            dir.path(),
+            &format!(
+                r#"printf 'ready locked=false psi=ok\n'
+if [ ! -f '{count}' ]; then
+  touch '{count}'
+  seen=0
+  while IFS= read -r line; do
+    seen=$((seen + 1))
+    if [ "$seen" -eq 3 ]; then
+      printf 'stopped {u_stopped}\n'
+      exit 1
+    fi
+  done
+else
+  while IFS= read -r line; do
+    printf '%s\n' "$line" >>'{log}'
+  done
+fi"#,
+                count = count.display(),
+                log = log.display(),
+            ),
+        );
+        let (owner_tx, _owner_rx) = mpsc::channel();
+        let (handle, _, done_rx) = start_guard_supervisor(script, owner_tx).unwrap();
+        for (u, scope, cg, can_stop) in [
+            (u_first, "/fake/j1", Arc::clone(&cg1), true),
+            (u_stopped, "/fake/j2", Arc::clone(&cg2), true),
+            (u_last, "/fake/j3", Arc::clone(&cg3), false),
+        ] {
+            handle.send(GuardCommand::Add {
+                id: JobId(u.as_u128()),
+                uuid: u,
+                scope: scope.to_owned(),
+                parent: None,
+                can_stop,
+                cgroup: cg,
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let lines = loop {
+            if let Ok(text) = fs::read_to_string(&log) {
+                let got: Vec<String> = text.lines().map(str::to_owned).collect();
+                if got.len() >= 2 {
+                    break got;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for restart re-adds"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            lines,
+            vec![
+                format!("add {u_first} /fake/j1"),
+                format!("add {u_last} /fake/j3 adopted"),
+            ]
+        );
+        // Stopped job was also thawed when guard died!
+        assert_eq!(
+            fs::read_to_string(dir.path().join("fake/j2/cgroup.freeze")).unwrap(),
+            "0"
+        );
+        handle.send(GuardCommand::Stop);
+        assert!(matches!(
+            done_rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 }

@@ -648,7 +648,8 @@ fn build_receipt_at(
         outcome,
         hold: None,
         termination: None,
-        guard_pause: None,
+        guard: None,
+        service: false,
     })
 }
 

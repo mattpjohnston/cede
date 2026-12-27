@@ -2,7 +2,7 @@
 use super::read_limits_for_cgroup_path;
 use crate::{
     receipt::{
-        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, GuardPauseRecord, HoldRecord, Memory,
+        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, GuardRecord, HoldRecord, Memory,
         Outcome, Reason, Receipt, WaitReason, WaitRecord, WaitResolution,
     },
     view::{ActionPermission, QueueWaitView, WorkloadState, WorkloadView},
@@ -57,7 +57,7 @@ pub(super) struct ActiveWorkload<'a> {
     pub id: Uuid,
     pub state: WorkloadState,
     pub paused: bool,
-    pub guard_pause: Option<GuardPauseRecord>,
+    pub guard: Option<GuardRecord>,
     pub requested_bytes: NonZeroU64,
     pub memory: Option<&'a Memory>,
     pub boundary: Option<&'a Boundary>,
@@ -144,7 +144,7 @@ pub(super) fn active_view(
         outcome: None,
         hold: workload.hold.cloned(),
         termination: None,
-        guard_pause: workload.guard_pause,
+        guard: workload.guard,
     }
 }
 
@@ -169,7 +169,8 @@ pub(super) fn starting_snapshot(
         outcome: Outcome::Uncollected,
         hold: workload.hold.cloned(),
         termination: None,
-        guard_pause: None,
+        guard: None,
+        service: true,
     })
 }
 
@@ -218,7 +219,8 @@ pub(super) fn queued_snapshot(queued: &QueuedWorkload<'_>, host: &str, actor: u3
         },
         hold: queued.hold.cloned(),
         termination: None,
-        guard_pause: None,
+        guard: None,
+        service: true,
     }
 }
 
@@ -294,6 +296,7 @@ pub(super) fn wait_receipt(
         outcome,
         hold,
         termination: None,
-        guard_pause: None,
+        guard: None,
+        service: true,
     }
 }
