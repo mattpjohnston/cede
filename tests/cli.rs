@@ -4400,7 +4400,7 @@ fn status_reports_rolled_up_host_memory_from_fake_tree() {
     assert!(lines.iter().all(|ln| ln.chars().count() <= 80), "{blk}");
     assert!(lines[0].contains("free for new work"));
     assert!(lines.iter().any(|ln| ln.starts_with("Unaccounted memory:")));
-    for item in "Cede jobs:|Direct runs without --limit-mib count in the group they run in.|hub.service|in RAM|leaf-1|leaf-3|2 others inside it|held by the group itself|vm dev-vm|svc-b.service|3 smaller groups|not tied to the groups shown.|/tmp".split('|') {
+    for item in "Cede jobs:|Direct runs without --limit-mib count in the group they run in.|hub.service|in RAM|leaf-1|leaf-3|2 others inside it|the rest of this group|vm dev-vm|svc-b.service|3 smaller groups|not tied to the groups shown.|/tmp".split('|') {
         assert!(blk.contains(item), "missing {item}:\n{blk}");
     }
     for item in [

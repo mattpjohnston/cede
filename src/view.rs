@@ -737,7 +737,7 @@ impl HostMemoryReport {
                 }
                 if show_po && let Some(po) = &grp.parent_only {
                     let ps = fmt_ps(po.private_bytes, po.swap_including_files_bytes);
-                    writeln!(f, "    held by the group itself, {ps}")?;
+                    writeln!(f, "    the rest of this group, {ps}")?;
                 }
             }
         }
