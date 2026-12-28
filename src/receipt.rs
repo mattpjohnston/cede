@@ -7,6 +7,7 @@ use cede::{
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
+    collections::BTreeMap,
     ffi::OsStr,
     fmt, fs, io,
     num::NonZeroU64,
@@ -17,7 +18,7 @@ use uuid::Uuid;
 
 pub const MAX_RECEIPTS: usize = 256;
 pub const MAX_STATUS_UNRESOLVED: usize = MAX_RECEIPTS;
-const MAX_RECEIPT_BYTES: u64 = 1024 * 1024;
+pub const MAX_RECEIPT_BYTES: u64 = 1024 * 1024;
 const MAX_SCAN_ERRORS: usize = 10;
 const MAX_SCAN_ERROR_CHARS: usize = 300;
 const SCAN_ERROR_HEAD_CHARS: usize = 120;
@@ -390,18 +391,12 @@ pub fn receipt_files(state: &Path) -> Result<ReceiptDirListing> {
     Ok(ReceiptDirListing { files, errors })
 }
 
-fn format_scan_errors(errors: &[String]) -> Option<String> {
+fn format_scan_errors(errors: &[String], omitted: usize) -> Option<String> {
     if errors.is_empty() {
         return None;
     }
-    let shown: Vec<String> = errors
-        .iter()
-        .take(MAX_SCAN_ERRORS)
-        .map(|err| truncate_scan_error(err))
-        .collect();
-    let mut joined = shown.join(" ");
-    if errors.len() > MAX_SCAN_ERRORS {
-        let omitted = errors.len() - MAX_SCAN_ERRORS;
+    let mut joined = errors.join(" ");
+    if omitted > 0 {
         let noun = if omitted == 1 { "error" } else { "errors" };
         let _ = fmt::Write::write_fmt(
             &mut joined,
@@ -414,49 +409,92 @@ fn format_scan_errors(errors: &[String]) -> Option<String> {
 pub struct ReceiptScan {
     pub unresolved: Vec<Receipt>,
     pub resolved: Vec<Receipt>,
+    pub omitted_unresolved: usize,
     pub ok: bool,
     pub error: Option<String>,
 }
 
-pub fn scan_receipts(state: &Path) -> ReceiptScan {
+type ReceiptOrder = (Reverse<u64>, Reverse<u64>, Uuid);
+
+fn newest_first(receipt: &Receipt) -> ReceiptOrder {
+    (
+        Reverse(receipt.recorded_at_unix_ms),
+        Reverse(receipt.sampled_at_unix_ms),
+        receipt.id,
+    )
+}
+
+fn keep_latest(receipts: &mut BTreeMap<ReceiptOrder, Receipt>, limit: usize, saved: Receipt) {
+    if limit > 0 {
+        receipts.insert(newest_first(&saved), saved);
+        if receipts.len() > limit {
+            receipts.pop_last();
+        }
+    }
+}
+
+pub fn scan_status_receipts(
+    state: &Path,
+    unresolved_limit: usize,
+    recent_limit: usize,
+    exclude: impl Fn(&Uuid) -> bool,
+) -> ReceiptScan {
+    let (mut unresolved, mut resolved) = (BTreeMap::new(), BTreeMap::new());
+    let mut unresolved_count = 0;
+    let error = scan_receipts(state, |saved| {
+        if !exclude(&saved.id) {
+            if matches!(saved.outcome, Outcome::Uncollected) {
+                unresolved_count += 1;
+                keep_latest(&mut unresolved, unresolved_limit, saved);
+            } else {
+                keep_latest(&mut resolved, recent_limit, saved);
+            }
+        }
+    });
+    ReceiptScan {
+        omitted_unresolved: unresolved_count - unresolved.len(),
+        unresolved: unresolved.into_values().collect(),
+        resolved: resolved.into_values().collect(),
+        ok: error.is_none(),
+        error,
+    }
+}
+
+pub fn scan_unresolved_ids(state: &Path) -> (Vec<Uuid>, Option<String>) {
+    let mut keys = Vec::new();
+    let error = scan_receipts(state, |saved| {
+        if matches!(saved.outcome, Outcome::Uncollected) {
+            keys.push(newest_first(&saved));
+        }
+    });
+    keys.sort_unstable();
+    (keys.into_iter().map(|(_, _, id)| id).collect(), error)
+}
+
+fn scan_receipts(state: &Path, mut visit: impl FnMut(Receipt)) -> Option<String> {
     match state.symlink_metadata() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return ReceiptScan {
-                unresolved: Vec::new(),
-                resolved: Vec::new(),
-                ok: true,
-                error: None,
-            };
-        }
-        Err(error) => {
-            return ReceiptScan {
-                unresolved: Vec::new(),
-                resolved: Vec::new(),
-                ok: false,
-                error: Some(format!("{error}")),
-            };
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(format!("{error}")),
         Ok(_) => {}
     }
     let listing = match receipt_files(state) {
         Ok(listing) => listing,
-        Err(error) => {
-            return ReceiptScan {
-                unresolved: Vec::new(),
-                resolved: Vec::new(),
-                ok: false,
-                error: Some(format!("{error:#}")),
-            };
+        Err(error) => return Some(format!("{error:#}")),
+    };
+    let mut errors = Vec::new();
+    let mut omitted = 0;
+    let mut add_error = |message: String| {
+        if errors.len() < MAX_SCAN_ERRORS {
+            errors.push(truncate_scan_error(&message));
+        } else {
+            omitted += 1;
         }
     };
-    let mut unresolved = Vec::new();
-    let mut resolved = Vec::new();
-    let mut errors = Vec::new();
     for bad in listing.errors {
         if bad.error.is::<NonRegularReceipt>() {
-            errors.push(format!("{:#}", bad.error));
+            add_error(format!("{:#}", bad.error));
         } else {
-            errors.push(format!(
+            add_error(format!(
                 "Receipt {} could not be validated. {:#}",
                 bad.id, bad.error
             ));
@@ -464,39 +502,18 @@ pub fn scan_receipts(state: &Path) -> ReceiptScan {
     }
     for (_, path, id) in listing.files {
         match read_receipt_file_if_present(&path, id) {
-            Ok(Some(saved)) => {
-                if matches!(saved.outcome, Outcome::Uncollected) {
-                    unresolved.push(saved);
-                } else {
-                    resolved.push(saved);
-                }
-            }
+            Ok(Some(saved)) => visit(saved),
             Ok(None) => {}
             Err(error) => {
                 if error.is::<UnsupportedSchema>() || error.is::<NonRegularReceipt>() {
-                    errors.push(format!("{error:#}"));
+                    add_error(format!("{error:#}"));
                 } else {
-                    errors.push(format!("Receipt {id} could not be validated. {error:#}"));
+                    add_error(format!("Receipt {id} could not be validated. {error:#}"));
                 }
             }
         }
     }
-    let newest_first = |r: &Receipt| {
-        (
-            Reverse(r.recorded_at_unix_ms),
-            Reverse(r.sampled_at_unix_ms),
-            r.id,
-        )
-    };
-    unresolved.sort_by_key(newest_first);
-    resolved.sort_by_key(newest_first);
-    let error = format_scan_errors(&errors);
-    ReceiptScan {
-        unresolved,
-        resolved,
-        ok: error.is_none(),
-        error,
-    }
+    format_scan_errors(&errors, omitted)
 }
 
 pub(crate) fn sanitize_terminal_text(text: &str) -> String {

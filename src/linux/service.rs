@@ -15,7 +15,7 @@ use crate::{
     receipt::{
         MAX_STATUS_UNRESOLVED, NonRegularReceipt, Receipt, UnsupportedSchema,
         is_non_canonical_uuid_filename, now_unix_ms, read_receipt_file_if_present, receipt_files,
-        receipt_path, scan_receipts, truncate_scan_error,
+        receipt_path, scan_status_receipts, truncate_scan_error,
     },
     view::{
         ActionPermission, CancelReport, GuardHealth, ServiceHealth, StatusReport, WorkloadView,
@@ -707,7 +707,7 @@ fn append_unresolved_within_budget(
         added_sizes.push(view_len);
         report.workloads.push(view);
     }
-    report.omitted_unresolved_receipts = omitted;
+    report.omitted_unresolved_receipts += omitted;
 }
 
 fn build_live_status(
@@ -717,7 +717,6 @@ fn build_live_status(
     now_ms: u64,
     cancel_authorized: bool,
 ) -> ControlReply {
-    let scan = scan_receipts(&service.dir);
     let snap = match service.runtime.snapshot(&host, uid, now_ms) {
         Ok(v) => v,
         Err(error) => return ControlReply::Error(format!("{error:#}")),
@@ -741,6 +740,9 @@ fn build_live_status(
         }
     }
     let live_ids: HashSet<Uuid> = workloads.iter().map(|w| w.id).collect();
+    let scan = scan_status_receipts(&service.dir, MAX_STATUS_UNRESOLVED, 0, |id| {
+        live_ids.contains(id)
+    });
     let mut permissions = vec![
         ActionPermission::Doctor,
         ActionPermission::Status,
@@ -769,7 +771,7 @@ fn build_live_status(
         receipt_scan_error: scan.error,
         permissions,
         workloads,
-        omitted_unresolved_receipts: 0,
+        omitted_unresolved_receipts: scan.omitted_unresolved,
         host_memory: None,
         recent: None,
     };
@@ -780,9 +782,8 @@ fn build_live_status(
         MAX_STATUS_UNRESOLVED,
         MAX_CONTROL_REPLY,
         |saved| {
-            // Re-read the receipt once so a workload that finished between
-            // scanning receipts and snapshotting reservations is not reported as
-            // unresolved. Treat read or validation failures conservatively.
+            // A saved workload can finish while status scans other receipts.
+            // Treat read or validation failures conservatively.
             match read_receipt_file_if_present(&receipt_path(&service.dir, saved.id), saved.id) {
                 Ok(Some(receipt)) => (matches!(receipt.outcome, Outcome::Uncollected), None),
                 Ok(None) => (false, None),
@@ -1078,7 +1079,11 @@ fn handle(connection: &OwnedFd, service: &ServiceState) {
             ) {
                 Ok(Some(code)) => reply(connection, &[code]),
                 Ok(None) => {}
-                Err(error) => reject(connection, format!("cede: {error:#}").as_bytes()),
+                Err(error) => {
+                    let message =
+                        crate::receipt::sanitize_terminal_text(&format!("cede: {error:#}"));
+                    reject(connection, message.as_bytes());
+                }
             }
         }
         [VERSION_CONTROL, payload @ ..] => {
