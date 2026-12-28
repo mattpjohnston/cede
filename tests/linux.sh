@@ -1778,3 +1778,35 @@ grep -F 'systemd did not apply a finite memory limit for --limit-mib 17592186044
 grep -F 'Nothing started.' "$state/huge-limit.err" >/dev/null
 if grep -F 'Pass --limit-mib' "$state/huge-limit.err" >/dev/null; then exit 1; fi
 echo 'PASS: huge --limit-mib refuses cleanly without telling caller to pass --limit-mib'
+
+# Direct cede run counts libvirt VMs under /machine.slice and warns on unreadable ones.
+vm_fake="$state/vm-fake"
+vm_state="$state/vm-state"
+mkdir -p "$vm_fake/proc/self" "$vm_fake/proc/7701" "$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-box.scope/libvirt/emulator" "$vm_state"
+printf 'MemTotal: 204800 kB\nMemAvailable: 122880 kB\n' >"$vm_fake/proc/meminfo"
+printf 'anon %d\nshmem 0\n' "$((10 * 1024 * 1024))" >"$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-box.scope/memory.stat"
+printf '7701\n' >"$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-box.scope/libvirt/emulator/cgroup.procs"
+printf '%s\0' /usr/bin/qemu-system-x86_64 -m size=64M -object secret,data=VM_SECRET >"$vm_fake/proc/7701/cmdline"
+"${scope[@]}" --unit="$unit-direct-vm" -- \
+  env XDG_STATE_HOME="$vm_state" CEDE_TEST_HOST_MEMORY_ROOT="$vm_fake" \
+  bash -euo pipefail -s -- "$bin" "$vm_fake" "$vm_state" <<'VMSCRIPT'
+bin=$1 fake=$2 st=$3
+# Fits MemAvailable - reserve (90 MiB) and 128 MiB scope, but VM holds 54 MiB leaving 36 MiB.
+rc=0
+"$bin" run --need-mib 50 -- touch "$st/must-not-run" 2>"$st/refuse.err" || rc=$?
+test "$rc" = 75
+test ! -e "$st/must-not-run"
+grep -F 'A running virtual machine may still use 54 MiB' "$st/refuse.err" >/dev/null
+if grep -F 'VM_SECRET' "$st/refuse.err" >/dev/null; then exit 1; fi
+rid=$(awk '/^cede: receipt / {print $3}' "$st/refuse.err")
+"$bin" inspect "$rid" --json | jq -e '.memory.available_bytes == 125829120 and .memory.vms == {count:1, held_bytes:56623104}' >/dev/null
+"$bin" explain "$rid" | grep -F 'A running virtual machine may still use 54 MiB' >/dev/null
+# Once the VM has used all of its size, the same 50 MiB job runs.
+printf 'anon %d\nshmem 0\n' "$((64 * 1024 * 1024))" >"$fake/sys/fs/cgroup/machine.slice/machine-qemu-1-box.scope/memory.stat"
+"$bin" run --need-mib 50 -- true 2>"$st/full.err"
+# Unreadable VM size warns without refusing work.
+printf '%s\0' /usr/bin/qemu-system-x86_64 -name box >"$fake/proc/7701/cmdline"
+"$bin" run --need-mib 16 -- true 2>"$st/bad.err"
+grep -F 'Cede could not count virtual machine box.' "$st/bad.err" >/dev/null
+VMSCRIPT
+echo 'PASS: direct cede run refuses when a VM holds back memory and warns on unreadable VMs'

@@ -87,10 +87,13 @@ receipts within the 2 MiB service reply limit. When Cede shortens the list,
 `omitted_unresolved_receipts` in JSON. On Linux, `status` also prints a brief
 read-only host memory summary after Cede's workloads and includes raw byte
 counts under `host_memory` in `status --json`. That pass shows Cede service
-jobs, notes that direct runs are counted in the group they run in, rolls other
+jobs, notes that direct runs are counted in the group they run in, lists
+running libvirt virtual machines under `/machine.slice` with their full size,
+use so far, and held-back memory, rolls other
 groups up by service or scope, and reports files in memory, swap, and
-unaccounted memory. It stops after 200 ms if a read is slow and uses `null` for
-any total with an unreadable or missing part. Offline `status` on macOS and
+unaccounted memory. It stops after 200 ms if a read is slow, reports any
+virtual machine it cannot count instead of treating it as zero, and uses `null`
+for any total with an unreadable or missing part. Offline `status` on macOS and
 Windows omits `host_memory`. Add
 `--recent [N]` (default `10`) to include up to `N` recent saved deferred,
 failed, or completed receipts under `recent`. When `owner.sock` does not exist
@@ -204,6 +207,18 @@ memory check. Cede refuses requests upfront when they exceed the tightest
 idle. `--need-mib` is an estimate. With `--limit-mib`, Cede asks systemd to
 enforce a memory ceiling on a new scope. Cede refuses to run if it cannot verify
 that ceiling or if the new scope would leave a bounded caller cgroup behind.
+
+On Linux, Cede reads running libvirt virtual machines under `/machine.slice` on
+every host memory check and holds back each machine's configured `-m` size
+minus its `anon` and `shmem` use so far. Both `cede serve` and direct
+`cede run` subtract that held-back total from free host memory without changing
+`MemAvailable`, and Cede reports any virtual machine it cannot count instead of
+treating it as zero. To ask Cede before starting a virtual machine, run the
+start command with `cede run --service --wait DURATION --need-mib VM_SIZE -- <start-command>`.
+That holds the reservation until the command finishes and Cede sees the
+running virtual machine itself. While that start command is still exiting after
+the virtual machine appears, Cede briefly holds both the start reservation and
+the virtual machine's unclaimed memory.
 
 Cede keeps up to 256 receipts in `$XDG_STATE_HOME/cede` or `~/.local/state/cede`.
 It keeps unresolved attempts even when newer receipts arrive.

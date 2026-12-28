@@ -47,6 +47,19 @@ The reserve is a starting estimate, not a guarantee. Cede records the binding
 limit as `memory_high`, `memory_max`, or `host_memory` in the receipt and shows
 it in text and JSON output.
 
+On Linux, every host memory check scans `/machine.slice` for
+`machine-qemu*.scope` virtual machines before reading `MemAvailable`. With no
+virtual machines, this is one directory read. For each running machine, Cede
+reads the `-m` size from its QEMU process without keeping any other
+command-line text and reads `anon` plus `shmem` from the scope's `memory.stat`.
+The service caches each machine's size in memory by group name and inode until
+the group disappears, and retries failed reads on the next sample. Free host
+memory drops by the sum of `size - used` clamped at zero, while
+`MemAvailable` stays unchanged and the virtual machine total sits in optional
+`memory.vms`. If Cede cannot read a machine's size or use, it reports
+that machine as uncounted and does not refuse all work. The memory guard still
+uses real `MemAvailable` and never pauses, stops, or starts virtual machines.
+
 A direct `cede run` holds an exclusive file lock on the state directory so one
 direct command runs at a time. When running through `cede serve`, active
 workloads take a shared file lock and reserve requested bytes atomically inside
@@ -165,11 +178,13 @@ Cede created or inherited it. For a service job admitted with `--limit-mib`,
 the admission check runs before the scope exists. Its receipt records only the
 shared ancestor limits measured at admission, while
 `boundary.requested_limit_bytes` and `static_limit` record the verified scope
-limit. Going back to an older build may require moving those receipts out of the
+limit. Receipts saved while a virtual machine is running also record optional
+`memory.vms` and subtract its held-back memory from `headroom_bytes`. Going
+back to an older build may require moving those receipts out of the
 state directory. It also lists which processes the limit covers and which it
 leaves outside. Each cgroup limit entry records optional
 `high_bytes` and `reclaimable_bytes`. Memory readings record optional
-`reserved_used_bytes`, `binding_limit` for check-time headroom, and
+`reserved_used_bytes`, `vms`, `binding_limit` for check-time headroom, and
 `static_limit` for idle feasibility. Each limit object names its kind as
 `memory_high`, `memory_max`, or `host_memory`, along with the cgroup path when
 applicable and the byte limit. Earlier schema 3 receipts without optional
@@ -564,9 +579,11 @@ The collector reads `/proc/meminfo`, `/proc/swaps`, active `/dev/zram*`
 `mm_stat`, `/proc/self/mountinfo` with deduplicated `statvfs` on `tmpfs`, and
 `/sys/fs/cgroup`. It opens each file with `O_NOFOLLOW` so final-component
 symlinks are not followed, while parent directory symlinks in sysfs such as
-`/sys/block/zram0` are traversed. It never reads `/proc/<pid>` or hard-codes
-tool names. It rolls groups up by service or scope, stops at unit level under
-`/machine.slice/`, and escapes control characters. For groups with child memory
+`/sys/block/zram0` are traversed. For ordinary groups it never reads
+`/proc/<pid>` or hard-codes tool names. Under `/machine.slice/`, it reads
+`/proc/<pid>/cmdline` for `machine-qemu*.scope` processes only for the QEMU `-m`
+size and discards every other argument. It rolls groups up by service or scope,
+stops at unit level under `/machine.slice/`, and escapes control characters. For groups with child memory
 groups, it reads both the parent's counters and the children so parent-only
 memory and swap appear under the parent. `cede_jobs` counts Cede-created scopes
 for service jobs and scoped `--limit-mib` runs; direct runs without

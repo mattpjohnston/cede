@@ -14,7 +14,11 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
   arguments pass to the launch helper over a private Unix socket instead of the
   `systemd-run` command line. Shell history, process listings, and other
   supervisors may still record arguments, so keep secrets out of commands and
-  review receipts before sharing them.
+  review receipts before sharing them. To count running libvirt virtual
+  machines on Linux, Cede reads only the `-m` size from a QEMU process's
+  command line under `/machine.slice` and never stores or prints any other part
+  of that command line. Cede never uses `sudo` and never pauses, stops, or
+  starts virtual machines.
 - Service access and authorization. Use `cede serve` only with trusted clients
   in the same account. Launch requests over the private Unix socket require a
   matching peer user ID, and the client's cgroup and start time must match what

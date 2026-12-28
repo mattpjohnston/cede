@@ -4797,3 +4797,166 @@ fn uncollected_service_receipt_process_identity_validates_strictly() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+fn init_vm_host(root: &std::path::Path) -> (std::path::PathBuf, u64) {
+    let gib = 1024u64 * 1024 * 1024;
+    std::fs::create_dir_all(root.join("proc/self")).unwrap();
+    let mem = "MemTotal: 33554432 kB\nMemAvailable: 12582912 kB\nShmem: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n";
+    std::fs::write(root.join("proc/meminfo"), mem).unwrap();
+    std::fs::write(root.join("proc/swaps"), "Filename\tType\n").unwrap();
+    std::fs::write(root.join("proc/self/mountinfo"), "").unwrap();
+    let cg = root.join("sys/fs/cgroup");
+    write_cg(&cg, "", 0, 0, None);
+    (cg, 12 * gib - cede::host_reserve_bytes(32 * gib))
+}
+
+#[cfg(target_os = "linux")]
+fn add_fake_vm(root: &std::path::Path, sc: &str, sub: &str, a: u64, s: u64, pid: u32, cmd: &str) {
+    let cg = root.join("sys/fs/cgroup");
+    write_cg(&cg, &format!("machine.slice/{sc}"), a, s, Some(0));
+    let pdir = cg.join("machine.slice").join(sc).join(sub);
+    std::fs::create_dir_all(&pdir).unwrap();
+    std::fs::write(pdir.join("cgroup.procs"), format!("{pid}\n")).unwrap();
+    let p = root.join(format!("proc/{pid}"));
+    std::fs::create_dir_all(&p).unwrap();
+    std::fs::write(p.join("cmdline"), format!("{}\0", cmd.replace('|', "\0"))).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn status_reports_vm_memory_and_reduces_free_for_new_work() {
+    let (state, fake) = (tempdir().unwrap(), tempdir().unwrap());
+    let (root, mib, gib) = (fake.path(), 1024u64 * 1024, 1024u64 * 1024 * 1024);
+    let (cg, spare) = init_vm_host(root);
+    let nhm = &hm_json(state.path(), root)["host_memory"];
+    assert_eq!(nhm["free_for_new_work_bytes"], spare);
+    assert!(nhm.get("vm_held_bytes").is_none() && nhm.get("vms").is_none());
+    let plain = String::from_utf8(run_hm(state.path(), root, &["status"])).unwrap();
+    assert!(!plain.contains("Virtual machines:"));
+
+    let (little, full, opaque) = (
+        "machine-qemu-1-dev\\x2dvm.scope",
+        "machine-qemu-2-full.scope",
+        "machine-qemu-3-opaque.scope",
+    );
+    let c1 = "/usr/bin/qemu-system-x86_64|-machine|pc-q35|-m|size=6144M,slots=16,maxmem=12288M|-object|secret,data=DO_NOT_LEAK";
+    add_fake_vm(root, little, "libvirt/emulator", 600, 200, 4242, c1);
+    add_fake_vm(
+        root,
+        full,
+        "",
+        1536,
+        512,
+        4243,
+        "/usr/libexec/qemu-kvm|-m|2G",
+    );
+    add_fake_vm(
+        root,
+        opaque,
+        "",
+        1024,
+        0,
+        4244,
+        "/usr/bin/qemu-system-x86_64|-name|DO_NOT_LEAK_2",
+    );
+    let raw = String::from_utf8(run_hm(state.path(), root, &["status", "--json"])).unwrap();
+    let hm = &serde_json::from_str::<serde_json::Value>(&raw).unwrap()["host_memory"];
+    let held = 5344 * mib;
+    assert!(!raw.contains("DO_NOT_LEAK") && hm["available_bytes"] == 12 * gib);
+    assert_eq!(
+        (
+            hm["vm_held_bytes"].as_u64(),
+            hm["free_for_new_work_bytes"].as_u64()
+        ),
+        (Some(held), Some(spare - held))
+    );
+    let vms = hm["vms"].as_array().unwrap();
+    let by = |n| vms.iter().find(|v| v["name"] == n).unwrap();
+    let (v1, v2, v3) = (by("dev-vm"), by("full"), by("opaque"));
+    let triple = |v: &serde_json::Value| {
+        (
+            v["size_bytes"].as_u64(),
+            v["used_bytes"].as_u64(),
+            v["held_back_bytes"].as_u64(),
+        )
+    };
+    assert_eq!(
+        (vms.len(), triple(v1)),
+        (3, (Some(6 * gib), Some(800 * mib), Some(held)))
+    );
+    assert_eq!(triple(v2), (Some(2 * gib), Some(2 * gib), Some(0)));
+    assert_eq!(
+        (triple(v3), v3["error"].is_string()),
+        ((None, Some(gib), None), true)
+    );
+    let txt = String::from_utf8(run_hm(state.path(), root, &["status"])).unwrap();
+    let blk = &txt[txt.find("Host memory:").unwrap()..];
+    assert!(
+        !txt.contains("DO_NOT_LEAK") && blk.lines().all(|l| l.chars().count() <= 80),
+        "{blk}"
+    );
+    for w in [
+        "Virtual machines: 5.2 GiB held back; cannot count 1.",
+        "dev-vm, 800 MiB of 6 GiB used, 5.2 GiB held back",
+        "full, 2 GiB of 2 GiB used, 0 bytes held back",
+        "opaque, cannot count",
+    ] {
+        assert!(blk.contains(w), "missing {w}:\n{blk}");
+    }
+    for sc in [little, full] {
+        std::fs::remove_dir_all(cg.join("machine.slice").join(sc)).unwrap();
+    }
+    let bhm = &hm_json(state.path(), root)["host_memory"];
+    assert!(bhm.get("vm_held_bytes").is_none() && bhm["free_for_new_work_bytes"] == spare);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn status_vm_clamps_drops_empty_scope_and_reports_timeout() {
+    let (state, fake) = (tempdir().unwrap(), tempdir().unwrap());
+    let (root, (cg, spare)) = (fake.path(), init_vm_host(fake.path()));
+    let (full, empty) = ("machine-qemu-2-full.scope", "machine-qemu-1-dev.scope");
+    add_fake_vm(
+        root,
+        full,
+        "",
+        2100,
+        100,
+        4243,
+        "/usr/libexec/qemu-kvm|-m|2048",
+    );
+    add_fake_vm(
+        root,
+        empty,
+        "libvirt/emulator",
+        0,
+        0,
+        4242,
+        "/usr/bin/qemu-system-x86_64|-m|6G",
+    );
+    let ev = cg.join("machine.slice").join(empty).join("cgroup.events");
+    std::fs::write(&ev, "populated 0\n").unwrap();
+    let fhm = &hm_json(state.path(), root)["host_memory"];
+    assert_eq!(
+        (
+            fhm["vm_held_bytes"].as_u64(),
+            fhm["vms"].as_array().unwrap().len(),
+            fhm["free_for_new_work_bytes"].as_u64()
+        ),
+        (Some(0), 1, Some(spare))
+    );
+    std::fs::write(&ev, "populated 1\n").unwrap();
+    std::fs::write(
+        root.join("test.json"),
+        r#"{"budget_ms":250,"delay_ms":210}"#,
+    )
+    .unwrap();
+    let thm = &hm_json(state.path(), root)["host_memory"];
+    let tvms = thm["vms"].as_array().unwrap();
+    assert!(thm["truncated"] == true && thm.get("vm_held_bytes").is_none() && tvms.len() == 2);
+    assert!(
+        tvms.iter()
+            .all(|v| v["held_back_bytes"].is_null() && v["error"].is_string())
+    );
+}

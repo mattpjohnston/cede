@@ -1,10 +1,10 @@
 //! Shared CLI and JSON views for doctor, status, inspect, explain and cancel.
 use crate::receipt::{
     BindingLimit, Boundary, BoundaryKind, GroupLimit, GuardRecord, HoldRecord, LimitKind, Memory,
-    Outcome, PressurePct, Reason, Receipt, ReceiptScan, Termination, WaitReason, WaitRecord,
-    WaitResolution, format_bytes, format_group_limit_spec, format_group_use, format_held_back,
-    format_recheck_reserved, format_timestamp, format_wait_ms, is_false, is_zero, now_unix_ms,
-    sanitize_terminal_text,
+    Outcome, PressurePct, Reason, Receipt, ReceiptScan, Termination, VmMemory, WaitReason,
+    WaitRecord, WaitResolution, format_bytes, format_group_limit_spec, format_group_use,
+    format_held_back, format_recheck_reserved, format_timestamp, format_wait_ms, is_false, is_zero,
+    is_zero_usize, now_unix_ms, sanitize_terminal_text,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
@@ -635,14 +635,29 @@ pub struct HostMemorySwap {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct HostMemoryVm {
+    pub name: String,
+    pub cgroup: String,
+    pub size_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+    pub held_back_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct HostMemoryReport {
     pub total_bytes: Option<u64>,
     pub available_bytes: Option<u64>,
     pub reserve_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_held_bytes: Option<u64>,
     pub free_for_new_work_bytes: Option<u64>,
     pub in_use_bytes: Option<u64>,
     /// Cede service jobs (and scoped `--limit-mib` runs); direct runs without `--limit-mib` stay in their surrounding group.
     pub cede_jobs: HostMemoryTotals,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vms: Vec<HostMemoryVm>,
     pub other_groups: HostMemoryOtherGroups,
     pub files_in_memory: HostMemoryFiles,
     pub swap: HostMemorySwap,
@@ -747,6 +762,7 @@ impl HostMemoryReport {
             f,
             "Direct runs without --limit-mib count in the group they run in."
         )?;
+        self.fmt_vms(f)?;
         let has_og = !og.groups.is_empty() || og.remaining.count.unwrap_or(0) > 0;
         if has_og {
             writeln!(f, "Other groups:")?;
@@ -804,6 +820,37 @@ impl HostMemoryReport {
             )?;
         }
         self.fmt_files_and_swap(f)
+    }
+
+    fn fmt_vms(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.vms.is_empty() {
+            return Ok(());
+        }
+        let cb = compact_bytes;
+        let bad = self
+            .vms
+            .iter()
+            .filter(|v| v.held_back_bytes.is_none())
+            .count();
+        match (self.vm_held_bytes, bad) {
+            (Some(h), 0) => writeln!(f, "Virtual machines: {} held back.", cb(h))?,
+            (Some(h), n) => writeln!(
+                f,
+                "Virtual machines: {} held back; cannot count {n}.",
+                cb(h)
+            )?,
+            (None, n) => writeln!(f, "Virtual machines: cannot count {n}.")?,
+        }
+        for vm in &self.vms {
+            let tail = match (vm.size_bytes, vm.used_bytes, vm.held_back_bytes) {
+                (Some(s), Some(u), Some(h)) => {
+                    format!("{} of {} used, {} held back", cb(u), cb(s), cb(h))
+                }
+                _ => "cannot count".into(),
+            };
+            fmt_row(f, "  ", &vm.name, &tail)?;
+        }
+        Ok(())
     }
 
     fn fmt_files_and_swap(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -879,11 +926,6 @@ impl HostMemoryReport {
         }
         Ok(())
     }
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_zero_usize(value: &usize) -> bool {
-    *value == 0
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -1435,6 +1477,8 @@ pub struct ExplainReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub static_limit: Option<BindingLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vms: Option<Box<VmMemory>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recheck_headroom_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recheck_reserved_bytes: Option<u64>,
@@ -1512,6 +1556,7 @@ impl ExplainReport {
             reserved_used_bytes,
             binding_limit,
             static_limit: receipt.memory.static_limit.clone(),
+            vms: receipt.memory.vms.clone(),
             recheck_headroom_bytes: receipt.recheck_memory.as_ref().map(|m| m.headroom_bytes),
             recheck_reserved_bytes: receipt.recheck_memory.as_ref().map(|m| m.reserved_bytes),
             recheck_reserved_used_bytes: receipt
@@ -1561,19 +1606,20 @@ fn explain_queued(
         let headroom = format_bytes(q.headroom_bytes);
         match q.reason {
             WaitReason::Memory => {
-                if let Some(binding) = q
+                let binding = q
                     .binding_limit
                     .as_ref()
-                    .or(receipt.memory.binding_limit.as_ref())
-                {
+                    .or(receipt.memory.binding_limit.as_ref());
+                let vm_tail = receipt.memory.vm_tail(receipt.boundary.as_ref());
+                if let Some(binding) = binding {
                     format!(
-                        "The command has not started. It is queued at position {} waiting for memory. You requested {req}. Headroom at the last check was {headroom} {}.",
+                        "The command has not started. It is queued at position {} waiting for memory. You requested {req}. Headroom at the last check was {headroom} {}.{vm_tail}",
                         q.queue_position,
                         binding.headroom_clause()
                     )
                 } else {
                     format!(
-                        "The command has not started. It is queued at position {} waiting for memory. You requested {req}. Headroom at the last check was {headroom}.",
+                        "The command has not started. It is queued at position {} waiting for memory. You requested {req}. Headroom at the last check was {headroom}.{vm_tail}",
                         q.queue_position
                     )
                 }
@@ -1798,6 +1844,7 @@ fn explain_deferred_memory_after_wait(receipt: &Receipt) -> (String, String) {
 }
 
 fn explain_deferred_memory(receipt: &Receipt) -> (String, String) {
+    let vm_tail = receipt.memory.vm_tail(receipt.boundary.as_ref());
     let expired = receipt
         .wait
         .as_ref()
@@ -1805,7 +1852,7 @@ fn explain_deferred_memory(receipt: &Receipt) -> (String, String) {
     if let Some(wait) = expired {
         let summary = if let Some(binding) = &receipt.memory.binding_limit {
             format!(
-                "The command did not start. The wait deadline expired while waiting for {}. You requested {}. Headroom at expiry was {} {}.",
+                "The command did not start. The wait deadline expired while waiting for {}. You requested {}. Headroom at expiry was {} {}.{vm_tail}",
                 wait.reason.phrase(),
                 format_bytes(receipt.requested_bytes.get()),
                 format_bytes(receipt.memory.headroom_bytes),
@@ -1813,7 +1860,7 @@ fn explain_deferred_memory(receipt: &Receipt) -> (String, String) {
             )
         } else {
             format!(
-                "The command did not start. The wait deadline expired while waiting for {}. You requested {}. Headroom at expiry was {}.",
+                "The command did not start. The wait deadline expired while waiting for {}. You requested {}. Headroom at expiry was {}.{vm_tail}",
                 wait.reason.phrase(),
                 format_bytes(receipt.requested_bytes.get()),
                 format_bytes(receipt.memory.headroom_bytes)
@@ -1847,14 +1894,14 @@ fn explain_deferred_memory(receipt: &Receipt) -> (String, String) {
         _ => {
             if let Some(binding) = &receipt.memory.binding_limit {
                 format!(
-                    "The command did not start. You requested {} when headroom was {} {}.",
+                    "The command did not start. You requested {} when headroom was {} {}.{vm_tail}",
                     format_bytes(receipt.requested_bytes.get()),
                     format_bytes(receipt.memory.headroom_bytes),
                     binding.headroom_clause()
                 )
             } else {
                 format!(
-                    "The command did not start. You requested {} when headroom was {}.",
+                    "The command did not start. You requested {} when headroom was {}.{vm_tail}",
                     format_bytes(receipt.requested_bytes.get()),
                     format_bytes(receipt.memory.headroom_bytes)
                 )
@@ -1965,6 +2012,7 @@ fn explain_launch_failed(receipt: &Receipt) -> (String, String) {
         if recheck.reserved_bytes > 0 {
             summary.push_str(&format_recheck_reserved(recheck));
         }
+        summary.push_str(&recheck.vm_tail(receipt.boundary.as_ref()));
         let next_step = static_refusal_advice(
             recheck,
             receipt.boundary.as_ref(),
@@ -2188,6 +2236,11 @@ impl fmt::Display for ExplainReport {
                     " at the check"
                 )
             )?;
+        }
+        if let Some(vm) = self.vms.as_deref()
+            && let Some(msg) = vm.uncounted_sentence()
+        {
+            writeln!(f, "{msg}")?;
         }
         writeln!(
             f,
