@@ -515,14 +515,6 @@ pub(crate) fn sanitize_terminal_text(text: &str) -> String {
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum CedeStopReason {
-    OwnerCancel,
-    MemoryGuard,
-    ClientDisconnect,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
 pub enum WaitReason {
     Memory,
     Busy,
@@ -841,7 +833,7 @@ impl GuardRecord {
     }
 
     pub const fn stop_sentence() -> &'static str {
-        "Cede stopped this job because the PC was still short of memory after pausing it."
+        "The memory guard sent SIGKILL to this job because the PC was still short of memory after pausing it."
     }
 
     pub const fn stop_advice() -> &'static str {
@@ -926,7 +918,7 @@ impl Termination {
                     .to_owned()
             }
             TerminationCause::OwnerCancel => {
-                "The owner cancelled this job before it exited.".to_owned()
+                "The owner requested cancellation before this job exited.".to_owned()
             }
         }
     }
@@ -953,8 +945,6 @@ pub struct Receipt {
     pub hold: Option<HoldRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<Termination>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub cancel_signaled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<GuardRecord>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1685,16 +1675,8 @@ impl Receipt {
 
     fn validate_termination(&self) -> Result<()> {
         let Some(ref termination) = self.termination else {
-            ensure!(
-                !self.cancel_signaled,
-                "The cancel signal record disagrees with the receipt."
-            );
             return Ok(());
         };
-        ensure!(
-            !self.cancel_signaled || termination.cause == TerminationCause::OwnerCancel,
-            "The cancel signal record disagrees with the receipt."
-        );
         let boundary = self
             .boundary
             .as_ref()
@@ -2138,27 +2120,6 @@ impl Receipt {
         "Check what changed before you decide whether to run it again."
     }
 
-    pub fn cede_stop_reason(&self) -> Option<CedeStopReason> {
-        if self.guard.is_some_and(|g| g.stopped) {
-            return matches!(self.outcome, Outcome::Signaled { signal: 9 })
-                .then_some(CedeStopReason::MemoryGuard);
-        }
-        if !matches!(self.outcome, Outcome::Signaled { signal: 15 | 9 }) {
-            return None;
-        }
-        if self.cancel_signaled
-            && self
-                .termination
-                .as_ref()
-                .is_some_and(|t| t.cause == TerminationCause::OwnerCancel)
-        {
-            Some(CedeStopReason::OwnerCancel)
-        } else {
-            self.stopped_on_disconnect
-                .then_some(CedeStopReason::ClientDisconnect)
-        }
-    }
-
     pub fn termination_summary(&self) -> Option<(String, &'static str)> {
         let lead = match self.outcome {
             Outcome::Exited { code } => format!("The command exited {code}. "),
@@ -2196,7 +2157,7 @@ impl Receipt {
     pub fn format_termination_notice(&self) -> Option<String> {
         if self.guard.is_some_and(|g| g.stopped) {
             return Some(
-                "cede: Stopped this job because the PC was still short of memory after pausing it. Files may have changed. Check what changed, then run it again when the PC is less busy."
+                "cede: The memory guard sent SIGKILL to this job because the PC was still short of memory after pausing it. Files may have changed. Check what changed, then run it again when the PC is less busy."
                     .to_owned(),
             );
         }

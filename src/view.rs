@@ -1,8 +1,8 @@
 //! Shared CLI and JSON views for doctor, status, inspect, explain and cancel.
 use crate::receipt::{
-    BindingLimit, Boundary, BoundaryKind, CedeStopReason, GroupLimit, GuardRecord, HoldRecord,
-    LimitKind, MAX_STATUS_UNRESOLVED, Memory, Outcome, PressurePct, Reason, Receipt, ReceiptScan,
-    Termination, WaitReason, WaitRecord, WaitResolution, format_bytes, format_group_limit_spec,
+    BindingLimit, Boundary, BoundaryKind, GroupLimit, GuardRecord, HoldRecord, LimitKind,
+    MAX_STATUS_UNRESOLVED, Memory, Outcome, PressurePct, Reason, Receipt, ReceiptScan, Termination,
+    WaitReason, WaitRecord, WaitResolution, format_bytes, format_group_limit_spec,
     format_group_use, format_held_back, format_recheck_reserved, format_timestamp, format_wait_ms,
     is_false, is_zero, now_unix_ms, sanitize_terminal_text,
 };
@@ -261,21 +261,6 @@ pub struct WorkloadFacts {
     pub adopted: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub confirmed_not_running: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub stopped_by_cede: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cede_stop_reason: Option<CedeStopReason>,
-}
-
-impl WorkloadFacts {
-    pub fn from_receipt(receipt: &Receipt) -> Self {
-        let cede_stop_reason = receipt.cede_stop_reason();
-        Self {
-            stopped_by_cede: cede_stop_reason.is_some(),
-            cede_stop_reason,
-            ..Self::default()
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -328,18 +313,13 @@ impl InspectOutput {
     }
 
     fn build(receipt: Receipt, live: Option<WorkloadView>, saved_on_disk: bool) -> Self {
-        let rfacts = WorkloadFacts::from_receipt(&receipt);
         let view = if let Some(active) = live {
             LiveInfo {
                 actor: active.actor,
                 observed_at_unix_ms: active.observed_at_unix_ms,
                 stale: active.stale,
                 state: active.state,
-                facts: WorkloadFacts {
-                    stopped_by_cede: rfacts.stopped_by_cede || active.facts.stopped_by_cede,
-                    cede_stop_reason: rfacts.cede_stop_reason.or(active.facts.cede_stop_reason),
-                    ..active.facts
-                },
+                facts: active.facts,
                 paused: active.paused,
                 guard: active.guard,
                 permissions: active.permissions,
@@ -356,7 +336,7 @@ impl InspectOutput {
                 observed_at_unix_ms: receipt.recorded_at_unix_ms,
                 stale: is_stale,
                 state,
-                facts: rfacts,
+                facts: WorkloadFacts::default(),
                 paused: None,
                 guard: None,
                 permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
@@ -527,7 +507,6 @@ impl WorkloadView {
     pub fn from_receipt(saved: Receipt) -> Self {
         let state = WorkloadState::from_outcome(&saved.outcome);
         let is_stale = state == WorkloadState::Unknown;
-        let facts = WorkloadFacts::from_receipt(&saved);
         Self {
             id: saved.id,
             host: saved.host,
@@ -535,7 +514,7 @@ impl WorkloadView {
             observed_at_unix_ms: saved.recorded_at_unix_ms,
             stale: is_stale,
             state,
-            facts,
+            facts: WorkloadFacts::default(),
             paused: None,
             permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
             requested_bytes: saved.requested_bytes,
@@ -2074,7 +2053,7 @@ fn explain_live_uncollected(receipt: &Receipt, view: &LiveInfo) -> (String, Stri
             },
         ),
         WorkloadState::CancelPending => (
-            "Cancellation was requested and Cede is waiting for the host to confirm exit."
+            "Cede is stopping the command or cleaning up what this job left running. Cede is waiting for the host to confirm exit."
                 .to_owned(),
             format!(
                 "Run cede inspect {} again until the service records the final outcome.",

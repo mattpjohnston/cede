@@ -717,7 +717,6 @@ fn build_receipt_at(
         outcome,
         hold: None,
         termination: None,
-        cancel_signaled: false,
         guard: None,
         stopped_on_disconnect: false,
         service: false,

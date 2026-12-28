@@ -16,11 +16,7 @@ use rustix::{
 use std::{
     os::fd::OwnedFd,
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -182,12 +178,6 @@ fn run_detached_cleanup(
     }
 }
 
-fn pidfd_exited(pidfd: &OwnedFd) -> bool {
-    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
-    let zero = poll_timeout(Duration::ZERO);
-    matches!(poll(&mut fds, Some(&zero)), Ok(n) if n > 0 && fds[0].revents().intersects(PollFlags::IN))
-}
-
 /// Send the single SIGTERM round for an accepted cancel. If the main process
 /// has already exited or processes cannot be listed, still signal whatever
 /// remains; teardown finishes draining the cgroup either way.
@@ -195,7 +185,6 @@ pub(super) fn signal_scope_once(
     live: Option<&ScopeInfo>,
     cgroup: &JobCgroup,
     pidfd: Option<&OwnedFd>,
-    cancel_signaled: Option<&AtomicBool>,
 ) {
     cgroup.thaw();
     let others: Vec<u32> = cgroup
@@ -205,12 +194,8 @@ pub(super) fn signal_scope_once(
         .filter(|&other| live.is_none_or(|info| other != info.pid))
         .collect();
     if let (Some(live), Some(pidfd)) = (live, pidfd)
-        && !pidfd_exited(pidfd)
         && process_identity(live.pid) == Some((live.pid, live.start_ticks))
     {
-        if let Some(flag) = cancel_signaled {
-            flag.store(true, Ordering::Release);
-        }
         let _ = pidfd_send_signal(pidfd, Signal::TERM);
     }
     cgroup.send_sigterm(&others);

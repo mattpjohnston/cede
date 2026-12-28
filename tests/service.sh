@@ -969,8 +969,8 @@ for mode in plain scoped; do
   rc=0; wait "$client" || rc=$?; client=''
   test "$rc" = 143
   assert_dead "$td_pid" "background child ($mode)"
-  "$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"signaled", signal:15} and .termination == {cause:"owner_cancel"} and .cancel_signaled == true and .view.stopped_by_cede == true and .view.cede_stop_reason == "owner_cancel"' >/dev/null
-  grep -F 'The owner cancelled this job before it exited. Files may have changed.' "td-child-$mode.err" >/dev/null
+  "$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"signaled", signal:15} and .termination == {cause:"owner_cancel"} and .view.stopped_by_cede == null and .view.cede_stop_reason == null' >/dev/null
+  grep -F 'The owner requested cancellation before this job exited. Files may have changed.' "td-child-$mode.err" >/dev/null
   wait_for service_idle
 done
 echo 'PASS: cancel stopped the job and its background child'
@@ -1006,6 +1006,17 @@ rm -f td-left-comp.err
 # shellcheck disable=SC2016 # The job shells expand these.
 start_td td-left.pid td-left.err --need-mib 80 -- \
   sh -c 'sh -c '\''trap "" TERM; echo "$$" >"$1"; exec sleep 25'\'' _ "$1" </dev/null >/dev/null 2>&1 & while ! test -s "$1"; do sleep .01; done; exit 7' _ "$state/td-left.pid"
+td_left_draining() {
+  "$bin" explain "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+}
+wait_for td_left_draining
+td_left_exp=$("$bin" explain "$td_id")
+printf '%s\n' "$td_left_exp" | grep -F 'cleaning up what this job left running' >/dev/null
+printf '%s\n' "$td_left_exp" | grep -F 'waiting for the host to confirm exit' >/dev/null
+if printf '%s\n' "$td_left_exp" | grep -F 'Cancellation was requested' >/dev/null; then
+  echo "unexpected cancellation claim during natural cleanup: $td_left_exp" >&2
+  exit 1
+fi
 assert_held_while_alive "$td_pid" td-left-comp.err
 rc=0; wait "$client" || rc=$?; client=''
 test "$rc" = 7
@@ -2758,7 +2769,7 @@ wait "$r2" || rc=$?
 r2=''
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 test "$rc" = 137
-grep -Fx 'cede: Stopped this job because the PC was still short of memory after pausing it. Files may have changed. Check what changed, then run it again when the PC is less busy.' guard-new.err >/dev/null
+grep -Fx 'cede: The memory guard sent SIGKILL to this job because the PC was still short of memory after pausing it. Files may have changed. Check what changed, then run it again when the PC is less busy.' guard-new.err >/dev/null
 "$bin" inspect "$new_id" --json | jq -e '.schema == 3 and .service == true and .outcome == {kind:"signaled", signal:9} and .termination == null and .guard.stopped == true and .guard.pause_count >= 1 and .guard.pause_total_ms >= 2000' >/dev/null
 "$bin" explain "$new_id" --json | jq -e '.termination == null and .guard.stopped == true and .guard.pause_count >= 1' >/dev/null
 "$bin" explain "$new_id" | grep -F 'short of memory after pausing it' >/dev/null
@@ -2799,7 +2810,7 @@ wait_for gc_paused
 wait_for test -e "$state/guard-cancel-caught"
 wait "$r1"
 r1=''
-"$bin" inspect "$gc_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .termination == {cause:"owner_cancel"} and (.view.stopped_by_cede // false) == false and .guard.stopped == false and .guard.pause_count == 1' >/dev/null
+"$bin" inspect "$gc_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .termination == {cause:"owner_cancel"} and .guard.stopped == false and .guard.pause_count == 1' >/dev/null
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 assert_no_frozen_scopes
 echo 'PASS: cancelling a paused job let its SIGTERM handler finish without refreezing or guard kill'
@@ -3271,8 +3282,6 @@ for sig in TERM INT KILL; do
       .outcome == {kind:"signaled", signal:15}
       and .termination == null
       and .stopped_on_disconnect == true
-      and .view.stopped_by_cede == true
-      and .view.cede_stop_reason == "client_disconnect"
       and .view.state == "completed"
     ' >/dev/null
   }
@@ -3303,7 +3312,7 @@ ign_pending() {
   "$bin" explain "$ign_id" --json | jq -e '.state == "cancel_pending" and (.stopped_on_disconnect // false) == false' >/dev/null
 }
 wait_for ign_pending
-"$bin" explain "$ign_id" | grep -F 'Cancellation was requested and Cede is waiting for the host to confirm exit.' >/dev/null
+"$bin" explain "$ign_id" | grep -F 'Cede is stopping the command or cleaning up what this job left running. Cede is waiting for the host to confirm exit.' >/dev/null
 "$bin" cancel "$ign_id" --json | jq -e '.state == "cancel_pending" and .already_pending == true and (.stopped_on_disconnect // false) == false' >/dev/null
 "$bin" cancel "$ign_id" | grep -F 'Cancellation was already requested' >/dev/null
 "$bin" cancel "$ign_id" | grep -F 'No signal was sent by this request.' >/dev/null

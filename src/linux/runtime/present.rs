@@ -13,8 +13,7 @@ use crate::{
     },
     receipt::{
         Boundary, BoundaryKind, CURRENT_SCHEMA, HoldRecord, Memory, Outcome as ReceiptOutcome,
-        Reason, Receipt, Reserved as ReceiptReserved, TerminationCause, WaitReason, WaitResolution,
-        now_unix_ms,
+        Reason, Receipt, Reserved as ReceiptReserved, WaitReason, WaitResolution, now_unix_ms,
     },
     view::{
         ActionPermission, CancelReport, GuardHealth, HostChecks, WorkloadFacts, WorkloadState,
@@ -193,7 +192,6 @@ pub(super) fn build_receipt(
                 outcome: ReceiptOutcome::Uncollected,
                 hold,
                 termination: None,
-                cancel_signaled: false,
                 guard: None,
                 stopped_on_disconnect: false,
                 service: true,
@@ -215,11 +213,6 @@ pub(super) fn build_receipt(
                     if base.guard.is_some_and(|g| g.stopped) {
                         base.termination = None;
                     }
-                    base.cancel_signaled = meta.cancel_signaled
-                        && base
-                            .termination
-                            .as_ref()
-                            .is_some_and(|t| t.cause == TerminationCause::OwnerCancel);
                     base.stopped_on_disconnect = meta.stopped_on_disconnect
                         && base.termination.is_none()
                         && !base.guard.is_some_and(|g| g.stopped);
@@ -354,7 +347,6 @@ pub(super) fn build_receipt(
                     outcome: receipt_outcome,
                     hold,
                     termination: None,
-                    cancel_signaled: false,
                     guard: None,
                     stopped_on_disconnect,
                     service: true,

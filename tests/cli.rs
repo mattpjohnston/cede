@@ -2892,7 +2892,7 @@ fn termination_receipts_render_across_views() {
         );
         assert!(status_text.contains(status_want), "{status_text}");
     };
-    let (killed, cancelled) = ("killed a process", "owner cancelled");
+    let (killed, cancelled) = ("killed a process", "owner requested cancellation");
     check(sig9, job, "16 MiB (16777216 bytes)", flag, wait, killed);
     check(
         exit0,
@@ -2922,7 +2922,7 @@ fn termination_receipts_render_across_views() {
     check(
         sig15,
         cancel,
-        "The owner cancelled this job",
+        "The owner requested cancellation before this job exited.",
         again,
         flag,
         cancelled,
@@ -2930,7 +2930,7 @@ fn termination_receipts_render_across_views() {
     check(
         exit0,
         cancel,
-        "The command exited 0. The owner",
+        "The command exited 0. The owner requested",
         again,
         wait,
         cancelled,
@@ -3009,7 +3009,7 @@ fn guard_receipts_render_across_views() {
             && explain_text.contains("run it again when the PC is less busy")
             && explain_text.contains("Files may have changed.")
     );
-    assert!(status_text.contains("Cede stopped this job"));
+    assert!(status_text.contains("The memory guard sent SIGKILL to this job"));
 
     // Deferred while memory guard paused running jobs.
     let mut held_receipt = termination_base_receipt();
@@ -3093,7 +3093,10 @@ fn stopped_on_disconnect_receipts_validate_and_render_across_views() {
                 out.contains("Cede told this job to stop because its client disconnected."),
                 "{out}"
             );
-            assert!(!out.contains("owner cancelled"), "{out}");
+            assert!(
+                !out.contains("owner requested cancellation") && !out.contains("owner cancelled"),
+                "{out}"
+            );
         }
         let exp = text(&["explain", ID]);
         assert!(exp.contains(lead) && exp.contains("Files may have changed."));
@@ -4531,57 +4534,64 @@ fn put_rcpt(dir: &Path, id: &str, ts: u64, out: &str, kvs: &[(&str, &str)]) {
 #[test]
 fn clear_messages_truth_and_aborted() {
     use serde_json::json;
-    type StopCase<'a> = (u64, &'a str, &'a [(&'a str, &'a str)], Option<&'a str>);
     let state = tempdir().unwrap();
     let dir = state.path().join("cede");
     std::fs::create_dir(&dir).unwrap();
-    let (ok, s15) = (
+    let (ok, s15, s9) = (
         r#"{"kind":"exited","code":0}"#,
         r#"{"kind":"signaled","signal":15}"#,
-    );
-    let (s9, gd) = (
         r#"{"kind":"signaled","signal":9}"#,
-        r#"{"stopped":true,"pause_count":2,"pause_total_ms":4500}"#,
     );
-    let (oc, dk, cs) = (
-        r#"{"cause":"owner_cancel"}"#,
-        "stopped_on_disconnect",
-        ("cancel_signaled", "true"),
-    );
-    let cases: [StopCase<'_>; 8] = [
-        (1, ok, &[], None),
-        (2, ok, &[("termination", oc)], None),
-        (3, s15, &[("termination", oc)], None),
-        (4, s15, &[("termination", oc), cs], Some("owner_cancel")),
-        (5, ok, &[("termination", oc), cs], None),
-        (6, s9, &[("guard", gd)], Some("memory_guard")),
-        (7, ok, &[(dk, "true")], None),
-        (8, s15, &[(dk, "true")], Some("client_disconnect")),
+    let gd = r#"{"stopped":true,"pause_count":2,"pause_total_ms":4500}"#;
+    let oc = r#"{"cause":"owner_cancel"}"#;
+    let oc_txt = "The owner requested cancellation before this job exited.";
+    let gd_txt = "The memory guard sent SIGKILL to this job because the PC was still short of memory after pausing it.";
+    let dc_txt = "Cede told this job to stop because its client disconnected.";
+    let cases = [
+        (1, ok, ("termination", oc), oc_txt, "owner cancelled"),
+        (2, s15, ("termination", oc), oc_txt, "owner cancelled"),
+        (3, s9, ("guard", gd), gd_txt, "Cede stopped this job"),
+        (4, ok, ("guard", gd), gd_txt, "Cede stopped this job"),
+        (
+            5,
+            s15,
+            ("stopped_on_disconnect", "true"),
+            dc_txt,
+            "Cede stopped",
+        ),
+        (
+            6,
+            ok,
+            ("stopped_on_disconnect", "true"),
+            dc_txt,
+            "Cede stopped",
+        ),
     ];
-    for (n, out, kvs, want) in cases {
+    for (n, out, kv, want, forbid) in cases {
         let id = format!("a1000000-0000-4000-8000-00000000000{n}");
-        put_rcpt(&dir, &id, 1_700_000_000_000 + n * 1000, out, kvs);
+        put_rcpt(&dir, &id, 1_700_000_000_000 + n * 1000, out, &[kv]);
         let i = jcmd(state.path(), &["inspect", &id, "--json"]).1;
         let e = jcmd(state.path(), &["explain", &id, "--json"]).1;
-        let (wb, ws) = (want.map(|_| json!(true)), want.map(|s| json!(s)));
-        for v in [&i["view"], &e] {
-            assert_eq!(v.get("stopped_by_cede"), wb.as_ref(), "case {n}");
-            assert_eq!(v.get("cede_stop_reason"), ws.as_ref(), "case {n}");
+        for v in [&i, &i["view"], &e] {
+            assert!(v.get("stopped_by_cede").is_none(), "case {n}: {v}");
+            assert!(v.get("cede_stop_reason").is_none(), "case {n}: {v}");
+            assert!(v.get("cancel_signaled").is_none(), "case {n}: {v}");
+        }
+        for cmd in [&["inspect", &id][..], &["explain", &id][..]] {
+            let txt = String::from_utf8(run_cede(state.path(), cmd).stdout).unwrap();
+            assert!(txt.contains(want) && !txt.contains(forbid), "{n}: {txt}");
         }
     }
-    let bad_cs = "a1000000-0000-4000-8000-000000000009";
-    put_rcpt(&dir, bad_cs, 1_700_000_008_500, s15, &[cs]);
-    assert_eq!(
-        jcmd(state.path(), &["inspect", bad_cs, "--json"]).0,
-        Some(1)
-    );
-    std::fs::remove_file(dir.join(format!("{bad_cs}.json"))).unwrap();
     let rec = jcmd(state.path(), &["status", "--recent", "10", "--json"]).1;
-    let list = rec["recent"].as_array().unwrap();
-    assert!(
-        list.iter()
-            .any(|w| w["cede_stop_reason"] == "memory_guard" && w["stopped_by_cede"] == true)
-    );
+    for w in rec["recent"].as_array().unwrap() {
+        assert!(w.get("stopped_by_cede").is_none(), "{w}");
+        assert!(w.get("cede_stop_reason").is_none(), "{w}");
+    }
+    let stxt =
+        String::from_utf8(run_cede(state.path(), &["status", "--recent", "10"]).stdout).unwrap();
+    for want in [oc_txt, gd_txt, dc_txt] {
+        assert!(stxt.contains(want), "missing {want}:\n{stxt}");
+    }
     let t = 1_700_000_009_000;
     let wb = wait_block(t, t + 30_000, 30_000, t + 100, "memory", "aborted");
     let ab = wait_receipt(

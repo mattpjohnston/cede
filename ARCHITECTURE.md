@@ -124,15 +124,11 @@ Cede writes it only for a job in its own scope, and only with evidence:
 - `memory`: a process in the job was killed for memory, but Cede cannot tell
   which limit ran out or whether the whole host did.
 - `owner_cancel`: Cede accepted a cancel before the job exited and found no
-  memory kill.
+  memory kill. It does not prove that Cede's signal ended the command.
 
-Memory guard stops record `guard.stopped: true`, disconnect stops record
-`stopped_on_disconnect: true`, and owner cancels where Cede sent a signal
-record `cancel_signaled: true`, keeping `termination` unchanged so older builds
-still read the receipt. `status`, `inspect`, and `explain` JSON views expose
-`stopped_by_cede: true` and `cede_stop_reason` (`owner_cancel`, `memory_guard`,
-or `client_disconnect`) only when Cede recorded that it sent a signal and the
-job ended by signal 15 or 9, or when the memory guard killed it with signal 9.
+Memory guard stops record `guard.stopped: true`, and disconnect stops record
+`stopped_on_disconnect: true`. Cede leaves `termination` absent for both so
+older builds still read the receipt.
 
 systemd can remove a scope before Cede reads its counters. Cede then checks the
 parent slice's counters, and asks the user journal about this unit only if they

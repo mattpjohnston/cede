@@ -81,12 +81,6 @@ pub(super) enum SamplerMessage {
     PanicForTest,
 }
 
-#[derive(Default)]
-pub(super) struct CancelFlags {
-    pub requested: AtomicBool,
-    pub signaled: AtomicBool,
-}
-
 pub(super) enum JobCommand {
     Queued(QueueAnnouncement),
     Diagnostic(String),
@@ -104,7 +98,7 @@ pub(super) enum JobCommand {
     },
     ReleaseGo,
     WatchPidfd {
-        cancel: Arc<CancelFlags>,
+        cancel_requested: Arc<AtomicBool>,
     },
     Teardown {
         sigterm: bool,
@@ -142,7 +136,6 @@ pub(super) enum ControlAction {
         live: Option<ScopeInfo>,
         cgroup: Arc<JobCgroup>,
         pidfd: Option<Arc<OwnedFd>>,
-        cancel: Arc<CancelFlags>,
     },
     CancelDone(Result<Option<(CancelReport, Option<Boundary>)>>),
 }
@@ -202,7 +195,6 @@ pub(super) enum OwnerMessage {
         outcome: ExitOutcome,
         termination: Option<Termination>,
         owner_cancelled_at_reap: bool,
-        owner_signaled_at_reap: bool,
         disconnect_stopped_at_reap: bool,
         guard_unknown: bool,
     },
@@ -624,15 +616,9 @@ impl Runtime {
                     live,
                     cgroup,
                     pidfd,
-                    cancel,
                 } => {
                     let _ = guard::remove_and_wait_opt(self.guard.as_ref(), job_id, uuid, &cgroup);
-                    cleanup::signal_scope_once(
-                        live.as_ref(),
-                        &cgroup,
-                        pidfd.as_deref(),
-                        Some(&cancel.signaled),
-                    );
+                    cleanup::signal_scope_once(live.as_ref(), &cgroup, pidfd.as_deref());
                     self.owner_tx
                         .send(OwnerMessage::CancelSignaled { reply, id: job_id })
                         .map_err(|_| self.control_error().context(CANCEL_UNKNOWN))?;
