@@ -13,7 +13,8 @@ use crate::{
     },
     receipt::{
         Boundary, BoundaryKind, CURRENT_SCHEMA, HoldRecord, Memory, Outcome as ReceiptOutcome,
-        Reason, Receipt, Reserved as ReceiptReserved, WaitReason, WaitResolution, now_unix_ms,
+        ProcessIdentity, Reason, Receipt, Reserved as ReceiptReserved, WaitReason, WaitResolution,
+        now_unix_ms,
     },
     view::{
         ActionPermission, CancelReport, GuardHealth, HostChecks, WorkloadFacts, WorkloadState,
@@ -195,6 +196,10 @@ pub(super) fn build_receipt(
                 guard: None,
                 stopped_on_disconnect: false,
                 service: true,
+                process: meta.live.as_ref().map(|live| ProcessIdentity {
+                    pid: live.pid,
+                    start_time_ticks: live.start_ticks,
+                }),
             };
             meta.reading = Some(reading);
             meta.uncollected_receipt = Some(receipt.clone());
@@ -204,6 +209,7 @@ pub(super) fn build_receipt(
             if let Some(mut base) = meta.uncollected_receipt.clone() {
                 base.recorded_at_unix_ms = now_ms.max(base.sampled_at_unix_ms);
                 base.outcome = receipt_outcome_from_scheduler(outcome);
+                base.process = None;
                 base.termination.clone_from(&meta.termination);
                 if matches!(
                     base.outcome,
@@ -350,6 +356,7 @@ pub(super) fn build_receipt(
                     guard: None,
                     stopped_on_disconnect,
                     service: true,
+                    process: None,
                 };
                 meta.finalizing_receipt = Some(receipt.clone());
                 receipt

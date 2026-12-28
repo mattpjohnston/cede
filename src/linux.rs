@@ -720,6 +720,7 @@ fn build_receipt_at(
         guard: None,
         stopped_on_disconnect: false,
         service: false,
+        process: None,
     })
 }
 

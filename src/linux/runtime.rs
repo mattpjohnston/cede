@@ -198,6 +198,7 @@ pub(super) enum OwnerMessage {
         disconnect_stopped_at_reap: bool,
         guard_unknown: bool,
     },
+    AdoptedMainExited(JobId),
     ScopeTornDown(JobId),
     CancelRequested {
         reply: ReplyId,
@@ -366,7 +367,11 @@ impl Runtime {
         let (sampler_tx, sampler_rx) = mpsc::channel();
         let watched: Vec<_> = adopted
             .iter()
-            .map(|job| (JobId(job.receipt.id.as_u128()), Arc::clone(&job.cgroup)))
+            .map(|job| cleanup::AdoptedWatch {
+                id: JobId(job.receipt.id.as_u128()),
+                cgroup: Arc::clone(&job.cgroup),
+                main_process: job.receipt.process,
+            })
             .collect();
         if let Some(file) = slot {
             let _ = sampler_tx.send(SamplerMessage::AdoptSlot(file));

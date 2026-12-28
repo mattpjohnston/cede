@@ -924,6 +924,12 @@ impl Termination {
     }
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub start_time_ticks: u64,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Receipt {
     pub schema: u8,
@@ -951,6 +957,8 @@ pub struct Receipt {
     pub stopped_on_disconnect: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub service: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcessIdentity>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -1812,6 +1820,17 @@ impl Receipt {
         self.validate_termination()?;
         self.validate_guard()?;
         self.validate_stopped_on_disconnect()?;
+        if let Some(process) = self.process {
+            ensure!(
+                process.pid > 0
+                    && self.service
+                    && !matches!(
+                        self.outcome,
+                        Outcome::Queued { .. } | Outcome::Deferred { .. } | Outcome::Cancelled
+                    ),
+                "The process identity in this receipt disagrees with the outcome."
+            );
+        }
         // A busy slot takes precedence over headroom.
         let fits = budget.decide(self.requested_bytes, true) == Decision::Admit;
         let consistent = match self.outcome {

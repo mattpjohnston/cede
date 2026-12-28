@@ -4698,3 +4698,83 @@ fn clear_messages_errors_escaping_and_scope() {
         }
     }
 }
+
+#[test]
+fn uncollected_service_receipt_process_identity_validates_strictly() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let mib = 1024u64 * 1024;
+    let base = || {
+        serde_json::json!({
+            "schema": 3,
+            "id": ID,
+            "host": "ws",
+            "uid": 1000,
+            "sampled_at_unix_ms": 1_700_000_000_000u64,
+            "recorded_at_unix_ms": 1_700_000_000_100u64,
+            "requested_bytes": 16 * mib,
+            "memory": {
+                "total_memory_bytes": 4_096 * mib,
+                "available_bytes": 2_048 * mib,
+                "reserve_bytes": 512 * mib,
+                "ceiling_bytes": 128 * mib,
+                "cgroup_free_bytes": 120 * mib,
+                "reserved_bytes": 0,
+                "headroom_bytes": 120 * mib,
+                "limits": [{
+                    "path": "/user.slice/user-1000.slice/user@1000.service/app.slice",
+                    "max_bytes": 128 * mib,
+                    "current_bytes": 8 * mib
+                }]
+            },
+            "boundary": {
+                "kind": "inherited_cgroup",
+                "cgroup": format!("/user.slice/user-1000.slice/user@1000.service/app.slice/cede-{ID}.scope"),
+                "covers": ["command", "ordinary_children", "same_cgroup_processes", "shared_ancestor_cgroups"],
+                "leaves_outside": ["other_cgroups"]
+            },
+            "outcome": { "kind": "uncollected" },
+            "service": true,
+            "process": { "pid": 12345, "start_time_ticks": 67890 }
+        })
+    };
+    let file = dir.join(format!("{ID}.json"));
+
+    std::fs::write(&file, base().to_string()).unwrap();
+    let ok = run_cede(state.path(), &["inspect", ID, "--json"]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(parsed["process"]["pid"], 12345);
+    assert_eq!(parsed["process"]["start_time_ticks"], 67890);
+
+    for (label, mut bad) in [
+        ("pid zero", {
+            let mut v = base();
+            v["process"]["pid"] = serde_json::json!(0);
+            v
+        }),
+        ("non-service receipt", {
+            let mut v = base();
+            v["service"] = serde_json::json!(false);
+            v
+        }),
+        ("cancelled outcome", {
+            let mut v = base();
+            v["outcome"] = serde_json::json!({"kind": "cancelled"});
+            v
+        }),
+    ] {
+        let _ = &mut bad;
+        std::fs::write(&file, bad.to_string()).unwrap();
+        let out = run_cede(state.path(), &["inspect", ID, "--json"]);
+        assert!(
+            !out.status.success(),
+            "{label} should fail receipt validation"
+        );
+    }
+}
