@@ -121,8 +121,7 @@ Cede writes it only for a job in its own scope, and only with evidence:
 - `owner_cancel`: Cede accepted a cancel before the job exited and found no
   memory kill.
 - `memory_guard`: the emergency memory guard stopped a paused job with
-  `cgroup.kill` after host memory stalls stayed at or above the guard pause
-  threshold for 3 s.
+  `cgroup.kill` after host 1 s memory stalls stayed at 20% or higher for 3 s.
 
 systemd can remove a scope before Cede reads its counters. Cede then checks the
 parent slice's counters, and asks the user journal about this unit only if they
@@ -461,32 +460,40 @@ freeze leaves the job unpaused and ineligible to be stopped. A failed thaw
 keeps the job paused, retries on every tick, and sends `resumed` only after a
 thaw write succeeds.
 
-- Pause: when `MemAvailable` is below Cede's 15% host reserve or cannot be
-  read, a memory stall of 20% or more over the last 1 s freezes every tracked
-  job at once. When `MemAvailable` is at or above that 15% reserve, the guard
-  requires a 40% or higher stall so short file refaults from Cede jobs do not
-  pause everything while severe cache thrashing still pauses. While any job is
-  paused, the service holds new starts with `hold.kind` set to `memory_guard`.
-  A job that finishes launching while others are already paused is frozen at
-  once when registered, and the 3 s stop timer waits for 3 s of high stall
-  after every job is paused.
-- Stop: 3 s after every job is paused, if the stall stays at or above the
-  active pause threshold, 20% below reserve or unreadable and 40% at or above
-  reserve, the guard picks the newest eligible paused job holding at least
+- Pause: the guard pauses at 20% in all cases, using two windows. When
+  `MemAvailable` is below Cede's 15% host reserve or cannot be read, a 20% or
+  higher stall over the last 1 s freezes every tracked job at once. When
+  `MemAvailable` is at or above that 15% reserve, the guard measures the same
+  20% threshold over the last 5 s. A short 1 s refault burst from Cede jobs
+  averages below 20% over 5 s. A sustained 20% or higher stall still pauses
+  within 5 s, and a 100% stall reaches 20% of the 5 s window in about 1 s.
+  Before 5 s of history exist after startup or a late gap, the guard spreads
+  observed stall over 5 s so a 100% stall still pauses in 1 s while a short
+  burst stays quiet. While any job is paused, the service holds new starts
+  with `hold.kind` set to `memory_guard`. A job that finishes launching while
+  others are already paused is frozen at once when registered, and the 3 s
+  stop timer waits for 3 s of high 1 s stall after every job is paused.
+- Stop: 3 s after every job is paused, if the 1 s stall reading stays at 20%
+  or more, the guard picks the newest eligible paused job holding at least
   64 MiB. It writes `cgroup.kill` first and sends `stopped <id>` only if that
-  write succeeds, repeating every 3 s while the stall stays at or above that
-  threshold. It never stops a job that was not paused first, never stops a
-  parent job before its tracked children, and never stops an adopted job with
-  unknown parentage. Order of `add` sets age.
-- Resume: after 3 s below 5%, or the current relapse backoff if longer, the
-  guard thaws the oldest paused job. While the stall stays below 5%, it thaws
-  again every 2 s and doubles the batch to 2, 4, 8, and so on. That resumes 10
-  paused jobs in at most 18 s once calm, however many relapses came before. If
-  the stall stays between 5% and the active pause threshold for 6 s, or the
-  current relapse backoff if longer, the guard thaws the oldest paused job
-  anyway. After relapses that waits at most 12 s per job, or 120 s in the worst
-  case for 10 jobs. A calm tick also honors that elapsed below-threshold timer
-  so brief blips above 5% cannot delay a due thaw.
+  write succeeds, repeating every 3 s while the 1 s reading stays at 20% or
+  more. It never stops a job that was not paused first, never stops a parent
+  job before its tracked children, and never stops an adopted job with unknown
+  parentage. Order of `add` sets age.
+- Resume: while either the active pause window or the 1 s reading stays at 20%
+  or more, the guard keeps resume timers cleared so a 1 s dip between bursts
+  cannot resume a job paused by the 5 s window early. Once the larger of the
+  1 s reading and the active pause window stays below 5% for 3 s, or the
+  current relapse backoff if longer, the guard thaws the oldest paused job.
+  While it stays below 5%, the guard thaws again every 2 s and doubles the
+  batch to 2, 4, 8, and so on. With normal 100 ms readings, that resumes 10
+  paused jobs in at most 18 s once calm, however many relapses came before.
+  If that reading stays between 5% and 20% for 6 s, or the current relapse
+  backoff if longer, the guard thaws the oldest paused job anyway. With normal
+  100 ms readings, after relapses that waits at most 12 s per job, or 120 s in
+  the worst case for 10 jobs. Late readings can lengthen either recovery bound.
+  A calm tick also honors that elapsed below-20% timer so brief blips above 5%
+  cannot delay a due thaw.
 - Relapse backoff: a pause within 10 s of a thaw never stops a job straight
   away. Instead, each relapse doubles the calm wait before the next thaw from
   3 s to 6 s and up to 12 s. Once no job has been paused for 60 s, the calm

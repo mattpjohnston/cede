@@ -231,17 +231,18 @@ uncollected because the exit status is lost. If `cede serve` cannot verify an
 uncollected or unreadable receipt, it exits `1` without changing any receipt.
 
 `cede serve` also runs an emergency memory guard child process that watches
-`/proc/pressure/memory` and `/proc/meminfo` every 100 ms. When `MemAvailable`
-is below the 15% host reserve or unreadable, a 20% memory stall over 1 s
-freezes running service jobs. When `MemAvailable` is at or above that reserve,
-the guard requires a 40% stall. While jobs are paused, Cede holds new starts
-until they resume and notifies waiting clients on stderr while keeping command
-stdout intact. If the stall stays at or above the active threshold for 3 s
-after every job is paused, it stops the newest eligible paused job holding at
-least 64 MiB (exit `137` with `guard.stopped` set to `true` in the receipt) and
-resumes jobs in growing batches once pressure drops. Repeated pauses soon after
-a thaw back off the calm wait up to 12 s instead of stopping a job straight
-away, so 10 paused jobs still resume within 18 s once calm. Adopted service
+`/proc/pressure/memory` and `/proc/meminfo` every 100 ms. It pauses running
+service jobs at 20% memory stall, measured over 1 s when `MemAvailable` is
+below the 15% host reserve or unreadable, and over 5 s when `MemAvailable` is
+at or above that reserve. While jobs are paused, Cede holds new starts until
+they resume and notifies waiting clients on stderr while keeping command
+stdout intact. If the 1 s stall stays at 20% or more for 3 s after every job
+is paused, it stops the newest eligible paused job holding at least 64 MiB
+(exit `137` with `guard.stopped` set to `true` in the receipt) and resumes
+jobs in growing batches once pressure drops. Repeated pauses soon after a thaw
+back off the calm wait up to 12 s instead of stopping a job straight away.
+With normal 100 ms readings, 10 paused jobs resume within 18 s once calm,
+though late readings can lengthen recovery. Adopted service
 jobs may be paused and resumed, never stopped. If pressure readings fail for
 1 s, or no usable reading arrives for 5 s while jobs are paused, the guard
 thaws paused jobs and reports when it cannot act until readings return.

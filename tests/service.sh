@@ -3072,26 +3072,33 @@ kill_owner
 assert_no_frozen_scopes
 echo 'PASS: removed timeout warned once on stderr, thawed job, and omitted unknown guard receipt field'
 
-# 10. Above the 15% host memory reserve, a 25% stall does not pause jobs while a
-# 40% stall pauses them and resumes cleanly once calm.
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+# 10. Above the 15% host memory reserve, the guard uses the 5 s window at the
+# same 20% threshold: a 1 s 25% burst averaged to 4% over 5 s does not pause, a
+# sustained 25% over 5 s pauses, a 1 s dip to 0% while the 5 s window stays at
+# 22% does not resume early, and once both drop below 5% the job resumes cleanly.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_stall_5s_pct":0,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 start
 "$bin" run --service --need-mib 4 -- python3 "$state/guard-tick.py" 1 "$state/guard-above.ticks" "$state/guard-above-rel" "$state/guard-above-done" normal above-ok >guard-above.out 2>guard-above.err &
 r1=$!
 wait_ticks_started "$state/guard-above.ticks"
 wait_for grep -q '^cede: receipt ' guard-above.err
 above_id=$(awk '/^cede: receipt / {print $3}' guard-above.err)
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_stall_5s_pct":4,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 sleep 0.5
 "$bin" status --json | jq -e --arg id "$above_id" 'any(.workloads[]; .id == $id and (.paused // false) == false)' >/dev/null
 assert_advancing "$state/guard-above.ticks"
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":40,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_stall_5s_pct":25,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 above_paused() {
   "$bin" status --json | jq -e --arg id "$above_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
 wait_for above_paused
 assert_stopped_progress "$state/guard-above.ticks"
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+# A 1 s dip to 0% while the 5 s window stays >= 20% must not resume after 3 s.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_stall_5s_pct":22,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+sleep 3.3
+"$bin" status --json | jq -e --arg id "$above_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+assert_stopped_progress "$state/guard-above.ticks"
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_stall_5s_pct":0,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 above_resumed() {
   grep -Fx 'cede: Resumed.' guard-above.err >/dev/null
 }
@@ -3105,7 +3112,7 @@ r1=''
 kill_owner
 assert_no_frozen_scopes
 export CEDE_TEST_HOST_READINGS="$quiet_host"
-echo 'PASS: guard ignores 25% stalls above the 15% reserve and pauses at 40%'
+echo 'PASS: guard uses 5 s window at 20% above reserve and holds through 1 s dips'
 
 # Service runs keep child SIGPIPE and exit code on a broken pipe; cancel exits
 # quietly on broken pipe and reports non-pipe stdout write errors with exit 1.

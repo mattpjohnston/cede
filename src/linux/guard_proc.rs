@@ -287,6 +287,8 @@ mod test_override {
     struct FileOverrides {
         #[serde(rename = "guard_stall_pct")]
         stall_pct: Option<Val<f64>>,
+        #[serde(rename = "guard_stall_5s_pct")]
+        stall_5s_pct: Option<f64>,
         #[serde(rename = "guard_mem_low")]
         mem_low: Option<bool>,
         #[serde(rename = "guard_min_stop_bytes")]
@@ -301,6 +303,7 @@ mod test_override {
     }
     pub struct GuardOverride {
         pub stall: StallOverride,
+        pub stall_5s_pct: Option<u8>,
         pub mem_low: Option<bool>,
         pub min_stop_bytes: Option<u64>,
         pub kill_self_after_kill: bool,
@@ -319,25 +322,27 @@ mod test_override {
             else {
                 return GuardOverride {
                     stall: StallOverride::None,
+                    stall_5s_pct: None,
                     mem_low: None,
                     min_stop_bytes: None,
                     kill_self_after_kill: false,
                 };
             };
+            let parse_pct = |v: f64| -> Option<u8> {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                (v.is_finite() && (0.0..=100.0).contains(&v)).then(|| v.round() as u8)
+            };
             let stall = match parsed.stall_pct {
                 None => StallOverride::None,
                 Some(Val::Err { error }) => StallOverride::Unavailable(error),
-                Some(Val::Ok(v)) if v.is_finite() && (0.0..=100.0).contains(&v) =>
-                {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    StallOverride::Pct(v.round() as u8)
-                }
-                Some(Val::Ok(_)) => {
-                    StallOverride::Unavailable("Invalid test stall reading.".to_owned())
-                }
+                Some(Val::Ok(v)) => match parse_pct(v) {
+                    Some(pct) => StallOverride::Pct(pct),
+                    None => StallOverride::Unavailable("Invalid test stall reading.".to_owned()),
+                },
             };
             GuardOverride {
                 stall,
+                stall_5s_pct: parsed.stall_5s_pct.and_then(parse_pct),
                 mem_low: parsed.mem_low,
                 min_stop_bytes: parsed.min_stop_bytes,
                 kill_self_after_kill: parsed.kill_self_after_kill,
@@ -436,7 +441,8 @@ impl PsiSource {
                 test_override::StallOverride::None => mem,
                 test_override::StallOverride::Pct(p) => {
                     let level = mem.unwrap_or_else(|| self.sample_mem_level());
-                    return (StallReading::Pct(p), level, None);
+                    let long = ov.stall_5s_pct.unwrap_or(p);
+                    return (StallReading::Pct { short: p, long }, level, None);
                 }
                 test_override::StallOverride::Unavailable(msg) => {
                     window.reset();

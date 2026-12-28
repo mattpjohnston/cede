@@ -6,11 +6,11 @@ use alloc::vec::Vec;
 
 pub const TICK_MS: u64 = 100;
 pub const WINDOW_MS: u64 = 1_000;
+pub const LONG_WINDOW_MS: u64 = 5_000;
 pub const MAX_TICK_GAP_MS: u64 = 1_500;
 pub const PSI_FAIL_THAW_MS: u64 = 1_000;
 pub const NO_USABLE_PSI_THAW_MS: u64 = 5_000;
 pub const PAUSE_PCT: u8 = 20;
-pub const PAUSE_ABOVE_RESERVE_PCT: u8 = 40;
 pub const RESUME_BELOW_PCT: u8 = 5;
 pub const STOP_DELAY_MS: u64 = 3_000;
 pub const STOP_REPEAT_MS: u64 = 3_000;
@@ -24,7 +24,7 @@ pub const MIN_STOP_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_RESTARTS_PER_MIN: usize = 5;
 pub const RESTART_WINDOW_MS: u64 = 60_000;
 
-const PSI_RING_LEN: usize = 32;
+const PSI_RING_LEN: usize = 64;
 
 /// Host memory availability relative to Cede's 15% host reserve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,15 +33,6 @@ pub enum MemoryLevel {
     Low,
     /// `MemAvailable` is at or above the 15% host reserve.
     AboveReserve,
-}
-
-/// Active pause/stop stall threshold for the current host memory level.
-#[must_use]
-pub const fn pause_threshold(level: MemoryLevel) -> u8 {
-    match level {
-        MemoryLevel::Low => PAUSE_PCT,
-        MemoryLevel::AboveReserve => PAUSE_ABOVE_RESERVE_PCT,
-    }
 }
 
 /// Classify `/proc/meminfo` as `Low` when `MemAvailable` is below Cede's 15%
@@ -77,10 +68,21 @@ pub fn parse_meminfo_level(text: &str) -> MemoryLevel {
 pub enum StallReading {
     /// Readings are working, but the 1 s window does not have a full span yet.
     Filling,
-    /// Valid stall percentage (`0..=100`).
-    Pct(u8),
+    /// Valid stall percentages (`0..=100`) over the 1 s and 5 s windows.
+    Pct { short: u8, long: u8 },
     /// Reading or parsing the PSI source failed on this tick.
     Failed,
+}
+
+impl StallReading {
+    /// Convenience reading when both the 1 s and 5 s windows report the same percentage.
+    #[must_use]
+    pub const fn steady(pct: u8) -> Self {
+        Self::Pct {
+            short: pct,
+            long: pct,
+        }
+    }
 }
 
 /// Cgroup operations needed by [`GuardState`].
@@ -108,11 +110,17 @@ fn stall_pct(stall_us: u64, span_ms: u64) -> u8 {
 }
 
 /// Fixed-size ring buffer computing stall percentages without heap allocation.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PsiWindow {
     samples: [(u64, u64); PSI_RING_LEN],
     head: usize,
     len: usize,
+}
+
+impl Default for PsiWindow {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PsiWindow {
@@ -130,6 +138,29 @@ impl PsiWindow {
         self.len = 0;
     }
 
+    fn window_pct(&self, now_ms: u64, total_us: u64, window_ms: u64) -> Option<u8> {
+        for back in 1..=self.len {
+            let (t0, v0) = self.samples[(self.head + PSI_RING_LEN - back) % PSI_RING_LEN];
+            let span_ms = now_ms.saturating_sub(t0);
+            if span_ms >= window_ms {
+                return Some(stall_pct(total_us.saturating_sub(v0), span_ms));
+            }
+        }
+        None
+    }
+
+    fn long_pct(&self, now_ms: u64, total_us: u64) -> u8 {
+        if let Some(pct) = self.window_pct(now_ms, total_us, LONG_WINDOW_MS) {
+            return pct;
+        }
+        // Before 5 s of history exist (startup or after a late-gap reset),
+        // spread observed stall over the full 5 s window so short bursts stay
+        // quiet while a 100% stall still reaches 20% in 1 s.
+        let (t0, v0) = self.samples[(self.head + PSI_RING_LEN - self.len) % PSI_RING_LEN];
+        let span_ms = now_ms.saturating_sub(t0).max(LONG_WINDOW_MS);
+        stall_pct(total_us.saturating_sub(v0), span_ms)
+    }
+
     pub fn push(&mut self, now_ms: u64, total_us: u64) -> StallReading {
         if self.len > 0 {
             let (prev_ms, prev_total) = self.samples[(self.head + PSI_RING_LEN - 1) % PSI_RING_LEN];
@@ -141,26 +172,23 @@ impl PsiWindow {
             }
             let gap_ms = now_ms - prev_ms;
             if gap_ms > MAX_TICK_GAP_MS {
-                let pct = stall_pct(total_us.saturating_sub(prev_total), gap_ms);
+                let short = stall_pct(total_us.saturating_sub(prev_total), gap_ms);
+                let long = self.long_pct(now_ms, total_us);
                 self.samples[0] = (now_ms, total_us);
                 self.head = 1;
                 self.len = 1;
-                return StallReading::Pct(pct);
+                return StallReading::Pct { short, long };
             }
         }
-        let mut pct = None;
-        for back in 1..=self.len {
-            let (t0, v0) = self.samples[(self.head + PSI_RING_LEN - back) % PSI_RING_LEN];
-            let span_ms = now_ms.saturating_sub(t0);
-            if span_ms >= WINDOW_MS {
-                pct = Some(stall_pct(total_us.saturating_sub(v0), span_ms));
-                break;
-            }
-        }
+        let short = self.window_pct(now_ms, total_us, WINDOW_MS);
+        let reading = short.map_or(StallReading::Filling, |short| StallReading::Pct {
+            short,
+            long: self.long_pct(now_ms, total_us),
+        });
         self.samples[self.head] = (now_ms, total_us);
         self.head = (self.head + 1) % PSI_RING_LEN;
         self.len = (self.len + 1).min(PSI_RING_LEN);
-        pct.map_or(StallReading::Filling, StallReading::Pct)
+        reading
     }
 }
 
@@ -365,19 +393,32 @@ impl GuardState {
         match reading {
             StallReading::Failed => self.step_failed(now_ms, ops, out),
             StallReading::Filling => self.step_filling(now_ms, ops, out),
-            StallReading::Pct(pct) => {
+            StallReading::Pct { short, long } => {
                 self.psi_fail_since_ms = None;
                 self.psi_unhealthy = false;
                 self.last_usable_pct_ms = Some(now_ms);
-                let high_pct = pause_threshold(memory);
+                let pause_pct = match memory {
+                    MemoryLevel::Low => short,
+                    MemoryLevel::AboveReserve => long,
+                };
+                let stop_high = short >= PAUSE_PCT;
+                let pause_high = pause_pct >= PAUSE_PCT;
+                let all_paused = self.any_paused() && self.jobs.iter().all(|j| j.paused);
                 let allow_stop = !late || self.prev_high_late;
-                self.prev_high_late = late && pct >= high_pct;
-                if pct >= high_pct {
-                    self.step_high(now_ms, allow_stop, ops, out);
-                } else if pct < RESUME_BELOW_PCT {
-                    self.step_calm(now_ms, late, ops, out);
+                self.prev_high_late = late && stop_high && (pause_high || all_paused);
+                if pause_high {
+                    self.step_high(now_ms, stop_high, allow_stop, ops, out);
+                } else if all_paused && stop_high {
+                    self.step_high(now_ms, true, allow_stop, ops, out);
+                } else if stop_high {
+                    self.clear_active_timers();
                 } else {
-                    self.step_middle(now_ms, late, ops, out);
+                    let resume_pct = short.max(pause_pct);
+                    if resume_pct < RESUME_BELOW_PCT {
+                        self.step_calm(now_ms, late, ops, out);
+                    } else {
+                        self.step_middle(now_ms, late, ops, out);
+                    }
                 }
             }
         }
@@ -601,6 +642,7 @@ impl GuardState {
     fn step_high(
         &mut self,
         now_ms: u64,
+        stop_high: bool,
         allow_stop: bool,
         ops: &mut impl GuardOps,
         out: &mut Vec<GuardAction>,
@@ -622,7 +664,7 @@ impl GuardState {
         }
         if newly_paused {
             self.unpaused_since_ms = None;
-            self.high_since_ms = Some(now_ms);
+            self.high_since_ms = stop_high.then_some(now_ms);
             self.stopped_in_high = false;
             if self
                 .last_thaw_ms
@@ -638,6 +680,11 @@ impl GuardState {
         }
         if !self.any_paused() {
             return self.clear_active_timers();
+        }
+        if !stop_high {
+            self.high_since_ms = None;
+            self.stopped_in_high = false;
+            return;
         }
         let wait_ms = if self.stopped_in_high {
             STOP_REPEAT_MS
@@ -810,7 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn meminfo_level_and_above_reserve_threshold_rules() {
+    fn meminfo_level_rules() {
         // 31.2 GiB host: 15% reserve is 4,914,990 KiB (~4.69 GiB).
         let meminfo = |total_kib: u64, avail_kib: u64| {
             alloc::format!(
@@ -844,15 +891,20 @@ mod tests {
         ] {
             assert_eq!(parse_meminfo_level(bad), MemoryLevel::Low, "{bad:?}");
         }
+    }
 
-        // Above reserve: 39% does not pause; 40% pauses and stops after 3 s.
+    #[test]
+    fn above_reserve_two_window_rules() {
+        // Above reserve: a short 1 s burst (24% over 1 s, 4% over 5 s) does not pause;
+        // 20% over 5 s pauses, holds through 1 s dips without stopping, and 3 s of
+        // 1 s >= 20% stops even if the 5 s average has dropped below 20%.
         let mut g = GuardState::default();
         let mut ops = FakeOps::all_big();
         g.add_job(J1, None, true, &mut ops);
         assert_eq!(
             g.tick(
                 1_000,
-                StallReading::Pct(39),
+                StallReading::Pct { short: 24, long: 4 },
                 MemoryLevel::AboveReserve,
                 &mut ops
             ),
@@ -861,27 +913,50 @@ mod tests {
         assert_eq!(
             g.tick(
                 1_100,
-                StallReading::Pct(40),
+                StallReading::Pct {
+                    short: 20,
+                    long: 20
+                },
                 MemoryLevel::AboveReserve,
                 &mut ops
             ),
             vec![GuardAction::Pause(J1)]
         );
+        // 1 s dips to 0% while 5 s stays >= 20%: never resumes and never stops.
         assert_eq!(
             run_ticks_mem(
                 &mut g,
                 &mut ops,
                 1_200,
-                4_000,
-                StallReading::Pct(40),
+                5_000,
+                StallReading::Pct { short: 0, long: 22 },
+                MemoryLevel::AboveReserve,
+            ),
+            vec![]
+        );
+        assert!(g.any_paused());
+        // Once all jobs are paused, 3 s of 1 s >= 20% stops J1 even when 5 s < 20%.
+        assert_eq!(
+            run_ticks_mem(
+                &mut g,
+                &mut ops,
+                5_100,
+                8_000,
+                StallReading::Pct {
+                    short: 20,
+                    long: 10
+                },
                 MemoryLevel::AboveReserve,
             ),
             vec![]
         );
         assert_eq!(
             g.tick(
-                4_100,
-                StallReading::Pct(40),
+                8_100,
+                StallReading::Pct {
+                    short: 20,
+                    long: 10
+                },
                 MemoryLevel::AboveReserve,
                 &mut ops
             ),
@@ -890,26 +965,121 @@ mod tests {
     }
 
     #[test]
+    fn above_reserve_short_burst_during_partial_resume_does_not_repause() {
+        // When one job has resumed while another stays paused above reserve, a 1 s
+        // burst (long < 20%) does not re-pause the running job or thaw the paused one.
+        let mut gp = GuardState::default();
+        let mut ops = FakeOps::all_big();
+        gp.add_job(J1, None, true, &mut ops);
+        gp.add_job(J2, None, true, &mut ops);
+        assert_eq!(
+            gp.tick(
+                1_000,
+                StallReading::steady(25),
+                MemoryLevel::AboveReserve,
+                &mut ops
+            ),
+            vec![GuardAction::Pause(J1), GuardAction::Pause(J2)]
+        );
+        assert_eq!(
+            run_ticks_mem(
+                &mut gp,
+                &mut ops,
+                1_100,
+                4_000,
+                StallReading::steady(0),
+                MemoryLevel::AboveReserve,
+            ),
+            vec![]
+        );
+        assert_eq!(
+            gp.tick(
+                4_100,
+                StallReading::steady(0),
+                MemoryLevel::AboveReserve,
+                &mut ops
+            ),
+            vec![GuardAction::Resume(J1)]
+        );
+        assert_eq!(
+            run_ticks_mem(
+                &mut gp,
+                &mut ops,
+                4_200,
+                5_100,
+                StallReading::Pct { short: 24, long: 4 },
+                MemoryLevel::AboveReserve,
+            ),
+            vec![]
+        );
+        assert!(gp.any_paused());
+    }
+
+    #[test]
     fn psi_parse_window_boundaries_and_late_tick_window() {
         let psi =
             "some avg10=1.00 total=999\nfull avg10=2.00 avg60=1.00 avg300=0.50 total=123456\n";
         assert_eq!(parse_psi_full_total_us(psi), Some(123_456));
         assert_eq!(parse_psi_full_total_us("some avg10=0.00 total=10\n"), None);
-        for (us, want) in [(199_999, 19), (200_000, 20), (49_999, 4), (50_000, 5)] {
+        for (us, want_short, want_long) in [
+            (199_999, 19, 3),
+            (200_000, 20, 4),
+            (49_999, 4, 0),
+            (50_000, 5, 1),
+            (1_000_000, 100, 20),
+        ] {
             let mut w = PsiWindow::new();
             assert_eq!(w.push(0, 0), StallReading::Filling);
             assert_eq!(w.push(900, 0), StallReading::Filling);
-            assert_eq!(w.push(1_000, us), StallReading::Pct(want));
+            assert_eq!(
+                w.push(1_000, us),
+                StallReading::Pct {
+                    short: want_short,
+                    long: want_long
+                }
+            );
+        }
+
+        // Full 5 s window uses the 5 s span once 5 s of history exist.
+        let mut wf = PsiWindow::new();
+        let mut total_us = 0u64;
+        for step in 0..=50u64 {
+            let r = wf.push(step * TICK_MS, total_us);
+            if step == 50 {
+                assert_eq!(
+                    r,
+                    StallReading::Pct {
+                        short: 20,
+                        long: 20
+                    }
+                );
+            }
+            total_us += 20_000;
         }
 
         // Gap of 1500 ms uses the normal window; gap of 1501 ms uses stall share over the
-        // gap and resets the ring so following normal ticks build a fresh 1 s window.
+        // gap for 1 s and spreads observed stall over 5 s, then resets the ring.
         let mut w = PsiWindow::new();
         assert_eq!(w.push(0, 0), StallReading::Filling);
-        assert_eq!(w.push(1_500, 300_000), StallReading::Pct(20));
-        assert_eq!(w.push(3_001, 900_000), StallReading::Pct(39));
+        assert_eq!(
+            w.push(1_500, 300_000),
+            StallReading::Pct { short: 20, long: 6 }
+        );
+        assert_eq!(
+            w.push(3_001, 900_000),
+            StallReading::Pct {
+                short: 39,
+                long: 18
+            }
+        );
         assert_eq!(w.push(3_901, 1_500_000), StallReading::Filling);
-        assert_eq!(w.push(4_001, 1_500_000), StallReading::Pct(60));
+        assert_eq!(
+            w.push(4_001, 1_500_000),
+            StallReading::Pct {
+                short: 60,
+                long: 12
+            }
+        );
     }
 
     #[test]
@@ -919,27 +1089,27 @@ mod tests {
         assert_eq!(g.add_job(J1, None, true, &mut ops), None);
         assert_eq!(g.add_job(J2, None, true, &mut ops), None);
         assert_eq!(
-            tick_low(&mut g, 1_000, StallReading::Pct(19), &mut ops),
+            tick_low(&mut g, 1_000, StallReading::steady(19), &mut ops),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut g, 1_100, StallReading::Pct(20), &mut ops),
+            tick_low(&mut g, 1_100, StallReading::steady(20), &mut ops),
             vec![GuardAction::Pause(J1), GuardAction::Pause(J2)]
         );
         assert_eq!(
-            run_ticks(&mut g, &mut ops, 1_200, 4_000, StallReading::Pct(20)),
+            run_ticks(&mut g, &mut ops, 1_200, 4_000, StallReading::steady(20)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut g, 4_100, StallReading::Pct(20), &mut ops),
+            tick_low(&mut g, 4_100, StallReading::steady(20), &mut ops),
             vec![GuardAction::Stop(J2)]
         );
         assert_eq!(
-            run_ticks(&mut g, &mut ops, 4_200, 7_000, StallReading::Pct(20)),
+            run_ticks(&mut g, &mut ops, 4_200, 7_000, StallReading::steady(20)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut g, 7_100, StallReading::Pct(20), &mut ops),
+            tick_low(&mut g, 7_100, StallReading::steady(20), &mut ops),
             vec![GuardAction::Stop(J1)]
         );
         assert!(g.is_empty());
@@ -952,24 +1122,24 @@ mod tests {
         gp.add_job(J2, None, true, &mut ops);
         gp.add_job(J3, Some(J2), true, &mut ops);
         assert_eq!(
-            tick_low(&mut gp, 1_000, StallReading::Pct(25), &mut ops).len(),
+            tick_low(&mut gp, 1_000, StallReading::steady(25), &mut ops).len(),
             3
         );
         assert_eq!(
-            run_ticks(&mut gp, &mut ops, 1_100, 3_900, StallReading::Pct(25)),
+            run_ticks(&mut gp, &mut ops, 1_100, 3_900, StallReading::steady(25)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut gp, 4_000, StallReading::Pct(25), &mut ops),
+            tick_low(&mut gp, 4_000, StallReading::steady(25), &mut ops),
             vec![GuardAction::Stop(J1)]
         );
         assert_eq!(
-            run_ticks(&mut gp, &mut ops, 4_100, 7_000, StallReading::Pct(25)),
+            run_ticks(&mut gp, &mut ops, 4_100, 7_000, StallReading::steady(25)),
             vec![]
         );
         assert!(gp.remove_job(J3));
         assert_eq!(
-            tick_low(&mut gp, 7_100, StallReading::Pct(25), &mut ops),
+            tick_low(&mut gp, 7_100, StallReading::steady(25), &mut ops),
             vec![GuardAction::Stop(J2)]
         );
     }
@@ -987,37 +1157,37 @@ mod tests {
             vec![]
         );
         assert_eq!(
-            tick_low(&mut g, 1_100, StallReading::Pct(20), &mut ops).len(),
+            tick_low(&mut g, 1_100, StallReading::steady(20), &mut ops).len(),
             4
         );
         // 3 s of calm thaws 1 job (J1), +2 s of calm thaws 2 jobs (J2, J3).
         assert_eq!(
-            run_ticks(&mut g, &mut ops, 1_200, 4_100, StallReading::Pct(4)),
+            run_ticks(&mut g, &mut ops, 1_200, 4_100, StallReading::steady(4)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut g, 4_200, StallReading::Pct(4), &mut ops),
+            tick_low(&mut g, 4_200, StallReading::steady(4), &mut ops),
             vec![GuardAction::Resume(J1)]
         );
         assert_eq!(
-            run_ticks(&mut g, &mut ops, 4_300, 6_100, StallReading::Pct(4)),
+            run_ticks(&mut g, &mut ops, 4_300, 6_100, StallReading::steady(4)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut g, 6_200, StallReading::Pct(4), &mut ops),
+            tick_low(&mut g, 6_200, StallReading::steady(4), &mut ops),
             vec![GuardAction::Resume(J2), GuardAction::Resume(J3)]
         );
         // A middle-band tick resets the calm timer and batch size back to 1.
         assert_eq!(
-            tick_low(&mut g, 6_300, StallReading::Pct(5), &mut ops),
+            tick_low(&mut g, 6_300, StallReading::steady(5), &mut ops),
             vec![]
         );
         assert_eq!(
-            run_ticks(&mut g, &mut ops, 6_400, 9_300, StallReading::Pct(4)),
+            run_ticks(&mut g, &mut ops, 6_400, 9_300, StallReading::steady(4)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut g, 9_400, StallReading::Pct(4), &mut ops),
+            tick_low(&mut g, 9_400, StallReading::steady(4), &mut ops),
             vec![GuardAction::Resume(j4)]
         );
 
@@ -1026,23 +1196,23 @@ mod tests {
         gm.add_job(J1, None, true, &mut ops);
         gm.add_job(J2, None, true, &mut ops);
         assert_eq!(
-            tick_low(&mut gm, 1_000, StallReading::Pct(25), &mut ops).len(),
+            tick_low(&mut gm, 1_000, StallReading::steady(25), &mut ops).len(),
             2
         );
         assert_eq!(
-            run_ticks(&mut gm, &mut ops, 1_100, 7_000, StallReading::Pct(10)),
+            run_ticks(&mut gm, &mut ops, 1_100, 7_000, StallReading::steady(10)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut gm, 7_100, StallReading::Pct(5), &mut ops),
+            tick_low(&mut gm, 7_100, StallReading::steady(5), &mut ops),
             vec![GuardAction::Resume(J1)]
         );
         assert_eq!(
-            run_ticks(&mut gm, &mut ops, 7_200, 13_000, StallReading::Pct(19)),
+            run_ticks(&mut gm, &mut ops, 7_200, 13_000, StallReading::steady(19)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut gm, 13_100, StallReading::Pct(10), &mut ops),
+            tick_low(&mut gm, 13_100, StallReading::steady(10), &mut ops),
             vec![GuardAction::Resume(J2)]
         );
 
@@ -1051,19 +1221,19 @@ mod tests {
         let mut gmono = GuardState::default();
         gmono.add_job(J1, None, true, &mut ops);
         assert_eq!(
-            tick_low(&mut gmono, 1_000, StallReading::Pct(25), &mut ops).len(),
+            tick_low(&mut gmono, 1_000, StallReading::steady(25), &mut ops).len(),
             1
         );
         assert_eq!(
-            run_ticks(&mut gmono, &mut ops, 1_100, 6_000, StallReading::Pct(10)),
+            run_ticks(&mut gmono, &mut ops, 1_100, 6_000, StallReading::steady(10)),
             vec![]
         );
         assert_eq!(
-            run_ticks(&mut gmono, &mut ops, 6_100, 7_000, StallReading::Pct(4)),
+            run_ticks(&mut gmono, &mut ops, 6_100, 7_000, StallReading::steady(4)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut gmono, 7_100, StallReading::Pct(4), &mut ops),
+            tick_low(&mut gmono, 7_100, StallReading::steady(4), &mut ops),
             vec![GuardAction::Resume(J1)]
         );
 
@@ -1083,7 +1253,7 @@ mod tests {
         g.add_job(J1, None, true, &mut ops);
         g.add_job(J2, None, true, &mut ops);
         assert_eq!(
-            tick_low(&mut g, 1_000, StallReading::Pct(25), &mut ops).len(),
+            tick_low(&mut g, 1_000, StallReading::steady(25), &mut ops).len(),
             2
         );
         // Short Filling (< 5 s) does not count as failed and does not thaw.
@@ -1111,7 +1281,7 @@ mod tests {
         );
         assert!(!g.psi_unhealthy());
         assert_eq!(
-            tick_low(&mut g, 3_800, StallReading::Pct(25), &mut ops),
+            tick_low(&mut g, 3_800, StallReading::steady(25), &mut ops),
             vec![GuardAction::Pause(J1), GuardAction::Pause(J2)]
         );
 
@@ -1121,19 +1291,19 @@ mod tests {
         ga.add_job(J1, None, true, &mut ops);
         ga.add_job(J2, None, false, &mut ops);
         assert_eq!(
-            tick_low(&mut ga, 1_000, StallReading::Pct(25), &mut ops).len(),
+            tick_low(&mut ga, 1_000, StallReading::steady(25), &mut ops).len(),
             2
         );
         assert_eq!(
-            run_ticks(&mut ga, &mut ops, 1_100, 3_900, StallReading::Pct(25)),
+            run_ticks(&mut ga, &mut ops, 1_100, 3_900, StallReading::steady(25)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut ga, 4_000, StallReading::Pct(25), &mut ops),
+            tick_low(&mut ga, 4_000, StallReading::steady(25), &mut ops),
             vec![GuardAction::Stop(J1)]
         );
         assert_eq!(
-            run_ticks(&mut ga, &mut ops, 4_100, 10_000, StallReading::Pct(25)),
+            run_ticks(&mut ga, &mut ops, 4_100, 10_000, StallReading::steady(25)),
             vec![]
         );
         assert!(ga.any_paused());
@@ -1148,19 +1318,19 @@ mod tests {
         gf.add_job(J1, None, true, &mut ops);
         gf.add_job(J2, None, true, &mut ops);
         assert_eq!(
-            tick_low(&mut gf, 1_000, StallReading::Pct(25), &mut ops),
+            tick_low(&mut gf, 1_000, StallReading::steady(25), &mut ops),
             vec![GuardAction::Pause(J1)]
         );
         assert_eq!(
-            run_ticks(&mut gf, &mut ops, 1_100, 3_900, StallReading::Pct(25)),
+            run_ticks(&mut gf, &mut ops, 1_100, 3_900, StallReading::steady(25)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut gf, 4_000, StallReading::Pct(25), &mut ops),
+            tick_low(&mut gf, 4_000, StallReading::steady(25), &mut ops),
             vec![GuardAction::Stop(J1)]
         );
         assert_eq!(
-            run_ticks(&mut gf, &mut ops, 4_100, 8_000, StallReading::Pct(25)),
+            run_ticks(&mut gf, &mut ops, 4_100, 8_000, StallReading::steady(25)),
             vec![]
         );
 
@@ -1171,31 +1341,31 @@ mod tests {
         gt.add_job(J2, None, true, &mut ops);
         ops.thaw_calls.clear();
         assert_eq!(
-            tick_low(&mut gt, 1_000, StallReading::Pct(25), &mut ops).len(),
+            tick_low(&mut gt, 1_000, StallReading::steady(25), &mut ops).len(),
             2
         );
         ops.fail_thaw.insert(J1);
         assert_eq!(
-            run_ticks(&mut gt, &mut ops, 1_100, 4_100, StallReading::Pct(0)),
+            run_ticks(&mut gt, &mut ops, 1_100, 4_100, StallReading::steady(0)),
             vec![]
         );
         assert!(gt.any_paused() && ops.thaw_calls == vec![J1]);
         assert_eq!(
-            tick_low(&mut gt, 4_200, StallReading::Pct(0), &mut ops),
+            tick_low(&mut gt, 4_200, StallReading::steady(0), &mut ops),
             vec![]
         );
         assert_eq!(ops.thaw_calls, vec![J1, J1]);
         ops.fail_thaw.remove(&J1);
         assert_eq!(
-            tick_low(&mut gt, 4_300, StallReading::Pct(0), &mut ops),
+            tick_low(&mut gt, 4_300, StallReading::steady(0), &mut ops),
             vec![GuardAction::Resume(J1)]
         );
         assert_eq!(
-            run_ticks(&mut gt, &mut ops, 4_400, 6_200, StallReading::Pct(0)),
+            run_ticks(&mut gt, &mut ops, 4_400, 6_200, StallReading::steady(0)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut gt, 6_300, StallReading::Pct(0), &mut ops),
+            tick_low(&mut gt, 6_300, StallReading::steady(0), &mut ops),
             vec![GuardAction::Resume(J2)]
         );
 
@@ -1205,17 +1375,17 @@ mod tests {
         ops.fail_kill.insert(J1);
         gk.add_job(J1, None, true, &mut ops);
         assert_eq!(
-            tick_low(&mut gk, 1_000, StallReading::Pct(25), &mut ops),
+            tick_low(&mut gk, 1_000, StallReading::steady(25), &mut ops),
             vec![GuardAction::Pause(J1)]
         );
         assert_eq!(
-            run_ticks(&mut gk, &mut ops, 1_100, 4_000, StallReading::Pct(25)),
+            run_ticks(&mut gk, &mut ops, 1_100, 4_000, StallReading::steady(25)),
             vec![]
         );
         assert!(!ops.kill_calls.is_empty() && gk.any_paused());
         ops.fail_kill.remove(&J1);
         assert_eq!(
-            tick_low(&mut gk, 4_100, StallReading::Pct(25), &mut ops),
+            tick_low(&mut gk, 4_100, StallReading::steady(25), &mut ops),
             vec![GuardAction::Stop(J1)]
         );
     }
@@ -1225,9 +1395,15 @@ mod tests {
         // Gap > 1.5 s computes stall share over the whole gap since the previous sample.
         let mut w = PsiWindow::new();
         assert_eq!(w.push(0, 0), StallReading::Filling);
-        assert_eq!(w.push(2_000, 600_000), StallReading::Pct(30));
-        // Over a 60 s sleep, stall share is close to zero.
-        assert_eq!(w.push(62_000, 605_000), StallReading::Pct(0));
+        assert_eq!(
+            w.push(2_000, 600_000),
+            StallReading::Pct {
+                short: 30,
+                long: 12
+            }
+        );
+        // Over a 60 s sleep, stall share is close to zero on both windows.
+        assert_eq!(w.push(62_000, 605_000), StallReading::steady(0));
 
         // High late reading pauses jobs; one late reading alone never stops;
         // a second high late reading in a row stops once 3 s have passed.
@@ -1235,13 +1411,16 @@ mod tests {
         let mut ops = FakeOps::all_big();
         g.add_job(J1, None, true, &mut ops);
         g.add_job(J2, None, true, &mut ops);
-        assert_eq!(tick_low(&mut g, 0, StallReading::Pct(0), &mut ops), vec![]);
         assert_eq!(
-            tick_low(&mut g, 2_000, StallReading::Pct(30), &mut ops),
+            tick_low(&mut g, 0, StallReading::steady(0), &mut ops),
+            vec![]
+        );
+        assert_eq!(
+            tick_low(&mut g, 2_000, StallReading::steady(30), &mut ops),
             vec![GuardAction::Pause(J1), GuardAction::Pause(J2)]
         );
         assert_eq!(
-            tick_low(&mut g, 5_000, StallReading::Pct(30), &mut ops),
+            tick_low(&mut g, 5_000, StallReading::steady(30), &mut ops),
             vec![GuardAction::Stop(J2)]
         );
 
@@ -1251,19 +1430,19 @@ mod tests {
         let mut ops = FakeOps::all_big();
         g2.add_job(J1, None, true, &mut ops);
         assert_eq!(
-            tick_low(&mut g2, 1_000, StallReading::Pct(25), &mut ops),
+            tick_low(&mut g2, 1_000, StallReading::steady(25), &mut ops),
             vec![GuardAction::Pause(J1)]
         );
         assert_eq!(
-            run_ticks(&mut g2, &mut ops, 1_100, 3_500, StallReading::Pct(25)),
+            run_ticks(&mut g2, &mut ops, 1_100, 3_500, StallReading::steady(25)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut g2, 6_000, StallReading::Pct(25), &mut ops),
+            tick_low(&mut g2, 6_000, StallReading::steady(25), &mut ops),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut g2, 8_000, StallReading::Pct(25), &mut ops),
+            tick_low(&mut g2, 8_000, StallReading::steady(25), &mut ops),
             vec![GuardAction::Stop(J1)]
         );
 
@@ -1272,23 +1451,23 @@ mod tests {
         let mut ops = FakeOps::all_big();
         g3.add_job(J1, None, true, &mut ops);
         assert_eq!(
-            tick_low(&mut g3, 1_000, StallReading::Pct(25), &mut ops),
+            tick_low(&mut g3, 1_000, StallReading::steady(25), &mut ops),
             vec![GuardAction::Pause(J1)]
         );
         assert_eq!(
-            run_ticks(&mut g3, &mut ops, 1_100, 3_500, StallReading::Pct(0)),
+            run_ticks(&mut g3, &mut ops, 1_100, 3_500, StallReading::steady(0)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut g3, 5_500, StallReading::Pct(0), &mut ops),
+            tick_low(&mut g3, 5_500, StallReading::steady(0), &mut ops),
             vec![]
         );
         assert_eq!(
-            run_ticks(&mut g3, &mut ops, 5_600, 8_400, StallReading::Pct(0)),
+            run_ticks(&mut g3, &mut ops, 5_600, 8_400, StallReading::steady(0)),
             vec![]
         );
         assert_eq!(
-            tick_low(&mut g3, 8_500, StallReading::Pct(0), &mut ops),
+            tick_low(&mut g3, 8_500, StallReading::steady(0), &mut ops),
             vec![GuardAction::Resume(J1)]
         );
     }
@@ -1301,7 +1480,7 @@ mod tests {
         g.add_job(J1, None, true, &mut ops);
         g.add_job(J2, None, true, &mut ops);
         assert_eq!(
-            tick_low(&mut g, 1_000, StallReading::Pct(25), &mut ops).len(),
+            tick_low(&mut g, 1_000, StallReading::steady(25), &mut ops).len(),
             2
         );
         for step in 1..50u64 {
@@ -1334,18 +1513,18 @@ mod tests {
 
         // Retries failed initial thaw each tick without emitting Resume.
         assert_eq!(
-            tick_low(&mut g, 1_000, StallReading::Pct(0), &mut ops),
+            tick_low(&mut g, 1_000, StallReading::steady(0), &mut ops),
             vec![]
         );
         assert_eq!(ops.thaw_calls, vec![J1, J2, J2]);
         ops.fail_thaw.remove(&J2);
         assert_eq!(
-            tick_low(&mut g, 1_100, StallReading::Pct(0), &mut ops),
+            tick_low(&mut g, 1_100, StallReading::steady(0), &mut ops),
             vec![]
         );
         assert_eq!(ops.thaw_calls, vec![J1, J2, J2, J2]);
         assert_eq!(
-            tick_low(&mut g, 1_200, StallReading::Pct(0), &mut ops),
+            tick_low(&mut g, 1_200, StallReading::steady(0), &mut ops),
             vec![]
         );
         assert_eq!(ops.thaw_calls, vec![J1, J2, J2, J2]);
@@ -1356,7 +1535,7 @@ mod tests {
         ops2.fail_thaw.insert(J1);
         assert_eq!(g2.add_job(J1, None, true, &mut ops2), None);
         assert_eq!(
-            tick_low(&mut g2, 1_000, StallReading::Pct(25), &mut ops2),
+            tick_low(&mut g2, 1_000, StallReading::steady(25), &mut ops2),
             vec![GuardAction::Pause(J1)]
         );
     }
@@ -1372,19 +1551,25 @@ mod tests {
                                want: JobId| {
             *t += TICK_MS;
             assert_eq!(
-                run_ticks(g, ops, *t, *t + wait_ms - TICK_MS, StallReading::Pct(pct)),
+                run_ticks(
+                    g,
+                    ops,
+                    *t,
+                    *t + wait_ms - TICK_MS,
+                    StallReading::steady(pct)
+                ),
                 vec![]
             );
             *t += wait_ms;
             assert_eq!(
-                tick_low(g, *t, StallReading::Pct(pct), ops),
+                tick_low(g, *t, StallReading::steady(pct), ops),
                 vec![GuardAction::Resume(want)]
             );
         };
         g.add_job(J1, None, true, &mut ops);
         g.add_job(J2, None, true, &mut ops);
         assert_eq!(
-            tick_low(&mut g, t, StallReading::Pct(25), &mut ops),
+            tick_low(&mut g, t, StallReading::steady(25), &mut ops),
             vec![GuardAction::Pause(J1), GuardAction::Pause(J2)]
         );
         wait_and_resume(&mut g, &mut ops, &mut t, 3_000, 0, J1);
@@ -1396,10 +1581,10 @@ mod tests {
                 &mut ops,
                 t - 900,
                 t - TICK_MS,
-                StallReading::Pct(10),
+                StallReading::steady(10),
             );
             assert_eq!(
-                tick_low(&mut g, t, StallReading::Pct(25), &mut ops),
+                tick_low(&mut g, t, StallReading::steady(25), &mut ops),
                 vec![GuardAction::Pause(J1)],
                 "relapse must not stop a job (expected_calm_ms={expected_calm_ms})"
             );
@@ -1413,10 +1598,10 @@ mod tests {
             &mut ops,
             t - 900,
             t - TICK_MS,
-            StallReading::Pct(10),
+            StallReading::steady(10),
         );
         assert_eq!(
-            tick_low(&mut g, t, StallReading::Pct(25), &mut ops),
+            tick_low(&mut g, t, StallReading::steady(25), &mut ops),
             vec![GuardAction::Pause(J1)]
         );
         wait_and_resume(&mut g, &mut ops, &mut t, 12_000, 10, J1);
@@ -1429,24 +1614,24 @@ mod tests {
                 &mut ops,
                 t + TICK_MS,
                 t + 11_900,
-                StallReading::Pct(0),
+                StallReading::steady(0),
             ),
             vec![]
         );
         t += 12_000;
         assert_eq!(
-            tick_low(&mut g, t, StallReading::Pct(0), &mut ops),
+            tick_low(&mut g, t, StallReading::steady(0), &mut ops),
             vec![GuardAction::Resume(J2)]
         );
         assert!(!g.any_paused());
         t += TICK_MS;
         assert_eq!(
-            run_ticks(&mut g, &mut ops, t, t + 59_900, StallReading::Pct(0)),
+            run_ticks(&mut g, &mut ops, t, t + 59_900, StallReading::steady(0)),
             vec![]
         );
         t += 60_000;
         assert_eq!(
-            tick_low(&mut g, t, StallReading::Pct(25), &mut ops),
+            tick_low(&mut g, t, StallReading::steady(25), &mut ops),
             vec![GuardAction::Pause(J1), GuardAction::Pause(J2)]
         );
         wait_and_resume(&mut g, &mut ops, &mut t, 3_000, 0, J1);
@@ -1469,23 +1654,62 @@ mod tests {
     }
 
     impl RandomModel {
+        fn clear_timers(&mut self) {
+            (
+                self.high_since,
+                self.calm_since,
+                self.calm_last_thaw,
+                self.below_since,
+            ) = (None, None, None, None);
+        }
+
+        fn step_input(&mut self, now_ms: u64, short: u8, pause_pct: u8, total_jobs: usize) {
+            let pause_high = pause_pct >= PAUSE_PCT;
+            let stop_high = short >= PAUSE_PCT;
+            let all_paused = !self.paused.is_empty() && self.paused.len() == total_jobs;
+            if pause_high {
+                (self.calm_since, self.calm_last_thaw, self.below_since) = (None, None, None);
+                if stop_high && !self.paused.is_empty() {
+                    self.high_since.get_or_insert(now_ms);
+                } else {
+                    self.high_since = None;
+                }
+            } else if all_paused && stop_high {
+                (self.calm_since, self.calm_last_thaw, self.below_since) = (None, None, None);
+                self.high_since.get_or_insert(now_ms);
+            } else if stop_high || self.paused.is_empty() {
+                self.clear_timers();
+            } else {
+                self.high_since = None;
+                self.below_since.get_or_insert(now_ms);
+                if short.max(pause_pct) < RESUME_BELOW_PCT {
+                    self.calm_since.get_or_insert(now_ms);
+                } else {
+                    self.calm_since = None;
+                    self.calm_last_thaw = None;
+                }
+            }
+        }
+
         fn check_action(
             &mut self,
             action: GuardAction,
             now_ms: u64,
-            pct: u8,
-            high_pct: u8,
+            short: u8,
+            pause_pct: u8,
             ops: &mut FakeOps,
         ) {
+            let pause_high = pause_pct >= PAUSE_PCT;
+            let stop_high = short >= PAUSE_PCT;
             match action {
                 GuardAction::Pause(id) => {
-                    assert!(pct >= high_pct);
+                    assert!(pause_high, "pause_pct={pause_pct} short={short}");
                     assert!(self.paused.insert(id));
-                    self.high_since = Some(now_ms);
+                    self.high_since = stop_high.then_some(now_ms);
                     self.calm_last_thaw = None;
                 }
                 GuardAction::Stop(id) => {
-                    assert!(pct >= high_pct);
+                    assert!(stop_high, "short={short} pause_pct={pause_pct}");
                     assert!(now_ms - self.high_since.unwrap() >= STOP_DELAY_MS);
                     assert!(
                         self.paused.remove(&id)
@@ -1498,17 +1722,23 @@ mod tests {
                     self.high_since = (!self.paused.is_empty()).then_some(now_ms);
                 }
                 GuardAction::Resume(id) => {
+                    assert!(!pause_high && !stop_high);
                     assert!(self.paused.remove(&id));
-                    let ok = if pct < RESUME_BELOW_PCT {
+                    let resume_pct = short.max(pause_pct);
+                    let ok = if resume_pct < RESUME_BELOW_PCT {
                         self.calm_last_thaw.is_some_and(|last| {
                             last == now_ms || now_ms.saturating_sub(last) >= RESUME_STEP_MS
                         }) || now_ms - self.calm_since.unwrap() >= RESUME_CALM_MS
                             || now_ms - self.below_since.unwrap() >= MIDDLE_THAW_MS
                     } else {
-                        pct < high_pct && now_ms - self.below_since.unwrap() >= MIDDLE_THAW_MS
+                        resume_pct < PAUSE_PCT
+                            && now_ms - self.below_since.unwrap() >= MIDDLE_THAW_MS
                     };
-                    assert!(ok, "pct={pct} high_pct={high_pct} now={now_ms}");
-                    if pct < RESUME_BELOW_PCT && !self.paused.is_empty() {
+                    assert!(
+                        ok,
+                        "short={short} pause_pct={pause_pct} resume_pct={resume_pct} now={now_ms}"
+                    );
+                    if resume_pct < RESUME_BELOW_PCT && !self.paused.is_empty() {
                         self.calm_last_thaw = Some(now_ms);
                     }
                     self.below_since = (!self.paused.is_empty()).then_some(now_ms);
@@ -1564,7 +1794,7 @@ mod tests {
                 }
             }
             if streak == 0 {
-                (regime, streak) = (next() % 3, 1 + next() % 50);
+                (regime, streak) = (next() % 5, 1 + next() % 50);
                 memory = if next().is_multiple_of(2) {
                     MemoryLevel::Low
                 } else {
@@ -1572,38 +1802,48 @@ mod tests {
                 };
             }
             streak -= 1;
-            let high_pct = pause_threshold(memory);
-            let pct = u8::try_from(match regime {
-                0 => u64::from(high_pct) + next() % 30,
-                1 => 5 + next() % u64::from(high_pct - 5),
-                _ => next() % 5,
-            })
-            .unwrap();
-            if m.paused.is_empty() || pct >= high_pct {
-                (m.calm_since, m.calm_last_thaw, m.below_since) = (None, None, None);
-                if pct >= high_pct && !m.paused.is_empty() {
-                    m.high_since.get_or_insert(now_ms);
-                }
-            } else {
-                m.high_since = None;
-                m.below_since.get_or_insert(now_ms);
-                if pct < RESUME_BELOW_PCT {
-                    m.calm_since.get_or_insert(now_ms);
-                } else {
-                    m.calm_since = None;
-                    m.calm_last_thaw = None;
-                }
-            }
-            for action in g.tick(now_ms, StallReading::Pct(pct), memory, &mut ops) {
-                m.check_action(action, now_ms, pct, high_pct, &mut ops);
+            let (short, long) = match regime {
+                0 => (
+                    u8::try_from(u64::from(PAUSE_PCT) + next() % 30).unwrap(),
+                    u8::try_from(u64::from(PAUSE_PCT) + next() % 30).unwrap(),
+                ),
+                1 => (
+                    u8::try_from(5 + next() % 15).unwrap(),
+                    u8::try_from(5 + next() % 15).unwrap(),
+                ),
+                2 => (
+                    u8::try_from(next() % 5).unwrap(),
+                    u8::try_from(next() % 5).unwrap(),
+                ),
+                3 => (
+                    u8::try_from(u64::from(PAUSE_PCT) + next() % 30).unwrap(),
+                    u8::try_from(next() % u64::from(PAUSE_PCT)).unwrap(),
+                ),
+                _ => (
+                    u8::try_from(next() % u64::from(PAUSE_PCT)).unwrap(),
+                    u8::try_from(u64::from(PAUSE_PCT) + next() % 30).unwrap(),
+                ),
+            };
+            let pause_pct = match memory {
+                MemoryLevel::Low => short,
+                MemoryLevel::AboveReserve => long,
+            };
+            m.step_input(now_ms, short, pause_pct, ops.mem.len());
+            for action in g.tick(now_ms, StallReading::Pct { short, long }, memory, &mut ops) {
+                m.check_action(action, now_ms, short, pause_pct, &mut ops);
             }
         }
         // Up to 8 paused jobs must all resume within 18 s under calm (< 5%),
         // even at maximum relapse backoff (12 s + 2 s + 2 s + 2 s = 18 s).
+        let calm_mem = if next().is_multiple_of(2) {
+            MemoryLevel::Low
+        } else {
+            MemoryLevel::AboveReserve
+        };
         let max_ticks = (18_000 / TICK_MS) + 2;
         for _ in 0..max_ticks {
             now_ms += TICK_MS;
-            for action in g.tick(now_ms, StallReading::Pct(0), MemoryLevel::Low, &mut ops) {
+            for action in g.tick(now_ms, StallReading::steady(0), calm_mem, &mut ops) {
                 if let GuardAction::Resume(id) = action {
                     m.paused.remove(&id);
                 }
@@ -1622,76 +1862,65 @@ mod tests {
 
     #[test]
     fn replay_28dec_four_measured_pauses_do_not_pause_above_reserve() {
-        // 28 Dec measured trace (520 s at 100 ms): four pauses began at 21..24%
+        // 28 Dec measured trace (520 s at 100 ms): four 1 s bursts reached 21..24%
         // host full stall while MemAvailable was 6.6..8.5 GiB of 31.2 GiB.
         let total_kib = 32_766_688u64;
-        let samples = [
+        let bursts = [
             (60_000u64, 21u8, 6_920_601u64), // 6.6 GiB
             (190_000, 22, 7_444_889),        // 7.1 GiB
             (320_000, 23, 8_178_892),        // 7.8 GiB
             (450_000, 24, 8_912_896),        // 8.5 GiB
         ];
+        let mut w = PsiWindow::new();
         let mut g = GuardState::default();
         let mut ops = FakeOps::all_big();
         g.add_job(J1, None, true, &mut ops);
         g.add_job(J2, None, true, &mut ops);
+
+        let mut total_us = 0u64;
+        let mut t = 0u64;
         let mut pauses = 0usize;
-        for (base, pct, avail_kib) in samples {
+        let mut seen_bursts = 0usize;
+        for &(burst_start, pct, avail_kib) in &bursts {
             let meminfo =
                 alloc::format!("MemTotal: {total_kib} kB\nMemAvailable: {avail_kib} kB\n");
             let level = parse_meminfo_level(&meminfo);
             assert_eq!(level, MemoryLevel::AboveReserve);
-            for (_, action) in run_ticks_mem(
-                &mut g,
-                &mut ops,
-                base,
-                base + 900,
-                StallReading::Pct(pct),
-                level,
-            ) {
-                if matches!(action, GuardAction::Pause(_)) {
-                    pauses += 1;
+            // Calm ticks up to burst start.
+            while t < burst_start {
+                t += TICK_MS;
+                let r = w.push(t, total_us);
+                for action in g.tick(t, r, level, &mut ops) {
+                    if matches!(action, GuardAction::Pause(_)) {
+                        pauses += 1;
+                    }
                 }
             }
-            let _ = run_ticks_mem(
-                &mut g,
-                &mut ops,
-                base + 1_000,
-                base + 10_000,
-                StallReading::Pct(0),
-                level,
-            );
+            // One-second burst at `pct`% (+pct * 1_000 us per 100 ms tick).
+            let mut max_short = 0u8;
+            for _ in 0..10 {
+                t += TICK_MS;
+                total_us += u64::from(pct) * 1_000;
+                let r = w.push(t, total_us);
+                if let StallReading::Pct { short, long } = r {
+                    max_short = max_short.max(short);
+                    assert!(long < PAUSE_PCT, "1 s burst {pct}% raised 5 s to {long}%");
+                }
+                for action in g.tick(t, r, level, &mut ops) {
+                    if matches!(action, GuardAction::Pause(_)) {
+                        pauses += 1;
+                    }
+                }
+            }
+            assert_eq!(max_short, pct);
+            seen_bursts += 1;
         }
+        assert_eq!(seen_bursts, 4);
         assert_eq!(
             pauses, 0,
-            "21..24% refault blips above reserve must not pause"
+            "four measured 1 s 21..24% refault bursts above reserve must not pause"
         );
-
-        // Severe cache thrashing (40% host full stall) with 7.0 GiB "available"
-        // must still pause immediately and stop after 3 s if it persists.
-        let thrash_level = parse_meminfo_level(&alloc::format!(
-            "MemTotal: {total_kib} kB\nMemAvailable: 7340032 kB\n"
-        ));
-        assert_eq!(thrash_level, MemoryLevel::AboveReserve);
-        assert_eq!(
-            g.tick(500_000, StallReading::Pct(40), thrash_level, &mut ops),
-            vec![GuardAction::Pause(J1), GuardAction::Pause(J2)]
-        );
-        assert_eq!(
-            run_ticks_mem(
-                &mut g,
-                &mut ops,
-                500_100,
-                502_900,
-                StallReading::Pct(40),
-                thrash_level,
-            ),
-            vec![]
-        );
-        assert_eq!(
-            g.tick(503_000, StallReading::Pct(40), thrash_level, &mut ops),
-            vec![GuardAction::Stop(J2)]
-        );
+        assert!(!g.any_paused());
     }
 
     #[test]
@@ -1713,12 +1942,23 @@ mod tests {
         g.add_job(J1, None, true, &mut ops);
         g.add_job(J2, None, true, &mut ops);
         assert_eq!(
-            g.tick(900, StallReading::Pct(22), pre_level, &mut ops),
+            g.tick(
+                900,
+                StallReading::Pct { short: 22, long: 4 },
+                pre_level,
+                &mut ops
+            ),
             vec![]
         );
-        // As soon as MemAvailable falls to 2.9 GiB, 32% pauses on the very first tick.
+        // As soon as MemAvailable falls to 2.9 GiB, 32% over 1 s pauses on the
+        // very first tick without waiting for the 5 s window.
         assert_eq!(
-            g.tick(1_000, StallReading::Pct(32), freeze_level, &mut ops),
+            g.tick(
+                1_000,
+                StallReading::Pct { short: 32, long: 8 },
+                freeze_level,
+                &mut ops
+            ),
             vec![GuardAction::Pause(J1), GuardAction::Pause(J2)]
         );
         assert_eq!(
@@ -1727,13 +1967,13 @@ mod tests {
                 &mut ops,
                 1_100,
                 3_900,
-                StallReading::Pct(32),
+                StallReading::steady(32),
                 freeze_level,
             ),
             vec![]
         );
         assert_eq!(
-            g.tick(4_000, StallReading::Pct(32), freeze_level, &mut ops),
+            g.tick(4_000, StallReading::steady(32), freeze_level, &mut ops),
             vec![GuardAction::Stop(J2)]
         );
         // Once the stall eases to 10% (middle band), J1 resumes in 6 s, not 30 s.
@@ -1743,7 +1983,7 @@ mod tests {
             &mut ops,
             4_100,
             15_000,
-            StallReading::Pct(10),
+            StallReading::steady(10),
             freeze_level,
         ) {
             if action == GuardAction::Resume(J1) {
@@ -1764,7 +2004,7 @@ mod tests {
         }
         let mut t = 1_000u64;
         assert_eq!(
-            tick_low(&mut g, t, StallReading::Pct(25), &mut ops).len(),
+            tick_low(&mut g, t, StallReading::steady(25), &mut ops).len(),
             10
         );
 
@@ -1776,7 +2016,7 @@ mod tests {
             let mut resumed_at = None;
             for _ in 0..700 {
                 t += TICK_MS;
-                let acts = tick_low(&mut g, t, StallReading::Pct(0), &mut ops);
+                let acts = tick_low(&mut g, t, StallReading::steady(0), &mut ops);
                 if acts.contains(&GuardAction::Resume(jobs[0])) {
                     resumed_at = Some(t - start);
                     break;
@@ -1789,10 +2029,10 @@ mod tests {
                 &mut ops,
                 t - 900,
                 t - TICK_MS,
-                StallReading::Pct(10),
+                StallReading::steady(10),
             );
             assert_eq!(
-                tick_low(&mut g, t, StallReading::Pct(25), &mut ops),
+                tick_low(&mut g, t, StallReading::steady(25), &mut ops),
                 vec![GuardAction::Pause(jobs[0])]
             );
         }
@@ -1807,7 +2047,7 @@ mod tests {
         let mut finish_ms = None;
         for _ in 1..=900u64 {
             t += TICK_MS;
-            for action in tick_low(&mut g, t, StallReading::Pct(4), &mut ops) {
+            for action in tick_low(&mut g, t, StallReading::steady(4), &mut ops) {
                 if matches!(action, GuardAction::Resume(_)) {
                     resumed_count += 1;
                 }
@@ -1824,7 +2064,7 @@ mod tests {
         // (and 1 job every 6 s = 60 s without relapses), far sooner than 300 s / 600 s.
         t += 1_000;
         assert_eq!(
-            tick_low(&mut g, t, StallReading::Pct(25), &mut ops).len(),
+            tick_low(&mut g, t, StallReading::steady(25), &mut ops).len(),
             10
         );
         let mid_start = t + TICK_MS;
@@ -1832,7 +2072,7 @@ mod tests {
         let mut mid_finish = None;
         for _ in 1..=2_000u64 {
             t += TICK_MS;
-            for action in tick_low(&mut g, t, StallReading::Pct(10), &mut ops) {
+            for action in tick_low(&mut g, t, StallReading::steady(10), &mut ops) {
                 if matches!(action, GuardAction::Resume(_)) {
                     mid_resumed += 1;
                 }
@@ -1844,5 +2084,230 @@ mod tests {
         }
         assert_eq!(mid_resumed, 10);
         assert_eq!(mid_finish, Some(120_000));
+    }
+
+    #[test]
+    fn replay_sustained_39pct_above_reserve_pauses_within_5s_and_stays_paused() {
+        let total_kib = 32_766_688u64;
+        let level = parse_meminfo_level(&alloc::format!(
+            "MemTotal: {total_kib} kB\nMemAvailable: 7340032 kB\n"
+        ));
+        assert_eq!(level, MemoryLevel::AboveReserve);
+
+        let mut w = PsiWindow::new();
+        let mut g = GuardState::default();
+        let mut ops = FakeOps::all_big();
+        // Keep J1 below MIN_STOP_BYTES so it stays paused for the whole minute,
+        // and add a stop-eligible J2 to verify the 1 s stop rule after 3 s.
+        ops.mem.insert(J1, SMALL);
+        g.add_job(J1, None, true, &mut ops);
+        g.add_job(J2, None, true, &mut ops);
+
+        // Warm 6 s of calm ticks.
+        let mut total_us = 0u64;
+        let mut t = 0u64;
+        for _ in 0..60 {
+            t += TICK_MS;
+            let r = w.push(t, total_us);
+            assert_eq!(g.tick(t, r, level, &mut ops), vec![]);
+        }
+
+        // Sustained 39% full memory stall every second for 60 s.
+        let start = t;
+        let mut paused_at = None;
+        let mut stopped_at = None;
+        for _ in 0..600 {
+            t += TICK_MS;
+            total_us += 39_000;
+            let r = w.push(t, total_us);
+            for action in g.tick(t, r, level, &mut ops) {
+                match action {
+                    GuardAction::Pause(id) if id == J1 && paused_at.is_none() => {
+                        paused_at = Some(t - start);
+                    }
+                    GuardAction::Stop(id) if id == J2 && stopped_at.is_none() => {
+                        stopped_at = Some(t - start);
+                    }
+                    GuardAction::Resume(id) => {
+                        panic!("job {id:?} resumed during sustained 39% stall at t={t}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let pause_dt = paused_at.expect("sustained 39% stall above reserve must pause");
+        assert!(
+            pause_dt <= 5_000,
+            "sustained 39% stall paused at {pause_dt} ms"
+        );
+        assert_eq!(stopped_at, Some(pause_dt + STOP_DELAY_MS));
+        assert!(g.any_paused());
+    }
+
+    #[test]
+    fn replay_total_100pct_stall_above_reserve_pauses_within_1_2s() {
+        let total_kib = 32_766_688u64;
+        let level = parse_meminfo_level(&alloc::format!(
+            "MemTotal: {total_kib} kB\nMemAvailable: 7340032 kB\n"
+        ));
+        assert_eq!(level, MemoryLevel::AboveReserve);
+
+        // Warm window: 6 s calm, then 100% stall pauses within 1.2 s and stops 3 s later.
+        let mut w = PsiWindow::new();
+        let mut g = GuardState::default();
+        let mut ops = FakeOps::all_big();
+        g.add_job(J1, None, true, &mut ops);
+        let mut total_us = 0u64;
+        let mut t = 0u64;
+        for _ in 0..60 {
+            t += TICK_MS;
+            let r = w.push(t, total_us);
+            assert_eq!(g.tick(t, r, level, &mut ops), vec![]);
+        }
+        let start = t;
+        let mut paused_at = None;
+        let mut stopped_at = None;
+        for _ in 0..50 {
+            t += TICK_MS;
+            total_us += 100_000;
+            let r = w.push(t, total_us);
+            for action in g.tick(t, r, level, &mut ops) {
+                match action {
+                    GuardAction::Pause(J1) => paused_at = Some(t - start),
+                    GuardAction::Stop(J1) => stopped_at = Some(t - start),
+                    GuardAction::Resume(_) | GuardAction::Pause(_) | GuardAction::Stop(_) => {}
+                }
+            }
+        }
+        assert!(
+            paused_at.is_some_and(|dt| dt <= 1_200),
+            "warm 100% stall paused at {paused_at:?} ms"
+        );
+        assert_eq!(stopped_at, Some(paused_at.unwrap() + STOP_DELAY_MS));
+
+        // Cold window (startup): 100% stall also pauses within 1.2 s.
+        let mut wc = PsiWindow::new();
+        let mut gc = GuardState::default();
+        let mut opsc = FakeOps::all_big();
+        gc.add_job(J1, None, true, &mut opsc);
+        assert_eq!(wc.push(0, 0), StallReading::Filling);
+        let mut cold_paused_at = None;
+        for step in 1..=15u64 {
+            let now = step * TICK_MS;
+            let r = wc.push(now, now * 1_000);
+            if gc
+                .tick(now, r, level, &mut opsc)
+                .contains(&GuardAction::Pause(J1))
+            {
+                cold_paused_at = Some(now);
+                break;
+            }
+        }
+        assert!(
+            cold_paused_at.is_some_and(|dt| dt <= 1_200),
+            "cold 100% stall paused at {cold_paused_at:?} ms"
+        );
+    }
+
+    #[test]
+    fn replay_5s_bursty_stall_does_not_resume_early_on_1s_dips() {
+        let total_kib = 32_766_688u64;
+        let level = parse_meminfo_level(&alloc::format!(
+            "MemTotal: {total_kib} kB\nMemAvailable: 7340032 kB\n"
+        ));
+        assert_eq!(level, MemoryLevel::AboveReserve);
+
+        // Pattern 1: 100% for 1 s, then 0% for 4 s (repeats every 5 s -> 20% over 5 s,
+        // with 3 full seconds of 1 s == 0% inside each gap). Must pause, must never
+        // resume during the 0% 1 s dips, and must never stop without 3 s of 1 s >= 20%.
+        let mut w = PsiWindow::new();
+        let mut g = GuardState::default();
+        let mut ops = FakeOps::all_big();
+        g.add_job(J1, None, true, &mut ops);
+        let mut total_us = 0u64;
+        let mut t = 0u64;
+        for _ in 0..60 {
+            t += TICK_MS;
+            let r = w.push(t, total_us);
+            assert_eq!(g.tick(t, r, level, &mut ops), vec![]);
+        }
+        let mut paused = false;
+        let mut zero_short_ticks_while_paused = 0usize;
+        for step in 0..300u64 {
+            t += TICK_MS;
+            if step % 50 < 10 {
+                total_us += 100_000;
+            }
+            let r = w.push(t, total_us);
+            if paused && matches!(r, StallReading::Pct { short: 0, long } if long >= PAUSE_PCT) {
+                zero_short_ticks_while_paused += 1;
+            }
+            for action in g.tick(t, r, level, &mut ops) {
+                match action {
+                    GuardAction::Pause(J1) => paused = true,
+                    GuardAction::Resume(id) => {
+                        panic!("job {id:?} resumed early during 1 s dip at step={step}");
+                    }
+                    GuardAction::Stop(id) => {
+                        panic!("job {id:?} stopped without 3 s of 1 s >= 20% at step={step}");
+                    }
+                    GuardAction::Pause(_) => {}
+                }
+            }
+        }
+        assert!(paused && g.any_paused());
+        assert!(
+            zero_short_ticks_while_paused >= 150,
+            "expected >= 150 ticks with short=0 while long>=20, got {zero_short_ticks_while_paused}"
+        );
+
+        // Once bursts stop, J1 resumes cleanly after the 5 s window drops and stays calm.
+        let mut resumed = false;
+        for _ in 0..120 {
+            t += TICK_MS;
+            let r = w.push(t, total_us);
+            if g.tick(t, r, level, &mut ops)
+                .contains(&GuardAction::Resume(J1))
+            {
+                resumed = true;
+                break;
+            }
+        }
+        assert!(resumed && !g.any_paused());
+
+        // Pattern 2: 60% for 1 s, then 0% for 1.5 s (repeats every 2.5 s -> 24% over 5 s).
+        // Pauses on the second burst, holds through every 0% 1 s dip, and never stops.
+        let mut w2 = PsiWindow::new();
+        let mut g2 = GuardState::default();
+        let mut ops2 = FakeOps::all_big();
+        g2.add_job(J1, None, true, &mut ops2);
+        let mut total_us2 = 0u64;
+        let mut t2 = 0u64;
+        for _ in 0..60 {
+            t2 += TICK_MS;
+            let r = w2.push(t2, total_us2);
+            assert_eq!(g2.tick(t2, r, level, &mut ops2), vec![]);
+        }
+        let mut paused2 = false;
+        for step in 0..200u64 {
+            t2 += TICK_MS;
+            if step % 25 < 10 {
+                total_us2 += 60_000;
+            }
+            let r = w2.push(t2, total_us2);
+            for action in g2.tick(t2, r, level, &mut ops2) {
+                match action {
+                    GuardAction::Pause(J1) => paused2 = true,
+                    GuardAction::Resume(id) => {
+                        panic!("job {id:?} resumed early on 60%/0% bursty stall at step={step}");
+                    }
+                    GuardAction::Stop(id) => {
+                        panic!("job {id:?} stopped on 1 s bursts at step={step}");
+                    }
+                    GuardAction::Pause(_) => {}
+                }
+            }
+        }
+        assert!(paused2 && g2.any_paused());
     }
 }
