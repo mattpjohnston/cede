@@ -46,6 +46,16 @@ use std::{
 };
 use uuid::Uuid;
 
+/// What must hold for a job before the service cancels it.
+#[derive(Clone, Copy)]
+pub enum CancelIf {
+    Identity {
+        pid: Option<u32>,
+        start_ticks: Option<u64>,
+    },
+    Waiting,
+}
+
 pub struct AdoptedJob {
     pub receipt: Receipt,
     pub cgroup: Arc<JobCgroup>,
@@ -203,8 +213,7 @@ pub(super) enum OwnerMessage {
     CancelRequested {
         reply: ReplyId,
         id: JobId,
-        pid: Option<u32>,
-        start_ticks: Option<u64>,
+        when: CancelIf,
         boot_ns: u64,
         host: String,
         actor: u32,
@@ -586,8 +595,7 @@ impl Runtime {
     pub fn cancel(
         &self,
         id: Uuid,
-        expected_pid: Option<u32>,
-        expected_start_ticks: Option<u64>,
+        when: CancelIf,
         host: &str,
         actor: u32,
         now_ms: u64,
@@ -601,8 +609,7 @@ impl Runtime {
             .send(OwnerMessage::CancelRequested {
                 reply,
                 id: JobId(id.as_u128()),
-                pid: expected_pid,
-                start_ticks: expected_start_ticks,
+                when,
                 boot_ns: boottime_nanos(),
                 host: host.to_owned(),
                 actor,

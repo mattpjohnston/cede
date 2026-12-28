@@ -591,37 +591,37 @@ pub(super) fn send_control_reply(
             let reply = match reason.as_str() {
                 "not found" => Ok(None),
                 "already finished" => Err(anyhow::anyhow!(
-                    "Workload {uuid} already finished. Nothing cancelled."
+                    "Job {uuid} already finished. Nothing cancelled."
                 )),
                 "starting" => Err(anyhow::anyhow!(
-                    "Workload {uuid} is starting and cannot be cancelled yet. Nothing cancelled."
+                    "Job {uuid} is starting and cannot be cancelled yet. Nothing cancelled."
                 )),
                 "no pid yet" => Err(anyhow::anyhow!(
-                    "Workload {uuid} is waiting in the queue and has no process ID yet. Cede did not cancel the request."
+                    "Job {uuid} is waiting in the queue and has no process ID yet. Cede did not cancel the request."
                 )),
                 "no verified pid" => Err(anyhow::anyhow!(
-                    "Workload {uuid} was adopted after a service restart, so Cede cannot verify its process ID or start time. Retry without --expect-pid or --expect-start-ticks. Nothing cancelled."
+                    "Job {uuid} was adopted after a service restart, so Cede cannot verify its process ID or start time. Retry without --expect-pid or --expect-start-ticks. Nothing cancelled."
                 )),
                 "expired" | "already expired" => Err(anyhow::anyhow!(
-                    "Workload {uuid} already expired. Cede did not cancel the request."
+                    "Job {uuid} already expired. Cede did not cancel the request."
                 )),
                 "already cancelled" => Err(anyhow::anyhow!(
-                    "Workload {uuid} was already cancelled. Cede did not cancel the request."
+                    "Job {uuid} was already cancelled. Cede did not cancel the request."
                 )),
                 "already stopped waiting" => Err(anyhow::anyhow!(
-                    "Workload {uuid} already stopped waiting. Cede did not cancel the request."
+                    "Job {uuid} already stopped waiting. Cede did not cancel the request."
                 )),
                 "identity mismatch" => Err(anyhow::anyhow!(
-                    "The target process identity does not match workload {uuid}. Nothing cancelled."
+                    "The target process identity does not match job {uuid}. Nothing cancelled."
                 )),
                 "target process exited" => Err(anyhow::anyhow!(
-                    "The target process for workload {uuid} is no longer running. Nothing cancelled."
+                    "The target process for job {uuid} is no longer running. Nothing cancelled."
                 )),
                 "no live process handle" => Err(anyhow::anyhow!(
-                    "Cede does not hold a live process handle for workload {uuid}. Nothing cancelled."
+                    "Cede does not hold a live process handle for job {uuid}. Nothing cancelled."
                 )),
                 "worker died" => Err(anyhow::anyhow!(
-                    "The request handler for workload {uuid} exited before finishing cancellation."
+                    "The request handler for job {uuid} exited before finishing cancellation."
                 )),
                 other => Err(anyhow::anyhow!("{other}")),
             };

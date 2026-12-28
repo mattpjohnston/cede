@@ -7,7 +7,7 @@ use super::{
     cgroup::{ScopeProbe, probe_scope_in_root},
     hostname, is_scope_empty_for, memory, observe_live_service_binding, prepare,
     read_cgroup_limits,
-    runtime::{AdoptedJob, Runtime},
+    runtime::{AdoptedJob, CancelIf, Runtime},
     scope,
     workload::InspectReply,
 };
@@ -60,6 +60,8 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+mod interrupt;
 
 const SOCKET: &str = "owner.sock";
 const TOKEN_FILE: &str = "owner.token";
@@ -120,6 +122,9 @@ enum ControlRequest {
         expected_pid: Option<u32>,
         expected_start_ticks: Option<u64>,
     },
+    /// Cancel a job only if it is still waiting. An older service refuses this
+    /// request, where an extra field on `Cancel` would stop a running job.
+    CancelWaiting { token: String, id: Uuid },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -208,15 +213,16 @@ fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>, stop: bool) -> S
     }
 }
 
-fn read_replies_to(
+fn read_replies(
     client: &OwnedFd,
     pre_send: bool,
     stop: bool,
+    progress: &interrupt::Progress,
     out: &mut impl Write,
 ) -> Result<u8> {
     let mut reply = vec![0; MAX_PACKET];
-    let mut receipt_id = None;
     loop {
+        let receipt_id = progress.id.get().copied();
         let count = match rustix::io::read(client, &mut reply[..]) {
             Ok(count) => count,
             Err(rustix::io::Errno::INTR) => continue,
@@ -228,17 +234,16 @@ fn read_replies_to(
             [code] => return Ok(*code),
             message => {
                 let text = String::from_utf8_lossy(message);
-                if !pre_send && receipt_id.is_none() {
-                    receipt_id = parse_receipt_id(&text);
+                if !pre_send && let Some(id) = parse_receipt_id(&text) {
+                    let _ = progress.id.set(id);
                 }
-                let _ = writeln!(out, "{text}");
+                // After Ctrl-C, the other thread says how the job ended up.
+                if !progress.interrupted.load(Ordering::SeqCst) {
+                    let _ = writeln!(out, "{text}");
+                }
             }
         }
     }
-}
-
-fn read_replies(client: &OwnedFd, pre_send: bool, stop_on_disconnect: bool) -> Result<u8> {
-    read_replies_to(client, pre_send, stop_on_disconnect, &mut io::stderr())
 }
 
 pub fn submit(
@@ -288,6 +293,9 @@ pub fn submit(
         control.push(SendAncillaryMessage::ScmRights(&fds)),
         "Cannot pass the command streams and environment to the Cede service. Nothing started."
     );
+    let client = Arc::new(client);
+    let progress = Arc::new(interrupt::Progress::default());
+    let (stop, err) = (stop_on_disconnect, &mut io::stderr());
     if let Err(error) = net::sendmsg(
         &client,
         &[IoSlice::new(&packet)],
@@ -299,10 +307,11 @@ pub fn submit(
             rustix::io::Errno::PIPE | rustix::io::Errno::CONNRESET
         ) {
             // The service rejected or closed the socket before reading the request.
-            return read_replies(&client, true, stop_on_disconnect);
+            return read_replies(&client, true, stop, &progress, err);
         }
         return Err(error).context("Cannot send the request to the Cede service. Nothing started.");
     }
+    let ctrl_c = interrupt::watch(state.to_owned(), client.clone(), stop, progress.clone());
     // Release the client's stdin and stdout descriptors once the service owns
     // them so closing child pipes delivers EOF before the client exits.
     if let Err(error) = rustix::stdio::dup2_stdin(&null) {
@@ -319,7 +328,12 @@ pub fn submit(
     drop(env);
     // Diagnostics arrive before the one-byte exit status. Never resubmit if
     // the connection is lost after the request crossed the socket.
-    read_replies(&client, false, stop_on_disconnect)
+    let result = read_replies(&client, false, stop, &progress, err);
+    if progress.interrupted.load(Ordering::SeqCst) {
+        // That thread ends this process once it has said what it knows.
+        let _ = ctrl_c.map(thread::JoinHandle::join);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -346,7 +360,8 @@ mod client_tests {
         }
         drop(server);
         let mut out = Vec::new();
-        let res = read_replies_to(&client, pre_send, false, &mut out);
+        let progress = interrupt::Progress::default();
+        let res = read_replies(&client, pre_send, false, &progress, &mut out);
         (res, String::from_utf8(out).unwrap())
     }
 
@@ -398,6 +413,9 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 // The service confirms the cancel of a waiting job only after it has saved the
 // receipt, and a busy disk can take many seconds to do that.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(30);
+// Nobody should wait long after pressing Ctrl-C. The service still acts on a
+// request it has received.
+const CTRL_C_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn connect_control(state: &Path) -> Result<Option<OwnedFd>> {
     let sock_path = state.join(SOCKET);
@@ -436,6 +454,7 @@ fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Optio
     };
     let limit = match request {
         ControlRequest::Cancel { .. } => CANCEL_TIMEOUT,
+        ControlRequest::CancelWaiting { .. } => CTRL_C_TIMEOUT,
         _ => CONTROL_TIMEOUT,
     };
     let no_answer = || match request {
@@ -511,8 +530,57 @@ fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Optio
     Ok(Some(reply))
 }
 
-fn send_control(state: &Path, request: &ControlRequest) -> Result<ControlReply> {
-    send_control_optional(state, request)?.context("Cannot reach the Cede service.")
+/// A crashed service leaves its socket file behind, and connecting is refused.
+fn nobody_listens(error: &anyhow::Error) -> bool {
+    error.root_cause().downcast_ref() == Some(&rustix::io::Errno::CONNREFUSED)
+}
+
+/// Whether a service accepts connections, without waiting for it to answer.
+pub fn is_listening(state: &Path) -> bool {
+    let (Ok(addr), Ok(probe)) = (SocketAddrUnix::new(state.join(SOCKET)), listener_socket()) else {
+        return false;
+    };
+    let result = net::connect(&probe, &addr);
+    matches!(result, Ok(()) | Err(rustix::io::Errno::AGAIN))
+}
+
+/// Every job the service holds, including waiting jobs that have no receipt yet.
+pub fn live_ids(state: &Path) -> Result<Vec<Uuid>> {
+    match send_control_optional(state, &ControlRequest::Status { token: None }) {
+        Ok(Some(ControlReply::Status(report))) => {
+            Ok(report.workloads.iter().map(|job| job.id).collect())
+        }
+        Ok(None) => Ok(Vec::new()),
+        Err(error) if nobody_listens(&error) => Ok(Vec::new()),
+        _ => anyhow::bail!(
+            "The Cede service did not list its jobs, so a short ID could name the wrong one. Use the full job ID."
+        ),
+    }
+}
+
+fn already_over(saved: &Receipt) -> Option<String> {
+    let what = match saved.outcome {
+        Outcome::Uncollected | Outcome::Queued { .. } => return None,
+        Outcome::Deferred { .. } | Outcome::Cancelled | Outcome::LaunchFailed => "never started",
+        Outcome::Exited { .. } | Outcome::Signaled { .. } => "already finished",
+    };
+    Some(format!("Job {} {what}. Nothing cancelled.", saved.id))
+}
+
+fn cancel_without_service(state: &Path, id: Uuid) -> anyhow::Error {
+    let stopped = "The Cede service is not running. Nothing cancelled.";
+    match read_receipt_file_if_present(&receipt_path(state, id), id) {
+        Ok(Some(saved)) => anyhow::anyhow!(already_over(&saved).unwrap_or_else(|| {
+            let next = if saved.service {
+                format!("Start cede serve, then run cede cancel {id} again.")
+            } else {
+                "It was started without --service, so stop it where you started it.".to_owned()
+            };
+            format!("{stopped} Job {id} may still be running. {next}")
+        })),
+        Ok(None) => anyhow::anyhow!("{stopped} Cede has no saved receipt for job {id}."),
+        Err(error) => anyhow::anyhow!("{stopped} {error:#}"),
+    }
 }
 
 fn read_owner_token(state: &Path) -> Result<String> {
@@ -588,16 +656,22 @@ pub fn request_cancel(
     expected_pid: Option<u32>,
     expected_start_ticks: Option<u64>,
 ) -> Result<CancelReport> {
-    let token = read_owner_token(state)?;
-    let reply = send_control(
-        state,
-        &ControlRequest::Cancel {
-            token,
-            id,
-            expected_pid,
-            expected_start_ticks,
-        },
-    )?;
+    let token = match read_owner_token(state) {
+        Ok(token) => token,
+        Err(_) if !is_listening(state) => return Err(cancel_without_service(state, id)),
+        Err(error) => return Err(error),
+    };
+    let request = ControlRequest::Cancel {
+        token,
+        id,
+        expected_pid,
+        expected_start_ticks,
+    };
+    let reply = match send_control_optional(state, &request) {
+        Ok(Some(reply)) => reply,
+        Err(error) if !nobody_listens(&error) => return Err(error),
+        _ => return Err(cancel_without_service(state, id)),
+    };
     match reply {
         ControlReply::Cancel(report) => Ok(report),
         ControlReply::Error(message) => anyhow::bail!("{message}"),
@@ -885,18 +959,17 @@ fn handle_control(payload: &[u8], service: &ServiceState) -> ControlReply {
                     "The cancel request is not authorised. Nothing cancelled.".to_owned(),
                 );
             }
-            match service
-                .runtime
-                .cancel(id, expected_pid, expected_start_ticks, &host, uid, now_ms)
-            {
+            let when = CancelIf::Identity {
+                pid: expected_pid,
+                start_ticks: expected_start_ticks,
+            };
+            match service.runtime.cancel(id, when, &host, uid, now_ms) {
                 Ok(Some(report)) => ControlReply::Cancel(report),
                 Ok(None) => {
                     let path = receipt_path(&service.dir, id);
                     match read_receipt_file_if_present(&path, id) {
-                        Ok(Some(saved)) if !matches!(saved.outcome, Outcome::Uncollected) => {
-                            ControlReply::Error(format!(
-                                "Workload {id} already finished. Nothing cancelled."
-                            ))
+                        Ok(Some(saved)) if let Some(message) = already_over(&saved) => {
+                            ControlReply::Error(message)
                         }
                         Err(error)
                             if error.is::<UnsupportedSchema>()
@@ -905,12 +978,23 @@ fn handle_control(payload: &[u8], service: &ServiceState) -> ControlReply {
                             ControlReply::Error(format!("{error} Nothing cancelled."))
                         }
                         _ => ControlReply::Error(format!(
-                            "Workload {id} is not active in this service. Nothing cancelled."
+                            "Job {id} is not active in this service. Nothing cancelled."
                         )),
                     }
                 }
                 Err(error) => ControlReply::Error(format!("{error:#}")),
             }
+        }
+        ControlRequest::CancelWaiting { token, id } if token_matches(Some(&token)) => {
+            let waiting = CancelIf::Waiting;
+            match service.runtime.cancel(id, waiting, &host, uid, now_ms) {
+                Ok(Some(report)) => ControlReply::Cancel(report),
+                Ok(None) => handle_control_inspect(service, &ctx, id, true, false),
+                Err(error) => ControlReply::Error(format!("{error:#}")),
+            }
+        }
+        ControlRequest::CancelWaiting { .. } => {
+            ControlReply::Error("The cancel request is not authorised.".to_owned())
         }
     }
 }

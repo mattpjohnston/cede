@@ -48,6 +48,9 @@ receipts from a fresh terminal with `cede status --recent`:
 ./target/debug/cede resume
 ```
 
+You can shorten `<id>` to its first 8 or more characters. If several jobs match,
+Cede lists them and stops.
+
 Add `--json` to any of those commands for machine-readable output. When a
 command with `--json` fails with an error before producing its report (for
 example a missing or invalid receipt, a bad state directory, or an unreachable
@@ -117,7 +120,8 @@ IDs.
   stopped or could not recheck host capacity (saved with `outcome.kind` set to
   `"deferred"` and `reason` set to `"aborted"`), a state directory error on
   `pause` or `resume`, a
-  missing or invalid receipt on `inspect` or `explain`, or `doctor` when the
+  missing or invalid receipt on `inspect` or `explain`, a short ID that matches
+  no job or several, or `doctor` when the
   Linux memory controller is not ready. For `cede serve`, exit `1` covers
   failures that a restart may fix: an active direct `cede run`, a missing
   memory controller or finite `memory.max` limit, a saved job that Cede cannot
@@ -126,9 +130,10 @@ IDs.
 - `2`: Invalid CLI arguments, such as `--need-mib 0`, `--limit-mib 0`,
   `--max-running` outside `1` to `64`, `--wait` with a nonzero duration without
   `--service`, `--stop-on-disconnect` without `--service`, `--recent 0`, or a
-  malformed receipt ID.
+  malformed ID or one shorter than 8 characters.
 - `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout` with
-  nothing started, or the started command itself exited 75. Owner pause, memory
+  nothing started, or the started command itself exited 75. In the second case,
+  the last line on stderr says so. Owner pause, memory
   guard pauses, host memory pressure, host disk pressure, and low free disk
   space also defer with reason `busy` and record the hold details in the
   optional `hold` field. This happens immediately, when a `--wait` deadline
@@ -265,6 +270,10 @@ a queued request from the queue so it never starts. Receipts record
 `stopped_on_disconnect: true` so they stay distinct from `cede cancel`. Cede
 never records a job that finishes on its own as stopped on disconnect. Without
 `--stop-on-disconnect`, a client disconnect leaves the job running.
+
+Ctrl-C while a job waits removes it from the queue, because it never started.
+Once the job starts, Ctrl-C disconnects the client and prints the job ID. A
+second Ctrl-C ends the client at once.
 
 When `NOTIFY_SOCKET` is set, `cede serve` sends `READY=1` only after startup
 recovery finishes and `owner.sock` accepts requests, and sends `STOPPING=1`

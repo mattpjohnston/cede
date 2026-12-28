@@ -277,7 +277,9 @@ seconds, and leaves the receipt unresolved until empty so a restart adopts the
 populated scope instead of dropping its reservation. For queued workloads,
 cancellation removes the waiting entry immediately before launch, rejects any
 `--expect-pid` or `--expect-start-ticks` filter, writes a final `cancelled`
-receipt, and reports state `cancelled`.
+receipt, and reports state `cancelled`. On Ctrl-C, the client sends a separate
+`CancelWaiting` request, which the owner thread honours only while the job is
+queued. An older service refuses it instead of stopping a running job.
 
 The service accepts only run protocol version 9 and control protocol version 6.
 Run version 9 carries a 1 byte flags field after the version byte. Bit 0

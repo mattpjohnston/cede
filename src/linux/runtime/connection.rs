@@ -793,7 +793,7 @@ fn finish_job(
         anyhow::bail!("{message}");
     };
     if matches!(outcome, SchedOutcome::Exited(_) | SchedOutcome::Signaled(_))
-        && let Some(notice) = last_saved_receipt.and_then(Receipt::format_termination_notice)
+        && let Some(notice) = last_saved_receipt.and_then(Receipt::format_end_notice)
     {
         announce(RunNotice::Diagnostic(&notice));
     }
