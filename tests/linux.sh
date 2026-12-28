@@ -1037,6 +1037,73 @@ grep -F 'systemctl --user set-property' "$state/bounded-serve.err" >/dev/null
 test ! -e "$bounded_svc/cede/owner.sock"
 echo 'PASS: cede serve refused to start inside a scope with its own memory limit'
 
+# A limit that appears on the service's own scope after admission must refuse
+# launch before exec so a sibling job scope cannot escape it.
+systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
+  --unit="$unit-svc-own-limit" -p RuntimeMaxSec=20s -- \
+  bash -euo pipefail -s -- "$bin" "$state" "$base_slice" "$unit-svc-own-limit.scope" <<'OWNLIMIT'
+bin=$1 state=$2 base_slice=$3 svc_unit=$4
+own_state="$state/svc-own-limit"
+mkdir -p "$own_state"
+export XDG_STATE_HOME=$own_state
+(cd / && exec "$bin" serve) >"$own_state/owner.log" 2>&1 &
+svc_pid=$!
+locker_pid=''
+cleanup_own() {
+  systemctl --user set-property --runtime "$svc_unit" MemoryMax=infinity 2>/dev/null || true
+  if [[ -n $locker_pid ]]; then
+    kill "$locker_pid" 2>/dev/null || true
+    wait "$locker_pid" 2>/dev/null || true
+  fi
+  kill "$svc_pid" 2>/dev/null || true
+  wait "$svc_pid" 2>/dev/null || true
+}
+trap cleanup_own EXIT
+for _ in {1..400}; do grep -q ready "$own_state/owner.log" && break; sleep .01; done
+
+python3 - "$own_state/cede" "$own_state/lock-held" "$own_state/lock-release" <<'PYEOF' &
+import fcntl, os, pathlib, sys, time
+
+state_dir, held_path, release_path = sys.argv[1:4]
+deadline = time.monotonic() + 15.0
+fd = os.open(state_dir, os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    pathlib.Path(held_path).write_text("locked\n", encoding="utf-8")
+    while not os.path.exists(release_path) and time.monotonic() < deadline:
+        time.sleep(0.01)
+finally:
+    os.close(fd)
+PYEOF
+locker_pid=$!
+for _ in {1..400}; do test -e "$own_state/lock-held" && break; sleep .01; done
+
+systemd-run --user --quiet --collect --scope --slice="$base_slice" -p RuntimeMaxSec=15s -- \
+  "$bin" run --service --need-mib 32 --limit-mib 128 -- touch "$own_state/unexpected" 2>"$own_state/job.err" &
+job_pid=$!
+saw_starting=0
+for _ in {1..400}; do
+  if "$bin" status --json | jq -e 'any(.workloads[]; .state == "starting")' >/dev/null; then
+    saw_starting=1
+    break
+  fi
+  sleep .01
+done
+test "$saw_starting" = 1
+
+systemctl --user set-property --runtime "$svc_unit" MemoryMax=24M
+touch "$own_state/lock-release"
+wait "$locker_pid"
+locker_pid=''
+rc=0; wait "$job_pid" || rc=$?
+test "$rc" = 1
+test ! -e "$own_state/unexpected"
+job_id=$(awk '/^cede: receipt / {print $3}' "$own_state/job.err")
+"$bin" inspect "$job_id" --json | jq -e '.outcome == {kind:"launch_failed"}' >/dev/null
+"$bin" status --json | jq -e '.total_reserved_bytes == 0' >/dev/null
+OWNLIMIT
+echo 'PASS: limit added to service scope after admission refused launch'
+
 # Creating a new scope from inside a bounded caller scope would make it a
 # sibling and drop the caller limit. Cede must refuse before launching or queueing.
 if "${scope[@]}" --unit="$unit-caller-scope" -- \
