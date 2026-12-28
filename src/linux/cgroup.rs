@@ -782,8 +782,11 @@ fn query_user_journal_termination(unit: &str, wait: Duration) -> Option<Terminat
         return None;
     };
     // The record can still arrive in what is left of the wait.
-    parse_journal_termination(&output, unit)
-        .or_else(|| poll_journalctl(&active, unit, started, wait, deadline))
+    let cause = parse_journal_termination(&output, unit);
+    if cause.is_some() || started.elapsed() + JOURNAL_RETRY >= wait {
+        return cause;
+    }
+    poll_journalctl(&active, unit, started, wait, deadline)
 }
 
 #[cfg(test)]
