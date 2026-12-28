@@ -751,6 +751,7 @@ fn build_live_status(
         permissions,
         workloads,
         omitted_unresolved_receipts: 0,
+        host_memory: None,
         recent: None,
     };
     append_unresolved_within_budget(
@@ -1789,6 +1790,7 @@ mod tests {
             permissions: vec![ActionPermission::Status],
             workloads: vec![live_view],
             omitted_unresolved_receipts: 0,
+            host_memory: None,
             recent: None,
         };
         let live_ids = HashSet::from([live_id]);

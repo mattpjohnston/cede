@@ -2,6 +2,7 @@ pub mod caller;
 pub mod cgroup;
 pub mod guard_proc;
 pub mod host;
+mod host_memory;
 mod process;
 mod runtime;
 pub mod scope;
@@ -974,6 +975,12 @@ fn supervise_direct(
 }
 
 pub fn status(state: &Path, recent_limit: Option<usize>) -> Result<StatusReport> {
+    let mut report = status_without_host_memory(state, recent_limit)?;
+    report.host_memory = Some(host_memory::read_host_memory(&report.workloads));
+    Ok(report)
+}
+
+fn status_without_host_memory(state: &Path, recent_limit: Option<usize>) -> Result<StatusReport> {
     let service_state = match service::query_status(state)? {
         service::StatusQuery::Live(mut report) => {
             if let Some(limit) = recent_limit {

@@ -533,6 +533,36 @@ adoption distinguishes service jobs from direct runs. `status`, `inspect`, and
 `explain` show a live paused job via an optional `paused` field without adding
 a new workload state.
 
+## Whole-host memory view
+
+On Linux, `cede status` prints a read-only whole-host memory block after Cede's
+workloads and adds raw byte counts under `host_memory` in `status --json`. The
+CLI collects this view itself under a 200 ms cap so it works whether `cede serve`
+is running, stopped, or unreachable. Collecting on the client leaves the Unix
+socket protocol and 2 MiB reply cap unchanged and stops a slow read from
+blocking `status`. Offline `status` on macOS and Windows omits `host_memory`.
+
+The collector reads `/proc/meminfo`, `/proc/swaps`, active `/dev/zram*`
+`mm_stat`, `/proc/self/mountinfo` with deduplicated `statvfs` on `tmpfs`, and
+`/sys/fs/cgroup`. It opens each file with `O_NOFOLLOW` so final-component
+symlinks are not followed, while parent directory symlinks in sysfs such as
+`/sys/block/zram0` are traversed. It never reads `/proc/<pid>` or hard-codes
+tool names. It rolls groups up by service or scope, stops at unit level under
+`/machine.slice/`, and escapes control characters. For groups with child memory
+groups, it reads both the parent's counters and the children so parent-only
+memory and swap appear under the parent. `cede_jobs` counts Cede-created scopes
+for service jobs and scoped `--limit-mib` runs; direct runs without
+`--limit-mib` stay in the group they run in. Any total with an unreadable or
+missing part is `null` in JSON and printed as "at least" or "unknown" in text,
+never `0`. Compressed swap totals stay `null` when `Zswap` or `Zswapped` is
+absent from `/proc/meminfo`. RAM buckets (`anon`, `Shmem`, zram
+`mem_used_total` and `Zswap`) are disjoint, and the rest is
+`unaccounted_bytes`. Cgroup v2 `memory.swap.current` includes swapped `tmpfs`
+and shared pages owned by live processes in that group, so those bytes appear in
+both `swap_including_files_bytes` and `files_in_memory.tmpfs_used_bytes`. Text
+output never adds those two numbers together. Cede reports swap outside the
+shown groups under `outside_groups_bytes` without claiming a cause.
+
 ## What Cede does not decide
 
 Cede schedules work on one host. It does not choose a model, provider or

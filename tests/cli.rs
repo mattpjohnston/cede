@@ -4270,3 +4270,234 @@ fn damaged_receipt_error_is_capped_in_status() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+fn run_hm(state: &Path, root: &Path, args: &[&str]) -> Vec<u8> {
+    let mut cmd = cede_cmd();
+    cmd.env("XDG_STATE_HOME", state)
+        .env("CEDE_TEST_HOST_MEMORY_ROOT", root);
+    let out = cmd.args(args).output().unwrap();
+    assert!(out.status.success(), "{args:?}");
+    out.stdout
+}
+
+#[cfg(target_os = "linux")]
+fn hm_json(state: &Path, root: &Path) -> serde_json::Value {
+    serde_json::from_slice(&run_hm(state, root, &["status", "--json"])).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn write_cg(cg: &Path, rel: &str, anon_m: u64, shmem_m: u64, swap_m: Option<u64>) {
+    let (mib, dir) = (1024u64 * 1024, cg.join(rel));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stat = format!("anon {}\nshmem {}\n", anon_m * mib, shmem_m * mib);
+    std::fs::write(dir.join("memory.stat"), stat).unwrap();
+    if let Some(val) = swap_m {
+        std::fs::write(dir.join("memory.swap.current"), format!("{}\n", val * mib)).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn seed_rolled_up_tree(root: &Path) {
+    // Duplicate device 0:52 for /tmp and /bind-tmp must count once.
+    std::fs::create_dir_all(root.join("proc/self")).unwrap();
+    std::fs::create_dir_all(root.join("sys/block/zram0")).unwrap();
+    std::fs::write(root.join("proc/meminfo"), "MemTotal: 33554432 kB\nMemAvailable: 8388608 kB\nShmem: 3145728 kB\nSwapTotal: 8388608 kB\nSwapFree: 0 kB\nZswap: 0 kB\nZswapped: 0 kB\n").unwrap();
+    let sw = "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t8388604\t8388604\t100\n";
+    std::fs::write(root.join("proc/swaps"), sw).unwrap();
+    std::fs::write(root.join("proc/self/mountinfo"), "44 42 0:29 / /dev/shm rw - tmpfs tmpfs rw\n63 45 0:52 / /tmp rw - tmpfs tmpfs rw\n64 45 0:52 / /bind-tmp rw - tmpfs tmpfs rw\n56 45 0:31 / /run rw - tmpfs tmpfs rw\n").unwrap();
+    std::fs::write(root.join("test.json"), r#"{"statvfs":{"/tmp":{"used_bytes":7516192768,"total_bytes":17179869184},"/dev/shm":{"used_bytes":52428800,"total_bytes":17179869184},"/run":{"used_bytes":2097152,"total_bytes":4294967296}}}"#).unwrap();
+    let mm = "8589934592 4294967296 4400000000 0 4400000000\n";
+    std::fs::write(root.join("sys/block/zram0/mm_stat"), mm).unwrap();
+    let (cg, us) = (root.join("sys/fs/cgroup"), "user.slice/user-1000.slice");
+    let uu = format!("{us}/user@1000.service");
+    let job = format!("{uu}/cede.slice/cede-10000000-0000-4000-8000-000000000001.scope");
+    let hub = format!("{uu}/app.slice/hub.service");
+    let vm = "machine.slice/machine-qemu-1-dev\\x2dvm.scope";
+    let emu = format!("{vm}/libvirt/emulator");
+    let sess = format!("{us}/session-7.scope");
+    for (rel, anon, sh, sw) in [
+        ("", 0, 0, None),
+        (job.as_str(), 1024, 100, Some(10)),
+        (hub.as_str(), 5120, 2048, Some(4096)),
+        (vm, 3072, 0, Some(0)),
+        (emu.as_str(), 3072, 0, Some(0)),
+        (sess.as_str(), 500, 0, Some(100)),
+        ("system.slice/svc-a.service", 400, 0, Some(0)),
+        ("system.slice/svc-b.service", 300, 0, Some(0)),
+        ("system.slice/svc-c.service", 200, 0, Some(0)),
+        ("system.slice/tiny.service", 30, 0, Some(10)),
+        ("system.slice/ctrl\x1b[31m\x07.service", 80, 0, Some(0)),
+    ] {
+        write_cg(&cg, rel, anon, sh, sw);
+    }
+    let lfs = [(2048, 500), (1536, 400), (1024, 300), (400, 100), (112, 50)];
+    for (idx, (anon, sw)) in lfs.into_iter().enumerate() {
+        write_cg(&cg, &format!("{hub}/leaf-{}", idx + 1), anon, 1, Some(sw));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn status_reports_rolled_up_host_memory_from_fake_tree() {
+    use serde_json::json;
+    let (state, fake) = (tempdir().unwrap(), tempdir().unwrap());
+    let (dir, root) = (state.path().join("cede"), fake.path());
+    std::fs::create_dir(&dir).unwrap();
+    let (mib, gib) = (1024u64 * 1024, 1024u64 * 1024 * 1024);
+    let rid = "92000000-0000-4000-8000-000000000001";
+    let uncol = json!({"kind": "uncollected"});
+    write_offline_receipt(&dir, rid, 1_700_000_001_000, 16 * mib, &uncol);
+    seed_rolled_up_tree(root);
+    let val = hm_json(state.path(), root);
+    let hm = &val["host_memory"];
+    let res = cede::host_reserve_bytes(32 * gib);
+    let unacc = 24 * gib - (gib + 9702 * mib + 3 * gib + 4_400_000_000);
+    let cj = json!({"count": 1, "private_bytes": gib, "swap_including_files_bytes": 10 * mib});
+    let rem =
+        json!({"count": 1, "private_bytes": 30 * mib, "swap_including_files_bytes": 10 * mib});
+    let sw = json!({"total_bytes": 8 * gib, "used_bytes": 8 * gib, "compressed_orig_bytes": 8 * gib, "compressed_ram_bytes": 4_400_000_000u64, "outside_groups_bytes": 8 * gib - 4216 * mib});
+    assert_eq!(hm["cede_jobs"], cj);
+    assert_eq!(hm["other_groups"]["remaining"], rem);
+    assert_eq!(hm["swap"], sw);
+    for (ptr, exp) in [
+        ("/total_bytes", 32 * gib),
+        ("/available_bytes", 8 * gib),
+        ("/reserve_bytes", res),
+        ("/free_for_new_work_bytes", 8 * gib - res),
+        ("/in_use_bytes", 24 * gib),
+        ("/unaccounted_bytes", unacc),
+        ("/files_in_memory/in_ram_bytes", 3 * gib),
+        ("/files_in_memory/tmpfs_used_bytes", 7 * gib + 52 * mib),
+        ("/other_groups/count", 8),
+        ("/other_groups/private_bytes", 9702 * mib),
+        ("/other_groups/groups/0/private_bytes", 5 * gib),
+        ("/other_groups/groups/0/swap_including_files_bytes", 4 * gib),
+        ("/other_groups/groups/0/leaf_count", 5),
+        ("/other_groups/groups/0/remainder/private_bytes", 0),
+        (
+            "/other_groups/groups/0/remainder/swap_including_files_bytes",
+            2746 * mib,
+        ),
+    ] {
+        assert_eq!(hm.pointer(ptr).unwrap(), exp, "{ptr}");
+    }
+    let gs = hm["other_groups"]["groups"].as_array().unwrap();
+    assert!(gs.len() == 7 && gs[0]["leaves"].as_array().unwrap().len() == 5);
+    assert!(gs[0]["name"] == "hub.service" && gs[1]["kind"] == "vm" && gs[1]["name"] == "dev-vm");
+    let ctrl = gs
+        .iter()
+        .find(|grp| grp["private_bytes"] == 80 * mib)
+        .unwrap();
+    let cname = ctrl["name"].as_str().unwrap();
+    assert!(!cname.chars().any(char::is_control) && cname.contains("\\u{1b}"));
+    let text = String::from_utf8(run_hm(state.path(), root, &["status"])).unwrap();
+    assert!(!text.chars().any(|ch| ch.is_control() && ch != '\n'));
+    let (w_pos, hm_pos) = (text.find(rid).unwrap(), text.find("Host memory:").unwrap());
+    assert!(w_pos < hm_pos, "host memory must follow Cede jobs:\n{text}");
+    let blk = &text[hm_pos..];
+    let lines: Vec<&str> = blk.lines().collect();
+    assert!(lines.iter().all(|ln| ln.chars().count() <= 80), "{blk}");
+    assert!(lines[0].contains("free for new work"));
+    assert!(lines.iter().any(|ln| ln.starts_with("Unaccounted memory:")));
+    for item in "Cede jobs:|Direct runs without --limit-mib count in the group they run in.|hub.service|in RAM|leaf-1|leaf-3|2 others inside it|the rest of this group|vm dev-vm|svc-b.service|3 smaller groups|not tied to the groups shown.|/tmp".split('|') {
+        assert!(blk.contains(item), "missing {item}:\n{blk}");
+    }
+    for item in [
+        "leaf-4",
+        "svc-c.service",
+        "(34359738368 bytes)",
+        "ended processes",
+        "other leaves",
+        "cgroup",
+    ] {
+        assert!(!blk.contains(item), "unexpected {item}:\n{blk}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn status_host_memory_handles_unknowns_unreadable_groups_and_timeout() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let (state, fake) = (tempdir().unwrap(), tempdir().unwrap());
+    let root = fake.path();
+    fs::create_dir_all(root.join("proc/self")).unwrap();
+    fs::write(root.join("proc/meminfo"), "MemTotal: 16777216 kB\nMemAvailable: 2097152 kB\nShmem: 1048576 kB\nSwapTotal: 4194304 kB\nSwapFree: 2097152 kB\n").unwrap();
+    let sw = "Filename\tType\tSize\tUsed\tPriority\n/dev/sda2\tpartition\t4194304\t2097152\t-2\n";
+    let mnt = "63 45 0:52 / /tmp rw - tmpfs tmpfs rw\n64 45 0:53 / /locked rw - tmpfs tmpfs rw\n";
+    fs::write(root.join("proc/swaps"), sw).unwrap();
+    fs::write(root.join("proc/self/mountinfo"), mnt).unwrap();
+    fs::write(root.join("test.json"), r#"{"statvfs":{"/tmp":{"used_bytes":536870912,"total_bytes":4294967296},"/locked":{"error":"Permission denied"}}}"#).unwrap();
+    let cg = root.join("sys/fs/cgroup");
+    write_cg(&cg, "system.slice/ok.service", 200, 0, None);
+    let cede_denied = cg.join("user.slice/user-1000.slice/user@1000.service/cede.slice/cede-20000000-0000-4000-8000-000000000002.scope");
+    write_cg(
+        &cg,
+        "user.slice/user-1000.slice/user@1000.service/cede.slice/cede-20000000-0000-4000-8000-000000000002.scope",
+        100,
+        0,
+        Some(0),
+    );
+    fs::create_dir_all(cg.join("system.slice/nostat.service")).unwrap();
+    fs::write(
+        cg.join("system.slice/nostat.service/cgroup.events"),
+        "populated 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&cede_denied, fs::Permissions::from_mode(0o000)).unwrap();
+    let val = hm_json(state.path(), root);
+    let txt = String::from_utf8(run_hm(state.path(), root, &["status"])).unwrap();
+    let _ = fs::set_permissions(&cede_denied, fs::Permissions::from_mode(0o700));
+    let hm = &val["host_memory"];
+    assert_eq!(hm["free_for_new_work_bytes"], 0);
+    for ptr in "/cede_jobs/count,/cede_jobs/private_bytes,/cede_jobs/swap_including_files_bytes,/other_groups/count,/other_groups/private_bytes,/other_groups/swap_including_files_bytes,/other_groups/remaining/count,/other_groups/groups/0/swap_including_files_bytes,/files_in_memory/tmpfs_used_bytes,/swap/compressed_orig_bytes,/swap/compressed_ram_bytes,/swap/outside_groups_bytes,/unaccounted_bytes".split(',') {
+        assert!(hm.pointer(ptr).unwrap().is_null(), "{ptr}");
+    }
+    let bad_paths: Vec<&str> = hm["unreadable_groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["path"].as_str())
+        .collect();
+    assert!(bad_paths.contains(&"/system.slice/nostat.service"));
+    assert!(
+        bad_paths
+            .iter()
+            .any(|p| p.ends_with("cede-20000000-0000-4000-8000-000000000002.scope"))
+    );
+    assert_eq!(
+        hm["files_in_memory"]["unreadable_mounts"][0]["path"],
+        "/locked"
+    );
+    let blk = &txt[txt.find("Host memory:").unwrap()..];
+    assert!(blk.lines().all(|ln| ln.chars().count() <= 80), "{blk}");
+    for item in [
+        "Cede jobs: unknown.",
+        "Tmpfs holds at least 512 MiB; 1 mount unreadable.",
+        "Swap uses 2 GiB of 4 GiB.",
+        "Unaccounted memory: unknown.",
+        "Cede could not read 2 groups",
+    ] {
+        assert!(blk.contains(item), "missing {item}:\n{blk}");
+    }
+    for item in ["compressed", "cgroup", "Cede jobs: 0"] {
+        assert!(!blk.contains(item), "unexpected {item}:\n{blk}");
+    }
+    fs::write(root.join("test.json"), r#"{"budget_ms":30,"delay_ms":800}"#).unwrap();
+    let t0 = Instant::now();
+    let tval = hm_json(state.path(), root);
+    assert!(t0.elapsed() < Duration::from_millis(450) && tval["service_state"] == "stopped");
+    assert!(
+        tval["host_memory"]["truncated"] == true
+            && tval["host_memory"]["unaccounted_bytes"].is_null()
+    );
+    let timeout_txt = String::from_utf8(run_hm(state.path(), root, &["status"])).unwrap();
+    assert!(timeout_txt.contains("stopped at 200 ms"));
+    let real = run_cede(state.path(), &["status", "--json"]);
+    let rhm = &serde_json::from_slice::<serde_json::Value>(&real.stdout).unwrap()["host_memory"];
+    let total = rhm["total_bytes"].as_u64().unwrap();
+    assert!(total > 0 && rhm["available_bytes"].as_u64().unwrap() <= total);
+    assert!(
+        rhm["reserve_bytes"] == cede::host_reserve_bytes(total) && rhm.get("truncated").is_none()
+    );
+}
