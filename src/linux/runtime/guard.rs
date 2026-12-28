@@ -7,12 +7,15 @@ use rustix::{
     event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
     io::{Errno, read, write},
+    net::{SendFlags, send},
     process::{Pid, Signal, kill_process, setpgid},
+    stdio::stderr,
     time::Timespec,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
-    os::fd::OwnedFd,
+    fmt,
+    os::fd::{BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -28,6 +31,44 @@ const RESTART_BACKOFF: Duration = Duration::from_millis(100);
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 const REMOVE_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_GUARD_WARN_BYTES: usize = 4096;
+
+/// Write one guard warning line without blocking on a full stderr pipe or
+/// changing fd 2's flags; drops the line if stderr cannot accept it.
+fn write_fd_nonblocking(fd: BorrowedFd<'_>, args: fmt::Arguments<'_>) {
+    static LOCK: Mutex<()> = Mutex::new(());
+    const ZERO: Timespec = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+
+    let mut line = format!("{args}");
+    if line.len() >= MAX_GUARD_WARN_BYTES {
+        line.truncate(line.floor_char_boundary(MAX_GUARD_WARN_BYTES - 1));
+    }
+    line.push('\n');
+    let bytes = line.as_bytes();
+    let _guard = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !matches!(
+        send(fd, bytes, SendFlags::DONTWAIT | SendFlags::NOSIGNAL),
+        Err(Errno::NOTSOCK)
+    ) {
+        return;
+    }
+    let mut pfd = [PollFd::new(&fd, PollFlags::OUT)];
+    if matches!(poll(&mut pfd, Some(&ZERO)), Ok(n) if n > 0)
+        && pfd[0].revents().contains(PollFlags::OUT)
+        && !pfd[0].revents().intersects(PollFlags::ERR | PollFlags::HUP)
+    {
+        let _ = write(fd, bytes);
+    }
+}
+
+fn write_stderr_nonblocking(args: fmt::Arguments<'_>) {
+    write_fd_nonblocking(stderr(), args);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RemoveWait {
@@ -79,7 +120,7 @@ impl GuardHandle {
         }
         seen.push_back(id);
         drop(seen);
-        crate::stderr::write_line(format_args!(
+        write_stderr_nonblocking(format_args!(
             "cede: The memory guard did not confirm removing job {uuid} within 1 s."
         ));
         true
@@ -346,13 +387,14 @@ fn handle_guard_line(
         .and_then(|s| Uuid::parse_str(s.trim()).ok())
     {
         let id = JobId(id.as_u128());
+        let _ = owner_tx.send(OwnerMessage::GuardRemoved { id, at_ms });
         if let Some(pending) = pending_removals.remove(&id) {
             for tx in pending.acks {
                 let _ = tx.send(RemoveWait::Confirmed);
             }
         }
     } else if let Some(msg) = line.strip_prefix("error ") {
-        crate::stderr::write_line(format_args!("cede: guard: {}", msg.trim()));
+        write_stderr_nonblocking(format_args!("cede: guard: {}", msg.trim()));
     }
 }
 
@@ -525,7 +567,7 @@ fn supervisor_loop(
             } else {
                 disabled = true;
                 let msg = "It stopped too many times, so the service is carrying on without it.";
-                crate::stderr::write_line(format_args!(
+                write_stderr_nonblocking(format_args!(
                     "cede: The memory guard is not running. {msg}"
                 ));
                 health = GuardHealth {
@@ -903,5 +945,23 @@ done"#,
             done_rx.recv_timeout(Duration::from_secs(3)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn nonblocking_stderr_write_drops_when_pipe_is_full() {
+        use std::os::fd::AsFd;
+        let (rd, wr) = std::io::pipe().unwrap();
+        fcntl_setfl(&rd, fcntl_getfl(&rd).unwrap() | OFlags::NONBLOCK).unwrap();
+        write_fd_nonblocking(wr.as_fd(), format_args!("hello"));
+        let mut buf = [0u8; 16];
+        let n = read(&rd, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hello\n");
+        let orig = fcntl_getfl(&wr).unwrap();
+        fcntl_setfl(&wr, orig | OFlags::NONBLOCK).unwrap();
+        while write(&wr, &[b'x'; 4096]).is_ok() {}
+        fcntl_setfl(&wr, orig).unwrap();
+        let started = Instant::now();
+        write_fd_nonblocking(wr.as_fd(), format_args!("must not block"));
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 }

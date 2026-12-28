@@ -467,15 +467,19 @@ never registers a job while the scope helper still waits for `GO`. When a job
 cancels, tears down, or exits, the worker or cancel thread sends `remove <id>`.
 The guard accepts only verified `cede-<id>.scope` paths under the user's slice
 tree and opens `cgroup.freeze`, `cgroup.kill`, and `memory.current` once per
-scope. It never touches agent sessions, virtual machines, or anything outside
-those scopes. When a job is added and should not be paused, the guard writes
-`0` to `cgroup.freeze` first and retries on later ticks if that write fails, so
-a replacement guard starts from a known unpaused state. Before answering
-`removed <id>`, the guard thaws the job and forgets it. Cancel, teardown, and
-final receipt collection wait up to 1 s for `removed <id>` off the owner
-thread, end the wait at once if the guard is dead, and thaw the scope again
-after the wait. If `removed <id>` does not arrive within 1 s, the service
-prints one notice with the job ID on stderr. When `removed <id>` times out or
+scope. It skips a scope that already ended without logging an error. It never
+touches agent sessions, virtual machines, or anything outside those scopes. When
+a job is added and should not be paused, the guard writes `0` to `cgroup.freeze`
+first and retries on later ticks if that write fails, so a replacement guard
+starts from a known unpaused state. Before answering `removed <id>`, the guard
+thaws the job and forgets it. When the owner starts cancel or teardown, it
+queues `remove <id>` at once and keeps any `memory_guard` hold active until
+`removed <id>` arrives, the guard dies, or cancel signaling finishes. Cancel,
+teardown, and final receipt collection wait up to 1 s for `removed <id>` off
+the owner thread, end the wait at once if the guard is dead, and thaw the scope
+again after the wait. If `removed <id>` does not arrive within 1 s, the service
+writes one notice with the job ID to stderr without blocking if stderr is a full
+pipe. When `removed <id>` times out or
 the guard dies without confirming removal, the saved receipt leaves out the
 `guard` field rather than claiming `stopped: false`. Final receipt collection
 decides `owner_cancel` from whether cancel was already requested when the

@@ -239,6 +239,10 @@ pub(super) enum OwnerMessage {
         id: JobId,
         at_ms: u64,
     },
+    GuardRemoved {
+        id: JobId,
+        at_ms: u64,
+    },
     GuardDied {
         at_ms: u64,
     },

@@ -1071,22 +1071,24 @@ struct GuardedTestJob {
     stop_fd: Arc<OwnedFd>,
     cancel_requested: Arc<AtomicBool>,
     guard_handle: super::guard::GuardHandle,
+    sampler_rx: mpsc::Receiver<SamplerMessage>,
     job_rx: mpsc::Receiver<JobCommand>,
     owner_tx: mpsc::Sender<OwnerMessage>,
     owner_thread: thread::JoinHandle<()>,
+    owner_done: mpsc::Receiver<()>,
     guard_done: mpsc::Receiver<()>,
 }
 
-fn spawn_guarded_owner(
-    fake_root: &Path,
-    guard_body: &str,
-) -> (
-    mpsc::Sender<OwnerMessage>,
-    mpsc::Receiver<SamplerMessage>,
-    super::guard::GuardHandle,
-    thread::JoinHandle<()>,
-    mpsc::Receiver<()>,
-) {
+struct GuardedOwner {
+    owner_tx: mpsc::Sender<OwnerMessage>,
+    sampler_rx: mpsc::Receiver<SamplerMessage>,
+    guard_handle: super::guard::GuardHandle,
+    owner_thread: thread::JoinHandle<()>,
+    owner_done: mpsc::Receiver<()>,
+    guard_done: mpsc::Receiver<()>,
+}
+
+fn spawn_guarded_owner(fake_root: &Path, guard_body: &str) -> GuardedOwner {
     use std::os::unix::fs::PermissionsExt;
 
     let script = fake_root.join(format!("guard-{}.sh", Uuid::new_v4()));
@@ -1102,6 +1104,7 @@ fn spawn_guarded_owner(
         super::guard::start_guard_supervisor(script, owner_tx.clone()).unwrap();
     let shared_guard_health = Arc::new(Mutex::new(Some(initial_health.clone())));
     let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+    let (owner_done_tx, owner_done) = mpsc::sync_channel::<()>(0);
     let startup = super::StartupAdoption {
         jobs: Vec::new(),
         guard: Some(guard_handle.clone()),
@@ -1122,14 +1125,29 @@ fn spawn_guarded_owner(
             Some(startup),
             CleanupTestConfig::default(),
         );
+        drop(owner_done_tx);
     });
-    let _ = ready_rx.recv();
-    (owner_tx, sampler_rx, guard_handle, owner_thread, guard_done)
+    let disc = Err(mpsc::RecvTimeoutError::Disconnected);
+    assert_eq!(ready_rx.recv_timeout(TIMEOUT), disc);
+    GuardedOwner {
+        owner_tx,
+        sampler_rx,
+        guard_handle,
+        owner_thread,
+        owner_done,
+        guard_done,
+    }
 }
 
 fn start_guarded_test_job(fake_root: &Path, guard_body: &str, child_sh: &str) -> GuardedTestJob {
-    let (owner_tx, sampler_rx, guard_handle, owner_thread, guard_done) =
-        spawn_guarded_owner(fake_root, guard_body);
+    let GuardedOwner {
+        owner_tx,
+        sampler_rx,
+        guard_handle,
+        owner_thread,
+        owner_done,
+        guard_done,
+    } = spawn_guarded_owner(fake_root, guard_body);
     let uuid = Uuid::new_v4();
     let scope = format!("/fake/cede-{uuid}.scope");
     let cgroup = make_fake_empty_cgroup(fake_root, &scope);
@@ -1208,9 +1226,11 @@ fn start_guarded_test_job(fake_root: &Path, guard_body: &str, child_sh: &str) ->
         stop_fd,
         cancel_requested,
         guard_handle,
+        sampler_rx,
         job_rx,
         owner_tx,
         owner_thread,
+        owner_done,
         guard_done,
     }
 }
@@ -1260,6 +1280,8 @@ fn watch_and_finish_guarded_job(mut job: GuardedTestJob) -> crate::receipt::Rece
     });
     let _ = job.owner_tx.send(OwnerMessage::ServiceStop);
     drop(job.owner_tx);
+    let disc = Err(mpsc::RecvTimeoutError::Disconnected);
+    assert_eq!(job.owner_done.recv_timeout(TIMEOUT), disc);
     job.owner_thread.join().unwrap();
     let _ = job.guard_done.recv_timeout(Duration::from_secs(3));
     receipt
@@ -1348,6 +1370,77 @@ fn removed_timeout_omits_unknown_guard_field_from_receipt() {
     ));
     let receipt = watch_and_finish_guarded_job(job);
     assert_eq!(receipt.guard, None);
+}
+
+#[test]
+fn cancelling_last_paused_job_notifies_guard_immediately_and_holds_queue_until_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (seen, allow) = (dir.path().join("seen"), dir.path().join("allow"));
+    let body = format!(
+        "printf 'ready locked=false psi=ok\\n'\n\
+         while IFS= read -r l; do case \"$l\" in\n\
+           add\\ *) printf 'paused %s\\n' \"$(printf '%s' \"$l\" | awk '{{print $2}}')\" ;;\n\
+           remove\\ *) touch '{}'; n=0; while [ ! -f '{}' ] && [ $n -lt 500 ]; do sleep 0.01; n=$((n+1)); done; printf 'removed %s\\n' \"${{l#remove }}\" ;;\n\
+         esac; done",
+        seen.display(),
+        allow.display()
+    );
+    let mut job = start_guarded_test_job(dir.path(), &body, "sleep 20");
+    let diag = job.job_rx.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(diag, JobCommand::Diagnostic(m) if m.contains("Paused")));
+    let send = || {
+        let g = recv_sample_gen(&job.sampler_rx);
+        let sample = make_memory_sample("/user.slice", 128, None, 0);
+        send_sample(&job.owner_tx, g, sample, true, boottime_nanos());
+    };
+    let (id2, rx2) = submit_job(&job.owner_tx, 2, Uuid::new_v4(), 16, 10_000, "/user.slice");
+    send();
+    let queued = rx2.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(queued, JobCommand::Queued(_)));
+    let (control_tx, cancel_rx) = mpsc::channel();
+    job.owner_tx
+        .send(OwnerMessage::CancelRequested {
+            reply: ReplyId(77),
+            id: job.id,
+            pid: None,
+            start_ticks: None,
+            boot_ns: boottime_nanos(),
+            host: "test-host".to_owned(),
+            actor: 1000,
+            now_ms: 5_000,
+            control_tx,
+        })
+        .unwrap();
+    let sig = cancel_rx.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(sig, ControlAction::SignalScope { .. }));
+    let dl = Instant::now() + Duration::from_secs(1);
+    while !seen.exists() && Instant::now() < dl {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(seen.exists());
+    assert!(
+        job.sampler_rx
+            .recv_timeout(Duration::from_millis(200))
+            .is_err()
+    );
+    fs::write(&allow, "").unwrap();
+    send();
+    let prep = rx2.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(prep, JobCommand::PrepareScope { .. }));
+    // Release Preparing (no mock connection owns id2) so ServiceStop exits cleanly.
+    let _ = job.owner_tx.send(OwnerMessage::WorkerDied(id2));
+    let _ = job.owner_tx.send(OwnerMessage::ServiceStop);
+    drop(job.owner_tx);
+    let mut child = job.child.take().unwrap();
+    let _ = child.kill();
+    let dl = Instant::now() + TIMEOUT;
+    while child.try_wait().ok().flatten().is_none() && Instant::now() < dl {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let disc = Err(mpsc::RecvTimeoutError::Disconnected);
+    assert_eq!(job.owner_done.recv_timeout(TIMEOUT), disc);
+    job.owner_thread.join().unwrap();
+    assert_eq!(job.guard_done.recv_timeout(TIMEOUT), disc);
 }
 
 fn cancel_queued_job(
