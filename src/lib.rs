@@ -302,13 +302,21 @@ pub const MAX_WAIT_MS: u64 = 24 * 60 * 60 * 1_000;
 /// request before a fairness barrier stops further bypassing.
 pub const MAX_QUEUE_BYPASSES: u32 = 1;
 
-/// Default host PSI full avg10 thresholds (hundredths of a percent) and disk floor.
+/// Default host PSI full avg10 thresholds (hundredths of a percent), host
+/// memory reserve percentage, and disk floor.
+pub const HOST_RESERVE_PCT: u64 = 15;
 pub const MEM_HOLD_BPS: u16 = 2_000;
 pub const MEM_RESUME_BPS: u16 = 1_000;
 pub const IO_HOLD_BPS: u16 = 6_000;
 pub const IO_RESUME_BPS: u16 = 3_000;
 pub const DISK_FLOOR_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const DISK_FLOOR_PCT: u64 = 5;
+
+/// Host memory reserve held back from admission and used by the memory guard.
+#[must_use]
+pub const fn host_reserve_bytes(total_memory_bytes: u64) -> u64 {
+    total_memory_bytes / 100 * HOST_RESERVE_PCT
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiskSpace {

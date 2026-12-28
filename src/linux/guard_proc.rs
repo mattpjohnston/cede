@@ -5,8 +5,8 @@ use super::scope;
 use anyhow::Result;
 use cede::{
     guard::{
-        GuardAction, GuardOps, GuardState, MIN_STOP_BYTES, PsiWindow, StallReading, TICK_MS,
-        parse_psi_full_total_us,
+        GuardAction, GuardOps, GuardState, MIN_STOP_BYTES, MemoryLevel, PsiWindow, StallReading,
+        TICK_MS, parse_meminfo_level, parse_psi_full_total_us,
     },
     scheduler::JobId,
 };
@@ -287,6 +287,10 @@ mod test_override {
     struct FileOverrides {
         #[serde(rename = "guard_stall_pct")]
         stall_pct: Option<Val<f64>>,
+        #[serde(rename = "guard_stall_5s_pct")]
+        stall_5s_pct: Option<f64>,
+        #[serde(rename = "guard_mem_low")]
+        mem_low: Option<bool>,
         #[serde(rename = "guard_min_stop_bytes")]
         min_stop_bytes: Option<u64>,
         #[serde(default, rename = "guard_kill_self_after_kill")]
@@ -299,6 +303,8 @@ mod test_override {
     }
     pub struct GuardOverride {
         pub stall: StallOverride,
+        pub stall_5s_pct: Option<u8>,
+        pub mem_low: Option<bool>,
         pub min_stop_bytes: Option<u64>,
         pub kill_self_after_kill: bool,
     }
@@ -316,24 +322,28 @@ mod test_override {
             else {
                 return GuardOverride {
                     stall: StallOverride::None,
+                    stall_5s_pct: None,
+                    mem_low: None,
                     min_stop_bytes: None,
                     kill_self_after_kill: false,
                 };
             };
+            let parse_pct = |v: f64| -> Option<u8> {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                (v.is_finite() && (0.0..=100.0).contains(&v)).then(|| v.round() as u8)
+            };
             let stall = match parsed.stall_pct {
                 None => StallOverride::None,
                 Some(Val::Err { error }) => StallOverride::Unavailable(error),
-                Some(Val::Ok(v)) if v.is_finite() && (0.0..=100.0).contains(&v) =>
-                {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    StallOverride::Pct(v.round() as u8)
-                }
-                Some(Val::Ok(_)) => {
-                    StallOverride::Unavailable("Invalid test stall reading.".to_owned())
-                }
+                Some(Val::Ok(v)) => match parse_pct(v) {
+                    Some(pct) => StallOverride::Pct(pct),
+                    None => StallOverride::Unavailable("Invalid test stall reading.".to_owned()),
+                },
             };
             GuardOverride {
                 stall,
+                stall_5s_pct: parsed.stall_5s_pct.and_then(parse_pct),
+                mem_low: parsed.mem_low,
                 min_stop_bytes: parsed.min_stop_bytes,
                 kill_self_after_kill: parsed.kill_self_after_kill,
             }
@@ -343,8 +353,10 @@ mod test_override {
 
 struct PsiSource {
     fd: Option<OwnedFd>,
+    meminfo_fd: Option<OwnedFd>,
     init_err: Option<String>,
     buf: [u8; 512],
+    meminfo_buf: [u8; 4096],
     #[cfg(debug_assertions)]
     overrides: test_override::OverrideState,
 }
@@ -366,6 +378,12 @@ impl PsiSource {
                 Some(format!("Cannot read /proc/pressure/memory: {err}.")),
             ),
         };
+        let meminfo_fd = open(
+            "/proc/meminfo",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok();
         #[cfg(debug_assertions)]
         let overrides = test_override::OverrideState::from_env();
         #[cfg(debug_assertions)]
@@ -379,13 +397,25 @@ impl PsiSource {
         (
             Self {
                 fd,
+                meminfo_fd,
                 init_err,
                 buf: [0u8; 512],
+                meminfo_buf: [0u8; 4096],
                 #[cfg(debug_assertions)]
                 overrides,
             },
             startup_err,
         )
+    }
+
+    fn sample_mem_level(&mut self) -> MemoryLevel {
+        let Some(ref fd) = self.meminfo_fd else {
+            return MemoryLevel::Low;
+        };
+        pread(fd, &mut self.meminfo_buf, 0)
+            .ok()
+            .and_then(|n| std::str::from_utf8(&self.meminfo_buf[..n]).ok())
+            .map_or(MemoryLevel::Low, parse_meminfo_level)
     }
 
     fn sample(
@@ -394,38 +424,58 @@ impl PsiSource {
         window: &mut PsiWindow,
         state: &mut GuardState,
         handles: &mut GuardHandles,
-    ) -> (StallReading, Option<String>) {
+    ) -> (StallReading, MemoryLevel, Option<String>) {
         #[cfg(debug_assertions)]
-        {
+        let mem_override = {
             let ov = self.overrides.read();
             state.set_min_stop_bytes(ov.min_stop_bytes.unwrap_or(MIN_STOP_BYTES));
             handles.kill_self_after_kill = ov.kill_self_after_kill;
+            let mem = ov.mem_low.map(|low| {
+                if low {
+                    MemoryLevel::Low
+                } else {
+                    MemoryLevel::AboveReserve
+                }
+            });
             match ov.stall {
-                test_override::StallOverride::None => {}
-                test_override::StallOverride::Pct(p) => return (StallReading::Pct(p), None),
+                test_override::StallOverride::None => mem,
+                test_override::StallOverride::Pct(p) => {
+                    let level = mem.unwrap_or_else(|| self.sample_mem_level());
+                    let long = ov.stall_5s_pct.unwrap_or(p);
+                    return (StallReading::Pct { short: p, long }, level, None);
+                }
                 test_override::StallOverride::Unavailable(msg) => {
                     window.reset();
-                    return (StallReading::Failed, Some(msg));
+                    return (
+                        StallReading::Failed,
+                        mem.unwrap_or(MemoryLevel::Low),
+                        Some(msg),
+                    );
                 }
             }
-        }
+        };
         #[cfg(not(debug_assertions))]
-        let _ = (state, handles);
+        let mem_override: Option<MemoryLevel> = {
+            let _ = (state, handles);
+            None
+        };
+        let level = mem_override.unwrap_or_else(|| self.sample_mem_level());
         if let Some(ref fd) = self.fd {
             if let Some(total) = pread(fd, &mut self.buf, 0)
                 .ok()
                 .and_then(|n| parse_psi_full_total_us(std::str::from_utf8(&self.buf[..n]).ok()?))
             {
-                (window.push(tick_now, total), None)
+                (window.push(tick_now, total), level, None)
             } else {
                 window.reset();
                 (
                     StallReading::Failed,
+                    level,
                     Some("Cannot read /proc/pressure/memory.".to_owned()),
                 )
             }
         } else {
-            (StallReading::Failed, self.init_err.clone())
+            (StallReading::Failed, level, self.init_err.clone())
         }
     }
 }
@@ -662,9 +712,10 @@ pub fn run() -> Result<u8> {
             continue;
         }
         next_tick = tick_now.saturating_add(TICK_MS);
-        let (reading, fail_msg) = psi.sample(tick_now, &mut psi_window, &mut state, &mut handles);
+        let (reading, mem_level, fail_msg) =
+            psi.sample(tick_now, &mut psi_window, &mut state, &mut handles);
         actions.clear();
-        state.tick_into(tick_now, reading, &mut handles, &mut actions);
+        state.tick_into(tick_now, reading, mem_level, &mut handles, &mut actions);
         for action in actions.drain(..) {
             match action {
                 GuardAction::Pause(id) => {
