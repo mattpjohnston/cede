@@ -29,7 +29,6 @@ use rustix::{
 };
 use std::{
     collections::VecDeque,
-    io::Write,
     num::NonZeroU64,
     os::{fd::OwnedFd, unix::process::ExitStatusExt},
     path::Path,
@@ -802,7 +801,7 @@ pub(super) fn drive_job_commands(
                 if let Some(cgroup) = &driver.job_cgroup {
                     let _ = remove_and_wait_opt(guard, job_id, uuid, cgroup);
                     let mut on_slow = |note: &str| {
-                        let _ = writeln!(std::io::stderr(), "{note}");
+                        crate::stderr::write_line(format_args!("{note}"));
                         announce(RunNotice::Diagnostic(note));
                     };
                     if teardown_cgroup(cgroup, sigterm, sigterm, &mut on_slow).is_err() {
@@ -1140,7 +1139,7 @@ pub(super) fn watch_running_job(
             } else if Instant::now() >= deadline {
                 if cgroup
                     .kill_and_wait_empty(|note: &str| {
-                        let _ = writeln!(std::io::stderr(), "{note}");
+                        crate::stderr::write_line(format_args!("{note}"));
                         announce(RunNotice::Diagnostic(note));
                     })
                     .is_err()

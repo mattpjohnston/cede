@@ -79,7 +79,9 @@ impl GuardHandle {
         }
         seen.push_back(id);
         drop(seen);
-        eprintln!("cede: The memory guard did not confirm removing job {uuid} within 1 s.");
+        crate::stderr::write_line(format_args!(
+            "cede: The memory guard did not confirm removing job {uuid} within 1 s."
+        ));
         true
     }
 
@@ -340,7 +342,7 @@ fn handle_guard_line(
             }
         }
     } else if let Some(msg) = line.strip_prefix("error ") {
-        eprintln!("cede: guard: {}", msg.trim());
+        crate::stderr::write_line(format_args!("cede: guard: {}", msg.trim()));
     }
 }
 
@@ -510,7 +512,9 @@ fn supervisor_loop(
             } else {
                 disabled = true;
                 let msg = "It stopped too many times, so the service is carrying on without it.";
-                eprintln!("cede: The memory guard is not running. {msg}");
+                crate::stderr::write_line(format_args!(
+                    "cede: The memory guard is not running. {msg}"
+                ));
                 health = GuardHealth {
                     running: false,
                     locked: false,

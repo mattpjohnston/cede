@@ -14,7 +14,6 @@ use rustix::{
     process::{Signal, pidfd_send_signal},
 };
 use std::{
-    io::Write,
     os::fd::OwnedFd,
     path::Path,
     sync::{Arc, mpsc},
@@ -155,10 +154,9 @@ fn run_detached_cleanup(
                 if mount_alive && !dir_exists {
                     let _ = owner_tx.send(OwnerMessage::ScopeTornDown(id));
                 } else {
-                    let _ = writeln!(
-                        std::io::stderr(),
+                    crate::stderr::write_line(format_args!(
                         "cede: Detached cleanup could not open {scope_path}: {error:#}"
-                    );
+                    ));
                 }
                 return;
             }
@@ -166,17 +164,16 @@ fn run_detached_cleanup(
     };
     let _ = remove_and_wait_opt(guard, id, uuid, target);
     let on_slow = |note: &str| {
-        let _ = writeln!(std::io::stderr(), "{note}");
+        crate::stderr::write_line(format_args!("{note}"));
     };
     match teardown_cgroup(target, sigterm, true, on_slow) {
         Ok(()) => {
             let _ = owner_tx.send(OwnerMessage::ScopeTornDown(id));
         }
         Err(error) => {
-            let _ = writeln!(
-                std::io::stderr(),
+            crate::stderr::write_line(format_args!(
                 "cede: Detached cleanup could not confirm {scope_path} is empty: {error:#}"
-            );
+            ));
         }
     }
 }
