@@ -606,14 +606,18 @@ pub fn run() -> Result<u8> {
     let (mut in_buf, mut in_len, mut discard) = ([0u8; IN_BUF_SIZE], 0usize, false);
     let mut fmt_buf = String::with_capacity(MAX_LINE_BYTES);
 
-    let locked =
-        mlockall(MlockAllFlags::CURRENT | MlockAllFlags::FUTURE | MlockAllFlags::ONFAULT).is_ok();
+    let lock_err =
+        mlockall(MlockAllFlags::CURRENT | MlockAllFlags::FUTURE | MlockAllFlags::ONFAULT).err();
+    let locked = lock_err.is_none();
     let psi_tag = if startup_err.is_none() {
         "ok"
     } else {
         "unavailable"
     };
     let _ = write!(fmt_buf, "ready locked={locked} psi={psi_tag}");
+    if let Some(err) = lock_err {
+        let _ = write!(fmt_buf, " lock_errno={}", err.raw_os_error());
+    }
     out.push_critical(&fmt_buf);
     if let Some(ref msg) = startup_err {
         state.set_psi_unhealthy(true);

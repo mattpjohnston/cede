@@ -211,11 +211,13 @@ pub enum ControlSnapshot {
         stopping: bool,
         total_reserved: u64,
         total_used: u64,
+        running_jobs: usize,
+        max_running: usize,
         jobs: Vec<(JobId, JobView)>,
         holds: Vec<ActiveHold>,
     },
     Inspect(Option<JobView>),
-    CancelAccepted(JobId, JobView),
+    CancelAccepted(JobId, JobView, bool),
     CancelRejected(JobId, String),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -496,7 +498,7 @@ impl SchedulerState {
                 start_ticks,
                 boot_ns,
             } => self.on_cancel(reply, id, (pid, start_ticks), boot_ns, &mut fx),
-            Event::CancelSignaled(r, id) => accept_pending(r, id, &mut fx),
+            Event::CancelSignaled(r, id) => accept_pending(r, id, false, &mut fx),
             Event::ControlQuery(r, q) => self.on_query(r, q, &mut fx),
             Event::TimerFired(b) => {
                 self.armed_timer = None;
@@ -827,7 +829,7 @@ impl SchedulerState {
                 }
                 let (snap, note) = match r {
                     Ok(()) => (
-                        ControlSnapshot::CancelAccepted(id, JobView::Final(out)),
+                        ControlSnapshot::CancelAccepted(id, JobView::Final(out), false),
                         ClientNotice::Finished(id, out),
                     ),
                     Err(e) => (
@@ -1019,7 +1021,7 @@ impl SchedulerState {
                     fx.push(Effect::SignalScope(r, id, None));
                     fx.push(teardown_effect);
                 } else {
-                    accept_pending(r, id, fx);
+                    accept_pending(r, id, true, fx);
                 }
                 if self.abort_descendants(id, false, Some(CancelSource::Owner), fx) {
                     self.request_sample(fx);
@@ -1065,7 +1067,7 @@ impl SchedulerState {
             fx.push(Effect::SignalScope(r, id, Some(live)));
             fx.push(teardown(id, &scope, false));
         } else {
-            accept_pending(r, id, fx);
+            accept_pending(r, id, true, fx);
         }
         let desc_source = self
             .jobs
@@ -1096,6 +1098,8 @@ impl SchedulerState {
                     stopping: self.stopping,
                     total_reserved,
                     total_used,
+                    running_jobs: self.running_count(),
+                    max_running: self.config.max_running,
                     jobs,
                     holds: self.holds.host_holds().into_iter().flatten().collect(),
                 }
@@ -1811,8 +1815,8 @@ fn teardown_by(id: JobId, scope: &str, sigterm: bool, runner: TeardownRunner) ->
         runner,
     }
 }
-fn accept_pending(r: ReplyId, id: JobId, fx: &mut Vec<Effect>) {
-    let snap = ControlSnapshot::CancelAccepted(id, JobView::CancelPending);
+fn accept_pending(r: ReplyId, id: JobId, already_pending: bool, fx: &mut Vec<Effect>) {
+    let snap = ControlSnapshot::CancelAccepted(id, JobView::CancelPending, already_pending);
     fx.push(Effect::ReplyControl(r, snap));
 }
 fn rej(r: ReplyId, id: JobId, msg: &str, fx: &mut Vec<Effect>) {

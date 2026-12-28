@@ -4,7 +4,7 @@ use crate::receipt::{
     MAX_STATUS_UNRESOLVED, Memory, Outcome, PressurePct, Reason, Receipt, ReceiptScan, Termination,
     WaitReason, WaitRecord, WaitResolution, format_bytes, format_group_limit_spec,
     format_group_use, format_held_back, format_recheck_reserved, format_timestamp, format_wait_ms,
-    is_false, is_zero, now_unix_ms,
+    is_false, is_zero, now_unix_ms, sanitize_terminal_text,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
@@ -143,7 +143,7 @@ impl HostChecks {
             None => writeln!(
                 f,
                 "Host {name} pressure could not be read. {} Cede {carry} on without the {name} pressure hold.",
-                err.unwrap_or("")
+                sanitize_terminal_text(err.unwrap_or(""))
             ),
         };
         psi(
@@ -176,7 +176,7 @@ impl HostChecks {
             _ => writeln!(
                 f,
                 "Free disk space on the state directory filesystem could not be read. {} Cede {carry} on without that hold.",
-                self.state_disk_error.as_deref().unwrap_or("")
+                sanitize_terminal_text(self.state_disk_error.as_deref().unwrap_or(""))
             ),
         }
     }
@@ -226,6 +226,8 @@ pub struct GuardHealth {
     pub locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_detail: Option<String>,
 }
 
 impl GuardHealth {
@@ -238,11 +240,27 @@ impl GuardHealth {
             )?,
             (false, _) => write!(f, "The memory guard is not running.")?,
         }
+        if self.running && !self.locked {
+            let lock_msg = self.lock_detail.as_deref().unwrap_or(
+                "Under heavy memory pressure the guard may stall on page faults. Raise LimitMEMLOCK in the service systemd unit.",
+            );
+            write!(f, " {}", sanitize_terminal_text(lock_msg))?;
+        }
         if let Some(detail) = &self.detail {
-            write!(f, " {detail}")?;
+            write!(f, " {}", sanitize_terminal_text(detail))?;
         }
         writeln!(f)
     }
+}
+
+const SCOPE_GONE_MSG: &str = "The job scope is empty or gone, so the job is no longer running. Its exit status was lost when the earlier service stopped.";
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkloadFacts {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub adopted: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub confirmed_not_running: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -251,6 +269,8 @@ pub struct LiveInfo {
     pub observed_at_unix_ms: u64,
     pub stale: bool,
     pub state: WorkloadState,
+    #[serde(flatten)]
+    pub facts: WorkloadFacts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -281,6 +301,13 @@ impl InspectOutput {
     }
 
     #[cfg(target_os = "linux")]
+    pub fn with_confirmed_not_running(mut self, confirmed: bool) -> Self {
+        self.view.facts.confirmed_not_running |=
+            confirmed && self.view.state == WorkloadState::Unknown;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn from_live_snapshot(receipt: Receipt, live: WorkloadView) -> Self {
         Self::build(receipt, Some(live), false)
     }
@@ -292,6 +319,7 @@ impl InspectOutput {
                 observed_at_unix_ms: active.observed_at_unix_ms,
                 stale: active.stale,
                 state: active.state,
+                facts: active.facts,
                 paused: active.paused,
                 guard: active.guard,
                 permissions: active.permissions,
@@ -308,6 +336,7 @@ impl InspectOutput {
                 observed_at_unix_ms: receipt.recorded_at_unix_ms,
                 stale: is_stale,
                 state,
+                facts: WorkloadFacts::default(),
                 paused: None,
                 guard: None,
                 permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
@@ -322,6 +351,14 @@ impl InspectOutput {
             view,
             saved_on_disk,
         }
+    }
+}
+
+fn adopted_inspect_line(state: WorkloadState) -> &'static str {
+    if state == WorkloadState::Running {
+        "Adopted after a service restart. Something from this job is still running, and Cede cannot collect its exit status when it finishes. Check the work yourself."
+    } else {
+        "Adopted after a service restart. Cede cannot collect its exit status when it finishes. Check the work yourself."
     }
 }
 
@@ -342,6 +379,11 @@ impl fmt::Display for InspectOutput {
                 write!(
                     f,
                     "\nThis reading is stale. Cede is still saving the final receipt to disk."
+                )?;
+            } else if view.state == WorkloadState::Unknown && view.facts.confirmed_not_running {
+                write!(
+                    f,
+                    "\n{SCOPE_GONE_MSG} Check the work yourself, and remove the receipt file if you no longer need it."
                 )?;
             } else if view.state == WorkloadState::Unknown {
                 write!(
@@ -375,14 +417,8 @@ impl fmt::Display for InspectOutput {
                 f,
                 "\nThe live process ID is {pid} with start time {start} ticks."
             )?;
-        } else if matches!(
-            view.state,
-            WorkloadState::Running | WorkloadState::CancelPending
-        ) {
-            write!(
-                f,
-                "\nAdopted after the service stopped. Its result was lost when the service stopped, so check the work yourself."
-            )?;
+        } else if view.facts.adopted {
+            write!(f, "\n{}", adopted_inspect_line(view.state))?;
         }
         if let Some(q) = &view.queue {
             write!(
@@ -434,6 +470,8 @@ pub struct WorkloadView {
     pub observed_at_unix_ms: u64,
     pub stale: bool,
     pub state: WorkloadState,
+    #[serde(flatten)]
+    pub facts: WorkloadFacts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
     pub permissions: Vec<ActionPermission>,
@@ -476,6 +514,7 @@ impl WorkloadView {
             observed_at_unix_ms: saved.recorded_at_unix_ms,
             stale: is_stale,
             state,
+            facts: WorkloadFacts::default(),
             paused: None,
             permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
             requested_bytes: saved.requested_bytes,
@@ -863,6 +902,10 @@ pub struct StatusReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_limit: Option<BindingLimit>,
     pub total_reserved_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_jobs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_running: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holds: Vec<HoldRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -920,6 +963,8 @@ impl StatusReport {
             enforced_limits: Vec::new(),
             binding_limit: None,
             total_reserved_bytes,
+            running_jobs: None,
+            max_running: None,
             holds: pause.into_iter().collect(),
             host_checks: None,
             receipt_scan_ok: scan.ok,
@@ -1112,13 +1157,15 @@ fn fmt_workload_view(
             f,
             "\nThe live process ID is {pid} with start time {start} ticks."
         )?;
-    } else if matches!(
-        w.state,
-        WorkloadState::Running | WorkloadState::CancelPending
-    ) {
+    } else if w.facts.adopted {
+        let live = if w.state == WorkloadState::Running {
+            "Something from this job is still running, and "
+        } else {
+            ""
+        };
         write!(
             f,
-            "\nAdopted after the service stopped. Its result was lost."
+            "\nAdopted after a service restart. {live}Cede cannot collect its exit status when it finishes."
         )?;
     }
     if w.paused == Some(true) {
@@ -1163,7 +1210,9 @@ fn fmt_workload_view(
         }
     }
     fmt_workload_limits(f, w)?;
-    if w.stale {
+    if w.state == WorkloadState::Unknown && w.facts.confirmed_not_running {
+        write!(f, "\n{SCOPE_GONE_MSG}")?;
+    } else if w.stale {
         write!(f, "\nThis workload reading is stale.")?;
     }
     Ok(())
@@ -1235,6 +1284,10 @@ impl StatusReport {
                 "Cede observed this status at {}. Reserved memory is unknown while the service is unreachable.",
                 format_timestamp(self.observed_at_unix_ms, now_ms)
             )?;
+        }
+        if let (Some(running), Some(max)) = (self.running_jobs, self.max_running) {
+            let noun = if max == 1 { "place" } else { "places" };
+            writeln!(f, "Running jobs use {running} of {max} running {noun}.")?;
         }
         if self.stale {
             let reason = match self.service_state {
@@ -1310,6 +1363,7 @@ impl fmt::Display for StatusReport {
                 .receipt_scan_error
                 .as_deref()
                 .unwrap_or("Check the state directory.");
+            let detail = sanitize_terminal_text(detail);
             writeln!(f, "Cede could not scan all saved receipts. {detail}")?;
         }
         if self.omitted_unresolved_receipts > 0 {
@@ -1371,6 +1425,8 @@ pub struct ExplainReport {
     pub observed_at_unix_ms: u64,
     pub stale: bool,
     pub state: WorkloadState,
+    #[serde(flatten)]
+    pub facts: WorkloadFacts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
     pub permissions: Vec<ActionPermission>,
@@ -1452,6 +1508,7 @@ impl ExplainReport {
             observed_at_unix_ms: view.observed_at_unix_ms,
             stale: view.stale,
             state: view.state,
+            facts: view.facts,
             paused: view.paused,
             permissions: view.permissions.clone(),
             requested_bytes: receipt.requested_bytes,
@@ -1820,7 +1877,7 @@ fn explain_deferred(receipt: &Receipt, reason: Reason) -> (String, String) {
     {
         return (
             "The command did not start. Cede stopped waiting because the service stopped or could not recheck host capacity while the request was queued.".to_owned(),
-            "Run cede doctor to check the service, host cgroup limits, and state directory before submitting a new request.".to_owned(),
+            "Check whether cede serve is running with cede status, restart cede serve if it stopped, and submit a new request.".to_owned(),
         );
     }
     let expired = receipt
@@ -1861,7 +1918,7 @@ fn explain_deferred(receipt: &Receipt, reason: Reason) -> (String, String) {
             } else {
                 (
                     "The command did not start. Cede had no free place to run it.".to_owned(),
-                    "Wait for active work to finish, then run the command again. Cede did not queue this request.".to_owned(),
+                    "Run cede status to see active jobs and the running limit, wait for active work to finish, then run the command again. Cede did not queue this request.".to_owned(),
                 )
             }
         }
@@ -1884,7 +1941,7 @@ fn explain_deferred(receipt: &Receipt, reason: Reason) -> (String, String) {
         ),
         Reason::Aborted => (
             "The command did not start. Cede stopped waiting because the service stopped or could not recheck host capacity while the request was queued.".to_owned(),
-            "Run cede doctor to check the service, host cgroup limits, and state directory before submitting a new request.".to_owned(),
+            "Check whether cede serve is running with cede status, restart cede serve if it stopped, and submit a new request.".to_owned(),
         ),
     }
 }
@@ -1931,7 +1988,7 @@ fn explain_launch_failed(receipt: &Receipt) -> (String, String) {
 
 fn explain_live_uncollected(receipt: &Receipt, view: &LiveInfo) -> (String, String) {
     let can_cancel = view.permissions.contains(&ActionPermission::Cancel);
-    let adopted = view.pid.is_none();
+    let adopted = view.facts.adopted;
     let paused = view.paused == Some(true);
     let pause_note = if paused {
         " The memory guard paused it because the PC is short of memory."
@@ -1949,7 +2006,7 @@ fn explain_live_uncollected(receipt: &Receipt, view: &LiveInfo) -> (String, Stri
         ),
         WorkloadState::Running if adopted => (
             format!(
-                "Still running with {req} requested.{pause_note} Its result was lost when the service stopped."
+                "Something from this job is still running after a service restart with {req} requested.{pause_note} Cede cannot collect its exit status when it finishes."
             ),
             if can_cancel {
                 format!(
@@ -1962,7 +2019,7 @@ fn explain_live_uncollected(receipt: &Receipt, view: &LiveInfo) -> (String, Stri
             },
         ),
         WorkloadState::CancelPending if adopted => (
-            "Cede sent SIGTERM to the adopted scope and is waiting for it to empty. Its result was lost when the service stopped."
+            "Cancellation was requested for the adopted scope and Cede is waiting for it to empty. Cede cannot collect its exit status when it finishes."
                 .to_owned(),
             "Wait for it to finish and check the work yourself, because Cede will not record a final result."
                 .to_owned(),
@@ -1996,12 +2053,17 @@ fn explain_live_uncollected(receipt: &Receipt, view: &LiveInfo) -> (String, Stri
             },
         ),
         WorkloadState::CancelPending => (
-            "Cede sent SIGTERM to the verified process and is waiting for the host to confirm exit."
+            "Cede is stopping the command or cleaning up what this job left running. Cede is waiting for the host to confirm exit."
                 .to_owned(),
             format!(
                 "Run cede inspect {} again until the service records the final outcome.",
                 receipt.id
             ),
+        ),
+        _ if view.facts.confirmed_not_running => (
+            SCOPE_GONE_MSG.to_owned(),
+            "Check the command's work before you retry. Remove the receipt file from the state directory once you have checked it to clear it from status and doctor."
+                .to_owned(),
         ),
         _ => (
             if view.stale {
@@ -2185,6 +2247,10 @@ pub struct CancelReport {
     pub observed_at_unix_ms: u64,
     pub stale: bool,
     pub state: WorkloadState,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub adopted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already_pending: Option<bool>,
     pub permissions: Vec<ActionPermission>,
     pub enforced_limits: Vec<GroupLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2197,7 +2263,18 @@ pub struct CancelReport {
 impl fmt::Display for CancelReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let now_ms = now_unix_ms().ok();
-        if let (Some(pid), Some(start_time_ticks)) = (self.pid, self.start_time_ticks) {
+        if self.state == WorkloadState::CancelPending && self.already_pending == Some(true) {
+            let h = self.host.escape_default();
+            writeln!(
+                f,
+                "Cede was already stopping or cleaning up workload {} on {h} for user ID {}.",
+                self.id, self.actor
+            )?;
+            writeln!(
+                f,
+                "Cede is waiting for the host to confirm exit. No signal was sent by this request."
+            )?;
+        } else if let (Some(pid), Some(start_time_ticks)) = (self.pid, self.start_time_ticks) {
             writeln!(
                 f,
                 "Cancellation is pending for workload {} on {} for user ID {}.",
@@ -2277,6 +2354,7 @@ pub struct PauseReport {
     pub observed_at_unix_ms: u64,
     pub paused: bool,
     pub changed: bool,
+    pub service_state: ServiceHealth,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused_at_unix_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2292,14 +2370,17 @@ impl fmt::Display for PauseReport {
         } else {
             " Nothing changed."
         };
+        let running = self.service_state == ServiceHealth::Running;
         match (self.paused, self.paused_at_unix_ms) {
             (true, Some(ts)) => {
                 let verb = if self.changed { "are" } else { "were already" };
                 let when = format_timestamp(ts, now);
-                let extra = if self.changed {
+                let extra = if !self.changed {
+                    tail
+                } else if running {
                     " Running jobs carry on."
                 } else {
-                    tail
+                    ""
                 };
                 write!(
                     f,
@@ -2310,19 +2391,32 @@ impl fmt::Display for PauseReport {
                 let d = self
                     .error
                     .as_deref()
-                    .map_or(String::new(), |e| format!(" {e}"));
+                    .map_or(String::new(), |e| format!(" {}", sanitize_terminal_text(e)));
                 write!(
                     f,
                     "New jobs are already paused on {h} for user ID {a} because the pause file could not be read.{d}{tail} Run cede resume to clear it and allow new jobs."
                 )
             }
             (false, _) if self.changed => {
-                write!(
-                    f,
-                    "New jobs are resumed on {h} for user ID {a}. Waiting jobs can start again unless something else holds them."
-                )
+                let live = if running {
+                    " Waiting jobs can start again unless something else holds them."
+                } else {
+                    ""
+                };
+                write!(f, "New jobs are resumed on {h} for user ID {a}.{live}")
             }
             (false, _) => write!(f, "New jobs are not paused on {h} for user ID {a}.{tail}"),
+        }?;
+        match self.service_state {
+            ServiceHealth::Stopped => write!(
+                f,
+                " The Cede service is not running. Start cede serve before submitting --service jobs."
+            ),
+            ServiceHealth::Unreachable => write!(
+                f,
+                " The Cede service is unreachable. Run cede doctor or restart cede serve before submitting --service jobs."
+            ),
+            ServiceHealth::Running | ServiceHealth::Unsupported => Ok(()),
         }
     }
 }
@@ -2409,6 +2503,7 @@ impl fmt::Display for DoctorReport {
                 .receipt_scan_error
                 .as_deref()
                 .unwrap_or("Check the state directory.");
+            let detail = sanitize_terminal_text(detail);
             writeln!(f, "Cede could not scan all saved receipts. {detail}")?;
         }
         writeln!(

@@ -111,6 +111,8 @@ pub(super) enum JobCommand {
 
 pub struct RuntimeStatus {
     pub total_reserved: ReceiptReserved,
+    pub running_jobs: usize,
+    pub max_running: usize,
     pub workloads: Vec<WorkloadView>,
     pub holds: Vec<HoldRecord>,
     pub host_checks: Option<HostChecks>,
@@ -120,6 +122,8 @@ pub struct RuntimeStatus {
 pub(super) enum ControlAction {
     Status {
         total_reserved: ReceiptReserved,
+        running_jobs: usize,
+        max_running: usize,
         workloads: Vec<(WorkloadView, bool)>,
         holds: Vec<HoldRecord>,
         host_checks: Option<HostChecks>,
@@ -518,6 +522,8 @@ impl Runtime {
             .map_err(|_| self.control_error())?;
         let ControlAction::Status {
             total_reserved,
+            running_jobs,
+            max_running,
             mut workloads,
             holds,
             host_checks,
@@ -534,6 +540,8 @@ impl Runtime {
         }
         Ok(RuntimeStatus {
             total_reserved,
+            running_jobs,
+            max_running,
             workloads: workloads.into_iter().map(|(view, _)| view).collect(),
             holds,
             host_checks,

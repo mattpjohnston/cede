@@ -155,7 +155,7 @@ fn sig_n(fx: &[Effect], id: u128) -> usize {
 fn repeat_ok(fx: &[Effect], r: u64, id: u128) -> bool {
     let rep = Effect::ReplyControl(
         ReplyId(r),
-        ControlSnapshot::CancelAccepted(JobId(id), JobView::CancelPending),
+        ControlSnapshot::CancelAccepted(JobId(id), JobView::CancelPending, true),
     );
     sig_n(fx, id) == 0 && no_teardown(fx, id) && fx.contains(&rep)
 }
@@ -166,7 +166,7 @@ fn cancel_accepted(fx: &[Effect], id: JobId) -> bool {
     fx.iter().any(|e| {
         matches!(
             e,
-            Effect::ReplyControl(_, ControlSnapshot::CancelAccepted(j, _)) if *j == id
+            Effect::ReplyControl(_, ControlSnapshot::CancelAccepted(j, _, _)) if *j == id
         )
     })
 }
@@ -226,7 +226,7 @@ impl Driver {
     }
     fn sig_ok(&mut self, r: u64, id: u128) -> bool {
         let fx = self.step(Event::CancelSignaled(ReplyId(r), JobId(id)));
-        let snap = ControlSnapshot::CancelAccepted(JobId(id), JobView::CancelPending);
+        let snap = ControlSnapshot::CancelAccepted(JobId(id), JobView::CancelPending, false);
         fx.contains(&Effect::ReplyControl(ReplyId(r), snap))
     }
     fn exited(&mut self, id: u128) -> Vec<Effect> {

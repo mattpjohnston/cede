@@ -20,17 +20,28 @@ use view::{ExplainReport, InspectOutput};
 const EXIT_CONFIG: u8 = 78;
 
 mod stdout {
-    use anyhow::{Context, Result};
+    use anyhow::Result;
     use std::{
         fmt,
         io::{self, Write},
     };
 
+    #[derive(Debug)]
+    pub(super) struct StdoutWriteError(io::Error);
+
+    impl fmt::Display for StdoutWriteError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "Cannot write to stdout: {}", self.0)
+        }
+    }
+
+    impl std::error::Error for StdoutWriteError {}
+
     fn finish(result: io::Result<()>) -> Result<()> {
         match result {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-            Err(error) => Err(error).context("Cannot write to stdout."),
+            Err(error) => Err(StdoutWriteError(error).into()),
         }
     }
 
@@ -45,6 +56,12 @@ mod stdout {
             None => writeln!(out, "{value}"),
         };
         finish(result.and_then(|()| out.flush()))
+    }
+
+    pub(super) fn write_json_error(message: &str) {
+        let line = serde_json::json!({"ok": false, "error": message});
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{line}").and_then(|()| out.flush());
     }
 
     pub(super) fn write_clap(error: &clap::Error) -> Result<()> {
@@ -226,6 +243,26 @@ fn query_inspect_live_if_reachable(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn with_scope_check(
+    state: &Path,
+    id: Uuid,
+    mut r: Receipt,
+    live: Option<view::WorkloadView>,
+) -> InspectOutput {
+    let empty = r.service
+        && live.is_none()
+        && matches!(r.outcome, receipt::Outcome::Uncollected)
+        && linux::is_scope_empty_for(r.id, &r.host, r.uid, r.boundary.as_ref())
+        && {
+            if let Ok(Some(fresh)) = read_receipt_if_present(state, id) {
+                r = fresh;
+            }
+            r.service && matches!(r.outcome, receipt::Outcome::Uncollected)
+        };
+    InspectOutput::from_receipt(r, live).with_confirmed_not_running(empty)
+}
+
 fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
     #[cfg(target_os = "linux")]
     {
@@ -241,7 +278,7 @@ fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
             } else {
                 None
             };
-            return Ok(InspectOutput::from_receipt(receipt, live));
+            return Ok(with_scope_check(state, id, receipt, live));
         }
         if let Some(reply) = query_inspect_live_if_reachable(state, id)?
             && let Some(snapshot) = reply.snapshot
@@ -254,7 +291,7 @@ fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
             } else {
                 None
             };
-            return Ok(InspectOutput::from_receipt(refreshed, live));
+            return Ok(with_scope_check(state, id, refreshed, live));
         }
         anyhow::bail!("Cede cannot read this receipt. Check the ID and state directory.");
     }
@@ -295,7 +332,20 @@ fn execute_cancel(
     }
 }
 
-fn execute() -> Result<u8> {
+fn wants_json(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Doctor { json: true }
+            | Action::Status { json: true, .. }
+            | Action::Inspect { json: true, .. }
+            | Action::Explain { json: true, .. }
+            | Action::Cancel { json: true, .. }
+            | Action::Pause { json: true }
+            | Action::Resume { json: true }
+    )
+}
+
+fn execute(json_out: &mut bool) -> Result<u8> {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
@@ -307,6 +357,7 @@ fn execute() -> Result<u8> {
             return Ok(0);
         }
     };
+    *json_out = wants_json(&cli.action);
     if matches!(cli.action, Action::Guard) {
         return execute_guard();
     }
@@ -542,10 +593,15 @@ fn execute_status(state: &Path, json: bool, recent_limit: Option<usize>) -> Resu
 fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     stderr::ensure_open();
-    match execute() {
+    let mut json_out = false;
+    match execute(&mut json_out) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            stderr::write_line(format_args!("cede: {error:#}"));
+            let message = format!("{error:#}");
+            if json_out && !error.is::<stdout::StdoutWriteError>() {
+                stdout::write_json_error(&message);
+            }
+            stderr::write_line(format_args!("cede: {message}"));
             ExitCode::FAILURE
         }
     }

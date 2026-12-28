@@ -274,22 +274,32 @@ fn handle_guard_line(
 ) {
     let at_ms = now_boot_ms();
     if let Some(rest) = line.strip_prefix("ready ") {
-        let (mut locked, mut psi_ok) = (None, true);
+        let (mut locked, mut psi_ok, mut lock_errno) = (None, true, None::<i32>);
         for tok in rest.split_whitespace() {
             if let Some(v) = tok.strip_prefix("locked=") {
                 locked = matches!(v, "true" | "false").then_some(v == "true");
             } else if let Some(v) = tok.strip_prefix("psi=") {
                 psi_ok = v == "ok";
+            } else if let Some(v) = tok.strip_prefix("lock_errno=") {
+                lock_errno = v.parse().ok();
             }
         }
         if let Some(locked) = locked {
             child.ready = true;
+            let lock_detail = (!locked).then(|| {
+                let risk = "Under heavy memory pressure the guard may stall on page faults. Raise LimitMEMLOCK in the service systemd unit.";
+                lock_errno.map_or_else(
+                    || risk.to_owned(),
+                    |c| format!("Locking failed with {}. {risk}", std::io::Error::from_raw_os_error(c)),
+                )
+            });
             *health = GuardHealth {
                 running: true,
                 locked,
                 detail: (!psi_ok).then(|| {
                     "The memory guard cannot read /proc/pressure/memory and cannot act.".to_owned()
                 }),
+                lock_detail,
             };
             let _ = owner_tx.send(OwnerMessage::GuardHealth(health.clone()));
         }
@@ -369,6 +379,7 @@ pub(super) fn start_guard_supervisor(
         running: false,
         locked: false,
         detail: Some("The memory guard did not start.".to_owned()),
+        lock_detail: None,
     });
     Ok((
         GuardHandle {
@@ -400,6 +411,7 @@ fn supervisor_loop(
         running: false,
         locked: false,
         detail: None,
+        lock_detail: None,
     };
     let mut child = match GuardChild::spawn(exe) {
         Ok(c) => Some(c),
@@ -504,6 +516,7 @@ fn supervisor_loop(
                             running: false,
                             locked: false,
                             detail: Some(format!("{err:#}")),
+                            lock_detail: None,
                         };
                         let _ = owner_tx.send(OwnerMessage::GuardHealth(health.clone()));
                         restart_at = Some(Instant::now() + RESTART_BACKOFF);
@@ -519,6 +532,7 @@ fn supervisor_loop(
                     running: false,
                     locked: false,
                     detail: Some(msg.to_owned()),
+                    lock_detail: None,
                 };
                 let _ = owner_tx.send(OwnerMessage::GuardHealth(health.clone()));
             }
@@ -620,6 +634,7 @@ fn supervisor_loop(
                 running: false,
                 locked: false,
                 detail: Some("The memory guard stopped and is restarting.".to_owned()),
+                lock_detail: None,
             };
             let _ = owner_tx.send(OwnerMessage::GuardHealth(health.clone()));
             if let Some(tx) = init_tx.take() {

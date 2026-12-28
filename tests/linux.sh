@@ -1681,3 +1681,12 @@ assert {"kind": "deferred", "reason": "memory"} in outcomes, outcomes
 assert {"kind": "exited", "code": 7} in outcomes, outcomes
 PYEOF
 echo 'PASS: direct cede run handles broken stderr pipe and closed fd 2 without panicking'
+
+# Huge --limit-mib rounded to max by systemd gives a clear refusal instead of "Pass --limit-mib".
+rc=0
+"$bin" run --need-mib 1 --limit-mib 17592186044415 -- true 2>"$state/huge-limit.err" || rc=$?
+test "$rc" = 1
+grep -F 'systemd did not apply a finite memory limit for --limit-mib 17592186044415' "$state/huge-limit.err" >/dev/null
+grep -F 'Nothing started.' "$state/huge-limit.err" >/dev/null
+if grep -F 'Pass --limit-mib' "$state/huge-limit.err" >/dev/null; then exit 1; fi
+echo 'PASS: huge --limit-mib refuses cleanly without telling caller to pass --limit-mib'

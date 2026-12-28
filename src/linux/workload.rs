@@ -56,6 +56,7 @@ impl QueueAnnouncement {
 pub(super) struct ActiveWorkload<'a> {
     pub id: Uuid,
     pub state: WorkloadState,
+    pub facts: crate::view::WorkloadFacts,
     pub paused: bool,
     pub guard: Option<GuardRecord>,
     pub requested_bytes: NonZeroU64,
@@ -130,6 +131,7 @@ pub(super) fn active_view(
         observed_at_unix_ms: now_ms,
         stale: true,
         state: workload.state,
+        facts: workload.facts,
         paused: workload.paused.then_some(true),
         permissions,
         requested_bytes: workload.requested_bytes,

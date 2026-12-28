@@ -48,13 +48,23 @@ receipts from a fresh terminal with `cede status --recent`:
 ./target/debug/cede resume
 ```
 
-Add `--json` to any of those commands for machine-readable output. `cede pause`
+Add `--json` to any of those commands for machine-readable output. When a
+command with `--json` fails with an error before producing its report (for
+example a missing or invalid receipt, a bad state directory, or an unreachable
+service on `cancel`), Cede writes `{"ok":false,"error":"..."}` to stdout
+alongside the stderr message and exits `1`. On Linux, `cede doctor --json`
+still prints its ordinary report with no stderr error when a host check fails
+and exits `1`. `cede pause`
 stops new launches while running and starting workloads carry on, and
-`cede resume` allows them again. `status`,
-`explain`, `cancel`, and `doctor` report the host, actor user ID, observation
-time, staleness flag, enforced limits, and permitted actions. `inspect` includes
-the same live metadata under `view` for saved schema 3 receipts and active
-workloads. Cede supports only receipt schema 3 and treats only canonical
+`cede resume` allows them again. Both report `service_state` and say when
+`cede serve` is stopped or unreachable. `status`, `explain`, `cancel`, and `doctor` report the host, actor user ID,
+observation time, staleness flag, enforced limits, and permitted actions. Live
+`status` and `doctor` report `guard.lock_detail` when the memory guard runs
+without locked memory. Live `status` also reports `running_jobs` and
+`max_running`. `inspect` includes the same live metadata under `view` for saved
+schema 3 receipts and active workloads. Live adopted workloads carry
+`adopted: true` on `status`, `explain`, `cancel`, and under `view` on
+`inspect`. Cede supports only receipt schema 3 and treats only canonical
 lowercase hyphenated `<uuid>.json` regular files as receipts. On Linux, Cede
 never follows symlinks or blocks on non-regular receipt entries. On macOS and
 Windows, offline reads check that the path is a regular file before opening,
@@ -103,7 +113,10 @@ IDs.
   cgroup limit or controller on `run`, a failed command launch, an unreachable
   service on `run --service` or `cancel`, a protocol version mismatch with the
   service, a full wait queue of 64 waiting requests, a queued workload
-  cancelled before launch, a state directory error on `pause` or `resume`, a
+  cancelled before launch, a queued workload aborted because `cede serve`
+  stopped or could not recheck host capacity (saved with `outcome.kind` set to
+  `"deferred"` and `reason` set to `"aborted"`), a state directory error on
+  `pause` or `resume`, a
   missing or invalid receipt on `inspect` or `explain`, or `doctor` when the
   Linux memory controller is not ready. For `cede serve`, exit `1` covers
   failures that a restart may fix: an active direct `cede run`, a missing
@@ -129,9 +142,40 @@ IDs.
   bounded slice, a non-socket at `owner.sock`, and a socket path over the Linux
   Unix socket limit.
 - Child exit code (`0` to `255`) or `128 + signal`: The command started and
-  finished with that status or signal. If the job was killed for memory or
-  cancelled, and Cede has proof, `termination.cause` in the receipt says so.
-  Retry with a higher `--limit-mib` only when the cause is `job_limit`.
+  finished with that status or signal. Retry with a higher `--limit-mib` only
+  when `termination.cause` is `job_limit`.
+
+For a finished job in its own scope, the receipt may include
+`termination.cause`, `guard.stopped`, or `stopped_on_disconnect`. Each field
+records what Cede observed and does not prove every detail of how the command
+ended:
+
+- `termination.cause` set to `job_limit`: The kernel killed a process in this
+  job after the job's own memory limit ran out.
+- `termination.cause` set to `shared_limit`: The kernel killed a process in
+  this job after a shared ancestor memory limit ran out.
+- `termination.cause` set to `systemd_oomd`: `systemd-oomd` killed a process
+  in this job.
+- `termination.cause` set to `memory`: The host killed a process in this job
+  for memory, and Cede could not tell which limit fired. None of these four
+  memory causes proves that the main command was the killed process. A child
+  process may have died for memory while the command exited 0 or another
+  status.
+- `termination.cause` set to `owner_cancel`: Cede accepted `cede cancel`
+  before the job exited and found no memory kill. It does not prove that
+  Cede's signal ended the command. The command may have exited on its own,
+  caught `SIGTERM`, or died from another process's signal.
+- `guard.stopped` set to `true`: The memory guard sent `SIGKILL` to the
+  paused job's scope through `cgroup.kill` after host 1 s memory stalls
+  stayed at 20% or higher for 3 s. Cede leaves `termination` absent for a
+  guard stop so older builds still read the receipt. This field does not
+  prove that no other signal or exit raced with `cgroup.kill`.
+- `stopped_on_disconnect` set to `true`: For a started job, Cede began to
+  stop it before it exited, because a `--stop-on-disconnect` client
+  disconnected. That client may belong to this job or to any job above it in
+  a nested chain. Cede found no memory kill, owner cancel, or guard stop. It does not prove
+  that a signal from Cede ended the command. For a queued or unstarted job,
+  Cede removed or stopped the request before launch for the same reason.
 
 Repeat the launch with `--need-mib 129 --limit-mib 128`. The scope cannot
 accommodate the request. Cede returns 75 without starting the command. Compare

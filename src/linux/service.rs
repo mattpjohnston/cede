@@ -5,7 +5,8 @@ use super::{
     LaunchSpec, Outcome, PinnedDir, RunNotice,
     caller::{Caller, CallerEnv},
     cgroup::{ScopeProbe, probe_scope_in_root},
-    hostname, memory, observe_live_service_binding, prepare, read_cgroup_limits,
+    hostname, is_scope_empty_for, memory, observe_live_service_binding, prepare,
+    read_cgroup_limits,
     runtime::{AdoptedJob, Runtime},
     scope,
     workload::InspectReply,
@@ -186,10 +187,17 @@ fn parse_receipt_id(message: &str) -> Option<Uuid> {
     })
 }
 
-fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>) -> String {
+fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>, stop: bool) -> String {
     if pre_send {
         "The Cede service closed the connection before receiving the request. Nothing started."
             .to_owned()
+    } else if stop {
+        match receipt_id {
+            Some(id) => format!(
+                "Cede lost contact with the service after sending the request. Cede could not confirm that the job stopped on disconnect, and it may still be running. Run cede inspect {id} to check the receipt, or cede cancel {id} after the service restarts. Do not retry automatically."
+            ),
+            None => "Cede lost contact with the service after sending the request. No receipt ID arrived, and Cede could not confirm that the job stopped on disconnect. Check cede status first. Do not retry automatically.".to_owned(),
+        }
     } else if let Some(id) = receipt_id {
         format!(
             "Cede lost contact with the service after sending the request. The outcome is unknown. Run cede inspect {id} to check the receipt. Do not retry automatically."
@@ -200,18 +208,23 @@ fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>) -> String {
     }
 }
 
-fn read_replies_to(client: &OwnedFd, pre_send: bool, out: &mut impl Write) -> Result<u8> {
+fn read_replies_to(
+    client: &OwnedFd,
+    pre_send: bool,
+    stop: bool,
+    out: &mut impl Write,
+) -> Result<u8> {
     let mut reply = vec![0; MAX_PACKET];
     let mut receipt_id = None;
     loop {
         let count = match rustix::io::read(client, &mut reply[..]) {
             Ok(count) => count,
             Err(rustix::io::Errno::INTR) => continue,
-            Err(_) if pre_send => anyhow::bail!("{}", disconnect_message(true, None)),
-            Err(error) => return Err(error).context(disconnect_message(false, receipt_id)),
+            Err(_) if pre_send => anyhow::bail!("{}", disconnect_message(true, None, stop)),
+            Err(error) => return Err(error).context(disconnect_message(false, receipt_id, stop)),
         };
         match &reply[..count] {
-            [] => anyhow::bail!("{}", disconnect_message(pre_send, receipt_id)),
+            [] => anyhow::bail!("{}", disconnect_message(pre_send, receipt_id, stop)),
             [code] => return Ok(*code),
             message => {
                 let text = String::from_utf8_lossy(message);
@@ -224,8 +237,8 @@ fn read_replies_to(client: &OwnedFd, pre_send: bool, out: &mut impl Write) -> Re
     }
 }
 
-fn read_replies(client: &OwnedFd, pre_send: bool) -> Result<u8> {
-    read_replies_to(client, pre_send, &mut io::stderr())
+fn read_replies(client: &OwnedFd, pre_send: bool, stop_on_disconnect: bool) -> Result<u8> {
+    read_replies_to(client, pre_send, stop_on_disconnect, &mut io::stderr())
 }
 
 pub fn submit(
@@ -286,7 +299,7 @@ pub fn submit(
             rustix::io::Errno::PIPE | rustix::io::Errno::CONNRESET
         ) {
             // The service rejected or closed the socket before reading the request.
-            return read_replies(&client, true);
+            return read_replies(&client, true, stop_on_disconnect);
         }
         return Err(error).context("Cannot send the request to the Cede service. Nothing started.");
     }
@@ -306,7 +319,7 @@ pub fn submit(
     drop(env);
     // Diagnostics arrive before the one-byte exit status. Never resubmit if
     // the connection is lost after the request crossed the socket.
-    read_replies(&client, false)
+    read_replies(&client, false, stop_on_disconnect)
 }
 
 #[cfg(test)]
@@ -333,7 +346,7 @@ mod client_tests {
         }
         drop(server);
         let mut out = Vec::new();
-        let res = read_replies_to(&client, pre_send, &mut out);
+        let res = read_replies_to(&client, pre_send, false, &mut out);
         (res, String::from_utf8(out).unwrap())
     }
 
@@ -635,6 +648,7 @@ fn append_unresolved_within_budget(
     max_unresolved: usize,
     reply_budget: usize,
     mut recheck: impl FnMut(&Receipt) -> (bool, Option<String>),
+    mut scope_empty: impl FnMut(&Receipt) -> bool,
 ) {
     // Keep the serialized reply strictly below reply_budget so any number of
     // old unresolved receipts never makes a live service look unreachable.
@@ -680,7 +694,9 @@ fn append_unresolved_within_budget(
             omitted += 1;
             continue;
         }
-        let view = WorkloadView::from_receipt(saved);
+        let confirmed_not_running = saved.service && scope_empty(&saved);
+        let mut view = WorkloadView::from_receipt(saved);
+        view.facts.confirmed_not_running = confirmed_not_running;
         let view_len = serde_json::to_vec(&view).map_or(budget, |encoded| encoded.len() + 1);
         if used_bytes.saturating_add(view_len) > budget {
             full = true;
@@ -713,6 +729,7 @@ fn build_live_status(
         snap.host_checks,
         snap.guard,
     );
+    let (running_jobs, max_running) = (snap.running_jobs, snap.max_running);
     let (cgroup, enforced_limits) = match read_cgroup_limits() {
         Ok(v) => v,
         Err(error) => return ControlReply::Error(format!("{error:#}")),
@@ -744,6 +761,8 @@ fn build_live_status(
         enforced_limits,
         binding_limit,
         total_reserved_bytes: Some(total_reserved.bytes),
+        running_jobs: Some(running_jobs),
+        max_running: Some(max_running),
         holds,
         host_checks,
         receipt_scan_ok: scan.ok,
@@ -778,6 +797,7 @@ fn build_live_status(
                 }
             }
         },
+        |saved| is_scope_empty_for(saved.id, &saved.host, saved.uid, saved.boundary.as_ref()),
     );
     ControlReply::Status(Box::new(report))
 }
@@ -1228,12 +1248,13 @@ enum ServeError {
 }
 
 fn classify_io_error(error: anyhow::Error) -> ServeError {
-    if let Some(io_err) = error.downcast_ref::<io::Error>()
+    if let Some(io_err) = error.root_cause().downcast_ref::<io::Error>()
         && !matches!(
             io_err.kind(),
             io::ErrorKind::PermissionDenied
                 | io::ErrorKind::AlreadyExists
                 | io::ErrorKind::NotADirectory
+                | io::ErrorKind::IsADirectory
                 | io::ErrorKind::ReadOnlyFilesystem
                 | io::ErrorKind::InvalidInput
         )
@@ -1347,7 +1368,8 @@ fn claim_locks(state: &Path) -> std::result::Result<(File, File), ServeError> {
         .create(true)
         .append(true)
         .open(state.join("owner.lock"))
-        .map_err(|e| classify_io_error(e.into()))?;
+        .context("Cannot open lock file owner.lock in the state directory. Check its permissions and remove any non-file entry there.")
+        .map_err(classify_io_error)?;
     match owner.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -1365,7 +1387,8 @@ fn claim_locks(state: &Path) -> std::result::Result<(File, File), ServeError> {
         .create(true)
         .append(true)
         .open(state.join("foreground.lock"))
-        .map_err(|e| classify_io_error(e.into()))?;
+        .context("Cannot open lock file foreground.lock in the state directory. Check its permissions and remove any non-file entry there.")
+        .map_err(classify_io_error)?;
     slot.try_lock()
         .context("Another Cede command is active in this state directory.")
         .map_err(ServeError::Transient)?;
@@ -1769,7 +1792,9 @@ mod tests {
                 1000,
                 "/user.slice/cede-job.scope",
             );
-            unresolved.push(read_receipt_file_if_present(&path, id).unwrap().unwrap());
+            let mut receipt = read_receipt_file_if_present(&path, id).unwrap().unwrap();
+            receipt.service = true;
+            unresolved.push(receipt);
         }
         let live_view = WorkloadView::from_receipt(unresolved[0].clone());
         let mut report = StatusReport {
@@ -1783,6 +1808,8 @@ mod tests {
             enforced_limits: Vec::new(),
             binding_limit: None,
             total_reserved_bytes: Some(4 * 1024 * 1024),
+            running_jobs: Some(1),
+            max_running: Some(16),
             holds: Vec::new(),
             host_checks: None,
             receipt_scan_ok: true,
@@ -1815,9 +1842,15 @@ mod tests {
                     (true, None)
                 }
             },
+            |_| true,
         );
         assert_eq!(report.workloads[0].id, live_id);
         assert!(report.workloads.iter().all(|w| w.id != finished_id));
+        assert!(
+            report.workloads[1..]
+                .iter()
+                .all(|w| w.facts.confirmed_not_running)
+        );
         assert!(!report.receipt_scan_ok);
         assert!(report.receipt_scan_error.is_some());
         assert!(report.omitted_unresolved_receipts > 0);

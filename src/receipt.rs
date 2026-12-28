@@ -499,6 +499,20 @@ pub fn scan_receipts(state: &Path) -> ReceiptScan {
     }
 }
 
+pub(crate) fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let hide = ch.is_control()
+            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}');
+        if hide {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitReason {
@@ -689,7 +703,9 @@ impl HoldRecord {
                 format_timestamp(*ts, now_unix_ms().ok())
             ),
             Self::Paused { error, .. } => {
-                let d = error.as_deref().map_or(String::new(), |e| format!(" {e}"));
+                let d = error
+                    .as_deref()
+                    .map_or(String::new(), |e| format!(" {}", sanitize_terminal_text(e)));
                 format!(
                     "New jobs {are} paused because the pause file could not be read.{d} Run cede resume to clear it and allow new jobs."
                 )
@@ -817,7 +833,7 @@ impl GuardRecord {
     }
 
     pub const fn stop_sentence() -> &'static str {
-        "Cede stopped this job because the PC was still short of memory after pausing it."
+        "The memory guard sent SIGKILL to this job because the PC was still short of memory after pausing it."
     }
 
     pub const fn stop_advice() -> &'static str {
@@ -902,7 +918,7 @@ impl Termination {
                     .to_owned()
             }
             TerminationCause::OwnerCancel => {
-                "The owner cancelled this job before it exited.".to_owned()
+                "The owner requested cancellation before this job exited.".to_owned()
             }
         }
     }
@@ -2160,7 +2176,7 @@ impl Receipt {
     pub fn format_termination_notice(&self) -> Option<String> {
         if self.guard.is_some_and(|g| g.stopped) {
             return Some(
-                "cede: Stopped this job because the PC was still short of memory after pausing it. Files may have changed. Check what changed, then run it again when the PC is less busy."
+                "cede: The memory guard sent SIGKILL to this job because the PC was still short of memory after pausing it. Files may have changed. Check what changed, then run it again when the PC is less busy."
                     .to_owned(),
             );
         }
