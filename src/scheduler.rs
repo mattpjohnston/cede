@@ -244,8 +244,6 @@ pub enum Event {
     ScopePrepared {
         id: JobId,
         live: ScopeInfo,
-        sample: Sample,
-        created_scope: bool,
     },
     LaunchStarted(JobId),
     LaunchFailed {
@@ -282,7 +280,7 @@ pub enum Effect {
     },
     ArmTimer(Option<u64>),
     PrepareScope(JobId, PoolId, ScopePlan, Reserved),
-    ReleaseGo(JobId, Reserved),
+    ReleaseGo(JobId),
     AbortScope(JobId),
     SaveReceipt(JobId, SavePhase, Outcome, Reserved),
     /// Send the one SIGTERM round for an explicit cancel, then report the result.
@@ -309,7 +307,6 @@ pub enum JobPhase {
     Queued(QueuedInfo),
     Preparing(Option<Outcome>),
     Persisting(ScopeInfo, Option<Outcome>),
-    Releasing(ScopeInfo),
     Starting { live: ScopeInfo, cancel: bool },
     Running { live: ScopeInfo, cancel: bool },
     Adopted { scope: String, cancel: bool },
@@ -331,7 +328,6 @@ impl JobPhase {
             self,
             Self::Preparing(None)
                 | Self::Persisting(_, None)
-                | Self::Releasing(_)
                 | Self::Starting { cancel: false, .. }
                 | Self::Running { cancel: false, .. }
                 | Self::Adopted { cancel: false, .. }
@@ -475,12 +471,7 @@ impl SchedulerState {
                     self.request_sample(&mut fx);
                 }
             }
-            Event::ScopePrepared {
-                id,
-                live,
-                sample,
-                created_scope,
-            } => self.on_prepared(id, live, &sample, created_scope, &mut fx),
+            Event::ScopePrepared { id, live } => self.on_prepared(id, live, &mut fx),
             Event::LaunchStarted(id) => {
                 if let Some(JobPhase::Starting { live, cancel }) = self.phase_of(id) {
                     let scope = live.scope.clone();
@@ -667,7 +658,6 @@ impl SchedulerState {
             }
             JobPhase::Preparing(None)
             | JobPhase::Persisting(_, None)
-            | JobPhase::Releasing(_)
             | JobPhase::Starting { cancel: false, .. }
             | JobPhase::Running { cancel: false, .. } => {
                 let _ = self.abort_job(id, Outcome::Cancelled, true, Some(source), fx);
@@ -763,16 +753,6 @@ impl SchedulerState {
         }
         let (p_adm, p_res) = self.promote_queue(s, eff, boot, fx);
         let (n_adm, n_res) = self.admit_new(s, eff, boot, fx);
-        let cancel = false;
-        for id in self.jobs.keys().copied().collect::<Vec<_>>() {
-            if let JobPhase::Releasing(live) = self.jobs[&id].phase.clone() {
-                let comp = self.competing_self(id, &s.scope_usage);
-                let job = self.jobs.get_mut(&id).expect("rel");
-                job.reserved = comp;
-                job.phase = JobPhase::Starting { live, cancel };
-                fx.push(Effect::ReleaseGo(id, comp));
-            }
-        }
         if p_adm || n_adm {
             self.sample_gen = self.sample_gen.saturating_add(1);
         }
@@ -780,29 +760,14 @@ impl SchedulerState {
             self.request_sample(fx);
         }
     }
-    fn on_prepared(&mut self, id: JobId, l: ScopeInfo, s: &Sample, c: bool, fx: &mut Vec<Effect>) {
+    fn on_prepared(&mut self, id: JobId, l: ScopeInfo, fx: &mut Vec<Effect>) {
         let Some(JobPhase::Preparing(abort)) = self.phase_of(id) else {
             return;
         };
-        let req = self.jobs[&id].req.requested_bytes;
         if let Some(out) = abort {
             return self.drain(id, l.scope, Some(out), true, fx);
         }
-        let comp = self.competing_self(id, &s.scope_usage);
-        self.jobs.get_mut(&id).expect("prep").reserved = comp;
-        let dec = valid_limits(&s.groups).map_or(Decision::InsufficientMemory, |eff| {
-            let tail = s.groups.get(1..).and_then(effective_cgroup_limits);
-            let sh = c.then(|| tail.map_or(u64::MAX, |e| e.free_bytes));
-            budget_for(s, eff, comp, sh).decide(req, s.slot_free)
-        });
-        if dec != Decision::Admit {
-            let w = if dec == Decision::Busy {
-                WaitBlockReason::Busy
-            } else {
-                WaitBlockReason::Memory
-            };
-            return self.drain(id, l.scope, Some(Outcome::Deferred(w)), true, fx);
-        }
+        let comp = self.jobs[&id].reserved;
         self.set_phase(id, JobPhase::Persisting(l, None));
         let u = Outcome::Uncollected;
         fx.push(Effect::SaveReceipt(id, SavePhase::Uncollected, u, comp));
@@ -840,10 +805,11 @@ impl SchedulerState {
                     }
                     j.announced = true;
                     j.uncollected_saved = true;
-                    j.phase = JobPhase::Releasing(live);
-                    // A sample already in flight may predate this point.
-                    self.sample_gen = self.sample_gen.saturating_add(1);
-                    self.request_sample(fx);
+                    j.phase = JobPhase::Starting {
+                        live,
+                        cancel: false,
+                    };
+                    fx.push(Effect::ReleaseGo(id));
                 }
                 (Err(e), _) => {
                     notify(self.jobs[&id].conn, ClientNotice::Error(id, e), fx);
@@ -962,11 +928,9 @@ impl SchedulerState {
                 }
                 return drop(self.jobs.remove(&id));
             }
-            Some(
-                JobPhase::Persisting(l, _)
-                | JobPhase::Releasing(l)
-                | JobPhase::Starting { live: l, .. },
-            ) => (l.scope, true),
+            Some(JobPhase::Persisting(l, _) | JobPhase::Starting { live: l, .. }) => {
+                (l.scope, true)
+            }
             Some(JobPhase::Running { live, cancel }) => (live.scope, !cancel),
             // Teardown was already asked for, and a second round would kill the
             // job's own cleanup commands. The kill after the grace period still runs.
@@ -1184,12 +1148,6 @@ impl SchedulerState {
                 *a = Some(Outcome::LaunchFailed);
                 false
             }
-            JobPhase::Releasing(live) => {
-                set_src(&mut job.cancel_source);
-                let sc = live.scope.clone();
-                self.drain(id, sc, Some(Outcome::LaunchFailed), true, fx);
-                false
-            }
             JobPhase::Starting { cancel, .. } if live_ok && !*cancel => {
                 set_src(&mut job.cancel_source);
                 *cancel = true;
@@ -1212,12 +1170,6 @@ impl SchedulerState {
             match self.phase_of(id) {
                 Some(JobPhase::Pending(_)) => {
                     notify(self.jobs.remove(&id).and_then(|j| j.conn), note, fx);
-                }
-                Some(JobPhase::Releasing(live)) => {
-                    // The receipt is already saved, so it needs a final outcome.
-                    let conn = self.jobs.get_mut(&id).and_then(|j| j.conn.take());
-                    notify(conn, note, fx);
-                    self.drain(id, live.scope, Some(Outcome::LaunchFailed), true, fx);
                 }
                 Some(JobPhase::Queued(_)) => self.end_queued(id, Outcome::Aborted, None, fx),
                 _ => {}
@@ -1637,12 +1589,10 @@ impl SchedulerState {
         self.request_sample(fx);
     }
     fn request_sample(&mut self, fx: &mut Vec<Effect>) {
-        let wait = self.jobs.values().any(|j| {
-            matches!(
-                j.phase,
-                JobPhase::Pending(_) | JobPhase::Queued(_) | JobPhase::Releasing(_)
-            )
-        });
+        let wait = self
+            .jobs
+            .values()
+            .any(|j| matches!(j.phase, JobPhase::Pending(_) | JobPhase::Queued(_)));
         if self.stopping || self.sample_in_flight == Some(self.sample_gen) || !wait {
             return;
         }
@@ -1714,14 +1664,6 @@ impl SchedulerState {
         // Include the candidate so a parent's own use never credits its share.
         let (after, used) = self.subtree_in(None, (parent, req), None, Some(usage), only);
         (reserved_for(base.0, after, req, used), after == base.0)
-    }
-    fn competing_self(&self, id: JobId, usage: &BTreeMap<JobId, u64>) -> Reserved {
-        let Some(j) = self.jobs.get(&id) else {
-            return Reserved::default();
-        };
-        let (with_s, used) = self.subtree(None, (None, 0), None, Some(usage));
-        let (without_s, _) = self.subtree(None, (None, 0), Some(id), None);
-        reserved_for(without_s, with_s, j.req.requested_bytes.get(), used)
     }
     fn subtree(
         &self,

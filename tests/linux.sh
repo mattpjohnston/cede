@@ -682,15 +682,18 @@ cleanup_svc() {
 trap cleanup_svc EXIT
 for _ in {1..400}; do grep -q ready "$svc_state/owner.log" && break; sleep .01; done
 "$bin" run --service --need-mib 1 --limit-mib 32 -- \
-  sed -n 's/^0:://p' /proc/self/cgroup >"$svc_state/out" 2>"$svc_state/err"
+  sh -c 'cg=$(sed -n "s/^0:://p" /proc/self/cgroup); printf "%s %s\n" "$cg" "$(cat "/sys/fs/cgroup$cg/memory.max")"' >"$svc_state/out" 2>"$svc_state/err"
 svc_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/err")
-svc_cg=$(cat "$svc_state/out")
+read -r svc_cg svc_max <"$svc_state/out"
+test "$svc_max" = 33554432
 "$bin" inspect "$svc_id" --json | jq -e --arg cg "$svc_cg" '
   .schema == 3
   and .outcome == {kind:"exited", code:0}
   and .boundary.kind == "created_scope"
   and .boundary.cgroup == $cg
-  and .memory.ceiling_bytes <= 33554432
+  and .boundary.requested_limit_bytes == 33554432
+  and .memory.static_limit.limit_bytes <= 33554432
+  and all(.memory.limits[]; .path != $cg)
 ' >/dev/null
 
 # A caller outside the pool gets a new scope inside it, with the caller's exact
@@ -873,15 +876,24 @@ scoped_q_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-q.err")
   and .wait.resolution == "admitted"
 ' >/dev/null
 
-# Queued scoped request promoted from queue, then deferred during scope
-# verification (32 MiB requested in a 32 MiB scope where the helper uses memory)
-# must release its reservation before saving the deferred receipt, stay visible
+# A scoped request equal to its own fixed limit (--need-mib 32 --limit-mib 32)
+# must still start once admitted even though the scope helper uses memory inside
+# the new scope before exec.
+rm -f "$svc_state/scoped-eq"
+"$bin" run --service --need-mib 32 --limit-mib 32 --wait 10s -- sh -c "echo scoped-eq >'$svc_state/scoped-eq'" 2>"$svc_state/scoped-eq.err"
+printf 'scoped-eq\n' | cmp - "$svc_state/scoped-eq"
+scoped_eq_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-eq.err")
+"$bin" inspect "$scoped_eq_id" --json | jq -e '
+  .outcome == {kind:"exited", code:0}
+  and .boundary.kind == "created_scope"
+  and .boundary.requested_limit_bytes == 33554432
+' >/dev/null
+
+# Queued scoped request deferred when the slice limit tightens below its request
+# must release any reservation before saving the deferred receipt, stay visible
 # as a non-cancellable finalising deferred snapshot while the receipt directory
 # lock is held, then save a valid receipt and exit 75.
 rm -f "$svc_state/qdef-fg-held" "$svc_state/qdef-lock-now" "$svc_state/qdef-lock-held" "$svc_state/qdef-lock-release"
-# Hold an exclusive foreground.lock so scoped-qdef queues deterministically,
-# then acquire the receipt directory lock BEFORE releasing foreground.lock so
-# scoped-qdef is guaranteed to block on save() without any timing race.
 python3 - "$svc_state/cede" "$svc_state/qdef-fg-held" "$svc_state/qdef-lock-now" "$svc_state/qdef-lock-held" "$svc_state/qdef-lock-release" <<'PYEOF' &
 import fcntl, os, pathlib, sys, time
 
@@ -897,8 +909,6 @@ try:
     dir_fd = os.open(state_dir, os.O_RDONLY)
     fcntl.flock(dir_fd, fcntl.LOCK_EX)
     pathlib.Path(dir_held).write_text("dir-locked\n", encoding="utf-8")
-    os.close(fg_fd)
-    fg_fd = None
     while not os.path.exists(release_path) and time.monotonic() < deadline:
         time.sleep(0.01)
 finally:
@@ -909,12 +919,13 @@ finally:
 PYEOF
 qdef_locker=$!
 for _ in {1..400}; do test -e "$svc_state/qdef-fg-held" && break; sleep .01; done
-"$bin" run --service --need-mib 32 --limit-mib 32 --wait 10s -- touch "$state/unexpected" 2>"$svc_state/scoped-qdef.err" &
+"$bin" run --service --need-mib 32 --limit-mib 48 --wait 10s -- touch "$state/unexpected" 2>"$svc_state/scoped-qdef.err" &
 q_pid=$!
 for _ in {1..400}; do grep -q '^cede: queued ' "$svc_state/scoped-qdef.err" && break; sleep .01; done
 scoped_qdef_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-qdef.err")
 touch "$svc_state/qdef-lock-now"
 for _ in {1..400}; do test -e "$svc_state/qdef-lock-held" && break; sleep .01; done
+systemctl --user set-property --runtime "$parent_slice" MemoryHigh=24M
 # While saving the deferred receipt is blocked, the reservation must already be
 # released (total_reserved_bytes == 0) and inspect/explain must see the
 # finalising deferred state rather than starting/admitted.
@@ -933,7 +944,6 @@ done
 test "$qdef_saw_finalising" = 1
 "$bin" inspect "$scoped_qdef_id" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"}
-  and .boundary.kind == "created_scope"
   and .wait.resolution == "deferred"
   and .view.state == "deferred"
   and .view.stale == true
@@ -945,15 +955,15 @@ test "$qdef_saw_finalising" = 1
 ' >/dev/null
 touch "$svc_state/qdef-lock-release"
 wait "$qdef_locker"
+systemctl --user set-property --runtime "$parent_slice" MemoryHigh=infinity
 rc=0; wait "$q_pid" || rc=$?
 test "$rc" = 75
 test ! -e "$state/unexpected"
 "$bin" inspect "$scoped_qdef_id" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"}
-  and .boundary.kind == "created_scope"
   and .wait.resolution == "deferred"
   and .view.stale == false
-  and .wait.ended_at_unix_ms <= .sampled_at_unix_ms
+  and .wait.ended_at_unix_ms >= .wait.queued_at_unix_ms
 ' >/dev/null
 
 # Replacing a queued scoped workload's working directory before promotion must
@@ -1026,6 +1036,73 @@ grep -F 'has its own memory limit' "$state/bounded-serve.err" >/dev/null
 grep -F 'systemctl --user set-property' "$state/bounded-serve.err" >/dev/null
 test ! -e "$bounded_svc/cede/owner.sock"
 echo 'PASS: cede serve refused to start inside a scope with its own memory limit'
+
+# A limit that appears on the service's own scope after admission must refuse
+# launch before exec so a sibling job scope cannot escape it.
+systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
+  --unit="$unit-svc-own-limit" -p RuntimeMaxSec=20s -- \
+  bash -euo pipefail -s -- "$bin" "$state" "$base_slice" "$unit-svc-own-limit.scope" <<'OWNLIMIT'
+bin=$1 state=$2 base_slice=$3 svc_unit=$4
+own_state="$state/svc-own-limit"
+mkdir -p "$own_state"
+export XDG_STATE_HOME=$own_state
+(cd / && exec "$bin" serve) >"$own_state/owner.log" 2>&1 &
+svc_pid=$!
+locker_pid=''
+cleanup_own() {
+  systemctl --user set-property --runtime "$svc_unit" MemoryMax=infinity 2>/dev/null || true
+  if [[ -n $locker_pid ]]; then
+    kill "$locker_pid" 2>/dev/null || true
+    wait "$locker_pid" 2>/dev/null || true
+  fi
+  kill "$svc_pid" 2>/dev/null || true
+  wait "$svc_pid" 2>/dev/null || true
+}
+trap cleanup_own EXIT
+for _ in {1..400}; do grep -q ready "$own_state/owner.log" && break; sleep .01; done
+
+python3 - "$own_state/cede" "$own_state/lock-held" "$own_state/lock-release" <<'PYEOF' &
+import fcntl, os, pathlib, sys, time
+
+state_dir, held_path, release_path = sys.argv[1:4]
+deadline = time.monotonic() + 15.0
+fd = os.open(state_dir, os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    pathlib.Path(held_path).write_text("locked\n", encoding="utf-8")
+    while not os.path.exists(release_path) and time.monotonic() < deadline:
+        time.sleep(0.01)
+finally:
+    os.close(fd)
+PYEOF
+locker_pid=$!
+for _ in {1..400}; do test -e "$own_state/lock-held" && break; sleep .01; done
+
+systemd-run --user --quiet --collect --scope --slice="$base_slice" -p RuntimeMaxSec=15s -- \
+  "$bin" run --service --need-mib 32 --limit-mib 128 -- touch "$own_state/unexpected" 2>"$own_state/job.err" &
+job_pid=$!
+saw_starting=0
+for _ in {1..400}; do
+  if "$bin" status --json | jq -e 'any(.workloads[]; .state == "starting")' >/dev/null; then
+    saw_starting=1
+    break
+  fi
+  sleep .01
+done
+test "$saw_starting" = 1
+
+systemctl --user set-property --runtime "$svc_unit" MemoryMax=24M
+touch "$own_state/lock-release"
+wait "$locker_pid"
+locker_pid=''
+rc=0; wait "$job_pid" || rc=$?
+test "$rc" = 1
+test ! -e "$own_state/unexpected"
+job_id=$(awk '/^cede: receipt / {print $3}' "$own_state/job.err")
+"$bin" inspect "$job_id" --json | jq -e '.outcome == {kind:"launch_failed"}' >/dev/null
+"$bin" status --json | jq -e '.total_reserved_bytes == 0' >/dev/null
+OWNLIMIT
+echo 'PASS: limit added to service scope after admission refused launch'
 
 # Creating a new scope from inside a bounded caller scope would make it a
 # sibling and drop the caller limit. Cede must refuse before launching or queueing.
@@ -1529,3 +1606,78 @@ exit_id=$(awk '/^cede: receipt / {print $3}' "$state/pipe-exit.err")
 "$bin" inspect "$exit_id" --json | jq -e '.outcome == {kind:"exited", code:42}' >/dev/null
 PIPESCRIPT
 echo 'PASS: direct cede run keeps child SIGPIPE handling and exit code on broken pipe'
+
+# Direct cede run with a closed stderr pipe or closed fd 2 (2>&-) must never
+# panic, stop a command from starting, change its exit code, or corrupt lock files.
+closed_err_state="$state/closed-stderr"
+mkdir -p "$closed_err_state"
+systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
+  --unit="$unit-direct-closed-stderr" -p RuntimeMaxSec=20s -- \
+  python3 - "$bin" "$closed_err_state" <<'PYEOF'
+import json, os, pathlib, subprocess, sys
+
+cede_bin, state_root = sys.argv[1], sys.argv[2]
+env = os.environ.copy()
+env["XDG_STATE_HOME"] = state_root
+
+def run_closed_pipe(args):
+    r, w = os.pipe()
+    os.close(r)
+    try:
+        return subprocess.run([cede_bin, *args], env=env, stdout=subprocess.PIPE, stderr=w)
+    finally:
+        os.close(w)
+
+# 1. Direct inherited run with broken stderr pipe runs and keeps child exit 42.
+p = run_closed_pipe(["run", "--need-mib", "1", "--", "sh", "-c", "printf 'INHERITED_OK\\n'; exit 42"])
+assert p.returncode == 42, p.returncode
+assert p.stdout == b"INHERITED_OK\n", p.stdout
+
+# 2. Direct scoped run with broken stderr pipe runs and keeps exit 0.
+p = run_closed_pipe(["run", "--need-mib", "1", "--limit-mib", "16", "--", "echo", "SCOPED_OK"])
+assert p.returncode == 0, p.returncode
+assert p.stdout == b"SCOPED_OK\n", p.stdout
+
+# 3. Direct deferred scoped run with broken stderr pipe exits 75 and never starts command.
+marker = pathlib.Path(state_root) / "should-not-exist"
+p = run_closed_pipe(["run", "--need-mib", "17", "--limit-mib", "16", "--", "touch", str(marker)])
+assert p.returncode == 75, p.returncode
+assert not marker.exists()
+
+# 4. Literally closed fd 2 (2>&-) runs both inherited and scoped commands without
+# corrupting foreground.lock.
+p = subprocess.run(
+    ["sh", "-c", 'exec "$@" 2>&-', "_", cede_bin, "run", "--need-mib", "1", "--", "sh", "-c", "printf 'FD2_INH\\n'; exit 7"],
+    env=env,
+    stdout=subprocess.PIPE,
+)
+assert p.returncode == 7, p.returncode
+assert p.stdout == b"FD2_INH\n", p.stdout
+
+p = subprocess.run(
+    ["sh", "-c", 'exec "$@" 2>&-', "_", cede_bin, "run", "--need-mib", "1", "--limit-mib", "16", "--", "echo", "FD2_SCOPED"],
+    env=env,
+    stdout=subprocess.PIPE,
+)
+assert p.returncode == 0, p.returncode
+assert p.stdout == b"FD2_SCOPED\n", p.stdout
+
+lock_file = pathlib.Path(state_root) / "cede" / "foreground.lock"
+assert lock_file.stat().st_size == 0, lock_file.read_bytes()
+
+# No uncollected receipts were left behind.
+status = subprocess.run(
+    [cede_bin, "status", "--recent", "10", "--json"],
+    env=env,
+    stdout=subprocess.PIPE,
+    check=True,
+)
+report = json.loads(status.stdout)
+assert report["workloads"] == [], report["workloads"]
+outcomes = [item["outcome"] for item in report["recent"]]
+assert {"kind": "exited", "code": 42} in outcomes, outcomes
+assert {"kind": "exited", "code": 0} in outcomes, outcomes
+assert {"kind": "deferred", "reason": "memory"} in outcomes, outcomes
+assert {"kind": "exited", "code": 7} in outcomes, outcomes
+PYEOF
+echo 'PASS: direct cede run handles broken stderr pipe and closed fd 2 without panicking'

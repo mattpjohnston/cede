@@ -3684,6 +3684,269 @@ fn stdout_write_error_reports_and_exits_one() {
     }
 }
 
+#[test]
+fn inspect_and_explain_accept_service_created_scope_admission_receipt_without_leaf() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let mib = 1024 * 1024u64;
+    let receipt = serde_json::json!({
+        "schema": 3,
+        "id": ID,
+        "host": "test-host",
+        "uid": 1000,
+        "sampled_at_unix_ms": 1_700_000_005_000u64,
+        "recorded_at_unix_ms": 1_700_000_005_010u64,
+        "requested_bytes": 32 * mib,
+        "memory": {
+            "total_memory_bytes": 512 * mib,
+            "available_bytes": 512 * mib,
+            "reserve_bytes": 64 * mib,
+            "ceiling_bytes": 128 * mib,
+            "cgroup_free_bytes": 88 * mib,
+            "headroom_bytes": 88 * mib,
+            "binding_limit": {
+                "kind": "memory_max",
+                "path": "/user.slice/test-slice.slice",
+                "limit_bytes": 128 * mib
+            },
+            "static_limit": {
+                "kind": "memory_max",
+                "path": "/user.slice/test-slice.slice/cede-job.scope",
+                "limit_bytes": 32 * mib
+            },
+            "limits": [
+                {
+                    "path": "/user.slice/test-slice.slice",
+                    "max_bytes": 128 * mib,
+                    "current_bytes": 40 * mib,
+                    "reclaimable_bytes": 0
+                }
+            ]
+        },
+        "boundary": {
+            "kind": "created_scope",
+            "cgroup": "/user.slice/test-slice.slice/cede-job.scope",
+            "requested_limit_bytes": 32 * mib,
+            "covers": ["command", "ordinary_children"],
+            "leaves_outside": ["caller_cgroup", "sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "outcome": {"kind": "exited", "code": 0},
+        "service": true
+    });
+    std::fs::write(&file, receipt.to_string()).unwrap();
+
+    let inspect = cede_cmd()
+        .env("XDG_STATE_HOME", state.path())
+        .args(["inspect", ID, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        inspect.status.success(),
+        "inspect failed: {}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let inspect_text = cede_cmd()
+        .env("XDG_STATE_HOME", state.path())
+        .args(["inspect", ID])
+        .output()
+        .unwrap();
+    assert!(inspect_text.status.success());
+    let text = String::from_utf8(inspect_text.stdout).unwrap();
+    assert!(text.contains("Cede created scope /user.slice/test-slice.slice/cede-job.scope"));
+    assert!(text.contains("Shared ancestor limits above this scope"));
+
+    let explain = cede_cmd()
+        .env("XDG_STATE_HOME", state.path())
+        .args(["explain", ID, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        explain.status.success(),
+        "explain failed: {}",
+        String::from_utf8_lossy(&explain.stderr)
+    );
+
+    // Direct (non-service) created_scope receipts without the leaf must still be rejected.
+    let mut direct = receipt;
+    direct["service"] = serde_json::json!(false);
+    std::fs::write(&file, direct.to_string()).unwrap();
+    let bad_direct = cede_cmd()
+        .env("XDG_STATE_HOME", state.path())
+        .args(["inspect", ID, "--json"])
+        .output()
+        .unwrap();
+    assert!(!bad_direct.status.success());
+}
+
+fn wait_bounded(mut child: std::process::Child, label: &str) -> std::process::Output {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("command did not exit within 5s: {label}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn run_with_closed_stderr(home: &Path, state: &Path, args: &[&str]) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = cede_cmd()
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", state)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+    wait_bounded(child, &format!("closed-stderr {args:?}"))
+}
+
+#[test]
+fn closed_stderr_never_panics_or_changes_exit_code() {
+    let home = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let missing_id = "99999999-9999-4999-8999-999999999999";
+    let cases: &[(&[&str], i32)] = &[
+        (&["inspect", missing_id], 1),
+        (&["explain", missing_id], 1),
+        (&["cancel", missing_id], 1),
+        (&["run", "--service", "--need-mib", "1", "--", "true"], 1),
+        (&["run", "--need-mib", "1", "--wait", "1s", "--", "true"], 2),
+        (
+            &[
+                "run",
+                "--need-mib",
+                "1",
+                "--stop-on-disconnect",
+                "--",
+                "true",
+            ],
+            2,
+        ),
+        (&["--not-a-flag"], 2),
+    ];
+    for &(args, expected) in cases {
+        let out = run_with_closed_stderr(home.path(), state.path(), args);
+        assert_eq!(out.status.code(), Some(expected), "args={args:?}");
+        assert_eq!(out.stdout, b"", "args={args:?}");
+    }
+
+    // Permanent serve config error (wrong state directory mode on Linux, or
+    // unsupported OS elsewhere) must exit 78 even with closed stderr, using
+    // private HOME and XDG_STATE_HOME.
+    let bad_state = tempdir().unwrap();
+    let bad_dir = bad_state.path().join("cede");
+    std::fs::create_dir(&bad_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let bad_serve = run_with_closed_stderr(home.path(), bad_state.path(), &["serve"]);
+    assert_eq!(bad_serve.status.code(), Some(78));
+    assert_eq!(bad_serve.stdout, b"");
+    assert!(!bad_dir.join("owner.lock").exists());
+    assert!(!bad_dir.join("owner.sock").exists());
+
+    #[cfg(target_os = "linux")]
+    assert_linux_unwritable_stderr(
+        home.path(),
+        state.path(),
+        bad_state.path(),
+        cases,
+        missing_id,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_linux_unwritable_stderr(
+    home: &Path,
+    state: &Path,
+    bad_state: &Path,
+    cases: &[(&[&str], i32)],
+    missing_id: &str,
+) {
+    // Failing stdout (/dev/full) combined with closed stderr must still exit 1.
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = cede_cmd()
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", state)
+        .args(["status"])
+        .stdout(full)
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+    let both_fail = wait_bounded(child, "dev/full stdout + closed stderr status");
+    assert_eq!(both_fail.status.code(), Some(1));
+
+    // /dev/full as stderr must never panic or alter exit codes.
+    for (state_dir, args, expected) in cases
+        .iter()
+        .map(|&(args, expected)| (state, args, expected))
+        .chain(std::iter::once((bad_state, &["serve"][..], 78)))
+    {
+        let full_err = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let child = cede_cmd()
+            .env("HOME", home)
+            .env("XDG_STATE_HOME", state_dir)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(full_err)
+            .spawn()
+            .unwrap();
+        let out = wait_bounded(child, &format!("dev/full stderr {args:?}"));
+        assert_eq!(out.status.code(), Some(expected), "dev/full args={args:?}");
+        assert_eq!(out.stdout, b"", "dev/full args={args:?}");
+    }
+
+    // Literally closed fd 2 (2>&-) must preserve exit codes too.
+    for &(state_dir, args, expected) in &[
+        (state, &["inspect", missing_id][..], 1),
+        (
+            state,
+            &["run", "--need-mib", "1", "--wait", "1s", "--", "true"][..],
+            2,
+        ),
+        (bad_state, &["serve"][..], 78),
+    ] {
+        let child = Command::new("sh")
+            .env("HOME", home)
+            .env("XDG_STATE_HOME", state_dir)
+            .env("CEDE_TEST_HOST_READINGS", quiet_host_readings())
+            .args(["-c", "exec \"$@\" 2>&-", "_", BIN])
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = wait_bounded(child, &format!("2>&- {args:?}"));
+        assert_eq!(out.status.code(), Some(expected), "2>&- args={args:?}");
+        assert_eq!(out.stdout, b"", "2>&- args={args:?}");
+    }
+}
+
 fn run_cede_with_timeout(state: &Path, args: &[&str], limit: Duration) -> std::process::Output {
     let mut child = cede_cmd()
         .env("XDG_STATE_HOME", state)

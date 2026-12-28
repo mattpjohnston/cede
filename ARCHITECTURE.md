@@ -67,7 +67,12 @@ memory. It counts only processes inside the service's innermost limit. Use
 above the reservation adds nothing. A parent's use never counts against the
 share its children reserved. Shared memory, swap, pages the job marked as free,
 detached processes and anything Cede cannot read do not count as used, so their
-share stays held back. Cede measures again before launch. Each measurement is a
+share stays held back. Once the scheduler admits a service job, the check before
+`exec` verifies the cgroup, enforced limits, caller limits, and fixed ceilings
+without refusing for free memory. The scheduler already holds the reservation,
+leaves 15% of host memory spare, and runs the memory guard for stalls, so a
+brief drop before launch must not undo admission. Direct `cede run` has no
+scheduler and still rechecks free memory before launch. Each measurement is a
 sample, and processes can start or exit while Cede takes it. Waiting requests
 share one for up to half a second, because reading many processes takes time. A
 job that frees memory and then takes it back between two checks can still push
@@ -149,8 +154,13 @@ only schema 3. Schema 3 records each visible finite limit and its usage,
 starting with the innermost group. The lowest limit and the least free memory
 can come from different groups, and Cede checks both against the saved readings.
 Schema 3 includes the verified boundary record with the leaf cgroup and whether
-Cede created or inherited it. It also lists which processes the limit covers
-and which it leaves outside. Each cgroup limit entry records optional
+Cede created or inherited it. For a service job admitted with `--limit-mib`,
+the admission check runs before the scope exists. Its receipt records only the
+shared ancestor limits measured at admission, while
+`boundary.requested_limit_bytes` and `static_limit` record the verified scope
+limit. Going back to an older build may require moving those receipts out of the
+state directory. It also lists which processes the limit covers and which it
+leaves outside. Each cgroup limit entry records optional
 `high_bytes` and `reclaimable_bytes`. Memory readings record optional
 `reserved_used_bytes`, `binding_limit` for check-time headroom, and
 `static_limit` for idle feasibility. Each limit object names its kind as

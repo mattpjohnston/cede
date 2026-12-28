@@ -1266,22 +1266,20 @@ impl From<WaitBlockReason> for Reason {
 
 impl Memory {
     pub fn budget(&self, boundary: Option<&Boundary>) -> Budget {
-        let shared_free_bytes = if matches!(
+        let has_leaf = matches!(
             boundary,
             Some(Boundary {
                 kind: BoundaryKind::CreatedScope,
+                cgroup,
                 ..
-            })
-        ) {
-            Some(
-                self.limits
-                    .get(1..)
-                    .and_then(effective_limits)
-                    .map_or(u64::MAX, |e| e.free_bytes),
-            )
-        } else {
-            None
-        };
+            }) if self.limits.first().is_some_and(|g| g.path == *cgroup)
+        );
+        let shared_free_bytes = has_leaf.then(|| {
+            self.limits
+                .get(1..)
+                .and_then(effective_limits)
+                .map_or(u64::MAX, |e| e.free_bytes)
+        });
         Budget {
             available_bytes: self.available_bytes,
             reserve_bytes: self.reserve_bytes,
@@ -1484,11 +1482,26 @@ impl Receipt {
                 let Some(requested) = boundary.requested_limit_bytes else {
                     anyhow::bail!("A created scope receipt must record the requested limit.");
                 };
+                let limits_match = if innermost.path == boundary.cgroup {
+                    innermost
+                        .max_bytes
+                        .is_some_and(|m| m > 0 && m <= requested.get())
+                } else {
+                    // Service admission runs before the created scope exists, so
+                    // the admission reading records only shared ancestor limits.
+                    self.service
+                        && matches!(
+                            self.outcome,
+                            Outcome::Uncollected
+                                | Outcome::LaunchFailed
+                                | Outcome::Exited { .. }
+                                | Outcome::Signaled { .. }
+                        )
+                        && is_same_or_descendant_limit(&boundary.cgroup, &innermost.path)
+                        && self.requested_bytes <= requested
+                };
                 ensure!(
-                    innermost.path == boundary.cgroup
-                        && innermost
-                            .max_bytes
-                            .is_some_and(|m| m > 0 && m <= requested.get())
+                    limits_match
                         && boundary.covers == CREATED_COVERS
                         && boundary.leaves_outside == CREATED_OUTSIDE,
                     "The created scope boundary disagrees with the recorded cgroup limits."
@@ -1841,7 +1854,13 @@ impl Receipt {
                     boundary.cgroup.escape_default(),
                     format_bytes(requested)
                 )?;
-                if self.memory.limits.len() > 1 {
+                if self.memory.limits.len() > 1
+                    || self
+                        .memory
+                        .limits
+                        .first()
+                        .is_some_and(|g| g.path != boundary.cgroup)
+                {
                     write!(
                         f,
                         "\nShared ancestor limits above this scope also constrain sibling scopes under those ancestors."

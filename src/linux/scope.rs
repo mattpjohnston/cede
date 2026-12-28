@@ -3,7 +3,7 @@ use super::{
     LaunchSpec, PinnedDir, caller::CallerEnv, ensure_limits_preserved, format_recheck_refusal,
     is_peer_disconnected, memory_with_cgroup, read_cgroup_limits,
 };
-use crate::receipt::{Boundary, Memory, Reserved};
+use crate::receipt::{Boundary, GroupLimit, Memory, Reserved};
 use anyhow::{Context, Result, ensure};
 use cede::{Decision, preserves_all_limits};
 use rustix::{
@@ -41,7 +41,7 @@ const GO_WITH_ENV: u8 = 2;
 const ABORT: u8 = 0;
 const SCOPE_SOCK_ENV: &str = "CEDE_SCOPE_SOCK";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CallerLimit {
     path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,6 +57,8 @@ struct ScopeRequestHeader {
     limit_bytes: Option<NonZeroU64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requested_bytes: Option<NonZeroU64>,
+    #[serde(default)]
+    recheck_headroom: bool,
     caller_limits: Vec<CallerLimit>,
     #[serde(default)]
     has_dir: bool,
@@ -68,6 +70,7 @@ struct ScopeRequest {
     expected_cgroup: String,
     limit_bytes: Option<NonZeroU64>,
     requested_bytes: Option<NonZeroU64>,
+    recheck_headroom: bool,
     caller_limits: Vec<CallerLimit>,
     dir: Option<Vec<u8>>,
     dir_identity: Option<(u64, u64)>,
@@ -79,6 +82,7 @@ fn encode_scope_request(
     expected_cgroup: &str,
     limit_bytes: Option<NonZeroU64>,
     requested_bytes: Option<NonZeroU64>,
+    recheck_headroom: bool,
     caller_limits: &[CallerLimit],
     spec: &LaunchSpec,
 ) -> Result<Vec<u8>> {
@@ -89,6 +93,8 @@ fn encode_scope_request(
         limit_bytes: Option<NonZeroU64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         requested_bytes: Option<NonZeroU64>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        recheck_headroom: bool,
         caller_limits: &'a [CallerLimit],
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         has_dir: bool,
@@ -103,6 +109,7 @@ fn encode_scope_request(
         expected_cgroup,
         limit_bytes,
         requested_bytes,
+        recheck_headroom,
         caller_limits,
         has_dir: spec.dir.is_some(),
         dir_identity: spec.dir_pin.as_ref().map(|p| (p.dev, p.ino)),
@@ -172,6 +179,7 @@ fn decode_scope_request(packet: &[u8]) -> Result<ScopeRequest> {
         expected_cgroup: header.expected_cgroup,
         limit_bytes: header.limit_bytes,
         requested_bytes: header.requested_bytes,
+        recheck_headroom: header.recheck_headroom,
         caller_limits: header.caller_limits,
         dir,
         dir_identity: header.dir_identity,
@@ -193,6 +201,7 @@ pub struct PreparedScope {
     child: ChildGuard,
     dir_pin: Option<std::sync::Arc<PinnedDir>>,
     env: Option<CallerEnv>,
+    admitted_boundary: Option<(String, Vec<CallerLimit>)>,
     pub memory: Memory,
     pub boundary: Boundary,
 }
@@ -203,7 +212,6 @@ enum ScopeLaunchError {
         message: String,
         memory: Box<Memory>,
     },
-    Other(String),
 }
 
 pub enum ScopeOutcome {
@@ -495,6 +503,7 @@ pub fn check_can_create_scope(
             &expected_cgroup,
             limit_bytes,
             Some(requested_bytes),
+            false,
             &caller_limit_entries,
             spec,
         )?;
@@ -520,13 +529,15 @@ pub fn verify_refused_scope(
         wait_ms: 0,
         stop_on_disconnect: false,
     };
-    let prepared = prepare_with_request(state, id, None, Some(limit_bytes), dummy, None)?;
+    let prepared =
+        prepare_with_request(state, id, None, Some(limit_bytes), dummy, None, None, false)?;
     let memory = prepared.memory.clone();
     let boundary = prepared.boundary.clone();
     prepared.abort();
     Ok((memory, boundary))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn prepare(
     state: &Path,
     id: Uuid,
@@ -534,6 +545,8 @@ pub fn prepare(
     limit_bytes: Option<NonZeroU64>,
     spec: LaunchSpec,
     cancel_conn: Option<&OwnedFd>,
+    admitted_boundary: Option<(&str, &[GroupLimit])>,
+    recheck_headroom: bool,
 ) -> Result<PreparedScope> {
     prepare_with_request(
         state,
@@ -542,6 +555,8 @@ pub fn prepare(
         limit_bytes,
         spec,
         cancel_conn,
+        admitted_boundary,
+        recheck_headroom,
     )
 }
 
@@ -558,6 +573,7 @@ fn boundary_for_scope(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_with_request(
     state: &Path,
     id: Uuid,
@@ -565,9 +581,30 @@ fn prepare_with_request(
     limit_bytes: Option<NonZeroU64>,
     spec: LaunchSpec,
     cancel_conn: Option<&OwnedFd>,
+    admitted_boundary: Option<(&str, &[GroupLimit])>,
+    recheck_headroom: bool,
 ) -> Result<PreparedScope> {
     let uid = getuid().as_raw();
-    let (caller_cgroup, caller_limits) = read_cgroup_limits()?;
+    let (caller_cgroup, caller_limits, launch_boundary) =
+        if let Some((expected_cgroup, limits)) = admitted_boundary {
+            let admitted: Vec<CallerLimit> = limits
+                .iter()
+                .map(|g| CallerLimit {
+                    path: g.path.clone(),
+                    max_bytes: g.max_bytes,
+                    high_bytes: g.high_bytes,
+                })
+                .collect();
+            verify_admitted_boundary(expected_cgroup, &admitted)?;
+            (
+                expected_cgroup.to_owned(),
+                limits.to_vec(),
+                Some((expected_cgroup.to_owned(), admitted)),
+            )
+        } else {
+            let (cgroup, limits) = read_cgroup_limits()?;
+            (cgroup, limits, None)
+        };
     let unit = format!("cede-{id}.scope");
     let (slice_name, expected_cgroup) =
         target_slice_and_expected_cgroup(&caller_cgroup, uid, &unit);
@@ -582,6 +619,7 @@ fn prepare_with_request(
         &expected_cgroup,
         limit_bytes,
         requested_bytes,
+        recheck_headroom,
         &caller_limit_entries,
         &spec,
     )?;
@@ -643,6 +681,7 @@ fn prepare_with_request(
             child,
             dir_pin: spec.dir_pin,
             env: spec.env,
+            admitted_boundary: launch_boundary,
             boundary: boundary_for_scope(cgroup, &memory, limit_bytes),
             memory,
         }),
@@ -657,6 +696,7 @@ impl PreparedScope {
             child: ChildGuard::new(child),
             dir_pin: None,
             env: None,
+            admitted_boundary: None,
             memory,
             boundary,
         }
@@ -677,17 +717,23 @@ impl PreparedScope {
         self.child.finish_bounded(Duration::from_millis(500));
     }
 
-    pub fn launch(self, competing_reserved: Reserved) -> Result<ScopeOutcome> {
+    pub fn launch(self) -> Result<ScopeOutcome> {
+        if let Some((expected_cgroup, admitted)) = &self.admitted_boundary
+            && let Err(error) = verify_admitted_boundary(expected_cgroup, admitted)
+        {
+            self.abort();
+            return Ok(ScopeOutcome::LaunchFailed {
+                message: format!("{error:#}"),
+                recheck_memory: None,
+            });
+        }
         let child = self.child;
         let sock = self.sock;
         let dir_pin = self.dir_pin;
         // Clear any handshake timeout before GO so a slow exec cannot release
         // the admission slot while the command is starting.
         set_socket_timeout(&sock, Timeout::Recv, None)?;
-        let mut go_packet = [0u8; 17];
-        go_packet[0] = GO;
-        go_packet[1..9].copy_from_slice(&competing_reserved.bytes.to_be_bytes());
-        go_packet[9..].copy_from_slice(&competing_reserved.used_bytes.to_be_bytes());
+        let mut go_packet = [GO];
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
         let mut control = SendAncillaryBuffer::new(&mut space);
         // Hand the environment to the helper rather than to systemd-run, which
@@ -724,7 +770,6 @@ impl PreparedScope {
                         Ok(ScopeLaunchError::MemoryRecheck { message, memory }) => {
                             (message, Some(memory))
                         }
-                        Ok(ScopeLaunchError::Other(message)) => (message, None),
                         Err(_) => (String::from_utf8_lossy(&buf[..count]).into_owned(), None),
                     };
                 drop(sock);
@@ -760,27 +805,99 @@ pub(super) fn host_has_swap() -> Result<bool> {
     Ok(kib > 0)
 }
 
-fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
-    let sample = memory_with_cgroup()?;
-    let (memory, leaf) = (sample.memory, sample.cgroup);
+/// Refuse if any fixed memory limit is new, tighter, loosened, or missing
+/// compared with admission. Free memory is not part of this check.
+fn check_fixed_limits_match(admitted: &[CallerLimit], current: &[GroupLimit]) -> Result<()> {
+    for expected in admitted {
+        let Some(live) = current.iter().find(|g| g.path == expected.path) else {
+            anyhow::bail!(
+                "The memory limit on {} changed before launch. Nothing started.",
+                expected.path
+            );
+        };
+        ensure!(
+            live.max_bytes == expected.max_bytes && live.high_bytes == expected.high_bytes,
+            "The memory limit on {} changed before launch. Nothing started.",
+            expected.path
+        );
+    }
+    for live in current {
+        if !admitted.iter().any(|g| g.path == live.path) {
+            anyhow::bail!(
+                "The memory limit on {} changed before launch. Nothing started.",
+                live.path
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_admitted_boundary(
+    expected_cgroup: &str,
+    admitted: &[CallerLimit],
+    current_cgroup: &str,
+    current_limits: &[GroupLimit],
+) -> Result<()> {
+    ensure!(
+        admitted.iter().any(|g| g.max_bytes.is_some()),
+        "Cede could not verify a finite memory limit before launch. Nothing started."
+    );
+    ensure!(
+        current_cgroup == expected_cgroup,
+        "Cede left cgroup {expected_cgroup} before launch. Nothing started."
+    );
+    check_fixed_limits_match(admitted, current_limits)
+}
+
+fn verify_admitted_boundary(expected_cgroup: &str, admitted: &[CallerLimit]) -> Result<()> {
+    let (current_cgroup, current_limits) = read_cgroup_limits()?;
+    check_admitted_boundary(expected_cgroup, admitted, &current_cgroup, &current_limits)
+}
+
+fn verify_scope_limits(req: &ScopeRequest, memory: &Memory, leaf: &str) -> Result<()> {
     ensure!(
         leaf == req.expected_cgroup,
         "Cede did not enter the requested scope {}. Nothing started.",
         req.expected_cgroup
     );
-    if let Some(limit_bytes) = req.limit_bytes {
-        let Some(innermost) = memory.limits.first() else {
+    let ancestors = if let Some(limit_bytes) = req.limit_bytes {
+        let Some((innermost, rest)) = memory.limits.split_first() else {
             anyhow::bail!(
                 "Cede could not verify a memory limit in the new scope. Nothing started."
             );
         };
         ensure!(
             innermost.path == leaf
-                && innermost
-                    .max_bytes
-                    .is_some_and(|m| m > 0 && m <= limit_bytes.get()),
+                && innermost.high_bytes.is_none()
+                && innermost.max_bytes.is_some_and(|m| {
+                    m > 0
+                        && m <= limit_bytes.get()
+                        && (req.recheck_headroom
+                            || req.requested_bytes.is_none_or(|r| m >= r.get()))
+                }),
             "Cede could not verify the requested memory limit on {leaf}. Nothing started."
         );
+        rest
+    } else {
+        &memory.limits[..]
+    };
+    let caller_refs: Vec<&str> = req
+        .caller_limits
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    ensure!(
+        preserves_all_limits(leaf, &caller_refs),
+        "The new scope {leaf} left a bounded ancestor cgroup. Nothing started."
+    );
+    check_fixed_limits_match(&req.caller_limits, ancestors)
+}
+
+fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
+    let sample = memory_with_cgroup()?;
+    let (memory, leaf) = (sample.memory, sample.cgroup);
+    verify_scope_limits(req, &memory, &leaf)?;
+    if req.limit_bytes.is_some() {
         let swap_max = Path::new("/sys/fs/cgroup")
             .join(leaf.trim_start_matches('/'))
             .join("memory.swap.max");
@@ -797,31 +914,6 @@ fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
                 "Cede could not verify the swap limit on {leaf} while host swap is enabled. Nothing started."
             );
         }
-    }
-    let caller_refs: Vec<&str> = req
-        .caller_limits
-        .iter()
-        .map(|entry| entry.path.as_str())
-        .collect();
-    ensure!(
-        preserves_all_limits(&leaf, &caller_refs),
-        "The new scope {leaf} left a bounded ancestor cgroup. Nothing started."
-    );
-    for caller in &req.caller_limits {
-        let preserved = memory.limits.iter().any(|g| {
-            g.path == caller.path
-                && caller
-                    .max_bytes
-                    .is_none_or(|m| g.max_bytes.is_some_and(|cur| cur <= m))
-                && caller
-                    .high_bytes
-                    .is_none_or(|h| g.high_bytes.is_some_and(|cur| cur <= h))
-        });
-        ensure!(
-            preserved,
-            "The ancestor limit on {} loosened before launch. Nothing started.",
-            caller.path
-        );
     }
     Ok((memory, leaf))
 }
@@ -843,9 +935,14 @@ fn enter_working_dir(dir: &Path, expected_identity: Option<(u64, u64)>) -> Resul
     Ok(())
 }
 
-/// Wait for permission to start. Returns nothing when the supervisor aborts.
-fn receive_go(sock: &OwnedFd) -> Result<Option<(Reserved, Option<CallerEnv>)>> {
-    let mut decision = [0u8; 17];
+enum GoDecision {
+    Abort,
+    Go(Option<CallerEnv>),
+}
+
+/// Wait for permission to start. Returns `GoDecision::Abort` when the supervisor aborts.
+fn receive_go(sock: &OwnedFd) -> Result<GoDecision> {
+    let mut decision = [0u8; 1];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let received = net::recvmsg(
@@ -855,15 +952,9 @@ fn receive_go(sock: &OwnedFd) -> Result<Option<(Reserved, Option<CallerEnv>)>> {
         RecvFlags::CMSG_CLOEXEC,
     );
     if !received.is_ok_and(|msg| msg.bytes == decision.len()) {
-        return Ok(None);
+        return Ok(GoDecision::Abort);
     }
-    let kind = decision[0];
-    let bytes_at = |at: usize| decision[at..at + 8].try_into().map(u64::from_be_bytes);
-    let reserved = Reserved {
-        bytes: bytes_at(1)?,
-        used_bytes: bytes_at(9)?,
-    };
-    let env = match kind {
+    let env = match decision[0] {
         GO => None,
         GO_WITH_ENV => {
             let fd = match control.drain().next() {
@@ -873,9 +964,35 @@ fn receive_go(sock: &OwnedFd) -> Result<Option<(Reserved, Option<CallerEnv>)>> {
             let fd = fd.context("The scope launcher did not receive the caller environment.")?;
             Some(CallerEnv::from_fd(fd)?)
         }
-        _ => return Ok(None),
+        _ => return Ok(GoDecision::Abort),
     };
-    Ok(Some((reserved, env)))
+    Ok(GoDecision::Go(env))
+}
+
+fn recheck_before_exec(req: &ScopeRequest) -> std::result::Result<(), Vec<u8>> {
+    let (mut verified_memory, leaf) =
+        verify_in_scope(req).map_err(|error| format!("{error:#}").into_bytes())?;
+    let Some(requested) = req.requested_bytes else {
+        return Ok(());
+    };
+    if req.recheck_headroom {
+        let boundary = boundary_for_scope(leaf, &verified_memory, req.limit_bytes);
+        verified_memory.apply_reservation(Reserved::default(), Some(&boundary));
+        if verified_memory
+            .budget(Some(&boundary))
+            .decide(requested, true)
+            != Decision::Admit
+        {
+            let message = format_recheck_refusal(&verified_memory);
+            let payload = serde_json::to_vec(&ScopeLaunchError::MemoryRecheck {
+                message: message.clone(),
+                memory: Box::new(verified_memory),
+            })
+            .unwrap_or_else(|_| message.into_bytes());
+            return Err(payload);
+        }
+    }
+    Ok(())
 }
 
 /// Replace this process with the command. Returns only if that fails.
@@ -945,43 +1062,21 @@ pub fn enter_scope() -> Result<u8> {
     // make the helper exit early after the supervisor writes uncollected.
     set_socket_timeout(&sock, Timeout::Recv, None)?;
 
-    let (competing_reserved, env) = match receive_go(&sock) {
-        Ok(Some(go)) => go,
-        Ok(None) => return Ok(0),
+    let env = match receive_go(&sock) {
+        Ok(GoDecision::Go(env)) => env,
+        Ok(GoDecision::Abort) => return Ok(0),
         Err(error) => {
             let _ = net::send(&sock, format!("{error:#}").as_bytes(), SendFlags::NOSIGNAL);
             return Ok(1);
         }
     };
 
-    // Reverify the boundary and shared capacity with competing reservations
-    // right before exec so a limit loosened or tightened while saving cannot
-    // slip past enforcement or overcommit shared reservations.
-    match verify_in_scope(&req) {
-        Ok((mut verified_memory, leaf)) => {
-            if let Some(requested) = req.requested_bytes {
-                let boundary = boundary_for_scope(leaf, &verified_memory, req.limit_bytes);
-                verified_memory.apply_reservation(competing_reserved, Some(&boundary));
-                if verified_memory
-                    .budget(Some(&boundary))
-                    .decide(requested, true)
-                    != Decision::Admit
-                {
-                    let message = format_recheck_refusal(&verified_memory);
-                    let payload = serde_json::to_vec(&ScopeLaunchError::MemoryRecheck {
-                        message: message.clone(),
-                        memory: Box::new(verified_memory),
-                    })
-                    .unwrap_or_else(|_| message.into_bytes());
-                    let _ = net::send(&sock, &payload, SendFlags::NOSIGNAL);
-                    return Ok(1);
-                }
-            }
-        }
-        Err(error) => {
-            let _ = net::send(&sock, format!("{error:#}").as_bytes(), SendFlags::NOSIGNAL);
-            return Ok(1);
-        }
+    // Reverify the boundary right before exec so a moved cgroup or loosened
+    // limit cannot slip past enforcement. Direct runs also recheck free memory;
+    // service jobs already hold a scheduler reservation and check only fixed limits.
+    if let Err(payload) = recheck_before_exec(&req) {
+        let _ = net::send(&sock, &payload, SendFlags::NOSIGNAL);
+        return Ok(1);
     }
 
     if let Some(dir_bytes) = &req.dir {
@@ -1070,9 +1165,11 @@ mod tests {
 
         // Dummy refusal request: no dir, empty program, no args.
         let dummy = test_spec(None, b"", &[]);
-        let encoded_dummy = encode_scope_request(cgroup, dummy.limit_bytes, None, &limits, &dummy)
-            .expect("encode dummy");
+        let encoded_dummy =
+            encode_scope_request(cgroup, dummy.limit_bytes, None, false, &limits, &dummy)
+                .expect("encode dummy");
         let decoded_dummy = decode_scope_request(&encoded_dummy).expect("decode dummy");
+        assert!(!decoded_dummy.recheck_headroom);
         assert!(decoded_dummy.dir.is_none());
         assert_eq!(decoded_dummy.program, b"");
         assert_eq!(decoded_dummy.args, Vec::<Vec<u8>>::new());
@@ -1086,12 +1183,14 @@ mod tests {
             cgroup,
             spec.limit_bytes,
             NonZeroU64::new(1024 * 1024),
+            true,
             &limits,
             &spec,
         )
         .expect("65 KiB non-UTF-8 payload must fit in 128 KiB scope packet");
         assert!(encoded.len() < 70 * 1024, "encoded len {}", encoded.len());
         let decoded = decode_scope_request(&encoded).expect("decode raw bytes");
+        assert!(decoded.recheck_headroom);
         assert_eq!(decoded.expected_cgroup, cgroup);
         assert_eq!(decoded.dir.as_deref(), Some(raw_dir.as_slice()));
         assert_eq!(decoded.program, raw_prog);
@@ -1118,6 +1217,7 @@ mod tests {
             cgroup,
             None,
             NonZeroU64::new(1024 * 1024),
+            false,
             &limits,
             &many_empty,
         )
@@ -1132,7 +1232,7 @@ mod tests {
         let cgroup = "/user.slice/user-1000.slice/user@1000.service/app.slice/cede-00000000-0000-0000-0000-000000000000.scope";
         let too_big = vec![b'x'; MAX_SCOPE_PACKET];
         let spec = test_spec(None, b"echo", &[&too_big]);
-        let err = encode_scope_request(cgroup, None, None, &[], &spec).unwrap_err();
+        let err = encode_scope_request(cgroup, None, None, false, &[], &spec).unwrap_err();
         assert!(err.to_string().contains("exceeds 128 KiB"), "{err}");
 
         for bad in [
@@ -1140,7 +1240,7 @@ mod tests {
             test_spec(None, b"bad\0cmd", &[]),
             test_spec(None, b"echo", &[b"bad\0arg"]),
         ] {
-            let err = encode_scope_request(cgroup, None, None, &[], &bad).unwrap_err();
+            let err = encode_scope_request(cgroup, None, None, false, &[], &bad).unwrap_err();
             assert!(err.to_string().contains("NUL byte"), "{err}");
         }
 
@@ -1150,6 +1250,7 @@ mod tests {
             expected_cgroup: cgroup.to_owned(),
             limit_bytes: None,
             requested_bytes: None,
+            recheck_headroom: false,
             caller_limits: Vec::new(),
             has_dir: true,
             dir_identity: None,
@@ -1159,5 +1260,80 @@ mod tests {
         only_dir.push(0);
         only_dir.extend_from_slice(b"/tmp");
         assert!(decode_scope_request(&only_dir).is_err());
+    }
+
+    #[test]
+    fn admitted_fixed_limits_refuse_new_tighter_missing_or_loosened_and_ignore_free_memory() {
+        const MIB: u64 = 1024 * 1024;
+        let slice = "/user.slice/app-test.slice";
+        let svc_scope = "/user.slice/app-test.slice/cede-serve.scope";
+        let leaf = "/user.slice/app-test.slice/cede-00000000-0000-0000-0000-000000000000.scope";
+        let gl = |path: &str, max: Option<u64>, high: Option<u64>, cur: u64| GroupLimit {
+            path: path.to_owned(),
+            max_bytes: max,
+            high_bytes: high,
+            current_bytes: cur,
+            reclaimable_bytes: Some(0),
+        };
+        let admitted_limits = vec![gl(slice, Some(128 * MIB), None, 8 * MIB)];
+        let caller_entries = verify_caller_limits(leaf, admitted_limits).unwrap();
+        let spec = test_spec(None, b"true", &[]);
+        let encoded = encode_scope_request(
+            leaf,
+            NonZeroU64::new(256 * MIB),
+            NonZeroU64::new(32 * MIB),
+            false,
+            &caller_entries,
+            &spec,
+        )
+        .unwrap();
+        let req = decode_scope_request(&encoded).unwrap();
+        let scope_leaf = gl(leaf, Some(256 * MIB), None, 2 * MIB);
+        let make_mem = |limits: Vec<GroupLimit>, ceiling: u64, free: u64| Memory {
+            total_memory_bytes: Some(1024 * MIB),
+            available_bytes: 512 * MIB,
+            reserve_bytes: 64 * MIB,
+            inherited_limit: ceiling,
+            cgroup_free_bytes: free,
+            reserved_bytes: 0,
+            reserved_used_bytes: 0,
+            headroom_bytes: free,
+            binding_limit: None,
+            static_limit: None,
+            limits,
+        };
+
+        // A limit that appears on the service's own scope after admission must refuse launch.
+        let own_scope_limit = vec![
+            gl(svc_scope, Some(24 * MIB), None, 4 * MIB),
+            gl(slice, Some(128 * MIB), None, 8 * MIB),
+        ];
+        let err = check_admitted_boundary(svc_scope, &caller_entries, svc_scope, &own_scope_limit)
+            .unwrap_err();
+        assert!(err.to_string().contains(svc_scope), "{err}");
+
+        // Missing, tighter, new-high, and loosened ancestor limits must all refuse.
+        for bad in [
+            vec![],
+            vec![gl(slice, Some(64 * MIB), None, 8 * MIB)],
+            vec![gl(slice, Some(128 * MIB), Some(64 * MIB), 8 * MIB)],
+            vec![gl(slice, Some(256 * MIB), None, 8 * MIB)],
+        ] {
+            assert!(check_admitted_boundary(svc_scope, &caller_entries, svc_scope, &bad).is_err());
+            let mut scope_limits = vec![scope_leaf.clone()];
+            scope_limits.extend(bad);
+            let mem = make_mem(scope_limits, 128 * MIB, 64 * MIB);
+            assert!(verify_scope_limits(&req, &mem, leaf).is_err());
+        }
+
+        // Unchanged fixed limits pass even when free memory drops below the 32 MiB request.
+        let short_slice = vec![gl(slice, Some(128 * MIB), None, 118 * MIB)];
+        check_admitted_boundary(svc_scope, &caller_entries, svc_scope, &short_slice).unwrap();
+        let short_mem = make_mem(
+            vec![scope_leaf, short_slice[0].clone()],
+            128 * MIB,
+            10 * MIB,
+        );
+        verify_scope_limits(&req, &short_mem, leaf).unwrap();
     }
 }
