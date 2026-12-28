@@ -7,7 +7,7 @@ use rustix::{
     event::{PollFd, PollFlags, poll},
     fs::{FileType, Mode, OFlags, RawDir, fgetxattr, open, openat},
     io::{Errno, pread, read, write},
-    process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
+    process::{Pid, PidfdFlags, Signal, geteuid, pidfd_open, pidfd_send_signal},
     time::Timespec,
 };
 use serde::Deserialize;
@@ -34,6 +34,9 @@ const JOURNAL_RETRY: Duration = Duration::from_millis(50);
 /// A shorter wait when the main process was not killed. The kill may belong to
 /// another job in the same slice, and this job should not end late because of it.
 const JOURNAL_WAIT_OTHER_EXIT: Duration = Duration::from_millis(500);
+/// Keep this much of the lookup deadline in reserve for one final
+/// `journalctl --user` call when the active file has no match.
+const JOURNAL_FALLBACK_RESERVE: Duration = Duration::from_millis(1_500);
 const MAX_JOURNAL_BYTES: usize = 64 * 1024;
 const MSG_KERNEL_OOM: &str = "fe6faa94e7774663a0da52717891d8ef";
 const MSG_OOMD_KILL: &str = "d989611b15e44c9dbf31e3c81256e4ed";
@@ -614,16 +617,83 @@ fn parse_journal_termination(bytes: &[u8], unit: &str) -> Option<TerminationCaus
     saw_memory.then_some(TerminationCause::Memory)
 }
 
-fn run_journalctl_once(unit: &str, deadline: Instant) -> Option<Vec<u8>> {
-    let mut child = Command::new("journalctl")
-        .args(["--user", "--no-pager", "-o", "json", "-n", "16"])
+enum JournalCall {
+    Ok(Vec<u8>),
+    Failed,
+    TimedOut,
+}
+
+fn active_journal_wait(wait: Duration) -> (Duration, Duration) {
+    let total = wait.max(JOURNAL_CALL_TIMEOUT);
+    let active_wait = wait.min(total.saturating_sub(JOURNAL_FALLBACK_RESERVE));
+    (active_wait, total)
+}
+
+/// Return readable active `user-<uid>.journal` files under `/run/log/journal`
+/// and `/var/log/journal` so polling avoids faulting older archived files.
+fn active_user_journal_files_in(roots: &[&Path], machine_id: &str, uid: u32) -> Vec<PathBuf> {
+    if machine_id.len() != 32 || !machine_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Vec::new();
+    }
+    let filename = format!("user-{uid}.journal");
+    roots
+        .iter()
+        .map(|root| root.join(machine_id).join(&filename))
+        .filter(|path| {
+            fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+                && open(
+                    path,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .is_ok()
+        })
+        .collect()
+}
+
+fn active_user_journal_files() -> Vec<PathBuf> {
+    let Ok(raw) = fs::read_to_string("/etc/machine-id") else {
+        return Vec::new();
+    };
+    active_user_journal_files_in(
+        &[Path::new("/run/log/journal"), Path::new("/var/log/journal")],
+        raw.trim(),
+        geteuid().as_raw(),
+    )
+}
+
+fn run_journalctl_once(files: &[PathBuf], unit: &str, deadline: Instant) -> JournalCall {
+    let mut command = Command::new("journalctl");
+    if files.is_empty() {
+        command.arg("--user");
+    } else {
+        for file in files {
+            command.arg("--file").arg(file);
+        }
+    }
+    let Ok(mut child) = command
+        .args([
+            "--no-pager",
+            "-o",
+            "json",
+            "--output-fields=USER_UNIT,MESSAGE_ID,UNIT_RESULT",
+            "-r",
+            "-n",
+            "16",
+        ])
         .arg(format!("USER_UNIT={unit}"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
+    else {
+        return JournalCall::Failed;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return JournalCall::Failed;
+    };
     let (mut output, mut chunk, mut complete) = (Vec::new(), [0u8; 4096], false);
     while Instant::now() < deadline {
         let wait = poll_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -647,26 +717,76 @@ fn run_journalctl_once(unit: &str, deadline: Instant) -> Option<Vec<u8>> {
     drop(stdout);
     while complete && Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
-            return status.success().then_some(output);
+            return if status.success() {
+                JournalCall::Ok(output)
+            } else {
+                JournalCall::Failed
+            };
         }
         std::thread::sleep(Duration::from_millis(5));
     }
     let _ = child.kill();
     let _ = child.wait();
-    None
+    if Instant::now() >= deadline {
+        JournalCall::TimedOut
+    } else {
+        JournalCall::Failed
+    }
 }
 
-fn query_user_journal_termination(unit: &str, wait: Duration) -> Option<TerminationCause> {
-    let started = Instant::now();
-    let deadline = started + wait.max(JOURNAL_CALL_TIMEOUT);
+fn poll_journalctl(
+    files: &[PathBuf],
+    unit: &str,
+    started: Instant,
+    wait: Duration,
+    deadline: Instant,
+) -> Option<TerminationCause> {
     loop {
-        let output = run_journalctl_once(unit, deadline)?;
+        let JournalCall::Ok(output) = run_journalctl_once(files, unit, deadline) else {
+            return None;
+        };
         let cause = parse_journal_termination(&output, unit);
         if cause.is_some() || started.elapsed() + JOURNAL_RETRY >= wait {
             return cause;
         }
         std::thread::sleep(JOURNAL_RETRY);
     }
+}
+
+fn query_user_journal_termination(unit: &str, wait: Duration) -> Option<TerminationCause> {
+    let started = Instant::now();
+    let (active_wait, total) = active_journal_wait(wait);
+    let deadline = started + total;
+    let active = active_user_journal_files();
+    if active.is_empty() {
+        return poll_journalctl(&[], unit, started, wait, deadline);
+    }
+    loop {
+        match run_journalctl_once(&active, unit, deadline) {
+            JournalCall::Ok(output) => {
+                if let Some(cause) = parse_journal_termination(&output, unit) {
+                    return Some(cause);
+                }
+            }
+            JournalCall::Failed => {
+                return poll_journalctl(&[], unit, started, wait, deadline);
+            }
+            JournalCall::TimedOut => return None,
+        }
+        if started.elapsed() + JOURNAL_RETRY >= active_wait {
+            break;
+        }
+        std::thread::sleep(JOURNAL_RETRY);
+    }
+    let JournalCall::Ok(output) = run_journalctl_once(&[], unit, deadline) else {
+        return None;
+    };
+    // The record can still arrive in what is left of the wait.
+    let cause = parse_journal_termination(&output, unit);
+    if cause.is_some() || started.elapsed() + JOURNAL_RETRY >= wait {
+        return cause;
+    }
+    poll_journalctl(&active, unit, started, wait, deadline)
 }
 
 #[cfg(test)]
@@ -808,5 +928,51 @@ mod tests {
             Some(memory.clone())
         );
         assert_eq!(refine(&cgroup, unique), memory);
+    }
+
+    #[test]
+    fn selects_only_active_user_journal_files_and_reserves_fallback_time() {
+        assert_eq!(
+            active_journal_wait(JOURNAL_WAIT_KILLED),
+            (Duration::from_millis(3_500), JOURNAL_WAIT_KILLED)
+        );
+        assert_eq!(
+            active_journal_wait(JOURNAL_WAIT_OTHER_EXIT),
+            (JOURNAL_WAIT_OTHER_EXIT, JOURNAL_CALL_TIMEOUT)
+        );
+
+        let mid = "0123456789abcdef0123456789abcdef";
+        let root = tempfile::tempdir().unwrap();
+        let run_root = root.path().join("run");
+        let var_root = root.path().join("var");
+        let run_mid = run_root.join(mid);
+        let var_mid = var_root.join(mid);
+        fs::create_dir_all(&run_mid).unwrap();
+        fs::create_dir_all(&var_mid).unwrap();
+
+        let active_run = run_mid.join("user-1000.journal");
+        let active_var = var_mid.join("user-1000.journal");
+        File::create(&active_run).unwrap();
+        File::create(&active_var).unwrap();
+        File::create(var_mid.join("user-1000@01-02-03.journal")).unwrap();
+        File::create(var_mid.join("user-1000@01-02-04.journal~")).unwrap();
+        File::create(var_mid.join("user-2000.journal")).unwrap();
+        File::create(var_mid.join("system.journal")).unwrap();
+
+        assert_eq!(
+            active_user_journal_files_in(&[&run_root, &var_root], mid, 1000),
+            vec![active_run.clone(), active_var.clone()]
+        );
+        assert_eq!(
+            active_user_journal_files_in(&[&run_root, &var_root], "short", 1000),
+            Vec::<PathBuf>::new()
+        );
+
+        fs::remove_file(&active_var).unwrap();
+        std::os::unix::fs::symlink(&active_run, &active_var).unwrap();
+        assert_eq!(
+            active_user_journal_files_in(&[&run_root, &var_root], mid, 1000),
+            vec![active_run]
+        );
     }
 }

@@ -1424,16 +1424,87 @@ oomd_id=$(rid "$tdir/oomd.err")
 "$bin" explain "$oomd_id" | grep -F 'wait or run less at once' >/dev/null
 if "$bin" explain "$oomd_id" | grep -F -- '--limit-mib'; then exit 1; fi
 
-# 4. Vanished files: skip journal on ordinary exit, recover unique job_limit, keep memory with sibling OOM, or record nothing when journal fails.
+# 4. Vanished files: skip journal on ordinary exit, read active user journal file while waiting, fall back to --user for archived records or --file errors, recover unique job_limit, keep memory with sibling OOM, or record nothing when journal fails.
 printf '#!/bin/sh\nexit 1\n' >"$tdir/no-journal/journalctl"
 printf '#!/bin/sh\ntouch "%s/journal-hit"\nexit 0\n' "$tdir" >"$tdir/spy-journal/journalctl"
-# journald can write the entry some time after the kill, so answer nothing at first.
-mkdir -p "$tdir/late-journal"
-printf '#!/bin/sh\necho x >>"%s/late-calls"\nif test "$(wc -l <"%s/late-calls")" -le 8; then exit 0; fi\nPATH="${PATH#*:}"\nexec journalctl "$@"\n' "$tdir" "$tdir" >"$tdir/late-journal/journalctl"
-# On a busy disk the entry can take seconds, so hide it for the first three.
-mkdir -p "$tdir/slow-journal"
-printf '#!/bin/sh\nnow=$(date +%%s%%3N)\ntest -e "%s/slow-start" || echo "$now" >"%s/slow-start"\nif test $((now - $(cat "%s/slow-start"))) -lt 3000; then exit 0; fi\nPATH="${PATH#*:}"\nexec journalctl "$@"\n' "$tdir" "$tdir" "$tdir" >"$tdir/slow-journal/journalctl"
-chmod +x "$tdir"/{no,spy,late,slow}-journal/journalctl
+# Answer synthetic OOM JSON for delay, archive-only, and fallback tests so they
+# prove Cede's retry and fallback rules without stacking real journal latency on
+# top of fake delays. vanish-ok, vanish-sibling, and the shared-limit gone case
+# still run the real journalctl binary.
+mkdir -p "$tdir/late-journal" "$tdir/slow-journal" "$tdir/archive-journal" "$tdir/fallback-journal"
+cat >"$tdir/late-journal/journalctl" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  case "\$arg" in
+    --file|--user) printf '%s\n' "\$arg" >>"$tdir/late-modes"; break ;;
+  esac
+done
+n=0
+test -r "$tdir/late-calls" && read -r n <"$tdir/late-calls" || true
+n=\$((n + 1))
+printf '%s\n' "\$n" >"$tdir/late-calls"
+if test "\$n" -le 8; then exit 0; fi
+printf '%s\n' "\$@" >"$tdir/late-args"
+for arg in "\$@"; do
+  case "\$arg" in
+    USER_UNIT=*) printf '{"USER_UNIT":"%s","MESSAGE_ID":"fe6faa94e7774663a0da52717891d8ef"}\n' "\${arg#USER_UNIT=}"; exit 0 ;;
+  esac
+done
+EOF
+cat >"$tdir/slow-journal/journalctl" <<EOF
+#!/bin/sh
+now=\$(date +%s%3N)
+test -e "$tdir/slow-start" || printf '%s\n' "\$now" >"$tdir/slow-start"
+read -r start <"$tdir/slow-start"
+if test \$((now - start)) -lt 3000; then exit 0; fi
+for arg in "\$@"; do
+  case "\$arg" in
+    USER_UNIT=*) printf '{"USER_UNIT":"%s","MESSAGE_ID":"fe6faa94e7774663a0da52717891d8ef"}\n' "\${arg#USER_UNIT=}"; exit 0 ;;
+  esac
+done
+EOF
+cat >"$tdir/archive-journal/journalctl" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  if test "\$arg" = "--file"; then
+    printf 'file\n' >>"$tdir/archive-calls"
+    exit 0
+  fi
+done
+printf 'user\n' >>"$tdir/archive-calls"
+sleep 0.8
+for arg in "\$@"; do
+  case "\$arg" in
+    USER_UNIT=*) printf '{"USER_UNIT":"%s","MESSAGE_ID":"fe6faa94e7774663a0da52717891d8ef"}\n' "\${arg#USER_UNIT=}"; exit 0 ;;
+  esac
+done
+EOF
+cat >"$tdir/fallback-journal/journalctl" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  if test "\$arg" = "--file"; then
+    touch "$tdir/fallback-hit"
+    exit 1
+  fi
+done
+for arg in "\$@"; do
+  case "\$arg" in
+    USER_UNIT=*) printf '{"USER_UNIT":"%s","MESSAGE_ID":"fe6faa94e7774663a0da52717891d8ef"}\n' "\${arg#USER_UNIT=}"; exit 0 ;;
+  esac
+done
+EOF
+chmod +x "$tdir"/{no,spy,late,slow,archive,fallback}-journal/journalctl
+active_journal=''
+if [[ -r /etc/machine-id ]]; then
+  mid=$(tr -d ' \t\r\n' </etc/machine-id)
+  uid=$(id -u)
+  for jbase in /run/log/journal /var/log/journal; do
+    if [[ -n $mid && -f "$jbase/$mid/user-$uid.journal" && -r "$jbase/$mid/user-$uid.journal" ]]; then
+      active_journal="$jbase/$mid/user-$uid.journal"
+      break
+    fi
+  done
+fi
 vanish_case() {
   local name=$1 path_prefix=$2 body=$3 sib=$4 want=$5 expect_rc=$6
   rm -f "$tdir/$name.cg" "$tdir/$name.go" "$tdir/journal-hit"
@@ -1466,12 +1537,29 @@ vanish_case() {
 vanish_case vanish-ordinary "$tdir/spy-journal:" "pass" none none 0
 test ! -e "$tdir/journal-hit"
 vanish_case vanish-ok "" "$oom_py" none job_limit 137
+rm -f "$tdir/late-calls" "$tdir/late-args" "$tdir/late-modes"
 vanish_case vanish-late "$tdir/late-journal:" "$oom_py" none job_limit 137
+if [[ -n $active_journal ]]; then
+  grep -Fx -- '--file' "$tdir/late-args" >/dev/null
+  grep -Fx -- "$active_journal" "$tdir/late-args" >/dev/null
+  if grep -Fx -- '--user' "$tdir/late-modes" >/dev/null; then exit 1; fi
+fi
 vanish_case vanish-slow "$tdir/slow-journal:" "$oom_py" none job_limit 137
 # The same, when a child is killed and the job itself exits 0. Only the first three answers are empty.
 child_oom='import os, signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); pid = os.fork(); pid or (open("/proc/self/oom_score_adj", "w").write("500"), bytearray(b"1") * (14 << 20)); pid and os.waitpid(pid, 0)'
-printf 'x\nx\nx\nx\nx\n' >"$tdir/late-calls"
+printf '5\n' >"$tdir/late-calls"
 vanish_case vanish-late-child "$tdir/late-journal:" "$child_oom" none job_limit 0
+rm -f "$tdir/archive-calls"
+vanish_case vanish-archive "$tdir/archive-journal:" "$oom_py" none job_limit 137
+if [[ -n $active_journal ]]; then
+  grep -Fx -- 'file' "$tdir/archive-calls" >/dev/null
+  test "$(grep -Fx -c -- 'user' "$tdir/archive-calls")" = 1
+fi
+rm -f "$tdir/fallback-hit"
+vanish_case vanish-fallback "$tdir/fallback-journal:" "$oom_py" none job_limit 137
+if [[ -n $active_journal ]]; then
+  test -e "$tdir/fallback-hit"
+fi
 vanish_case vanish-sibling "" "$oom_py" sibling memory 137
 vanish_case vanish-nojournal "$tdir/no-journal:" "$oom_py" none none 137
 
