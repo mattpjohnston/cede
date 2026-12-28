@@ -226,6 +226,8 @@ pub struct GuardHealth {
     pub locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_detail: Option<String>,
 }
 
 impl GuardHealth {
@@ -238,19 +240,20 @@ impl GuardHealth {
             )?,
             (false, _) => write!(f, "The memory guard is not running.")?,
         }
+        if self.running && !self.locked {
+            let lock_msg = self.lock_detail.as_deref().unwrap_or(
+                "Under heavy memory pressure the guard may stall on page faults. Raise LimitMEMLOCK in the service systemd unit.",
+            );
+            write!(f, " {}", sanitize_terminal_text(lock_msg))?;
+        }
         if let Some(detail) = &self.detail {
             write!(f, " {}", sanitize_terminal_text(detail))?;
-        } else if self.running && !self.locked {
-            write!(
-                f,
-                " Under heavy memory pressure the guard may stall on page faults. Raise LimitMEMLOCK in the service systemd unit."
-            )?;
         }
         writeln!(f)
     }
 }
 
-const SCOPE_GONE_MSG: &str = "The job scope is empty or gone, so the command is no longer running. Its exit status was lost when the earlier service stopped.";
+const SCOPE_GONE_MSG: &str = "The job scope is empty or gone, so the job is no longer running. Its exit status was lost when the earlier service stopped.";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WorkloadFacts {
@@ -287,8 +290,6 @@ pub struct LiveInfo {
     pub paused: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<GuardRecord>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub stopped_on_disconnect: bool,
     pub permissions: Vec<ActionPermission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
@@ -341,7 +342,6 @@ impl InspectOutput {
                 },
                 paused: active.paused,
                 guard: active.guard,
-                stopped_on_disconnect: active.stopped_on_disconnect,
                 permissions: active.permissions,
                 pid: active.pid,
                 start_time_ticks: active.start_time_ticks,
@@ -359,7 +359,6 @@ impl InspectOutput {
                 facts: rfacts,
                 paused: None,
                 guard: None,
-                stopped_on_disconnect: false,
                 permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
                 pid: None,
                 start_time_ticks: None,
@@ -377,7 +376,7 @@ impl InspectOutput {
 
 fn adopted_inspect_line(state: WorkloadState) -> &'static str {
     if state == WorkloadState::Running {
-        "Adopted after a service restart. It is still running, and Cede cannot collect its exit status when it finishes. Check the work yourself."
+        "Adopted after a service restart. Something from this job is still running, and Cede cannot collect its exit status when it finishes. Check the work yourself."
     } else {
         "Adopted after a service restart. Cede cannot collect its exit status when it finishes. Check the work yourself."
     }
@@ -1180,9 +1179,14 @@ fn fmt_workload_view(
             "\nThe live process ID is {pid} with start time {start} ticks."
         )?;
     } else if w.facts.adopted {
+        let live = if w.state == WorkloadState::Running {
+            "Something from this job is still running, and "
+        } else {
+            ""
+        };
         write!(
             f,
-            "\nAdopted after a service restart. Cede cannot collect its exit status when it finishes."
+            "\nAdopted after a service restart. {live}Cede cannot collect its exit status when it finishes."
         )?;
     }
     if w.paused == Some(true) {
@@ -1556,7 +1560,7 @@ impl ExplainReport {
                 .or_else(|| receipt.hold.clone()),
             termination: receipt.termination.clone(),
             guard: receipt.guard.or(view.guard),
-            stopped_on_disconnect: receipt.stopped_on_disconnect || view.stopped_on_disconnect,
+            stopped_on_disconnect: receipt.stopped_on_disconnect,
             summary,
             next_step,
         }
@@ -2023,7 +2027,7 @@ fn explain_live_uncollected(receipt: &Receipt, view: &LiveInfo) -> (String, Stri
         ),
         WorkloadState::Running if adopted => (
             format!(
-                "The command is still running after a service restart with {req} requested.{pause_note} Cede cannot collect its exit status when it finishes."
+                "Something from this job is still running after a service restart with {req} requested.{pause_note} Cede cannot collect its exit status when it finishes."
             ),
             if can_cancel {
                 format!(
@@ -2036,7 +2040,7 @@ fn explain_live_uncollected(receipt: &Receipt, view: &LiveInfo) -> (String, Stri
             },
         ),
         WorkloadState::CancelPending if adopted => (
-            "Cede sent SIGTERM to the adopted scope and is waiting for it to empty. Cede cannot collect its exit status when it finishes."
+            "Cancellation was requested for the adopted scope and Cede is waiting for it to empty. Cede cannot collect its exit status when it finishes."
                 .to_owned(),
             "Wait for it to finish and check the work yourself, because Cede will not record a final result."
                 .to_owned(),
@@ -2070,12 +2074,8 @@ fn explain_live_uncollected(receipt: &Receipt, view: &LiveInfo) -> (String, Stri
             },
         ),
         WorkloadState::CancelPending => (
-            if view.stopped_on_disconnect {
-                "Cede sent SIGTERM because the client disconnected and is waiting for the host to confirm exit."
-            } else {
-                "Cede sent SIGTERM to the verified process and is waiting for the host to confirm exit."
-            }
-            .to_owned(),
+            "Cancellation was requested and Cede is waiting for the host to confirm exit."
+                .to_owned(),
             format!(
                 "Run cede inspect {} again until the service records the final outcome.",
                 receipt.id
@@ -2272,8 +2272,6 @@ pub struct CancelReport {
     pub adopted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub already_pending: Option<bool>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub stopped_on_disconnect: bool,
     pub permissions: Vec<ActionPermission>,
     pub enforced_limits: Vec<GroupLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2290,15 +2288,13 @@ impl fmt::Display for CancelReport {
             let h = self.host.escape_default();
             writeln!(
                 f,
-                "Cancellation is already pending for workload {} on {h} for user ID {}.",
+                "Cancellation was already requested for workload {} on {h} for user ID {}.",
                 self.id, self.actor
             )?;
-            let why = if self.stopped_on_disconnect {
-                "Cede already started stopping this workload because its client disconnected. No new signal was sent."
-            } else {
-                "Cede already sent SIGTERM earlier and is waiting for the host to confirm exit. No new signal was sent."
-            };
-            writeln!(f, "{why}")?;
+            writeln!(
+                f,
+                "Cede is waiting for the host to confirm exit. No signal was sent by this request."
+            )?;
         } else if let (Some(pid), Some(start_time_ticks)) = (self.pid, self.start_time_ticks) {
             writeln!(
                 f,

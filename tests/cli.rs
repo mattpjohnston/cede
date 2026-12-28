@@ -4516,53 +4516,73 @@ fn jcmd(root: &Path, args: &[&str]) -> (Option<i32>, serde_json::Value) {
     (o.status.code(), serde_json::from_slice(&o.stdout).unwrap())
 }
 
-fn put_rcpt(dir: &Path, id: &str, ts: u64, out: &str, kv: Option<(&str, &str)>) {
+fn put_rcpt(dir: &Path, id: &str, ts: u64, out: &str, kvs: &[(&str, &str)]) {
     write_offline_receipt(dir, id, ts, 16 << 20, &serde_json::from_str(out).unwrap());
-    if let Some((k, v)) = kv {
+    if !kvs.is_empty() {
         let p = dir.join(format!("{id}.json"));
         let mut r: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-        r[k] = serde_json::from_str(v).unwrap();
+        for &(k, v) in kvs {
+            r[k] = serde_json::from_str(v).unwrap();
+        }
         std::fs::write(&p, r.to_string()).unwrap();
     }
 }
 
 #[test]
-fn clear_messages_truth_errors_and_escaping() {
+fn clear_messages_truth_and_aborted() {
     use serde_json::json;
-    let (state, bad) = (tempdir().unwrap(), tempdir().unwrap());
-    let (dir, bdir) = (state.path().join("cede"), bad.path().join("cede"));
+    type StopCase<'a> = (u64, &'a str, &'a [(&'a str, &'a str)], Option<&'a str>);
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
     std::fs::create_dir(&dir).unwrap();
-    std::fs::create_dir(&bdir).unwrap();
-    let txt = |p: &Path, a: &[&str]| String::from_utf8(run_cede(p, a).stdout).unwrap();
-    let clean = |s: &str| !s.contains(['\x1b', '\x07', '\r', '\u{202e}']);
-    let ok = r#"{"kind":"exited","code":0}"#;
-    let s15 = r#"{"kind":"signaled","signal":15}"#;
-    let s9 = r#"{"kind":"signaled","signal":9}"#;
-    let gd = r#"{"stopped":true,"pause_count":2,"pause_total_ms":4500}"#;
-    let (oc, dk) = (r#"{"cause":"owner_cancel"}"#, "stopped_on_disconnect");
-    for (n, out, kv, want) in [
-        (1, ok, None, None),
-        (2, s15, Some(("termination", oc)), Some("owner_cancel")),
-        (3, s9, Some(("guard", gd)), Some("memory_guard")),
-        (4, ok, Some((dk, "true")), Some("client_disconnect")),
-    ] {
+    let (ok, s15) = (
+        r#"{"kind":"exited","code":0}"#,
+        r#"{"kind":"signaled","signal":15}"#,
+    );
+    let (s9, gd) = (
+        r#"{"kind":"signaled","signal":9}"#,
+        r#"{"stopped":true,"pause_count":2,"pause_total_ms":4500}"#,
+    );
+    let (oc, dk, cs) = (
+        r#"{"cause":"owner_cancel"}"#,
+        "stopped_on_disconnect",
+        ("cancel_signaled", "true"),
+    );
+    let cases: [StopCase<'_>; 8] = [
+        (1, ok, &[], None),
+        (2, ok, &[("termination", oc)], None),
+        (3, s15, &[("termination", oc)], None),
+        (4, s15, &[("termination", oc), cs], Some("owner_cancel")),
+        (5, ok, &[("termination", oc), cs], None),
+        (6, s9, &[("guard", gd)], Some("memory_guard")),
+        (7, ok, &[(dk, "true")], None),
+        (8, s15, &[(dk, "true")], Some("client_disconnect")),
+    ];
+    for (n, out, kvs, want) in cases {
         let id = format!("a1000000-0000-4000-8000-00000000000{n}");
-        put_rcpt(&dir, &id, 1_700_000_000_000 + n * 1000, out, kv);
+        put_rcpt(&dir, &id, 1_700_000_000_000 + n * 1000, out, kvs);
         let i = jcmd(state.path(), &["inspect", &id, "--json"]).1;
         let e = jcmd(state.path(), &["explain", &id, "--json"]).1;
         let (wb, ws) = (want.map(|_| json!(true)), want.map(|s| json!(s)));
         for v in [&i["view"], &e] {
-            assert_eq!(v.get("stopped_by_cede"), wb.as_ref());
-            assert_eq!(v.get("cede_stop_reason"), ws.as_ref());
+            assert_eq!(v.get("stopped_by_cede"), wb.as_ref(), "case {n}");
+            assert_eq!(v.get("cede_stop_reason"), ws.as_ref(), "case {n}");
         }
     }
+    let bad_cs = "a1000000-0000-4000-8000-000000000009";
+    put_rcpt(&dir, bad_cs, 1_700_000_008_500, s15, &[cs]);
+    assert_eq!(
+        jcmd(state.path(), &["inspect", bad_cs, "--json"]).0,
+        Some(1)
+    );
+    std::fs::remove_file(dir.join(format!("{bad_cs}.json"))).unwrap();
     let rec = jcmd(state.path(), &["status", "--recent", "10", "--json"]).1;
     let list = rec["recent"].as_array().unwrap();
     assert!(
         list.iter()
             .any(|w| w["cede_stop_reason"] == "memory_guard" && w["stopped_by_cede"] == true)
     );
-    let t = 1_700_000_005_000;
+    let t = 1_700_000_009_000;
     let wb = wait_block(t, t + 30_000, 30_000, t + 100, "memory", "aborted");
     let ab = wait_receipt(
         16 << 20,
@@ -4570,11 +4590,27 @@ fn clear_messages_truth_errors_and_escaping() {
         &wb,
     );
     std::fs::write(dir.join(format!("{ID}.json")), ab.to_string()).unwrap();
-    assert!(txt(state.path(), &["explain", ID]).contains("cede serve"));
-    let eid = "a1000000-0000-4000-8000-000000000006";
+    let txt = String::from_utf8(run_cede(state.path(), &["explain", ID]).stdout).unwrap();
+    assert!(txt.contains("cede serve"));
+}
+
+#[test]
+fn clear_messages_errors_escaping_and_scope() {
+    let (state, bad) = (tempdir().unwrap(), tempdir().unwrap());
+    let (dir, bdir) = (state.path().join("cede"), bad.path().join("cede"));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(&bdir).unwrap();
+    let txt = |p: &Path, a: &[&str]| String::from_utf8(run_cede(p, a).stdout).unwrap();
+    let clean = |s: &str| !s.contains(['\x1b', '\x07', '\r', '\u{202e}']);
+    let eid = "a1000000-0000-4000-8000-000000000010";
     let h = r#"{"kind":"paused","error":"\u001b[31mRED\u001b[0m\rOVER\nLINE\u001b]0;T\u0007\u202eEVIL"}"#;
-    let busy = r#"{"kind":"deferred","reason":"busy"}"#;
-    put_rcpt(&dir, eid, 1_700_000_006_000, busy, Some(("hold", h)));
+    put_rcpt(
+        &dir,
+        eid,
+        1_700_000_010_000,
+        r#"{"kind":"deferred","reason":"busy"}"#,
+        &[("hold", h)],
+    );
     for c in ["inspect", "explain"] {
         assert!(clean(&txt(state.path(), &[c, eid])));
     }
@@ -4594,6 +4630,51 @@ fn clear_messages_truth_errors_and_escaping() {
     }
     #[cfg(target_os = "linux")]
     {
+        use serde_json::json;
+        let doc = jcmd(state.path(), &["doctor", "--json"]).1;
+        let (host, uid) = (
+            doc["host"].as_str().unwrap(),
+            doc["actor"].as_u64().unwrap(),
+        );
+        let (hq, uq, unc) = (
+            json!(host).to_string(),
+            uid.to_string(),
+            r#"{"kind":"uncollected"}"#,
+        );
+        for (id, svc) in [
+            ("a1000000-0000-4000-8000-000000000011", false),
+            ("a1000000-0000-4000-8000-000000000012", true),
+        ] {
+            let cg = format!(
+                "/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/cede-{id}.scope"
+            );
+            let svc_s = if svc { "true" } else { "false" };
+            put_rcpt(
+                &dir,
+                id,
+                1_700_000_011_000,
+                unc,
+                &[("host", &hq), ("uid", &uq), ("service", svc_s)],
+            );
+            let path = dir.join(format!("{id}.json"));
+            let raw = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("/pool/job.scope", &cg);
+            std::fs::write(&path, raw).unwrap();
+            let (ec, exp) = jcmd(state.path(), &["explain", id, "--json"]);
+            assert_eq!(ec, Some(0), "svc={svc} err={exp}");
+            let et = txt(state.path(), &["explain", id]);
+            assert_eq!(
+                exp.get("confirmed_not_running"),
+                svc.then_some(&json!(true)),
+                "svc={svc}"
+            );
+            assert_eq!(
+                et.contains("earlier service stopped"),
+                svc,
+                "svc={svc} text={et}"
+            );
+        }
         let er = state.path().join("p\x1b[31mRED\x1b[0m\r\u{202e}DIR");
         let ec = er.join("cede");
         std::fs::create_dir_all(&ec).unwrap();

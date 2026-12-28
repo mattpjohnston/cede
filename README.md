@@ -49,19 +49,25 @@ receipts from a fresh terminal with `cede status --recent`:
 ```
 
 Add `--json` to any of those commands for machine-readable output. When a
-command with `--json` fails with exit `1`, Cede writes `{"ok":false,"error":"..."}`
-to stdout alongside the stderr message. `cede pause`
+command with `--json` fails with an error before producing its report (for
+example a missing or invalid receipt, a bad state directory, or an unreachable
+service on `cancel`), Cede writes `{"ok":false,"error":"..."}` to stdout
+alongside the stderr message and exits `1`. On Linux, `cede doctor --json`
+still prints its ordinary report with no stderr error when a host check fails
+and exits `1`. `cede pause`
 stops new launches while running and starting workloads carry on, and
 `cede resume` allows them again. Both report `service_state` and say when
 `cede serve` is stopped or unreachable. `status`,
 `explain`, `cancel`, and `doctor` report the host, actor user ID, observation
-time, staleness flag, enforced limits, and permitted actions. Live `status`
-also reports `running_jobs` and `max_running`. `inspect` includes
+time, staleness flag, enforced limits, and permitted actions, plus
+`guard.lock_detail` when the memory guard runs without locked memory. Live
+`status` also reports `running_jobs` and `max_running`. `inspect` includes
 the same live metadata under `view` for saved schema 3 receipts and active
 workloads. Live adopted workloads carry `adopted: true`, and `status`,
 `inspect`, and `explain` set `stopped_by_cede: true` and `cede_stop_reason`
-(`owner_cancel`, `memory_guard`, or `client_disconnect`) whenever Cede stopped
-a started job. Cede supports only receipt schema 3 and treats only canonical
+(`owner_cancel`, `memory_guard`, or `client_disconnect`) only when Cede
+recorded that it sent a signal and the job ended by it, or the memory guard
+killed it. Cede supports only receipt schema 3 and treats only canonical
 lowercase hyphenated `<uuid>.json` regular files as receipts. On Linux, Cede
 never follows symlinks or blocks on non-regular receipt entries. On macOS and
 Windows, offline reads check that the path is a regular file before opening,

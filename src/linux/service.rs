@@ -208,57 +208,15 @@ fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>, stop: bool) -> S
     }
 }
 
-struct SigIntGuard(OwnedFd, signal_hook::SigId);
-impl Drop for SigIntGuard {
-    fn drop(&mut self) {
-        signal_hook::low_level::unregister(self.1);
-    }
-}
-
-fn watch_sigint() -> Option<SigIntGuard> {
-    let hex = fs::read_to_string("/proc/self/status").ok()?;
-    let mask = hex.lines().find_map(|l| l.strip_prefix("SigIgn:"))?;
-    if u64::from_str_radix(mask.trim(), 16).is_ok_and(|m| m & 2 != 0) {
-        return None;
-    }
-    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
-    let (r, w) = net::socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None).ok()?;
-    let id = signal_hook::low_level::pipe::register(signal_hook::consts::SIGINT, w).ok()?;
-    Some(SigIntGuard(r, id))
-}
-
 fn read_replies_to(
     client: &OwnedFd,
     pre_send: bool,
     stop: bool,
     out: &mut impl Write,
 ) -> Result<u8> {
-    let sigint = (!pre_send && stop).then(watch_sigint).flatten();
-    let (mut reply, mut receipt_id) = (vec![0; MAX_PACKET], None);
+    let mut reply = vec![0; MAX_PACKET];
+    let mut receipt_id = None;
     loop {
-        if let Some(ref g) = sigint {
-            let mut fds = [
-                PollFd::new(client, PollFlags::IN),
-                PollFd::new(&g.0, PollFlags::IN),
-            ];
-            match poll(&mut fds, None) {
-                Err(rustix::io::Errno::INTR) => continue,
-                Ok(_) if fds[1].revents().intersects(PollFlags::IN) => {
-                    let _ = net::shutdown(client, Shutdown::Both);
-                    let msg = receipt_id.map_or_else(
-                        || "cede: Disconnected on interrupt and asked the service to stop the job. No receipt ID arrived yet. Run cede status to confirm it stopped.".to_owned(),
-                        |id| format!("cede: Disconnected on interrupt and asked the service to stop {id}. Run cede inspect {id} to confirm it stopped."),
-                    );
-                    let _ = writeln!(out, "{msg}").and_then(|()| out.flush());
-                    drop(sigint);
-                    let _ = signal_hook::low_level::emulate_default_handler(
-                        signal_hook::consts::SIGINT,
-                    );
-                    return Ok(130);
-                }
-                Ok(_) | Err(_) => {}
-            }
-        }
         let count = match rustix::io::read(client, &mut reply[..]) {
             Ok(count) => count,
             Err(rustix::io::Errno::INTR) => continue,
@@ -690,6 +648,7 @@ fn append_unresolved_within_budget(
     max_unresolved: usize,
     reply_budget: usize,
     mut recheck: impl FnMut(&Receipt) -> (bool, Option<String>),
+    mut scope_empty: impl FnMut(&Receipt) -> bool,
 ) {
     // Keep the serialized reply strictly below reply_budget so any number of
     // old unresolved receipts never makes a live service look unreachable.
@@ -735,7 +694,9 @@ fn append_unresolved_within_budget(
             omitted += 1;
             continue;
         }
-        let view = WorkloadView::from_receipt(saved);
+        let confirmed_not_running = saved.service && scope_empty(&saved);
+        let mut view = WorkloadView::from_receipt(saved);
+        view.facts.confirmed_not_running = confirmed_not_running;
         let view_len = serde_json::to_vec(&view).map_or(budget, |encoded| encoded.len() + 1);
         if used_bytes.saturating_add(view_len) > budget {
             full = true;
@@ -836,13 +797,8 @@ fn build_live_status(
                 }
             }
         },
+        |saved| is_scope_empty_for(saved.id, &saved.host, saved.uid, saved.boundary.as_ref()),
     );
-    for w in &mut report.workloads {
-        if w.state == crate::view::WorkloadState::Unknown && !live_ids.contains(&w.id) {
-            w.facts.confirmed_not_running =
-                is_scope_empty_for(w.id, &w.host, w.actor, w.boundary.as_ref());
-        }
-    }
     ControlReply::Status(Box::new(report))
 }
 
@@ -1836,7 +1792,9 @@ mod tests {
                 1000,
                 "/user.slice/cede-job.scope",
             );
-            unresolved.push(read_receipt_file_if_present(&path, id).unwrap().unwrap());
+            let mut receipt = read_receipt_file_if_present(&path, id).unwrap().unwrap();
+            receipt.service = true;
+            unresolved.push(receipt);
         }
         let live_view = WorkloadView::from_receipt(unresolved[0].clone());
         let mut report = StatusReport {
@@ -1884,9 +1842,15 @@ mod tests {
                     (true, None)
                 }
             },
+            |_| true,
         );
         assert_eq!(report.workloads[0].id, live_id);
         assert!(report.workloads.iter().all(|w| w.id != finished_id));
+        assert!(
+            report.workloads[1..]
+                .iter()
+                .all(|w| w.facts.confirmed_not_running)
+        );
         assert!(!report.receipt_scan_ok);
         assert!(report.receipt_scan_error.is_some());
         assert!(report.omitted_unresolved_receipts > 0);

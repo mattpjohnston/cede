@@ -126,11 +126,13 @@ Cede writes it only for a job in its own scope, and only with evidence:
 - `owner_cancel`: Cede accepted a cancel before the job exited and found no
   memory kill.
 
-Memory guard stops record `guard.stopped: true` and disconnect stops record
-`stopped_on_disconnect: true`, leaving `termination` empty so older builds
+Memory guard stops record `guard.stopped: true`, disconnect stops record
+`stopped_on_disconnect: true`, and owner cancels where Cede sent a signal
+record `cancel_signaled: true`, keeping `termination` unchanged so older builds
 still read the receipt. `status`, `inspect`, and `explain` JSON views expose
 `stopped_by_cede: true` and `cede_stop_reason` (`owner_cancel`, `memory_guard`,
-or `client_disconnect`) for any started job stopped by Cede.
+or `client_disconnect`) only when Cede recorded that it sent a signal and the
+job ended by signal 15 or 9, or when the memory guard killed it with signal 9.
 
 systemd can remove a scope before Cede reads its counters. Cede then checks the
 parent slice's counters, and asks the user journal about this unit only if they
@@ -289,10 +291,11 @@ and `cancel` mark adopted jobs with `adopted: true` in JSON.
 Unfiltered `cancel` runs one `SIGTERM` round, grace period, and `cgroup.kill`,
 PID and start-time filters are refused, and requests from inside the scope run
 as its children. If the scope is empty or gone with cgroupfs mounted, Cede holds
-nothing and starts. Cede never writes a new outcome or replays a command. While
-the scope is empty or gone on this host, `status`, `inspect`, and `explain`
-report `confirmed_not_running: true` and say the job is no longer running and
-its exit status was lost when the earlier service stopped. If
+nothing and starts. Cede never writes a new outcome or replays a command. For
+service jobs whose scope is empty or gone on this host, `status`, `inspect`,
+and `explain` report `confirmed_not_running: true` and say the job is no longer
+running and its exit status was lost when the earlier service stopped. Direct
+runs keep the unknown outcome text. If
 Cede cannot tell because of an unreadable cgroup, missing cgroupfs, non-scope
 boundary, wrong host or user, unsupported schema, non-regular entry,
 non-canonical UUID filename, or bad JSON, it changes no receipt, names the file

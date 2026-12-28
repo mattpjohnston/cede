@@ -953,6 +953,8 @@ pub struct Receipt {
     pub hold: Option<HoldRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub termination: Option<Termination>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cancel_signaled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<GuardRecord>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1683,8 +1685,16 @@ impl Receipt {
 
     fn validate_termination(&self) -> Result<()> {
         let Some(ref termination) = self.termination else {
+            ensure!(
+                !self.cancel_signaled,
+                "The cancel signal record disagrees with the receipt."
+            );
             return Ok(());
         };
+        ensure!(
+            !self.cancel_signaled || termination.cause == TerminationCause::OwnerCancel,
+            "The cancel signal record disagrees with the receipt."
+        );
         let boundary = self
             .boundary
             .as_ref()
@@ -2129,24 +2139,24 @@ impl Receipt {
     }
 
     pub fn cede_stop_reason(&self) -> Option<CedeStopReason> {
-        matches!(
-            self.outcome,
-            Outcome::Exited { .. } | Outcome::Signaled { .. }
-        )
-        .then(|| {
-            if self.guard.is_some_and(|g| g.stopped) {
-                Some(CedeStopReason::MemoryGuard)
-            } else if self
+        if self.guard.is_some_and(|g| g.stopped) {
+            return matches!(self.outcome, Outcome::Signaled { signal: 9 })
+                .then_some(CedeStopReason::MemoryGuard);
+        }
+        if !matches!(self.outcome, Outcome::Signaled { signal: 15 | 9 }) {
+            return None;
+        }
+        if self.cancel_signaled
+            && self
                 .termination
                 .as_ref()
                 .is_some_and(|t| t.cause == TerminationCause::OwnerCancel)
-            {
-                Some(CedeStopReason::OwnerCancel)
-            } else {
-                self.stopped_on_disconnect
-                    .then_some(CedeStopReason::ClientDisconnect)
-            }
-        })?
+        {
+            Some(CedeStopReason::OwnerCancel)
+        } else {
+            self.stopped_on_disconnect
+                .then_some(CedeStopReason::ClientDisconnect)
+        }
     }
 
     pub fn termination_summary(&self) -> Option<(String, &'static str)> {

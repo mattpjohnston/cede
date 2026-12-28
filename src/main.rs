@@ -250,14 +250,15 @@ fn with_scope_check(
     mut r: Receipt,
     live: Option<view::WorkloadView>,
 ) -> InspectOutput {
-    let empty = live.is_none()
+    let empty = r.service
+        && live.is_none()
         && matches!(r.outcome, receipt::Outcome::Uncollected)
         && linux::is_scope_empty_for(r.id, &r.host, r.uid, r.boundary.as_ref())
         && {
             if let Ok(Some(fresh)) = read_receipt_if_present(state, id) {
                 r = fresh;
             }
-            matches!(r.outcome, receipt::Outcome::Uncollected)
+            r.service && matches!(r.outcome, receipt::Outcome::Uncollected)
         };
     InspectOutput::from_receipt(r, live).with_confirmed_not_running(empty)
 }

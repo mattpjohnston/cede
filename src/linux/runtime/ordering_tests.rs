@@ -1,6 +1,7 @@
 //! Regression tests forcing thread-ordering races across owner, sampler, and connection threads.
 use super::{
-    JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth, SamplerMessage, boottime_nanos,
+    CancelFlags, JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth, SamplerMessage,
+    boottime_nanos,
     cleanup::signal_scope_once,
     connection::{JobDriverState, WorkerDropGuard, drive_job_commands},
     sampler::sampler_loop_with,
@@ -91,7 +92,7 @@ fn connection_handles_teardown_before_watch_pidfd_without_deadlock() {
         .expect("send teardown");
     job_tx
         .send(JobCommand::WatchPidfd {
-            cancel_requested: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(CancelFlags::default()),
         })
         .expect("send watch");
 
@@ -208,6 +209,7 @@ fn stale_sample_does_not_release_later_jobs_slot_lock() {
             outcome: ExitOutcome::Exited(0),
             termination: None,
             owner_cancelled_at_reap: false,
+            owner_signaled_at_reap: false,
             disconnect_stopped_at_reap: false,
             guard_unknown: false,
         })
@@ -419,7 +421,9 @@ fn signal_scope_once_signals_remaining_processes_when_target_already_exited() {
         pid: u32::MAX,
         start_ticks: 1,
     };
-    signal_scope_once(Some(&live), &cgroup, Some(&pidfd));
+    let signaled = AtomicBool::new(false);
+    signal_scope_once(Some(&live), &cgroup, Some(&pidfd), Some(&signaled));
+    assert!(!signaled.load(std::sync::atomic::Ordering::Acquire));
 
     let deadline = Instant::now() + TIMEOUT;
     while !got_term.exists() {

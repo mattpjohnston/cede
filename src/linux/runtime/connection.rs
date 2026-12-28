@@ -1,6 +1,6 @@
 //! Connection-side job driver and scope preparation guards.
 use super::{
-    JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth,
+    CancelFlags, JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth,
     cleanup::teardown_cgroup,
     guard::{GuardHandle, RemoveWait, remove_and_wait_opt},
 };
@@ -31,7 +31,7 @@ use std::{
     process::{Child, ExitStatus},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::Ordering,
         mpsc::{self, TryRecvError},
     },
     thread,
@@ -652,7 +652,7 @@ pub(super) fn drive_job_commands(
                     }
                 }
             }
-            JobCommand::WatchPidfd { cancel_requested } => {
+            JobCommand::WatchPidfd { cancel } => {
                 let Some(child) = driver.running_child.take() else {
                     continue;
                 };
@@ -672,7 +672,7 @@ pub(super) fn drive_job_commands(
                     client_conn,
                     &mut disconnect_sent,
                     guard,
-                    &cancel_requested,
+                    &cancel,
                     job_rx,
                     owner_tx,
                     pending_teardown.take(),
@@ -844,7 +844,7 @@ pub(super) enum WatchError {
 fn report_child_exit(
     job_id: JobId,
     status: Option<ExitStatus>,
-    owner_cancelled_at_reap: bool,
+    (owner_cancelled_at_reap, owner_signaled_at_reap): (bool, bool),
     disconnect_stopped_at_reap: bool,
     guard_unknown: bool,
     cgroup: &JobCgroup,
@@ -867,6 +867,7 @@ fn report_child_exit(
                 outcome,
                 termination,
                 owner_cancelled_at_reap,
+                owner_signaled_at_reap,
                 disconnect_stopped_at_reap,
                 guard_unknown,
             })
@@ -877,6 +878,7 @@ fn report_child_exit(
             outcome: ExitOutcome::Lost,
             termination: None,
             owner_cancelled_at_reap,
+            owner_signaled_at_reap,
             disconnect_stopped_at_reap,
             guard_unknown,
         });
@@ -898,7 +900,7 @@ pub(super) fn watch_running_job(
     client_conn: Option<&OwnedFd>,
     disconnect_sent: &mut bool,
     guard: Option<&GuardHandle>,
-    cancel_requested: &AtomicBool,
+    cancel: &CancelFlags,
     job_rx: &mpsc::Receiver<JobCommand>,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     initial_teardown: Option<(bool, bool)>,
@@ -914,17 +916,22 @@ pub(super) fn watch_running_job(
     let mut torn_down_sent = false;
 
     let report = |status,
-                  owner_cancelled: bool,
                   disconnect_stopped: bool,
                   watch: &mut MemoryWatch,
                   remove_wait: &mut Option<RemoveWait>| {
+        // Snapshot cancel state before waiting on guard removal so a cancel
+        // arriving after child exit is never attributed to it.
+        let cancel_at_reap = (
+            cancel.requested.load(Ordering::Acquire),
+            cancel.signaled.load(Ordering::Acquire),
+        );
         let wait =
             *remove_wait.get_or_insert_with(|| remove_and_wait_opt(guard, job_id, uuid, cgroup));
         let guard_unknown = matches!(wait, RemoveWait::TimedOut | RemoveWait::GuardDead);
         report_child_exit(
             job_id,
             status,
-            owner_cancelled,
+            cancel_at_reap,
             disconnect_stopped,
             guard_unknown,
             cgroup,
@@ -957,10 +964,8 @@ pub(super) fn watch_running_job(
         if !exit_sent {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                     report(
                         Some(status),
-                        owner_cancelled,
                         disconnect_signaled,
                         &mut memory_watch,
                         &mut guard_remove_wait,
@@ -969,10 +974,8 @@ pub(super) fn watch_running_job(
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                     return report(
                         None,
-                        owner_cancelled,
                         disconnect_signaled,
                         &mut memory_watch,
                         &mut guard_remove_wait,
@@ -994,10 +997,8 @@ pub(super) fn watch_running_job(
             if !exit_sent {
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                         report(
                             Some(status),
-                            owner_cancelled,
                             disconnect_signaled,
                             &mut memory_watch,
                             &mut guard_remove_wait,
@@ -1006,10 +1007,8 @@ pub(super) fn watch_running_job(
                     }
                     Ok(None) => {}
                     Err(_) => {
-                        let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                         return report(
                             None,
-                            owner_cancelled,
                             disconnect_signaled,
                             &mut memory_watch,
                             &mut guard_remove_wait,
@@ -1020,6 +1019,8 @@ pub(super) fn watch_running_job(
             if sigterm && !cgroup.is_empty().unwrap_or(false) {
                 if disconnect && !exit_sent {
                     disconnect_signaled = true;
+                } else if !exit_sent && cancel.requested.load(Ordering::Acquire) {
+                    cancel.signaled.store(true, Ordering::Release);
                 }
                 cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
             }
@@ -1039,6 +1040,9 @@ pub(super) fn watch_running_job(
             let empty = if matches!(cgroup.is_empty(), Ok(true)) {
                 true
             } else if Instant::now() >= deadline {
+                if !exit_sent && cancel.requested.load(Ordering::Acquire) {
+                    cancel.signaled.store(true, Ordering::Release);
+                }
                 if cgroup
                     .kill_and_wait_empty(|note: &str| {
                         crate::stderr::write_line(format_args!("{note}"));
@@ -1061,10 +1065,8 @@ pub(super) fn watch_running_job(
                     .map_err(|_| WatchError::SchedulerStopped)?;
                 if !exit_sent {
                     let status = child.wait().ok();
-                    let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                     report(
                         status,
-                        owner_cancelled,
                         disconnect_signaled,
                         &mut memory_watch,
                         &mut guard_remove_wait,

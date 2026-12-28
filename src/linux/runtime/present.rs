@@ -13,7 +13,8 @@ use crate::{
     },
     receipt::{
         Boundary, BoundaryKind, CURRENT_SCHEMA, HoldRecord, Memory, Outcome as ReceiptOutcome,
-        Reason, Receipt, Reserved as ReceiptReserved, WaitReason, WaitResolution, now_unix_ms,
+        Reason, Receipt, Reserved as ReceiptReserved, TerminationCause, WaitReason, WaitResolution,
+        now_unix_ms,
     },
     view::{
         ActionPermission, CancelReport, GuardHealth, HostChecks, WorkloadFacts, WorkloadState,
@@ -192,6 +193,7 @@ pub(super) fn build_receipt(
                 outcome: ReceiptOutcome::Uncollected,
                 hold,
                 termination: None,
+                cancel_signaled: false,
                 guard: None,
                 stopped_on_disconnect: false,
                 service: true,
@@ -213,6 +215,11 @@ pub(super) fn build_receipt(
                     if base.guard.is_some_and(|g| g.stopped) {
                         base.termination = None;
                     }
+                    base.cancel_signaled = meta.cancel_signaled
+                        && base
+                            .termination
+                            .as_ref()
+                            .is_some_and(|t| t.cause == TerminationCause::OwnerCancel);
                     base.stopped_on_disconnect = meta.stopped_on_disconnect
                         && base.termination.is_none()
                         && !base.guard.is_some_and(|g| g.stopped);
@@ -347,6 +354,7 @@ pub(super) fn build_receipt(
                     outcome: receipt_outcome,
                     hold,
                     termination: None,
+                    cancel_signaled: false,
                     guard: None,
                     stopped_on_disconnect,
                     service: true,
@@ -423,8 +431,6 @@ pub(super) fn build_job_view(
                 .as_ref()
                 .filter(|w| w.reason == WaitReason::Busy)
                 .and(meta.last_hold.as_ref());
-            let stopped_on_disconnect = state == WorkloadState::CancelPending
-                && job.cancel_source() == Some(CancelSource::ClientDisconnect);
             let active = ActiveWorkload {
                 id: meta.uuid,
                 state,
@@ -433,7 +439,6 @@ pub(super) fn build_job_view(
                     ..WorkloadFacts::default()
                 },
                 paused: meta.guard_paused_since_ms.is_some(),
-                stopped_on_disconnect,
                 guard: meta.guard_record(boottime_nanos() / 1_000_000),
                 requested_bytes: meta.requested_bytes,
                 memory: meta.reading.as_ref().map(|reading| &reading.memory),
@@ -542,10 +547,10 @@ pub(super) fn send_control_reply(
             ControlSnapshot::CancelAccepted(_, view, already_pending),
         ) => {
             let uuid = Uuid::from_u128(id.0);
-            let job = state.jobs().get(&id);
-            let adopted = job.is_some_and(|j| matches!(j.phase, JobPhase::Adopted { .. }));
-            let stopped_on_disconnect =
-                job.is_some_and(|j| j.cancel_source() == Some(CancelSource::ClientDisconnect));
+            let adopted = state
+                .jobs()
+                .get(&id)
+                .is_some_and(|j| matches!(j.phase, JobPhase::Adopted { .. }));
             let (state, permissions, pid, start_time_ticks) = match view {
                 JobView::CancelPending => (
                     WorkloadState::CancelPending,
@@ -573,7 +578,6 @@ pub(super) fn send_control_reply(
                 state,
                 adopted,
                 already_pending: already_pending.then_some(true),
-                stopped_on_disconnect,
                 permissions,
                 enforced_limits,
                 pid,

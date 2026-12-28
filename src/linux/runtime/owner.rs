@@ -2,8 +2,8 @@
 #[cfg(test)]
 use super::cleanup::CleanupTestConfig;
 use super::{
-    AdoptedJob, ControlAction, DiskTarget, JobCommand, OwnerMessage, RuntimeHealth, SamplerMessage,
-    ScopeTarget, StartupAdoption, boottime_nanos,
+    AdoptedJob, CancelFlags, ControlAction, DiskTarget, JobCommand, OwnerMessage, RuntimeHealth,
+    SamplerMessage, ScopeTarget, StartupAdoption, boottime_nanos,
     cleanup::spawn_detached_cleanup,
     guard::{GuardCommand, GuardHandle},
     present::{
@@ -36,7 +36,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::Ordering,
         mpsc::{self, RecvTimeoutError},
     },
     time::Duration,
@@ -81,8 +81,9 @@ pub(super) struct OwnerJob {
     pub finalizing_receipt: Option<Receipt>,
     pub launch_error: Option<String>,
     pub termination: Option<Termination>,
+    pub cancel_signaled: bool,
     pub stopped_on_disconnect: bool,
-    pub cancel_requested: Arc<AtomicBool>,
+    pub cancel: Arc<CancelFlags>,
     pub guard_added: bool,
     pub guard_paused_since_ms: Option<u64>,
     pub guard_pause_count: u32,
@@ -244,8 +245,9 @@ impl Owner {
                     finalizing_receipt: None,
                     launch_error: None,
                     termination: None,
+                    cancel_signaled: false,
                     stopped_on_disconnect: false,
-                    cancel_requested: Arc::new(AtomicBool::new(false)),
+                    cancel: Arc::new(CancelFlags::default()),
                     guard_added: false,
                     guard_paused_since_ms: None,
                     guard_pause_count: 0,
@@ -441,7 +443,7 @@ impl Owner {
                 )
                 && let Some(meta) = self.jobs.get(&id)
             {
-                meta.cancel_requested.store(true, Ordering::Release);
+                meta.cancel.requested.store(true, Ordering::Release);
             }
         }
         let mut pending_sample: Option<u64> = None;
@@ -554,6 +556,7 @@ impl Owner {
                                 live,
                                 cgroup: Arc::clone(cgroup),
                                 pidfd: meta.pidfd.clone(),
+                                cancel: Arc::clone(&meta.cancel),
                             });
                         } else {
                             let _ = waiter.control_tx.send(ControlAction::CancelDone(Err(
@@ -627,7 +630,7 @@ impl Owner {
                         Self::wake_job(
                             meta,
                             JobCommand::WatchPidfd {
-                                cancel_requested: Arc::clone(&meta.cancel_requested),
+                                cancel: Arc::clone(&meta.cancel),
                             },
                         );
                     }
@@ -788,8 +791,9 @@ impl Owner {
                         finalizing_receipt: None,
                         launch_error: None,
                         termination: None,
+                        cancel_signaled: false,
                         stopped_on_disconnect: false,
-                        cancel_requested: Arc::new(AtomicBool::new(false)),
+                        cancel: Arc::new(CancelFlags::default()),
                         guard_added: false,
                         guard_paused_since_ms: None,
                         guard_pause_count: 0,
@@ -915,6 +919,7 @@ impl Owner {
                 outcome,
                 termination,
                 owner_cancelled_at_reap,
+                owner_signaled_at_reap,
                 disconnect_stopped_at_reap,
                 guard_unknown,
             } => {
@@ -931,18 +936,23 @@ impl Owner {
                         matches!(outcome, ExitOutcome::Exited(_) | ExitOutcome::Signaled(_));
                     if meta.guard_outcome == GuardOutcome::Stopped {
                         meta.termination = None;
+                        meta.cancel_signaled = false;
                         meta.stopped_on_disconnect = false;
                     } else if let Some(mem_termination) = termination {
                         meta.termination = Some(mem_termination);
+                        meta.cancel_signaled = false;
                         meta.stopped_on_disconnect = false;
                     } else if owner_cancelled_at_reap && finished {
                         meta.termination = Some(Termination::new(TerminationCause::OwnerCancel));
+                        meta.cancel_signaled = owner_signaled_at_reap;
                         meta.stopped_on_disconnect = false;
                     } else if disconnect_stopped_at_reap && finished {
                         meta.termination = None;
+                        meta.cancel_signaled = false;
                         meta.stopped_on_disconnect = true;
                     } else {
                         meta.termination = None;
+                        meta.cancel_signaled = false;
                         meta.stopped_on_disconnect = false;
                     }
                 }

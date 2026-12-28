@@ -942,8 +942,9 @@ grep -F 'does not match' td-repeat-wrong-ticks.err >/dev/null
 assert_cancel_pending td-repeat-2.json
 jq -e '.already_pending == true' td-repeat-2.json >/dev/null
 "$bin" cancel "$td_id" >td-repeat-2.txt
-grep -F 'already pending' td-repeat-2.txt >/dev/null
-grep -F 'No new signal was sent.' td-repeat-2.txt >/dev/null
+grep -F 'Cancellation was already requested' td-repeat-2.txt >/dev/null
+grep -F 'No signal was sent by this request.' td-repeat-2.txt >/dev/null
+if grep -F 'sent SIGTERM' td-repeat-2.txt >/dev/null; then exit 1; fi
 "$bin" cancel "$td_id" --json >td-repeat-3.json
 assert_cancel_pending td-repeat-3.json
 jq -e '.already_pending == true' td-repeat-3.json >/dev/null
@@ -968,7 +969,7 @@ for mode in plain scoped; do
   rc=0; wait "$client" || rc=$?; client=''
   test "$rc" = 143
   assert_dead "$td_pid" "background child ($mode)"
-  "$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"signaled", signal:15} and .termination == {cause:"owner_cancel"}' >/dev/null
+  "$bin" inspect "$td_id" --json | jq -e '.outcome == {kind:"signaled", signal:15} and .termination == {cause:"owner_cancel"} and .cancel_signaled == true and .view.stopped_by_cede == true and .view.cede_stop_reason == "owner_cancel"' >/dev/null
   grep -F 'The owner cancelled this job before it exited. Files may have changed.' "td-child-$mode.err" >/dev/null
   wait_for service_idle
 done
@@ -2016,7 +2017,9 @@ start
 ' >/dev/null
 "$bin" inspect "$id" --json | jq -e '.view.adopted == true' >/dev/null
 "$bin" explain "$id" --json | jq -e '.adopted == true' >/dev/null
-"$bin" inspect "$id" | grep -F 'cannot collect its exit status when it finishes' >/dev/null && "$bin" explain "$id" | grep -F 'still running after a service restart' >/dev/null
+"$bin" inspect "$id" | grep -F 'Something from this job is still running' >/dev/null
+"$bin" inspect "$id" | grep -F 'cannot collect its exit status when it finishes' >/dev/null
+"$bin" explain "$id" | grep -F 'Something from this job is still running after a service restart' >/dev/null
 rc=0
 "$bin" run --service --need-mib 80 -- touch unexpected 2>adopt-comp.err || rc=$?
 test "$rc" = 75
@@ -2065,7 +2068,8 @@ rm -f td-crash.pid
 "$bin" explain "$id" --json | jq -e '.state == "unknown" and .confirmed_not_running == true' >/dev/null
 "$bin" status --json | jq -e --arg id "$id" 'any(.workloads[]; .id == $id and .confirmed_not_running == true)' >/dev/null
 exp_gone=$("$bin" explain "$id")
-printf '%s\n' "$exp_gone" | grep -F 'no longer running' >/dev/null && ! printf '%s\n' "$exp_gone" | grep -F 'cannot confirm whether' >/dev/null
+printf '%s\n' "$exp_gone" | grep -F 'no longer running' >/dev/null
+if printf '%s\n' "$exp_gone" | grep -F 'cannot confirm whether' >/dev/null; then exit 1; fi
 "$bin" run --need-mib 1 -- true
 "$bin" run --service --need-mib 80 -- true 2>after-adopt.err
 printf 'once\n' | cmp - crash-starts
@@ -2659,8 +2663,8 @@ grep -F 'removed 11111111-1111-4111-8111-111111111111' guard-reject.out >/dev/nu
 (cd / && ulimit -l 0 && exec "$bin" serve) >owner.log 2>&1 &
 owner=$!
 wait_for grep -q 'ready' owner.log
-"$bin" status --json | jq -e '.guard.running == true and .guard.locked == false and (.guard.detail | contains("LimitMEMLOCK"))' >/dev/null
-"$bin" doctor --json | jq -e '.guard.running == true and .guard.locked == false and (.guard.detail | contains("LimitMEMLOCK"))' >/dev/null
+"$bin" status --json | jq -e '.guard.running == true and .guard.locked == false and .guard.detail == null and (.guard.lock_detail | contains("LimitMEMLOCK"))' >/dev/null
+"$bin" doctor --json | jq -e '.guard.running == true and .guard.locked == false and .guard.detail == null and (.guard.lock_detail | contains("LimitMEMLOCK"))' >/dev/null
 "$bin" status | grep -F 'memory is not locked' >/dev/null
 "$bin" doctor | grep -F 'memory is not locked' | grep -F 'page faults' | grep -F 'LimitMEMLOCK' >/dev/null
 kill_owner
@@ -2795,7 +2799,7 @@ wait_for gc_paused
 wait_for test -e "$state/guard-cancel-caught"
 wait "$r1"
 r1=''
-"$bin" inspect "$gc_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .termination == {cause:"owner_cancel"} and .guard.stopped == false and .guard.pause_count == 1' >/dev/null
+"$bin" inspect "$gc_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .termination == {cause:"owner_cancel"} and (.view.stopped_by_cede // false) == false and .guard.stopped == false and .guard.pause_count == 1' >/dev/null
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 assert_no_frozen_scopes
 echo 'PASS: cancelling a paused job let its SIGTERM handler finish without refreezing or guard kill'
@@ -2908,10 +2912,10 @@ assert_advancing "$state/guard-psi.ticks"
 # Readings return: warning clears and guard pauses the job again on high stall.
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 psi_recovered() {
-  "$bin" status --json | jq -e '.guard.running == true and ((.guard.detail // "") | contains("cannot act") | not) and (if .guard.locked then .guard.detail == null else (.guard.detail | contains("LimitMEMLOCK")) end)' >/dev/null
+  "$bin" status --json | jq -e '.guard.running == true and .guard.detail == null' >/dev/null
 }
 wait_for psi_recovered
-"$bin" doctor --json | jq -e '.guard.running == true and ((.guard.detail // "") | contains("cannot act") | not) and (if .guard.locked then .guard.detail == null else (.guard.detail | contains("LimitMEMLOCK")) end)' >/dev/null
+"$bin" doctor --json | jq -e '.guard.running == true and .guard.detail == null' >/dev/null
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 wait_for psi_paused
 assert_stopped_progress "$state/guard-psi.ticks"
@@ -3260,9 +3264,6 @@ for sig in TERM INT KILL; do
   kill "-$sig" "$client"
   wait "$client" 2>/dev/null || true
   client=''
-  if [[ $sig == INT ]]; then
-    grep -F "Disconnected on interrupt and asked the service to stop $disc_id." "disc-$sig.err" >/dev/null
-  fi
   wait_pid_gone "$main_pid"
   wait_pid_gone "$child_pid"
   disc_done() {
@@ -3299,12 +3300,13 @@ kill -KILL "$client"
 wait "$client" 2>/dev/null || true
 client=''
 ign_pending() {
-  "$bin" explain "$ign_id" --json | jq -e '.state == "cancel_pending" and .stopped_on_disconnect == true' >/dev/null
+  "$bin" explain "$ign_id" --json | jq -e '.state == "cancel_pending" and (.stopped_on_disconnect // false) == false' >/dev/null
 }
 wait_for ign_pending
-"$bin" explain "$ign_id" | grep -F 'client disconnected' >/dev/null
-"$bin" cancel "$ign_id" --json | jq -e '.state == "cancel_pending" and .already_pending == true and .stopped_on_disconnect == true' >/dev/null
-"$bin" cancel "$ign_id" | grep -F 'client disconnected. No new signal was sent.' >/dev/null
+"$bin" explain "$ign_id" | grep -F 'Cancellation was requested and Cede is waiting for the host to confirm exit.' >/dev/null
+"$bin" cancel "$ign_id" --json | jq -e '.state == "cancel_pending" and .already_pending == true and (.stopped_on_disconnect // false) == false' >/dev/null
+"$bin" cancel "$ign_id" | grep -F 'Cancellation was already requested' >/dev/null
+"$bin" cancel "$ign_id" | grep -F 'No signal was sent by this request.' >/dev/null
 wait_pid_gone "$ign_main"
 wait_pid_gone "$ign_child"
 ign_done() {

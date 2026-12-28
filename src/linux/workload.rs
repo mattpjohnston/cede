@@ -58,7 +58,6 @@ pub(super) struct ActiveWorkload<'a> {
     pub state: WorkloadState,
     pub facts: crate::view::WorkloadFacts,
     pub paused: bool,
-    pub stopped_on_disconnect: bool,
     pub guard: Option<GuardRecord>,
     pub requested_bytes: NonZeroU64,
     pub memory: Option<&'a Memory>,
@@ -148,7 +147,7 @@ pub(super) fn active_view(
         hold: workload.hold.cloned(),
         termination: None,
         guard: workload.guard,
-        stopped_on_disconnect: workload.stopped_on_disconnect,
+        stopped_on_disconnect: false,
     }
 }
 
@@ -173,6 +172,7 @@ pub(super) fn starting_snapshot(
         outcome: Outcome::Uncollected,
         hold: workload.hold.cloned(),
         termination: None,
+        cancel_signaled: false,
         guard: None,
         stopped_on_disconnect: false,
         service: true,
@@ -224,6 +224,7 @@ pub(super) fn queued_snapshot(queued: &QueuedWorkload<'_>, host: &str, actor: u3
         },
         hold: queued.hold.cloned(),
         termination: None,
+        cancel_signaled: false,
         guard: None,
         stopped_on_disconnect: false,
         service: true,
@@ -302,6 +303,7 @@ pub(super) fn wait_receipt(
         outcome,
         hold,
         termination: None,
+        cancel_signaled: false,
         guard: None,
         stopped_on_disconnect: false,
         service: true,

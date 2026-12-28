@@ -1,7 +1,7 @@
 //! Unit tests for the owner-thread runtime, worker death guards, views, and fatal exits.
 use super::{
-    ControlAction, JobCommand, OwnerMessage, PreparedScopePayload, Runtime, RuntimeHealth,
-    SamplerMessage, boottime_nanos,
+    CancelFlags, ControlAction, JobCommand, OwnerMessage, PreparedScopePayload, Runtime,
+    RuntimeHealth, SamplerMessage, boottime_nanos,
     cleanup::CleanupTestConfig,
     connection::{PreparingScopeGuard, WorkerDropGuard, watch_running_job},
     owner::owner_loop,
@@ -28,11 +28,7 @@ use std::{
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64},
-        mpsc,
-    },
+    sync::{Arc, Mutex, atomic::AtomicU64, mpsc},
     thread::{self, ThreadId},
     time::{Duration, Instant},
 };
@@ -331,7 +327,7 @@ pub(super) fn drive_job_to_running_with_disconnect(
     requested_mib: u64,
     scope_path: &str,
     stop_on_disconnect: bool,
-) -> (mpsc::Receiver<JobCommand>, Arc<OwnedFd>, Arc<AtomicBool>) {
+) -> (mpsc::Receiver<JobCommand>, Arc<OwnedFd>, Arc<CancelFlags>) {
     let sample_cgroup = "/user.slice/test-slice.slice";
     let (id, job_rx) = submit_job_with_disconnect(
         &mock.runtime.owner_tx,
@@ -402,12 +398,11 @@ pub(super) fn drive_job_to_running_with_disconnect(
         .owner_tx
         .send(OwnerMessage::LaunchStarted(id))
         .expect("launch started");
-    let JobCommand::WatchPidfd { cancel_requested } =
-        job_rx.recv_timeout(TIMEOUT).expect("watch pidfd")
+    let JobCommand::WatchPidfd { cancel } = job_rx.recv_timeout(TIMEOUT).expect("watch pidfd")
     else {
         panic!("expected WatchPidfd");
     };
-    (job_rx, stop_fd, cancel_requested)
+    (job_rx, stop_fd, cancel)
 }
 
 pub(super) fn drive_job_to_running(
@@ -974,7 +969,7 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
 
         let mut pending = VecDeque::new();
         let mut announce = |_: crate::linux::RunNotice<'_>| {};
-        let cancel_requested = AtomicBool::new(false);
+        let cancel = CancelFlags::default();
         let mut disconnect_sent = false;
         let result = watch_running_job(
             JobId(1),
@@ -987,7 +982,7 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
             None,
             &mut disconnect_sent,
             None,
-            &cancel_requested,
+            &cancel,
             &job_rx,
             &owner_tx,
             None,
@@ -1044,6 +1039,7 @@ fn memory_termination_wins_over_accepted_cancel_before_exit() {
             outcome: ExitOutcome::Signaled(9),
             termination: Some(memory_termination.clone()),
             owner_cancelled_at_reap: true,
+            owner_signaled_at_reap: false,
             disconnect_stopped_at_reap: false,
             guard_unknown: false,
         })
@@ -1067,7 +1063,7 @@ struct GuardedTestJob {
     pidfd: Arc<OwnedFd>,
     cgroup: Arc<JobCgroup>,
     stop_fd: Arc<OwnedFd>,
-    cancel_requested: Arc<AtomicBool>,
+    cancel: Arc<CancelFlags>,
     guard_handle: super::guard::GuardHandle,
     job_rx: mpsc::Receiver<JobCommand>,
     owner_tx: mpsc::Sender<OwnerMessage>,
@@ -1194,7 +1190,7 @@ fn start_guarded_test_job(fake_root: &Path, guard_body: &str, child_sh: &str) ->
         JobCommand::ReleaseGo
     ));
     owner_tx.send(OwnerMessage::LaunchStarted(id)).unwrap();
-    let JobCommand::WatchPidfd { cancel_requested } = job_rx.recv_timeout(TIMEOUT).unwrap() else {
+    let JobCommand::WatchPidfd { cancel } = job_rx.recv_timeout(TIMEOUT).unwrap() else {
         panic!("expected WatchPidfd");
     };
     GuardedTestJob {
@@ -1204,7 +1200,7 @@ fn start_guarded_test_job(fake_root: &Path, guard_body: &str, child_sh: &str) ->
         pidfd,
         cgroup,
         stop_fd,
-        cancel_requested,
+        cancel,
         guard_handle,
         job_rx,
         owner_tx,
@@ -1229,7 +1225,7 @@ fn watch_and_finish_guarded_job(mut job: GuardedTestJob) -> crate::receipt::Rece
             None,
             &mut disconnect_sent,
             Some(&job.guard_handle),
-            &job.cancel_requested,
+            &job.cancel,
             &job.job_rx,
             &job.owner_tx,
             None,
@@ -1327,6 +1323,8 @@ fn cancel_during_removed_wait_does_not_mark_exited_job_owner_cancel() {
         receipt2.termination,
         Some(Termination::new(TerminationCause::OwnerCancel))
     );
+    assert!(!receipt2.cancel_signaled);
+    assert_eq!(receipt2.cede_stop_reason(), None);
 }
 
 #[test]
@@ -1649,7 +1647,7 @@ fn self_exit_before_disconnect_sigterm_never_marks_stopped_on_disconnect() {
 
     let mut pending = VecDeque::new();
     let mut announce = |_: crate::linux::RunNotice<'_>| {};
-    let cancel_requested = AtomicBool::new(false);
+    let cancel = CancelFlags::default();
     let mut disconnect_sent = false;
     assert!(
         watch_running_job(
@@ -1663,7 +1661,7 @@ fn self_exit_before_disconnect_sigterm_never_marks_stopped_on_disconnect() {
             Some(&server_end),
             &mut disconnect_sent,
             None,
-            &cancel_requested,
+            &cancel,
             &job_rx,
             &owner_tx,
             Some((true, true)),
@@ -1777,7 +1775,9 @@ fn disconnect_during_running_sets_stopped_on_disconnect_and_oom_still_wins() {
             }
         ));
         assert!(
-            !cancel_requested.load(std::sync::atomic::Ordering::Acquire),
+            !cancel_requested
+                .requested
+                .load(std::sync::atomic::Ordering::Acquire),
             "client disconnect must not set owner cancel_requested"
         );
         let mem_term = with_oom
@@ -1789,6 +1789,7 @@ fn disconnect_during_running_sets_stopped_on_disconnect_and_oom_still_wins() {
                 outcome: ExitOutcome::Signaled(if with_oom { 9 } else { 15 }),
                 termination: mem_term.clone(),
                 owner_cancelled_at_reap: false,
+                owner_signaled_at_reap: false,
                 disconnect_stopped_at_reap: true,
                 guard_unknown: false,
             })
@@ -1964,6 +1965,7 @@ fn finish_running_job(
             outcome: cede::scheduler::ExitOutcome::Exited(0),
             termination: None,
             owner_cancelled_at_reap: false,
+            owner_signaled_at_reap: false,
             disconnect_stopped_at_reap: false,
             guard_unknown: false,
         })
