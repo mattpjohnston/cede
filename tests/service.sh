@@ -3827,9 +3827,69 @@ kill -0 "$da_pid"
 "$bin" status --json | jq -e --arg id "$da_id" 'any(.workloads[]; .id == $id and .state == "running")' >/dev/null
 touch disc-adopt-rel
 wait_for adopted_released "$da_id"
+
+# 9. Rapid client kills during scope startup must not leave empty active scopes behind.
+python3 - "$bin" "$service_slice_cg" <<'PYEOF'
+import os, re, signal, subprocess, sys, time
+
+cede_bin, slice_cg = sys.argv[1], sys.argv[2]
+slice_dir = "/sys/fs/cgroup" + slice_cg
+scope_re = re.compile(
+    r"^cede-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.scope$"
+)
+
+def existing_scopes():
+    try:
+        names = os.listdir(slice_dir)
+    except OSError:
+        return set()
+    return {os.path.join(slice_dir, n) for n in names if scope_re.match(n)}
+
+baseline = existing_scopes()
+for i in range(20):
+    before = existing_scopes()
+    proc = subprocess.Popen(
+        [
+            cede_bin,
+            "run",
+            "--service",
+            "--stop-on-disconnect",
+            "--need-mib",
+            "1",
+            "--",
+            "sleep",
+            "10",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    t0 = time.monotonic()
+    if i % 2 == 0:
+        while time.monotonic() - t0 < 0.25:
+            if existing_scopes() - before:
+                break
+            time.sleep(0.0005)
+    else:
+        time.sleep(0.004 + (i % 10) * 0.003)
+    try:
+        os.kill(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline and (existing_scopes() - baseline):
+    time.sleep(0.05)
+
+survivors = sorted(existing_scopes() - baseline)
+for scope in survivors:
+    subprocess.run(["systemctl", "--user", "stop", os.path.basename(scope)], capture_output=True)
+assert not survivors, f"stranded empty scopes left behind: {survivors}"
+PYEOF
+wait_for no_live_workloads
 kill_owner
 assert_no_frozen_scopes
-echo 'PASS: self-exit and adopted restart behavior verified for --stop-on-disconnect'
+echo 'PASS: self-exit, rapid-kill scope cleanup, and adopted restart behavior verified for --stop-on-disconnect'
 
 # cede serve and cede run --service must keep running and preserve exit codes
 # when stderr is a broken pipe or closed fd 2 (2>&-).
