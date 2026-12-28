@@ -4120,6 +4120,44 @@ fn damaged_receipt_errors_escape_terminal_controls_on_stderr() {
 }
 
 #[test]
+fn status_limits_receipts_by_bytes_before_rendering() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    for number in (1..=5).rev() {
+        let id = format!("70000000-0000-4000-8000-{number:012}");
+        write_offline_receipt(
+            &dir,
+            &id,
+            1_700_000_000_000 + number,
+            16 << 20,
+            &serde_json::json!({"kind": "uncollected"}),
+        );
+        let path = dir.join(format!("{id}.json"));
+        let mut receipt = std::fs::read(&path).unwrap();
+        receipt.resize(900 << 10, b' ');
+        std::fs::write(path, receipt).unwrap();
+    }
+    let out = run_cede_with_timeout(state.path(), &["status", "--json"], Duration::from_secs(10));
+    assert!(out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: Vec<_> = report["workloads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(report["omitted_unresolved_receipts"], 1);
+    assert_eq!(
+        ids,
+        (2..=5)
+            .rev()
+            .map(|n| format!("70000000-0000-4000-8000-{n:012}"))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn status_shortens_many_unresolved_receipts_and_reports_omission() {
     let state = tempdir().unwrap();
     let dir = state.path().join("cede");

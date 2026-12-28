@@ -84,9 +84,10 @@ permissions while waiting.
 includes live service workloads and adds up to 256 newest unresolved saved
 receipts within the 2 MiB service reply limit. When Cede shortens the list,
 `status` says how many unresolved receipts it left out and sets
-`omitted_unresolved_receipts` in JSON. On Linux, `status` also prints a brief
-read-only host memory summary after Cede's workloads and includes raw byte
-counts under `host_memory` in `status --json`. That pass shows Cede service
+`omitted_unresolved_receipts` in JSON. The scan caps retained file data at
+4 MiB for unresolved receipts and 4 MiB for recent resolved receipts. On Linux,
+`status` also prints a read-only host memory summary after Cede's workloads and
+includes raw byte counts under `host_memory` in `status --json`. That pass shows Cede service
 jobs, notes that direct runs are counted in the group they run in, lists
 running libvirt virtual machines under `/machine.slice` with their full size,
 use so far, and held-back memory, rolls other
