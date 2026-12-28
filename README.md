@@ -172,8 +172,8 @@ ended:
   prove that no other signal or exit raced with `cgroup.kill`.
 - `stopped_on_disconnect` set to `true`: For a started job, Cede began to
   stop it before it exited, because a `--stop-on-disconnect` client
-  disconnected. That client may belong to this job or to the job that started
-  it. Cede found no memory kill, owner cancel, or guard stop. It does not prove
+  disconnected. That client may belong to this job or to any job above it in
+  a nested chain. Cede found no memory kill, owner cancel, or guard stop. It does not prove
   that a signal from Cede ended the command. For a queued or unstarted job,
   Cede removed or stopped the request before launch for the same reason.
 
