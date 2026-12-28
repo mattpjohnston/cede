@@ -1,9 +1,10 @@
 //! Shared CLI and JSON views for doctor, status, inspect, explain and cancel.
 use crate::receipt::{
-    BindingLimit, Boundary, BoundaryKind, GroupLimit, GuardRecord, HoldRecord, LimitKind, Memory,
-    Outcome, PressurePct, Reason, Receipt, ReceiptScan, Termination, WaitReason, WaitRecord,
-    WaitResolution, format_bytes, format_group_limit_spec, format_group_use, format_held_back,
-    format_recheck_reserved, format_timestamp, format_wait_ms, is_false, is_zero, now_unix_ms,
+    BindingLimit, Boundary, BoundaryKind, GroupLimit, GuardRecord, HoldRecord, LimitKind,
+    MAX_STATUS_UNRESOLVED, Memory, Outcome, PressurePct, Reason, Receipt, ReceiptScan, Termination,
+    WaitReason, WaitRecord, WaitResolution, format_bytes, format_group_limit_spec,
+    format_group_use, format_held_back, format_recheck_reserved, format_timestamp, format_wait_ms,
+    is_false, is_zero, now_unix_ms,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
@@ -495,6 +496,11 @@ impl WorkloadView {
     }
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct StatusReport {
     pub host: String,
@@ -520,6 +526,8 @@ pub struct StatusReport {
     pub receipt_scan_error: Option<String>,
     pub permissions: Vec<ActionPermission>,
     pub workloads: Vec<WorkloadView>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub omitted_unresolved_receipts: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent: Option<Vec<WorkloadView>>,
 }
@@ -534,8 +542,10 @@ impl StatusReport {
         recent_limit: Option<usize>,
         pause: Option<HoldRecord>,
     ) -> Self {
-        let workloads = scan
-            .unresolved
+        let mut unresolved = scan.unresolved;
+        let omitted_unresolved_receipts = unresolved.len().saturating_sub(MAX_STATUS_UNRESOLVED);
+        unresolved.truncate(MAX_STATUS_UNRESOLVED);
+        let workloads = unresolved
             .into_iter()
             .map(WorkloadView::from_receipt)
             .collect();
@@ -573,6 +583,7 @@ impl StatusReport {
                 ActionPermission::Explain,
             ],
             workloads,
+            omitted_unresolved_receipts,
             recent,
         }
     }
@@ -927,6 +938,18 @@ impl StatusReport {
         }
         Ok(())
     }
+    fn fmt_omitted_unresolved(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let noun = if self.omitted_unresolved_receipts == 1 {
+            "receipt"
+        } else {
+            "receipts"
+        };
+        write!(
+            f,
+            "Cede shortened the workload list and left out {} unresolved {noun}. Run cede doctor to list all unresolved receipt IDs.",
+            self.omitted_unresolved_receipts
+        )
+    }
 }
 
 impl fmt::Display for StatusReport {
@@ -940,8 +963,16 @@ impl fmt::Display for StatusReport {
                 .unwrap_or("Check the state directory.");
             writeln!(f, "Cede could not scan all saved receipts. {detail}")?;
         }
+        if self.omitted_unresolved_receipts > 0 {
+            self.fmt_omitted_unresolved(f)?;
+            if !self.workloads.is_empty() {
+                writeln!(f)?;
+            }
+        }
         if self.workloads.is_empty() {
-            if !self.receipt_scan_ok {
+            if self.omitted_unresolved_receipts > 0 {
+                // Reported above; do not claim there are no unresolved workloads.
+            } else if !self.receipt_scan_ok {
                 write!(f, "Workload list may be incomplete.")?;
             } else if self.service_state == ServiceHealth::Unreachable {
                 write!(
