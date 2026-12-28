@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     linux::{caller::Caller, cgroup::JobCgroup, current_cgroup_path, scope::PreparedScope},
-    receipt::{Boundary, Outcome as ReceiptOutcome, Reserved},
+    receipt::{Boundary, Outcome as ReceiptOutcome},
 };
 use cede::scheduler::{
     ConnId, ExitOutcome, JobId, Outcome as SchedOutcome, ReplyId, SavePhase, ScopeInfo,
@@ -475,7 +475,6 @@ fn parent_cancel_during_persisting_produces_valid_launch_failed_receipt() {
                     start_ticks: 100,
                 },
                 sample: child_sched,
-                created_scope: true,
                 memory: Box::new(child_mem.memory),
                 boundary: Boundary::inherited_with_requested_limit(
                     child_scope.to_owned(),
@@ -589,9 +588,7 @@ fn buffered_release_go_after_owner_death_aborts_without_launching() {
 
     // Buffer ReleaseGo, then simulate owner dying before the connection reads it.
     job_tx
-        .send(JobCommand::ReleaseGo {
-            reserved: Reserved::default(),
-        })
+        .send(JobCommand::ReleaseGo)
         .expect("buffer ReleaseGo");
     health.record_fatal("The service scheduler thread died. Stopping the service.".to_owned());
     drop(job_tx);
@@ -705,7 +702,6 @@ fn launch_failed_receipt_uses_admission_reading_not_later_tight_sample() {
     );
     let gen1 = recv_sample_gen(&mock.sampler_rx);
     let tight_sample = make_memory_sample("/user.slice/test-slice.slice", 128, None, 108);
-    let recheck_memory = Box::new(tight_sample.memory.clone());
     send_sample(
         &mock.runtime.owner_tx,
         gen1,
@@ -719,8 +715,7 @@ fn launch_failed_receipt_uses_admission_reading_not_later_tight_sample() {
         .send(OwnerMessage::LaunchFailed {
             id: id1,
             scope: None,
-            recheck_memory: Some(recheck_memory),
-            message: "Memory dropped during scope preparation.".to_owned(),
+            message: "Scope preparation failed.".to_owned(),
         })
         .expect("send launch failed");
 

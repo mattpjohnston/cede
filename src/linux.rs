@@ -283,21 +283,18 @@ pub(super) fn format_recheck_refusal(memory: &Memory) -> String {
     }
 }
 
-fn verify_inherited_boundary(
+fn check_limits_not_loosened(
     expected_cgroup: &str,
     expected_limits: &[GroupLimit],
-    requested_bytes: NonZeroU64,
-    competing_reserved: Reserved,
-    for_service: bool,
-) -> std::result::Result<(), RecheckError> {
-    let mut sampled = memory_with_cgroup_impl(!for_service)?;
-    if sampled.cgroup != expected_cgroup {
-        return Err(RecheckError::Other(anyhow::anyhow!(
-            "Cede left cgroup {expected_cgroup} before launch. Nothing started."
-        )));
-    }
+    cgroup: &str,
+    limits: &[GroupLimit],
+) -> Result<()> {
+    ensure!(
+        cgroup == expected_cgroup,
+        "Cede left cgroup {expected_cgroup} before launch. Nothing started."
+    );
     for expected in expected_limits {
-        let preserved = sampled.memory.limits.iter().any(|g| {
+        let preserved = limits.iter().any(|g| {
             g.path == expected.path
                 && expected
                     .max_bytes
@@ -306,14 +303,36 @@ fn verify_inherited_boundary(
                     .high_bytes
                     .is_none_or(|h| g.high_bytes.is_some_and(|cur| cur <= h))
         });
-        if !preserved {
-            return Err(RecheckError::Other(anyhow::anyhow!(
-                "The memory limit on {} loosened before launch. Nothing started.",
-                expected.path
-            )));
-        }
+        ensure!(
+            preserved,
+            "The memory limit on {} loosened before launch. Nothing started.",
+            expected.path
+        );
     }
-    sampled.memory.apply_reservation(competing_reserved, None);
+    Ok(())
+}
+
+pub(super) fn verify_boundary_preserved(
+    expected_cgroup: &str,
+    expected_limits: &[GroupLimit],
+) -> Result<()> {
+    let (cgroup, limits) = read_cgroup_limits()?;
+    check_limits_not_loosened(expected_cgroup, expected_limits, &cgroup, &limits)
+}
+
+fn verify_inherited_boundary(
+    expected_cgroup: &str,
+    expected_limits: &[GroupLimit],
+    requested_bytes: NonZeroU64,
+) -> std::result::Result<(), RecheckError> {
+    let mut sampled = memory_with_cgroup()?;
+    check_limits_not_loosened(
+        expected_cgroup,
+        expected_limits,
+        &sampled.cgroup,
+        &sampled.memory.limits,
+    )?;
+    sampled.memory.apply_reservation(Reserved::default(), None);
     if sampled.memory.budget(None).decide(requested_bytes, true) != Decision::Admit {
         let message = format_recheck_refusal(&sampled.memory);
         return Err(RecheckError::Capacity {
@@ -766,7 +785,15 @@ fn supervise_direct_scoped(
         Some(dir) => dir.clone(),
         None => std::env::current_dir()?,
     };
-    let prepared = scope::prepare(state, id, requested_bytes, Some(limit_bytes), spec, None)?;
+    let prepared = scope::prepare(
+        state,
+        id,
+        requested_bytes,
+        Some(limit_bytes),
+        spec,
+        None,
+        true,
+    )?;
     let (outcome, hold) = direct_outcome(
         state,
         &work_dir,
@@ -809,7 +836,7 @@ fn supervise_direct_scoped(
         return Err(error).context("Cede could not save the receipt. The command did not start.");
     }
     announce(&receipt);
-    let child = match prepared.launch(Reserved::default()) {
+    let child = match prepared.launch() {
         Ok(scope::ScopeOutcome::Running(child)) => child,
         Ok(scope::ScopeOutcome::LaunchFailed {
             message,
@@ -882,13 +909,8 @@ fn supervise_direct(
         return Ok(75);
     }
 
-    let recheck = verify_inherited_boundary(
-        &expected_cgroup,
-        &receipt.memory.limits,
-        requested_bytes,
-        Reserved::default(),
-        false,
-    );
+    let recheck =
+        verify_inherited_boundary(&expected_cgroup, &receipt.memory.limits, requested_bytes);
     if let Err(recheck_err) = recheck {
         let (error, recheck_memory) = match recheck_err {
             RecheckError::Capacity { message, memory } => (anyhow::anyhow!(message), Some(memory)),

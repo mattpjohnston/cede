@@ -87,12 +87,7 @@ fn ev_prep(id: JobId, pid: u32, sample: Sample) -> Event {
         pid,
         start_ticks,
     };
-    Event::ScopePrepared {
-        id,
-        live,
-        sample,
-        created_scope: false,
-    }
+    Event::ScopePrepared { id, live, sample }
 }
 fn ev_cancel(r: u64, id: JobId, pid: Option<u32>, start_ticks: Option<u64>, boot_ns: u64) -> Event {
     Event::CancelRequested {
@@ -259,11 +254,10 @@ impl Driver {
     fn wait_as(&mut self, id: u128, mib: u64, w: u64, s: &Sample, t: u64, r: WaitBlockReason) {
         assert!(queued_as(&self.q(id, mib * MIB, w, s.clone(), t), id, r));
     }
-    fn run_prepared(&mut self, id: u128, pid: u32, s: &Sample, boot: u64) {
+    fn run_prepared(&mut self, id: u128, pid: u32, s: &Sample, _boot: u64) {
         let j = JobId(id);
         self.step(ev_prep(j, pid, s.clone()));
         self.save_ok(id, SavePhase::Uncollected);
-        self.reply(s.clone(), boot);
         self.step(Event::LaunchStarted(j));
         assert!(matches!(self.phase(id), JobPhase::Running { .. }));
     }
@@ -566,7 +560,6 @@ struct RefModel {
     max_waiting: usize,
     reserving: Nodes,
     adopted: BTreeSet<JobId>,
-    admit_gen: BTreeMap<JobId, u64>,
     uncollected: BTreeSet<JobId>,
     started: BTreeSet<JobId>,
     never_start: BTreeSet<JobId>,
@@ -627,18 +620,6 @@ impl RefModel {
             }
         }
         copy
-    }
-    fn competing(&self, id: JobId, usage: &BTreeMap<JobId, u64>) -> Reserved {
-        let req_b = self.reserving[&id].1;
-        let (with_s, used) = ref_tree(&self.reserving, None, usage);
-        let without_s = ref_tree(&self.without(id), None, &BTreeMap::new()).0;
-        let cov = u128::from(req_b).saturating_sub(with_s.saturating_sub(without_s));
-        let bytes = u64::try_from(without_s.saturating_sub(cov)).unwrap_or(u64::MAX);
-        let rem = with_s
-            .saturating_sub(u128::from(req_b))
-            .saturating_sub(used);
-        let used_bytes = bytes.saturating_sub(u64::try_from(rem).unwrap_or(u64::MAX));
-        Reserved { bytes, used_bytes }
     }
     fn fits_in(
         sm: &Sample,
@@ -864,15 +845,6 @@ impl RefModel {
                     );
                     self.check_desc(st, ctx, id, true);
                 }
-                JobPhase::Releasing(_) => {
-                    ctx.ok(
-                        matches!(cur, Some(JobPhase::Draining(_)))
-                            && ctx.fx.contains(&Effect::AbortScope(id))
-                            && teardown(ctx.fx, id.0),
-                        "releasing stop_on_disconnect not drained",
-                    );
-                    self.check_desc(st, ctx, id, true);
-                }
                 JobPhase::Starting { cancel: false, .. } => {
                     ctx.ok(
                         matches!(cur, Some(JobPhase::Starting { cancel: true, .. })),
@@ -967,7 +939,7 @@ impl RefModel {
                         self.check_desc(st, ctx, *id, false);
                         let sig = !self.sigterm_sent.contains(id);
                         ctx.ok(detached(ctx.fx, id.0, sig), "missing detached teardown");
-                        let pre = matches!(p, JobPhase::Persisting(..) | JobPhase::Releasing(_));
+                        let pre = matches!(p, JobPhase::Persisting(..));
                         let _ = pre.then(|| self.never_start.insert(*id));
                         return;
                     }
@@ -1120,7 +1092,6 @@ impl RefModel {
         let parent = pj.req.parent.filter(|k| self.reserving.contains_key(k));
         let bytes = pj.req.requested_bytes.get();
         self.reserving.insert(id, (parent, bytes));
-        self.admit_gen.insert(id, ctx.pre.sample_gen());
     }
     fn prepare_live_q(&mut self, ctx: &StepCtx<'_>) -> Vec<(JobId, u32)> {
         let pre = ctx.pre.jobs();
@@ -1157,18 +1128,12 @@ impl RefModel {
                     }
                     self.check_admit(st, ctx, *id, *p, &mut live_q);
                 }
-                Effect::ReleaseGo(id, comp) => {
+                Effect::ReleaseGo(id) => {
                     let ok = !ctx.pre.is_stopping()
                         && self.uncollected.contains(id)
                         && !self.adopted.contains(id)
                         && !self.never_start.contains(id);
                     ctx.ok(ok, "invalid ReleaseGo state");
-                    let Some((sm, _)) = ctx.fresh else {
-                        return ctx.ok(false, "no sample");
-                    };
-                    let ok = ctx.pre.sample_gen() > self.admit_gen[id]
-                        && *comp == self.competing(*id, &sample_usage(sm, pre));
-                    ctx.ok(ok, "stale or wrong ReleaseGo");
                 }
                 Effect::SaveReceipt(id, ..) if self.adopted.contains(id) => {
                     ctx.ok(false, "adopted job saved receipt");
@@ -1546,7 +1511,6 @@ fn freed_memory_goes_to_the_bypassed_waiter_before_later_waiters() {
 
     d.step(ev_prep(JobId(6), 13, s.clone()));
     d.save_ok(6, SavePhase::Uncollected);
-    d.reply(s.clone(), 7_000);
     d.step(Event::LaunchStarted(JobId(6)));
     for id in [6, 3] {
         d.finish(id);
@@ -1649,41 +1613,6 @@ fn explicit_cancel_sends_each_scope_one_sigterm_round() {
 }
 
 #[test]
-fn failed_measurement_before_go_ends_as_launch_failed() {
-    let mut no_max = pool(100 * MIB, 0);
-    no_max.groups[0].max_bytes = None;
-    for bad in [None, Some(no_max)] {
-        let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
-        d.submit(1, req(1, None, 20 * MIB, 0));
-        d.reply(s.clone(), 1_000);
-        d.step(ev_prep(JobId(1), 10, s));
-        d.save_ok(1, SavePhase::Uncollected);
-        let sample_gen = d.samples.pop().expect("sample");
-        let error = String::from("proc error");
-        let fx = d.step(match bad {
-            None => Event::SampleFailed { sample_gen, error },
-            Some(s) => ev_sample(sample_gen, s, 2_000),
-        });
-        assert!(teardown(&fx, 1));
-        assert!(saved(&d.torn_down(1), 1, Outcome::LaunchFailed));
-    }
-}
-
-#[test]
-fn release_go_ignores_sample_requested_before_receipt_was_saved() {
-    let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
-    d.submit(1, req(1, None, 20 * MIB, 0));
-    d.reply(s.clone(), 1_000);
-    d.step(ev_prep(JobId(1), 10, s.clone()));
-    d.submit(2, req(2, None, 20 * MIB, 0));
-    let early = d.samples.pop().expect("sample");
-    d.save_ok(1, SavePhase::Uncollected);
-    let go = |fx: &[Effect]| fx.iter().any(|e| matches!(e, Effect::ReleaseGo(..)));
-    assert!(!go(&d.step(ev_sample(early, s.clone(), 2_000))));
-    assert!(go(&d.reply(s, 3_000)));
-}
-
-#[test]
 fn pending_child_refused_when_parent_exits_or_cancels() {
     let (mut d, s) = (Driver::default(), pool(200 * MIB, 0));
     d.start(1, None, 40 * MIB, 10, &s, 1_000);
@@ -1722,25 +1651,6 @@ fn timer_wakes_one_poll_interval_before_deadline_for_fresh_sample() {
 }
 
 #[test]
-fn release_go_uses_measurement_taken_after_admission() {
-    let mut d = Driver::default();
-    d.start(1, None, 60 * MIB, 10, &pool(100 * MIB, 0), 1_000);
-    let mut s_admit = pool(100 * MIB, 40 * MIB);
-    s_admit.scope_usage.insert(JobId(1), 40 * MIB);
-    d.submit(2, req(2, None, 20 * MIB, 0));
-    assert!(prepared(&d.reply(s_admit.clone(), 2_000), 2));
-    d.step(ev_prep(JobId(2), 11, s_admit));
-    let fx = d.save_ok(2, SavePhase::Uncollected);
-    let go = |e: &Effect| matches!(e, Effect::ReleaseGo(JobId(2), _));
-    assert!(!fx.iter().any(go) && sampled(&fx));
-    let mut s_freed = pool(100 * MIB, 0);
-    s_freed.scope_usage.insert(JobId(1), 0);
-    let (bytes, used_bytes) = (60 * MIB, 0);
-    let want = Effect::ReleaseGo(JobId(2), Reserved { bytes, used_bytes });
-    assert!(d.reply(s_freed, 3_000).contains(&want));
-}
-
-#[test]
 fn disconnect_stop_and_boundaries() {
     let (mut d, s) = (Driver::default(), pool(100 * MIB, 0));
     let mut bad = req(99, None, 10 * MIB, 0);
@@ -1771,7 +1681,7 @@ fn disconnect_stop_and_boundaries() {
     d.save_ok(2, SavePhase::Final);
     d.submit(3, req(3, None, 20 * MIB, 0));
     assert!(prepared(&d.reply(s.clone(), u64::MAX), 3));
-    let f_ab = d.step(ev_prep(JobId(3), 13, pool(100 * MIB, 95 * MIB)));
+    let f_ab = d.step(ev_prep(JobId(3), 13, pool(10 * MIB, 0)));
     assert!(f_ab.contains(&Effect::AbortScope(JobId(3))) && teardown(&f_ab, 3));
     d.torn_down(3);
     d.save_ok(3, SavePhase::Final);
@@ -1844,7 +1754,6 @@ enum WorkerDeathPhase {
     Pending,
     Preparing,
     Persisting,
-    Releasing,
     Starting,
     Running,
     RunningCancelPending,
@@ -1857,11 +1766,10 @@ enum WorkerDeathPhase {
 }
 
 impl WorkerDeathPhase {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 12] = [
         Self::Pending,
         Self::Preparing,
         Self::Persisting,
-        Self::Releasing,
         Self::Starting,
         Self::Running,
         Self::RunningCancelPending,
@@ -1904,19 +1812,11 @@ fn worker_died_ends_every_phase_without_leaks_or_false_outcomes() {
                 d.step(ev_prep(job_id, 20, s.clone()));
                 Some(true)
             }
-            WorkerDeathPhase::Releasing => {
-                d.submit(conn_id, req(id, None, 40 * MIB, 0));
-                d.reply(s.clone(), 1_000);
-                d.step(ev_prep(job_id, 20, s.clone()));
-                d.save_ok(id, SavePhase::Uncollected);
-                Some(true)
-            }
             WorkerDeathPhase::Starting => {
                 d.submit(conn_id, req(id, None, 40 * MIB, 0));
                 d.reply(s.clone(), 1_000);
                 d.step(ev_prep(job_id, 20, s.clone()));
                 d.save_ok(id, SavePhase::Uncollected);
-                d.reply(s.clone(), 2_000);
                 Some(true)
             }
             WorkerDeathPhase::Running => {
@@ -2034,11 +1934,9 @@ fn parent_cancel_of_starting_child_emits_watch_pidfd_before_teardown() {
     d.submit(2, req(2, Some(1), 40 * MIB, 0));
     assert!(prepared(&d.reply(s.clone(), 2_000), 2));
     d.step(ev_prep(JobId(2), 11, s.clone()));
-    d.save_ok(2, SavePhase::Uncollected);
     assert!(
-        d.reply(s, 3_000)
-            .iter()
-            .any(|e| matches!(e, Effect::ReleaseGo(JobId(2), _)))
+        d.save_ok(2, SavePhase::Uncollected)
+            .contains(&Effect::ReleaseGo(JobId(2)))
     );
     assert!(matches!(
         d.phase(2),
@@ -2366,7 +2264,6 @@ fn nested_child_does_not_deadlock_behind_running_place_waiter() {
             s.clone(),
         ));
         d.save_ok(cid, SavePhase::Uncollected);
-        d.reply(s.clone(), 2_200 + u64::try_from(cid).expect("t"));
         d.step(Event::LaunchStarted(JobId(cid)));
         d.finish(cid);
         d.reply(s.clone(), 2_300 + u64::try_from(cid).expect("t"));
@@ -2533,7 +2430,6 @@ fn nested_cancel_gives_each_job_at_most_one_sigterm_round() {
     d.reply(s.clone(), 2_500);
     d.step(ev_prep(JobId(6), 16, s.clone()));
     d.save_ok(6, SavePhase::Uncollected);
-    d.reply(s, 3_000);
     assert_eq!(sig_n(&d.cancel(6, 5, 3_100), 5), 1);
     let p_fx = d.cancel(7, 4, 3_200);
     assert!(
@@ -2600,7 +2496,6 @@ fn holds_hysteresis_child_and_paced_release() {
     assert!(d.timer.is_some_and(|at| at <= 12 * sec));
     d.step(ev_prep(JobId(3), 13, ok.clone()));
     d.save_ok(3, SavePhase::Uncollected);
-    d.reply(clear.clone(), 10 * sec + 100_000_000);
     d.step(Event::LaunchStarted(JobId(3)));
 
     // At 11s (< 12s): arrivals get Pacing (true reason), and job 4 still waits.
@@ -2753,16 +2648,14 @@ fn pending_job_waits_for_its_own_disk_reading_while_unreadable_runs() {
 fn out_of_date_sample_still_starts_a_hold() {
     let sec = 1_000_000_000u64;
     let (mut d, ok) = (Driver::default(), pool(200 * MIB, 0));
-    d.submit(1, req(1, None, 20 * MIB, 0));
-    assert!(prepared(&d.reply(ok.clone(), sec), 1));
-    d.step(ev_prep(JobId(1), 10, ok.clone()));
-    // Saving job 1's receipt makes the sample asked for by job 2 out of date.
+    d.start(1, None, 20 * MIB, 10, &ok, sec);
+    // Finishing job 1 makes the sample asked for by job 2 out of date.
     d.submit(2, req(2, None, 20 * MIB, 0));
-    d.save_ok(1, SavePhase::Uncollected);
+    let old = d.samples.remove(0);
+    d.finish(1);
+    assert!(old < d.st.sample_gen());
     let mut peak = ok.clone();
     (peak.host.io_pressure_bps, peak.host_observed_ns) = (Some(6_500), 2 * sec);
-    let old = d.samples.remove(0);
-    assert!(old < d.st.sample_gen());
     let fx = d.step(ev_sample(old, peak, 2 * sec));
     assert!(!prepared(&fx, 2) && no_out(&fx, 2));
     // 45% is below the level that starts a hold but above the level that ends one.
@@ -2830,7 +2723,8 @@ fn pause_holds_new_work_and_children_paces_resume_and_lists_both_holds() {
     d.submit(2, req(2, None, 20 * MIB, 0));
     assert!(prepared(&d.reply(ok.clone(), 2 * sec), 2));
     d.step(ev_prep(JobId(2), 12, ok.clone()));
-    d.save_ok(2, SavePhase::Uncollected);
+    let go_fx = d.save_ok(2, SavePhase::Uncollected);
+    assert!(go_fx.contains(&Effect::ReleaseGo(JobId(2))));
 
     let mut paused = ok.clone();
     (
@@ -2838,11 +2732,10 @@ fn pause_holds_new_work_and_children_paces_resume_and_lists_both_holds() {
         paused.host.mem_pressure_bps,
         paused.host_observed_ns,
     ) = (PauseReading::Paused(Some(42)), Some(2_500), 3 * sec);
-    let fx = d.reply(paused.clone(), 3 * sec);
-    assert!(
-        fx.iter()
-            .any(|e| matches!(e, Effect::ReleaseGo(JobId(2), _)))
-    );
+    let fx = d.step(Event::HostReadingsUpdated {
+        readings: paused.host,
+        observed_ns: 3 * sec,
+    });
     assert!(no_teardown(&fx, 1) && no_teardown(&fx, 2));
     let q = QueryKind::Status {
         include_queued: true,
@@ -3159,24 +3052,12 @@ fn stop_on_disconnect_covers_all_phases_and_leaves_default_alone() {
     assert!(saved(&d.torn_down(1), 1, Outcome::LaunchFailed));
     d.save_ok(1, SavePhase::Final);
 
-    // Releasing: aborts and drains immediately.
-    let mut d = Driver::default();
-    d.submit(1, req_stop(1, None, 20 * MIB, 0));
-    assert!(prepared(&d.reply(s.clone(), 1_000), 1));
-    d.step(ev_prep(JobId(1), 11, s.clone()));
-    d.save_ok(1, SavePhase::Uncollected);
-    let fx = d.step(Event::ClientDisconnected(ConnId(1)));
-    assert!(fx.contains(&Effect::AbortScope(JobId(1))) && teardown(&fx, 1));
-    assert!(saved(&d.torn_down(1), 1, Outcome::LaunchFailed));
-    d.save_ok(1, SavePhase::Final);
-
     // Starting: marks cancel; LaunchStarted immediately sends one SIGTERM teardown.
     let mut d = Driver::default();
     d.submit(1, req_stop(1, None, 20 * MIB, 0));
     assert!(prepared(&d.reply(s.clone(), 1_000), 1));
     d.step(ev_prep(JobId(1), 11, s.clone()));
     d.save_ok(1, SavePhase::Uncollected);
-    d.reply(s.clone(), 1_100);
     assert_eq!(d.step(Event::ClientDisconnected(ConnId(1))), Vec::new());
     let fx = d.step(Event::LaunchStarted(JobId(1)));
     assert!(teardown(&fx, 1) && sig_n(&fx, 1) == 1);
@@ -3256,4 +3137,51 @@ fn stop_on_disconnect_descendants_and_cancel_source_precedence() {
         d.st.jobs()[&JobId(1)].cancel_source(),
         Some(CancelSource::Owner)
     );
+}
+
+#[test]
+fn admitted_job_starts_when_late_reading_is_short_on_free_memory() {
+    let roomy = pool(100 * MIB, 0);
+    // Free memory drops to 54 MiB (26 MiB short of 80 MiB), while the fixed limit stays 100 MiB.
+    let short = pool(100 * MIB, 46 * MIB);
+
+    // Both waiting (--wait 1h) and non-waiting (--wait 0) service jobs still start once admitted.
+    for wait_ms in [3_600_000, 0] {
+        let mut d = Driver::default();
+        d.submit(1, req(1, None, 80 * MIB, wait_ms));
+        assert!(prepared(&d.reply(roomy.clone(), 1_000), 1));
+        let prep_fx = d.step(ev_prep(JobId(1), 10, short.clone()));
+        assert!(
+            prep_fx.iter().any(|e| matches!(
+                e,
+                Effect::SaveReceipt(
+                    JobId(1),
+                    SavePhase::Uncollected,
+                    Outcome::Uncollected,
+                    Reserved {
+                        bytes: 0,
+                        used_bytes: 0
+                    }
+                )
+            )),
+            "wait_ms={wait_ms}: expected Uncollected receipt save instead of deferral, got {prep_fx:?}"
+        );
+        let saved_fx = d.save_ok(1, SavePhase::Uncollected);
+        assert!(saved_fx.contains(&Effect::ReleaseGo(JobId(1))));
+        d.step(Event::LaunchStarted(JobId(1)));
+        assert!(matches!(d.phase(1), JobPhase::Running { .. }));
+    }
+
+    // A tightened fixed limit smaller than the request still defers for memory.
+    let mut d = Driver::default();
+    d.submit(2, req(2, None, 80 * MIB, 3_600_000));
+    assert!(prepared(&d.reply(roomy, 1_000), 2));
+    let shrunk = pool(60 * MIB, 0);
+    let shrunk_fx = d.step(ev_prep(JobId(2), 11, shrunk));
+    assert!(shrunk_fx.contains(&Effect::AbortScope(JobId(2))) && teardown(&shrunk_fx, 2));
+    assert!(saved(
+        &d.torn_down(2),
+        2,
+        Outcome::Deferred(WaitBlockReason::Memory)
+    ));
 }

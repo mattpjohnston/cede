@@ -873,15 +873,24 @@ scoped_q_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-q.err")
   and .wait.resolution == "admitted"
 ' >/dev/null
 
-# Queued scoped request promoted from queue, then deferred during scope
-# verification (32 MiB requested in a 32 MiB scope where the helper uses memory)
-# must release its reservation before saving the deferred receipt, stay visible
+# A scoped request equal to its own fixed limit (--need-mib 32 --limit-mib 32)
+# must still start once admitted even though the scope helper uses memory inside
+# the new scope before exec.
+rm -f "$svc_state/scoped-eq"
+"$bin" run --service --need-mib 32 --limit-mib 32 --wait 10s -- sh -c "echo scoped-eq >'$svc_state/scoped-eq'" 2>"$svc_state/scoped-eq.err"
+printf 'scoped-eq\n' | cmp - "$svc_state/scoped-eq"
+scoped_eq_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-eq.err")
+"$bin" inspect "$scoped_eq_id" --json | jq -e '
+  .outcome == {kind:"exited", code:0}
+  and .boundary.kind == "created_scope"
+  and .boundary.requested_limit_bytes == 33554432
+' >/dev/null
+
+# Queued scoped request deferred when the slice limit tightens below its request
+# must release any reservation before saving the deferred receipt, stay visible
 # as a non-cancellable finalising deferred snapshot while the receipt directory
 # lock is held, then save a valid receipt and exit 75.
 rm -f "$svc_state/qdef-fg-held" "$svc_state/qdef-lock-now" "$svc_state/qdef-lock-held" "$svc_state/qdef-lock-release"
-# Hold an exclusive foreground.lock so scoped-qdef queues deterministically,
-# then acquire the receipt directory lock BEFORE releasing foreground.lock so
-# scoped-qdef is guaranteed to block on save() without any timing race.
 python3 - "$svc_state/cede" "$svc_state/qdef-fg-held" "$svc_state/qdef-lock-now" "$svc_state/qdef-lock-held" "$svc_state/qdef-lock-release" <<'PYEOF' &
 import fcntl, os, pathlib, sys, time
 
@@ -897,8 +906,6 @@ try:
     dir_fd = os.open(state_dir, os.O_RDONLY)
     fcntl.flock(dir_fd, fcntl.LOCK_EX)
     pathlib.Path(dir_held).write_text("dir-locked\n", encoding="utf-8")
-    os.close(fg_fd)
-    fg_fd = None
     while not os.path.exists(release_path) and time.monotonic() < deadline:
         time.sleep(0.01)
 finally:
@@ -909,12 +916,13 @@ finally:
 PYEOF
 qdef_locker=$!
 for _ in {1..400}; do test -e "$svc_state/qdef-fg-held" && break; sleep .01; done
-"$bin" run --service --need-mib 32 --limit-mib 32 --wait 10s -- touch "$state/unexpected" 2>"$svc_state/scoped-qdef.err" &
+"$bin" run --service --need-mib 32 --limit-mib 48 --wait 10s -- touch "$state/unexpected" 2>"$svc_state/scoped-qdef.err" &
 q_pid=$!
 for _ in {1..400}; do grep -q '^cede: queued ' "$svc_state/scoped-qdef.err" && break; sleep .01; done
 scoped_qdef_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-qdef.err")
 touch "$svc_state/qdef-lock-now"
 for _ in {1..400}; do test -e "$svc_state/qdef-lock-held" && break; sleep .01; done
+systemctl --user set-property --runtime "$parent_slice" MemoryHigh=24M
 # While saving the deferred receipt is blocked, the reservation must already be
 # released (total_reserved_bytes == 0) and inspect/explain must see the
 # finalising deferred state rather than starting/admitted.
@@ -933,7 +941,6 @@ done
 test "$qdef_saw_finalising" = 1
 "$bin" inspect "$scoped_qdef_id" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"}
-  and .boundary.kind == "created_scope"
   and .wait.resolution == "deferred"
   and .view.state == "deferred"
   and .view.stale == true
@@ -945,15 +952,15 @@ test "$qdef_saw_finalising" = 1
 ' >/dev/null
 touch "$svc_state/qdef-lock-release"
 wait "$qdef_locker"
+systemctl --user set-property --runtime "$parent_slice" MemoryHigh=infinity
 rc=0; wait "$q_pid" || rc=$?
 test "$rc" = 75
 test ! -e "$state/unexpected"
 "$bin" inspect "$scoped_qdef_id" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"}
-  and .boundary.kind == "created_scope"
   and .wait.resolution == "deferred"
   and .view.stale == false
-  and .wait.ended_at_unix_ms <= .sampled_at_unix_ms
+  and .wait.ended_at_unix_ms >= .wait.queued_at_unix_ms
 ' >/dev/null
 
 # Replacing a queued scoped workload's working directory before promotion must

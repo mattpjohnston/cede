@@ -86,11 +86,8 @@ pub(super) enum JobCommand {
     Diagnostic(String),
     Notify(ClientNotice),
     PrepareScope {
-        reserved: ReceiptReserved,
-        parent_memory: Option<Memory>,
+        parent_limits: Vec<crate::receipt::GroupLimit>,
         parent_cgroup: Option<String>,
-        running_targets: Vec<ScopeTarget>,
-        was_queued: bool,
     },
     AbortScope,
     SaveReceipt {
@@ -99,9 +96,7 @@ pub(super) enum JobCommand {
         refused_scoped_limit: Option<NonZeroU64>,
         started_job: bool,
     },
-    ReleaseGo {
-        reserved: ReceiptReserved,
-    },
+    ReleaseGo,
     WatchPidfd {
         cancel_requested: Arc<AtomicBool>,
     },
@@ -145,7 +140,6 @@ pub(super) struct PreparedScopePayload {
     pub id: JobId,
     pub live: ScopeInfo,
     pub sample: Sample,
-    pub created_scope: bool,
     pub memory: Box<Memory>,
     pub boundary: Boundary,
     pub sampled_at_unix_ms: u64,
@@ -188,7 +182,6 @@ pub(super) enum OwnerMessage {
     LaunchFailed {
         id: JobId,
         scope: Option<String>,
-        recheck_memory: Option<Box<Memory>>,
         message: String,
     },
     ReceiptSaved {

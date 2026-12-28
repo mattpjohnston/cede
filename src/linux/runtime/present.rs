@@ -12,14 +12,18 @@ use crate::{
         },
     },
     receipt::{
-        Boundary, CURRENT_SCHEMA, HoldRecord, Memory, Outcome as ReceiptOutcome, Reason, Receipt,
-        Reserved as ReceiptReserved, WaitReason, WaitResolution, now_unix_ms,
+        Boundary, BoundaryKind, CURRENT_SCHEMA, GroupLimit, HoldRecord, Memory,
+        Outcome as ReceiptOutcome, Reason, Receipt, Reserved as ReceiptReserved, WaitReason,
+        WaitResolution, effective_limits, now_unix_ms,
     },
     view::{ActionPermission, CancelReport, GuardHealth, HostChecks, WorkloadState, WorkloadView},
 };
-use cede::scheduler::{
-    CancelSource, ControlSnapshot, JobId, JobPhase, JobView, Outcome as SchedOutcome, PoolId,
-    Reserved as SchedReserved, SavePhase, SchedulerState,
+use cede::{
+    is_same_or_descendant_limit,
+    scheduler::{
+        CancelSource, ControlSnapshot, JobId, JobPhase, JobView, Outcome as SchedOutcome, PoolId,
+        Reserved as SchedReserved, SavePhase, SchedulerState,
+    },
 };
 use std::{collections::BTreeMap, num::NonZeroU64};
 use uuid::Uuid;
@@ -53,6 +57,56 @@ fn receipt_outcome_from_scheduler(outcome: SchedOutcome) -> ReceiptOutcome {
             }
         }
         SchedOutcome::Uncollected => ReceiptOutcome::Uncollected,
+    }
+}
+
+pub(super) fn admitted_scope_reading(admission: &JobReading, scope: &JobReading) -> JobReading {
+    let reserved = admission.memory.reserved();
+    let mut memory = admission.memory.clone();
+    let boundary = match scope.boundary.kind {
+        BoundaryKind::CreatedScope => {
+            let Some(scope_leaf) = scope.memory.limits.first() else {
+                return scope.clone();
+            };
+            let mut limits = Vec::with_capacity(1 + memory.limits.len());
+            limits.push(GroupLimit {
+                path: scope_leaf.path.clone(),
+                max_bytes: scope_leaf.max_bytes,
+                high_bytes: scope_leaf.high_bytes,
+                current_bytes: 0,
+                reclaimable_bytes: Some(0),
+            });
+            limits.extend(
+                memory
+                    .limits
+                    .iter()
+                    .filter(|g| {
+                        g.path != scope_leaf.path
+                            && is_same_or_descendant_limit(&scope_leaf.path, &g.path)
+                    })
+                    .cloned(),
+            );
+            let Some(eff) = effective_limits(&limits) else {
+                return scope.clone();
+            };
+            memory.inherited_limit = eff.ceiling_bytes;
+            memory.cgroup_free_bytes = eff.free_bytes;
+            memory.limits = limits;
+            scope.boundary.clone()
+        }
+        BoundaryKind::InheritedCgroup => {
+            let leaf_limited = memory
+                .limits
+                .first()
+                .is_some_and(|g| g.path == scope.boundary.cgroup);
+            Boundary::inherited(scope.boundary.cgroup.clone(), leaf_limited)
+        }
+    };
+    memory.apply_reservation(reserved, Some(&boundary));
+    JobReading {
+        memory,
+        boundary,
+        sampled_at_unix_ms: admission.sampled_at_unix_ms,
     }
 }
 
@@ -177,7 +231,6 @@ pub(super) fn build_receipt(
         SavePhase::Final => {
             if let Some(mut base) = meta.uncollected_receipt.clone() {
                 base.recorded_at_unix_ms = now_ms.max(base.sampled_at_unix_ms);
-                base.recheck_memory.clone_from(&meta.recheck_memory);
                 base.outcome = receipt_outcome_from_scheduler(outcome);
                 base.termination.clone_from(&meta.termination);
                 if matches!(
@@ -192,8 +245,7 @@ pub(super) fn build_receipt(
                         && base.termination.is_none()
                         && !base.guard.is_some_and(|g| g.stopped);
                 } else if matches!(base.outcome, ReceiptOutcome::LaunchFailed) {
-                    base.stopped_on_disconnect =
-                        stopped_before_launch && base.recheck_memory.is_none();
+                    base.stopped_on_disconnect = stopped_before_launch;
                 }
                 meta.finalizing_receipt = Some(base.clone());
                 base
@@ -295,11 +347,6 @@ pub(super) fn build_receipt(
                     }
                     existing
                 });
-                let recheck_memory = meta.recheck_memory.clone().map(|mut recheck| {
-                    let recheck_reserved = recheck.reserved();
-                    recheck.apply_reservation(recheck_reserved, Some(&boundary));
-                    recheck
-                });
                 let hold = match outcome {
                     SchedOutcome::Deferred(reason) | SchedOutcome::Expired(reason) => {
                         HoldRecord::from_wait_block(reason, pause_error.as_deref())
@@ -313,8 +360,7 @@ pub(super) fn build_receipt(
                 });
                 let receipt_outcome = receipt_outcome_from_scheduler(outcome);
                 let stopped_on_disconnect = matches!(receipt_outcome, ReceiptOutcome::LaunchFailed)
-                    && stopped_before_launch
-                    && recheck_memory.is_none();
+                    && stopped_before_launch;
                 let receipt = Receipt {
                     schema: CURRENT_SCHEMA,
                     id: meta.uuid,
@@ -324,7 +370,7 @@ pub(super) fn build_receipt(
                     recorded_at_unix_ms: now_ms.max(sampled_at_unix_ms),
                     requested_bytes: meta.requested_bytes,
                     memory,
-                    recheck_memory,
+                    recheck_memory: None,
                     boundary: Some(boundary),
                     wait,
                     outcome: receipt_outcome,

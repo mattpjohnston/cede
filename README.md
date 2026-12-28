@@ -134,8 +134,12 @@ an authorised `cede cancel <id>` removes them. When 64 requests are already
 waiting, Cede refuses another request that would wait with exit code 1 without
 starting anything. `cede serve --max-running N` sets the running bound from 1 to
 64 (default 16); memory still decides first. Early deferral from a tightened
-limit or post-wait scope check records `wait.resolution: "deferred"` instead of
-`"expired"`. Cede refuses requests upfront when they exceed the tightest
+limit records `wait.resolution: "deferred"` instead of `"expired"`. Once the
+service scheduler admits a job, Cede does not refuse it if free memory dips
+before launch, though it still checks the scope boundary and fixed limits. The
+reservation, the 15% memory reserve, and the memory guard cover small drops
+before launch, while direct `cede run` without `--service` still runs the late
+memory check. Cede refuses requests upfront when they exceed the tightest
 `memory.high` throttle, `memory.max` hard limit, or host usable memory even when
 idle. `--need-mib` is an estimate. With `--limit-mib`, Cede asks systemd to
 enforce a memory ceiling on a new scope. Cede refuses to run if it cannot verify

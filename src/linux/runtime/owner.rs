@@ -7,7 +7,7 @@ use super::{
     cleanup::spawn_detached_cleanup,
     guard::{GuardCommand, GuardHandle},
     present::{
-        JobReading, build_receipt, sample_reading, send_control_reply, to_receipt_reserved,
+        JobReading, admitted_scope_reading, build_receipt, sample_reading, send_control_reply,
         update_queued_snapshots,
     },
 };
@@ -17,16 +17,17 @@ use crate::{
         workload::QueueAnnouncement,
     },
     receipt::{
-        Boundary, GroupLimit, GuardRecord, HoldRecord, Memory, Receipt, Termination,
-        TerminationCause, WaitReason, WaitRecord, WaitResolution, now_unix_ms,
+        Boundary, GroupLimit, GuardRecord, HoldRecord, Receipt, Termination, TerminationCause,
+        WaitReason, WaitRecord, WaitResolution, now_unix_ms,
     },
     view::GuardHealth,
 };
 use cede::{
     is_same_or_descendant,
     scheduler::{
-        CancelSource, ClientNotice, ConnId, Effect, Event, ExitOutcome, JobId, JobPhase, PoolId,
-        QueryKind, ReplyId, RunRequest, SchedulerConfig, SchedulerState, ScopeInfo, TeardownRunner,
+        CancelSource, ClientNotice, ConnId, Effect, Event, ExitOutcome, JobId, JobPhase,
+        Outcome as SchedOutcome, PoolId, QueryKind, ReplyId, RunRequest, SchedulerConfig,
+        SchedulerState, ScopeInfo, TeardownRunner,
     },
 };
 use std::{
@@ -73,7 +74,6 @@ pub(super) struct OwnerJob {
     pub work_dir: Option<(Arc<PinnedDir>, PathBuf)>,
     pub reading: Option<JobReading>,
     pub wait_record: Option<WaitRecord>,
-    pub recheck_memory: Option<Memory>,
     pub live: Option<ScopeInfo>,
     pub cgroup: Option<Arc<JobCgroup>>,
     pub pidfd: Option<Arc<OwnedFd>>,
@@ -237,7 +237,6 @@ impl Owner {
                     work_dir: None,
                     reading,
                     wait_record: receipt.wait,
-                    recheck_memory: None,
                     live: None,
                     cgroup: Some(cgroup),
                     pidfd: None,
@@ -365,11 +364,10 @@ impl Owner {
         None
     }
 
-    fn running_targets(&self, exclude: Option<JobId>) -> Vec<ScopeTarget> {
+    fn running_targets(&self) -> Vec<ScopeTarget> {
         self.state
             .jobs()
             .iter()
-            .filter(|(id, _)| Some(**id) != exclude)
             .filter_map(|(&id, job)| {
                 let live = match &job.phase {
                     JobPhase::Running { live, .. } => Some(live),
@@ -457,14 +455,12 @@ impl Owner {
                     self.armed_timer = deadline;
                 }
                 Effect::PrepareScope(id, _, _, reserved) => {
-                    let running_targets = self.running_targets(Some(id));
                     let parent_sample = self.latest_sample.as_ref().map(|snapshot| {
                         let limit = self.jobs.get(&id).and_then(|meta| meta.limit_bytes);
                         let reading = sample_reading(snapshot, limit, reserved);
                         (reading, snapshot.memory_sample.cgroup.clone())
                     });
                     if let Some(meta) = self.jobs.get_mut(&id) {
-                        let was_queued = meta.queued_at_unix_ms.is_some();
                         if let Some(queued_at) = meta.queued_at_unix_ms {
                             let now_ms = now_unix_ms().unwrap_or(queued_at);
                             meta.wait_record = Some(WaitRecord {
@@ -476,34 +472,26 @@ impl Owner {
                                 resolution: WaitResolution::Admitted,
                             });
                         }
-                        let (parent_memory, parent_cgroup) =
+                        let (parent_limits, parent_cgroup) =
                             if let Some((reading, cgroup)) = parent_sample {
-                                let memory = reading.memory.clone();
+                                let limits = reading.memory.limits.clone();
                                 meta.reading = Some(reading);
-                                (Some(memory), Some(cgroup))
+                                (limits, Some(cgroup))
                             } else {
-                                (None, None)
+                                (Vec::new(), None)
                             };
                         Self::wake_job(
                             meta,
                             JobCommand::PrepareScope {
-                                reserved: to_receipt_reserved(reserved),
-                                parent_memory,
+                                parent_limits,
                                 parent_cgroup,
-                                running_targets,
-                                was_queued,
                             },
                         );
                     }
                 }
-                Effect::ReleaseGo(id, reserved) => {
+                Effect::ReleaseGo(id) => {
                     if let Some(meta) = self.jobs.get(&id) {
-                        Self::wake_job(
-                            meta,
-                            JobCommand::ReleaseGo {
-                                reserved: to_receipt_reserved(reserved),
-                            },
-                        );
+                        Self::wake_job(meta, JobCommand::ReleaseGo);
                     }
                 }
                 Effect::AbortScope(id) => {
@@ -747,7 +735,7 @@ impl Owner {
             self.send_sampler(SamplerMessage::ReleaseSlot { hold_id });
         }
         if let Some(sample_gen) = pending_sample {
-            let targets = self.running_targets(None);
+            let targets = self.running_targets();
             let disk_targets = self.disk_targets();
             self.send_sampler(SamplerMessage::Read {
                 sample_gen,
@@ -793,7 +781,6 @@ impl Owner {
                         work_dir,
                         reading: None,
                         wait_record: None,
-                        recheck_memory: None,
                         live: None,
                         cgroup: None,
                         pidfd: None,
@@ -881,7 +868,6 @@ impl Owner {
                     id,
                     live,
                     sample,
-                    created_scope,
                     memory,
                     boundary,
                     sampled_at_unix_ms,
@@ -889,25 +875,38 @@ impl Owner {
                     pidfd,
                     stop_fd,
                 } = *payload;
+                let scope_reading = JobReading {
+                    memory: *memory,
+                    boundary,
+                    sampled_at_unix_ms,
+                };
                 if let Some(meta) = self.jobs.get_mut(&id) {
                     meta.live = Some(live.clone());
-                    meta.reading = Some(JobReading {
-                        memory: *memory,
-                        boundary,
-                        sampled_at_unix_ms,
-                    });
                     meta.cgroup = Some(cgroup);
                     meta.pidfd = Some(pidfd);
                     if let Some(stop_fd) = stop_fd {
                         meta.stop_fd = Some(stop_fd);
                     }
                 }
-                self.state.step(Event::ScopePrepared {
-                    id,
-                    live,
-                    sample,
-                    created_scope,
-                })
+                let effects = self.state.step(Event::ScopePrepared { id, live, sample });
+                if let Some(meta) = self.jobs.get_mut(&id) {
+                    match self.state.jobs().get(&id).map(|job| &job.phase) {
+                        Some(JobPhase::Persisting(..)) => {
+                            let reading = meta.reading.as_ref().map_or_else(
+                                || scope_reading.clone(),
+                                |admission| admitted_scope_reading(admission, &scope_reading),
+                            );
+                            meta.reading = Some(reading);
+                        }
+                        Some(JobPhase::Draining(draining))
+                            if matches!(draining.next, Some(SchedOutcome::Deferred(_))) =>
+                        {
+                            meta.reading = Some(scope_reading);
+                        }
+                        _ => {}
+                    }
+                }
+                effects
             }
             OwnerMessage::LaunchStarted(id) => {
                 let effects = self.state.step(Event::LaunchStarted(id));
@@ -919,15 +918,9 @@ impl Owner {
                 }
                 effects
             }
-            OwnerMessage::LaunchFailed {
-                id,
-                scope,
-                recheck_memory,
-                message,
-            } => {
+            OwnerMessage::LaunchFailed { id, scope, message } => {
                 self.remove_from_guard(id);
                 if let Some(meta) = self.jobs.get_mut(&id) {
-                    meta.recheck_memory = recheck_memory.map(|memory| *memory);
                     meta.launch_error = Some(message);
                 }
                 self.state.step(Event::LaunchFailed { id, scope })

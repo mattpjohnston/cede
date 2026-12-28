@@ -3,32 +3,29 @@ use super::{
     JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth,
     cleanup::teardown_cgroup,
     guard::{GuardHandle, RemoveWait, remove_and_wait_opt},
-    sampler::{measure_targets, to_scheduler_sample},
+    sampler::to_scheduler_sample,
 };
 use crate::{
     linux::{
-        LaunchSpec, MemorySample, RecheckError, RunNotice,
+        LaunchSpec, MemorySample, RunNotice,
         caller::Caller,
         cgroup::{JobCgroup, MemoryWatch, TEARDOWN_GRACE, poll_timeout},
-        format_recheck_refusal, is_peer_disconnected,
+        is_peer_disconnected,
         process::{ancestor_identities, process_identity},
-        save, scope, verify_inherited_boundary,
+        save, scope, verify_boundary_preserved,
     },
-    receipt::{BoundaryKind, Outcome as ReceiptOutcome, Receipt, now_unix_ms},
+    receipt::{GroupLimit, Outcome as ReceiptOutcome, Receipt, now_unix_ms},
 };
 use anyhow::{Context, Result};
-use cede::{
-    Decision,
-    scheduler::{
-        ClientNotice, ConnId, ExitOutcome, JobId, Outcome as SchedOutcome, SavePhase, ScopeInfo,
-    },
+use cede::scheduler::{
+    ClientNotice, ConnId, ExitOutcome, JobId, Outcome as SchedOutcome, SavePhase, ScopeInfo,
 };
 use rustix::{
     event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
     process::{Pid, PidfdFlags, pidfd_open},
 };
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io::Write,
     num::NonZeroU64,
     os::{fd::OwnedFd, unix::process::ExitStatusExt},
@@ -107,16 +104,10 @@ fn send_launch_failed(
     drop_guard: &mut WorkerDropGuard<'_>,
     id: JobId,
     scope: Option<String>,
-    recheck_memory: Option<Box<crate::receipt::Memory>>,
     message: String,
 ) -> Result<()> {
     if owner_tx
-        .send(OwnerMessage::LaunchFailed {
-            id,
-            scope,
-            recheck_memory,
-            message,
-        })
+        .send(OwnerMessage::LaunchFailed { id, scope, message })
         .is_err()
     {
         drop_guard.armed = false;
@@ -126,10 +117,7 @@ fn send_launch_failed(
 }
 
 enum PrepareFailure {
-    Launch {
-        message: String,
-        recheck_memory: Option<Box<crate::receipt::Memory>>,
-    },
+    Launch(String),
     Fatal(anyhow::Error),
 }
 
@@ -145,18 +133,14 @@ fn open_prepared_handles(
     prep_guard: &mut PreparingScopeGuard,
 ) -> std::result::Result<PreparedHandles, PrepareFailure> {
     let cgroup = Arc::new(
-        JobCgroup::open(scope_path).map_err(|error| PrepareFailure::Launch {
-            message: format!("{error:#}"),
-            recheck_memory: None,
-        })?,
+        JobCgroup::open(scope_path)
+            .map_err(|error| PrepareFailure::Launch(format!("{error:#}")))?,
     );
     prep_guard.cgroup = Some(Arc::clone(&cgroup));
     let Some((_, start_ticks)) = process_identity(child_pid) else {
-        return Err(PrepareFailure::Launch {
-            message: "Cede could not read the scope launcher process identity. Nothing started."
-                .to_owned(),
-            recheck_memory: None,
-        });
+        return Err(PrepareFailure::Launch(
+            "Cede could not read the scope launcher process identity. Nothing started.".to_owned(),
+        ));
     };
     let Some(pidfd) = i32::try_from(child_pid)
         .ok()
@@ -164,11 +148,9 @@ fn open_prepared_handles(
         .and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok())
         .map(Arc::new)
     else {
-        return Err(PrepareFailure::Launch {
-            message: "Cede could not open a process handle for the job. Nothing started."
-                .to_owned(),
-            recheck_memory: None,
-        });
+        return Err(PrepareFailure::Launch(
+            "Cede could not open a process handle for the job. Nothing started.".to_owned(),
+        ));
     };
     Ok(PreparedHandles {
         cgroup,
@@ -183,11 +165,8 @@ fn prepare_scope_for_job(
     job_id: JobId,
     uuid: Uuid,
     requested_bytes: NonZeroU64,
-    reserved: crate::receipt::Reserved,
-    parent_memory: Option<&crate::receipt::Memory>,
+    parent_limits: &[GroupLimit],
     parent_cgroup: Option<&str>,
-    running_targets: &[super::ScopeTarget],
-    was_queued: bool,
     spec: Option<LaunchSpec>,
     client_conn: Option<&OwnedFd>,
 ) -> std::result::Result<(PreparingScopeGuard, PreparedScopePayload), PrepareFailure> {
@@ -200,15 +179,10 @@ fn prepare_scope_for_job(
         #[cfg(test)]
         on_drop: None,
     };
-    let scope_usage = measure_targets(running_targets);
-    let prep_result = parent_memory
-        .zip(parent_cgroup)
-        .map_or(Ok(()), |(pm, pcg)| {
-            verify_inherited_boundary(pcg, &pm.limits, requested_bytes, reserved, true)
-        })
+    let prep = parent_cgroup
+        .map_or(Ok(()), |pcg| verify_boundary_preserved(pcg, parent_limits))
         .and_then(|()| {
-            let launch_spec =
-                spec.ok_or_else(|| RecheckError::Other(anyhow::anyhow!("Missing launch spec.")))?;
+            let launch_spec = spec.ok_or_else(|| anyhow::anyhow!("Missing launch spec."))?;
             scope::prepare(
                 state_dir,
                 uuid,
@@ -216,49 +190,12 @@ fn prepare_scope_for_job(
                 launch_spec.limit_bytes,
                 launch_spec,
                 client_conn,
+                false,
             )
-            .map_err(RecheckError::Other)
-        });
-    let mut prep = match prep_result {
-        Ok(prep) => prep,
-        Err(RecheckError::Capacity { message, memory }) => {
-            return Err(PrepareFailure::Launch {
-                message,
-                recheck_memory: Some(memory),
-            });
-        }
-        Err(RecheckError::Other(error)) => {
-            return Err(PrepareFailure::Launch {
-                message: format!("{error:#}"),
-                recheck_memory: None,
-            });
-        }
-    };
-    prep.memory
-        .apply_reservation(reserved, Some(&prep.boundary));
-    let post_wait_recheck_failed = was_queued
-        && prep.boundary.kind == BoundaryKind::InheritedCgroup
-        && prep
-            .memory
-            .budget(Some(&prep.boundary))
-            .decide(requested_bytes, true)
-            != Decision::Admit
-        && prep
-            .memory
-            .expected_static_limit(Some(&prep.boundary))
-            .is_none_or(|limit| requested_bytes.get() <= limit.limit_bytes);
-    if post_wait_recheck_failed {
-        let message = format_recheck_refusal(&prep.memory);
-        let memory = Box::new(prep.memory.clone());
-        prep_guard.prepared = Some(prep);
-        return Err(PrepareFailure::Launch {
-            message,
-            recheck_memory: Some(memory),
-        });
-    }
+        })
+        .map_err(|error| PrepareFailure::Launch(format!("{error:#}")))?;
     let scope_path = prep.boundary.cgroup.clone();
     let child_pid = prep.child_pid();
-    let created_scope = prep.boundary.kind == BoundaryKind::CreatedScope;
     let memory = Box::new(prep.memory.clone());
     let boundary = prep.boundary.clone();
     prep_guard.prepared = Some(prep);
@@ -269,7 +206,7 @@ fn prepare_scope_for_job(
         memory: (*memory).clone(),
         cgroup: scope_path.clone(),
     };
-    let sample = to_scheduler_sample(&mem_sample, true, scope_usage);
+    let sample = to_scheduler_sample(&mem_sample, true, BTreeMap::new());
     let live = ScopeInfo {
         scope: scope_path,
         pid: child_pid,
@@ -281,7 +218,6 @@ fn prepare_scope_for_job(
             id: job_id,
             live,
             sample,
-            created_scope,
             memory,
             boundary,
             sampled_at_unix_ms,
@@ -497,11 +433,8 @@ pub(super) fn drive_job_commands(
                 announce(RunNotice::Queued(&info));
             }
             JobCommand::PrepareScope {
-                reserved,
-                parent_memory,
+                parent_limits,
                 parent_cgroup,
-                running_targets,
-                was_queued,
             } => {
                 if health.is_exiting() {
                     drop_guard.armed = false;
@@ -520,7 +453,7 @@ pub(super) fn drive_job_commands(
                     let message =
                         "The client disconnected before launch. Nothing started.".to_owned();
                     last_error = Some(message.clone());
-                    send_launch_failed(owner_tx, health, drop_guard, job_id, None, None, message)?;
+                    send_launch_failed(owner_tx, health, drop_guard, job_id, None, message)?;
                     continue;
                 }
                 match prepare_scope_for_job(
@@ -528,11 +461,8 @@ pub(super) fn drive_job_commands(
                     job_id,
                     uuid,
                     requested_bytes,
-                    reserved,
-                    parent_memory.as_ref(),
+                    &parent_limits,
                     parent_cgroup.as_deref(),
-                    &running_targets,
-                    was_queued,
                     driver.spec.take(),
                     client_conn,
                 ) {
@@ -552,7 +482,7 @@ pub(super) fn drive_job_commands(
                                 .to_owned();
                             last_error = Some(message.clone());
                             send_launch_failed(
-                                owner_tx, health, drop_guard, job_id, None, None, message,
+                                owner_tx, health, drop_guard, job_id, None, message,
                             )?;
                             continue;
                         }
@@ -570,12 +500,8 @@ pub(super) fn drive_job_commands(
                         driver.job_cgroup = Some(cgroup);
                         driver.child_pidfd = Some(pidfd);
                     }
-                    Err(PrepareFailure::Launch {
-                        message,
-                        recheck_memory,
-                    }) => {
-                        if recheck_memory.is_none()
-                            && client_conn.is_some()
+                    Err(PrepareFailure::Launch(message)) => {
+                        if client_conn.is_some()
                             && (disconnect_sent || client_conn.is_some_and(is_peer_disconnected))
                         {
                             send_client_disconnected(
@@ -587,15 +513,7 @@ pub(super) fn drive_job_commands(
                             )?;
                         }
                         last_error = Some(message.clone());
-                        send_launch_failed(
-                            owner_tx,
-                            health,
-                            drop_guard,
-                            job_id,
-                            None,
-                            recheck_memory,
-                            message,
-                        )?;
+                        send_launch_failed(owner_tx, health, drop_guard, job_id, None, message)?;
                     }
                     Err(PrepareFailure::Fatal(error)) => return Err(error),
                 }
@@ -642,7 +560,7 @@ pub(super) fn drive_job_commands(
                     return Err(health.stopped_error());
                 }
             }
-            JobCommand::ReleaseGo { reserved } => {
+            JobCommand::ReleaseGo => {
                 let Some(prep) = driver.prepared.take() else {
                     continue;
                 };
@@ -668,7 +586,6 @@ pub(super) fn drive_job_commands(
                         drop_guard,
                         job_id,
                         Some(scope_path),
-                        None,
                         message,
                     )?;
                     continue;
@@ -698,7 +615,6 @@ pub(super) fn drive_job_commands(
                         drop_guard,
                         job_id,
                         Some(scope_path),
-                        None,
                         message,
                     )?;
                     continue;
@@ -711,7 +627,7 @@ pub(super) fn drive_job_commands(
                     drop_guard.armed = false;
                     return Err(health.stopped_error());
                 }
-                match prep.launch(reserved) {
+                match prep.launch() {
                     Ok(scope::ScopeOutcome::Running(child)) => {
                         driver.running_child = Some(child);
                         if owner_tx.send(OwnerMessage::LaunchStarted(job_id)).is_err() {
@@ -719,10 +635,7 @@ pub(super) fn drive_job_commands(
                             return Ok(None);
                         }
                     }
-                    Ok(scope::ScopeOutcome::LaunchFailed {
-                        message,
-                        recheck_memory,
-                    }) => {
+                    Ok(scope::ScopeOutcome::LaunchFailed { message, .. }) => {
                         last_error = Some(format!(
                             "Cede could not launch the command.\n\nCaused by:\n    {message}"
                         ));
@@ -732,7 +645,6 @@ pub(super) fn drive_job_commands(
                             drop_guard,
                             job_id,
                             Some(scope_path),
-                            recheck_memory,
                             message,
                         )?;
                     }
@@ -745,7 +657,6 @@ pub(super) fn drive_job_commands(
                             drop_guard,
                             job_id,
                             Some(scope_path),
-                            None,
                             message,
                         )?;
                     }
@@ -914,7 +825,7 @@ fn finish_job(
         }
         SchedOutcome::LaunchFailed => {
             if let Some(receipt) = last_saved_receipt
-                && (announced_id || receipt.recheck_memory.is_some())
+                && announced_id
             {
                 announce(RunNotice::Receipt {
                     receipt,

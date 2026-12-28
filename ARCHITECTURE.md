@@ -67,7 +67,12 @@ memory. It counts only processes inside the service's innermost limit. Use
 above the reservation adds nothing. A parent's use never counts against the
 share its children reserved. Shared memory, swap, pages the job marked as free,
 detached processes and anything Cede cannot read do not count as used, so their
-share stays held back. Cede measures again before launch. Each measurement is a
+share stays held back. Once the scheduler admits a service job, the check before
+`exec` verifies the cgroup, enforced limits, caller limits, and fixed ceilings
+without refusing for free memory. The scheduler already holds the reservation,
+leaves 15% of host memory spare, and runs the memory guard for stalls, so a
+brief drop before launch must not undo admission. Direct `cede run` has no
+scheduler and still rechecks free memory before launch. Each measurement is a
 sample, and processes can start or exit while Cede takes it. Waiting requests
 share one for up to half a second, because reading many processes takes time. A
 job that frees memory and then takes it back between two checks can still push
