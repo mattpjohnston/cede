@@ -445,6 +445,24 @@ fn run_cede(state: &std::path::Path, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn missing_receipt_explains_what_can_happen_to_a_waiting_job() {
+    let state = tempdir().unwrap();
+    let out = run_cede_with_timeout(
+        state.path(),
+        &["inspect", ID, "--json"],
+        Duration::from_secs(5),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    let error = report["error"].as_str().unwrap();
+    assert!(
+        error.contains("may never have started") && error.contains("cede status"),
+        "{error}"
+    );
+}
+
+#[test]
 fn inspect_and_explain_distinguish_deferred_and_launch_failed_states() {
     let state = tempdir().unwrap();
     let dir = state.path().join("cede");
