@@ -547,7 +547,7 @@ pub(super) fn save(state: &Path, receipt: &Receipt) -> Result<()> {
                 anyhow::bail!("The receipt store is full. {detail}");
             }
             anyhow::bail!(
-                "Unresolved attempts fill the receipt store. Inspect them before you retry."
+                "Unresolved attempts fill the receipt store. Confirm that a workload has finished, then move its receipt file out of the state directory to make room."
             );
         }
     }

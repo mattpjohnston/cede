@@ -189,6 +189,7 @@ rc=0
 "$bin" run --service --need-mib 80 -- touch unexpected 2>first-save-fail.err || rc=$?
 test "$rc" = 1
 grep -F 'Cede could not save the receipt. The command did not start.' first-save-fail.err >/dev/null
+grep -F 'move its receipt file out of the state directory' first-save-fail.err >/dev/null
 test ! -e unexpected
 sed -i 's/"uncollected"/"\\u001b[31m"/' cede/00000000-0000-4000-8000-000000000256.json
 rc=0
