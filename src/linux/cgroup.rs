@@ -778,10 +778,12 @@ fn query_user_journal_termination(unit: &str, wait: Duration) -> Option<Terminat
         }
         std::thread::sleep(JOURNAL_RETRY);
     }
-    match run_journalctl_once(&[], unit, deadline) {
-        JournalCall::Ok(output) => parse_journal_termination(&output, unit),
-        JournalCall::Failed | JournalCall::TimedOut => None,
-    }
+    let JournalCall::Ok(output) = run_journalctl_once(&[], unit, deadline) else {
+        return None;
+    };
+    // The record can still arrive in what is left of the wait.
+    parse_journal_termination(&output, unit)
+        .or_else(|| poll_journalctl(&active, unit, started, wait, deadline))
 }
 
 #[cfg(test)]

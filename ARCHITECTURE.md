@@ -135,7 +135,8 @@ parent slice's counters, and asks the user journal about this unit only if they
 show a kill. While waiting, Cede reads the active user journal file with
 `journalctl --file` so retries do not scan older archives. If that file cannot
 be read, or if it still has no match near the end of the wait, Cede falls back
-to `journalctl --user` in the time left so archived records are still found. The
+to `journalctl --user` so archived records are still found, then watches the
+active file for the rest of the wait. The
 journal can lag, so Cede asks again for up to 5 seconds if the job ended with
 signal 9, or half a second if it ended another way. The parent's
 counters name the job's own limit only when this was the only kill under that
