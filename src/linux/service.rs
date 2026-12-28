@@ -1020,6 +1020,17 @@ fn handle_run(
                         message.push('\n');
                     }
                     let _ = write!(message, "{receipt}");
+                } else if !already_announced_id
+                    && let Some(msg) = receipt
+                        .memory
+                        .vms
+                        .as_deref()
+                        .and_then(crate::receipt::VmMemory::uncounted_sentence)
+                {
+                    if !message.is_empty() {
+                        message.push('\n');
+                    }
+                    let _ = write!(message, "cede: {msg}");
                 }
                 if !message.is_empty() {
                     reply(connection, message.as_bytes());

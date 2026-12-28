@@ -1058,8 +1058,53 @@ pub(crate) fn is_zero(value: &u64) -> bool {
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
+pub(crate) fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
 pub(crate) fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct VmMemory {
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncounted: Vec<String>,
+}
+
+impl VmMemory {
+    pub fn held_sentence(&self) -> Option<String> {
+        let held = format_bytes(self.held_bytes.filter(|&b| b > 0)?);
+        let subj = match self.count {
+            1 => "A running virtual machine".into(),
+            n => format!("{n} running virtual machines"),
+        };
+        Some(format!("{subj} may still use {held}."))
+    }
+
+    pub fn uncounted_sentence(&self) -> Option<String> {
+        if self.uncounted.is_empty() {
+            return None;
+        }
+        let ns: Vec<String> = self
+            .uncounted
+            .iter()
+            .map(|n| sanitize_terminal_text(n))
+            .collect();
+        Some(match ns.as_slice() {
+            [one] => format!("Cede could not count virtual machine {one}."),
+            _ => format!(
+                "Cede could not count {} virtual machines: {}.",
+                ns.len(),
+                ns.join(", ")
+            ),
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -1152,6 +1197,8 @@ pub struct Memory {
     pub reserved_bytes: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub reserved_used_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vms: Option<Box<VmMemory>>,
     pub headroom_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_limit: Option<BindingLimit>,
@@ -1289,6 +1336,10 @@ impl From<WaitBlockReason> for Reason {
 }
 
 impl Memory {
+    pub fn vm_held_bytes(&self) -> u64 {
+        self.vms.as_deref().and_then(|v| v.held_bytes).unwrap_or(0)
+    }
+
     pub fn budget(&self, boundary: Option<&Boundary>) -> Budget {
         let has_leaf = matches!(
             boundary,
@@ -1307,6 +1358,7 @@ impl Memory {
         Budget {
             available_bytes: self.available_bytes,
             reserve_bytes: self.reserve_bytes,
+            vm_held_bytes: self.vm_held_bytes(),
             cgroup_free_bytes: self.cgroup_free_bytes,
             shared_free_bytes,
             reserved_bytes: self.reserved_bytes,
@@ -1324,10 +1376,29 @@ impl Memory {
         budget_with.headroom() < budget_without.headroom()
     }
 
+    pub fn vm_tail(&self, boundary: Option<&Boundary>) -> String {
+        let b = self.budget(boundary);
+        let no_vm = Budget {
+            vm_held_bytes: 0,
+            ..b
+        };
+        if b.vm_held_bytes > 0
+            && b.headroom() < no_vm.headroom()
+            && let Some(msg) = self.vms.as_deref().and_then(VmMemory::held_sentence)
+        {
+            format!(" {msg}")
+        } else {
+            String::new()
+        }
+    }
+
     pub fn expected_binding_limit(&self, boundary: Option<&Boundary>) -> Option<BindingLimit> {
         let eff = effective_limits(&self.limits)?;
         let budget = self.budget(boundary);
-        let spare = self.available_bytes.saturating_sub(self.reserve_bytes);
+        let spare = self
+            .available_bytes
+            .saturating_sub(self.reserve_bytes)
+            .saturating_sub(self.vm_held_bytes());
         match budget.headroom_bound() {
             HeadroomBound::Cgroup => {
                 let group = &self.limits[eff.free_index];
@@ -1606,6 +1677,14 @@ impl Receipt {
             mem.reserved_used_bytes <= mem.reserved_bytes,
             "The reservation readings in this receipt disagree."
         );
+        if let Some(vm) = mem.vms.as_deref() {
+            ensure!(
+                (vm.count > 0 || !vm.uncounted.is_empty())
+                    && vm.held_bytes.is_some() == (vm.count > 0)
+                    && vm.uncounted.iter().all(|n| !n.trim().is_empty()),
+                "The virtual machine memory readings in this receipt disagree."
+            );
+        }
         let budget = mem.budget(boundary);
         ensure!(
             mem.cgroup_free_bytes <= mem.inherited_limit && mem.headroom_bytes == budget.headroom(),
@@ -1954,6 +2033,7 @@ impl Receipt {
         } else {
             ""
         };
+        let vm_tail = self.memory.vm_tail(self.boundary.as_ref());
         let detail = match self.static_refusal() {
             Some(limit) if limit.kind == LimitKind::MemoryHigh => {
                 "The request exceeds the cgroup memory.high throttle.".to_owned()
@@ -1987,7 +2067,7 @@ impl Receipt {
                 }
                 Some(_) => {
                     format!(
-                        "Host memory after the reserve{with_res} left too little memory available."
+                        "Host memory after the reserve{with_res} left too little memory available.{vm_tail}"
                     )
                 }
                 None => "The budget had too little memory available.".to_owned(),
@@ -2007,18 +2087,19 @@ impl Receipt {
         {
             if let Some(binding) = &self.memory.binding_limit {
                 if binding.kind == LimitKind::HostMemory {
+                    let vm_tail = self.memory.vm_tail(self.boundary.as_ref());
                     if self
                         .memory
                         .reservations_reduced_headroom(self.boundary.as_ref())
                     {
                         return writeln!(
                             f,
-                            "The command did not start. The wait deadline expired because host memory after the reserve and active reservations left too little memory available. Cede removed it from the queue."
+                            "The command did not start. The wait deadline expired because host memory after the reserve and active reservations left too little memory available.{vm_tail} Cede removed it from the queue."
                         );
                     }
                     return writeln!(
                         f,
-                        "The command did not start. The wait deadline expired because the host had too little memory available after the reserve. Cede removed it from the queue."
+                        "The command did not start. The wait deadline expired because the host had too little memory available after the reserve.{vm_tail} Cede removed it from the queue."
                     );
                 }
                 return writeln!(
@@ -2279,6 +2360,33 @@ impl Receipt {
             if recheck.reserved_bytes > 0 {
                 f.write_str(&format_recheck_reserved(recheck))?;
             }
+            if let Some(vm) = recheck.vms.as_deref() {
+                if let Some(msg) = vm.held_sentence() {
+                    write!(f, " {msg}")?;
+                }
+                if let Some(msg) = vm.uncounted_sentence() {
+                    write!(f, " {msg}")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fmt_vm_notes(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(vm) = self.memory.vms.as_deref() else {
+            return Ok(());
+        };
+        let shown = matches!(
+            self.outcome,
+            Outcome::Deferred {
+                reason: Reason::Memory
+            }
+        ) && !self.memory.vm_tail(self.boundary.as_ref()).is_empty();
+        if !shown && let Some(msg) = vm.held_sentence() {
+            write!(f, "\n{msg}")?;
+        }
+        if let Some(msg) = vm.uncounted_sentence() {
+            write!(f, "\n{msg}")?;
         }
         Ok(())
     }
@@ -2369,6 +2477,7 @@ impl Receipt {
                 )
             )?;
         }
+        self.fmt_vm_notes(f)?;
         self.fmt_limits_and_recheck(f)?;
         self.fmt_boundary(f)
     }

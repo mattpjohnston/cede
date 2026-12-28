@@ -128,6 +128,7 @@ pub(super) fn make_memory_sample(
         cgroup_free_bytes: effective_limit.saturating_sub(used_bytes),
         reserved_bytes: 0,
         reserved_used_bytes: 0,
+        vms: None,
         headroom_bytes: 0,
         binding_limit: None,
         static_limit: None,

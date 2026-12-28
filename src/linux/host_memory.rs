@@ -1,9 +1,9 @@
-//! Read-only whole-host memory breakdown for Linux `cede status`.
-use crate::receipt::BoundaryKind;
+//! Read-only whole-host memory breakdown and libvirt VM accounting for Linux.
+use crate::receipt::{BoundaryKind, VmMemory};
 use crate::view::{
     HOST_MEMORY_GROUP_MIN_BYTES, HostMemoryFiles, HostMemoryGroup, HostMemoryLeaf as Leaf,
     HostMemoryMount, HostMemoryRemainder, HostMemoryReport, HostMemorySwap, HostMemoryTotals,
-    HostMemoryUnreadable, WorkloadView,
+    HostMemoryUnreadable, HostMemoryVm, WorkloadView,
 };
 use rustix::fs::{Mode, OFlags, open};
 use serde_json::Value;
@@ -18,9 +18,16 @@ use uuid::Uuid;
 
 type DirList = (Vec<(String, PathBuf)>, bool);
 
-fn test_root() -> (PathBuf, Option<Value>) {
+pub(crate) fn test_root_path() -> Option<PathBuf> {
     #[cfg(debug_assertions)]
-    if let Some(dir) = std::env::var_os("CEDE_TEST_HOST_MEMORY_ROOT").map(PathBuf::from) {
+    if let Some(dir) = std::env::var_os("CEDE_TEST_HOST_MEMORY_ROOT") {
+        return Some(PathBuf::from(dir));
+    }
+    None
+}
+
+fn test_root() -> (PathBuf, Option<Value>) {
+    if let Some(dir) = test_root_path() {
         let parsed = fs::read_to_string(dir.join("test.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -74,12 +81,222 @@ pub fn read_host_memory(workloads: &[WorkloadView]) -> HostMemoryReport {
     }
 }
 
-fn read_small(path: &Path) -> io::Result<String> {
+fn read_small_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let fd = open(path, flags, Mode::empty()).map_err(io::Error::from)?;
     let mut buf = Vec::new();
-    File::from(fd).take(4 * 1024 * 1024).read_to_end(&mut buf)?;
-    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    File::from(fd).take(limit).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_small(path: &Path) -> io::Result<String> {
+    String::from_utf8(read_small_bytes(path, 4 * 1024 * 1024)?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn vm_display_name(raw_name: &str) -> String {
+    let dec = unesc_hex(raw_name);
+    let vm = dec
+        .strip_prefix("machine-qemu-")
+        .or_else(|| dec.strip_prefix("machine-lxc-"))
+        .and_then(|s| s.strip_suffix(".scope")?.split_once('-'))
+        .filter(|(id, r)| {
+            !id.is_empty() && !r.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+        });
+    esc(vm.map_or(&dec, |(_, r)| r))
+}
+
+fn parse_qemu_size(raw: &str) -> Option<u64> {
+    let split = raw
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(raw.len());
+    let (num, suf) = raw.split_at(split);
+    let unit: u128 = match suf {
+        "" | "m" | "M" | "mB" | "MB" | "MiB" => 1 << 20,
+        "b" | "B" => 1,
+        "k" | "K" | "kB" | "KB" | "KiB" => 1 << 10,
+        "g" | "G" | "gB" | "GB" | "GiB" => 1 << 30,
+        "t" | "T" | "tB" | "TB" | "TiB" => 1 << 40,
+        _ => return None,
+    };
+    let (w, f) = num.split_once('.').unwrap_or((num, ""));
+    if f.contains('.') || (w.is_empty() && f.is_empty()) || f.len() > 9 {
+        return None;
+    }
+    let parse = |s: &str| {
+        if s.is_empty() {
+            Some(0u128)
+        } else {
+            s.parse().ok()
+        }
+    };
+    let den = 10u128.checked_pow(u32::try_from(f.len()).ok()?)?;
+    let bytes = parse(w)?
+        .checked_mul(unit)?
+        .checked_add(parse(f)?.checked_mul(unit)? / den)?;
+    (bytes > 0).then(|| u64::try_from(bytes).ok()).flatten()
+}
+
+fn parse_qemu_mem_bytes(cmdline: &[u8]) -> Option<u64> {
+    let mut args = cmdline.split(|&b| b == 0).filter(|a| !a.is_empty());
+    let base = args.next()?.rsplit(|&b| b == b'/').next()?;
+    if base != b"qemu" && base != b"kvm" && !base.starts_with(b"qemu-") {
+        return None;
+    }
+    let mut found = None;
+    while let Some(arg) = args.next() {
+        if arg == b"-m" {
+            let val = std::str::from_utf8(args.next()?).ok()?;
+            let tok = val
+                .split(',')
+                .find_map(|t| t.strip_prefix("size="))
+                .or_else(|| val.split(',').next().filter(|t| !t.contains('=')));
+            found = tok.and_then(parse_qemu_size);
+        }
+    }
+    found
+}
+
+fn read_vm_size(root: &Path, scope: &Path, deadline: Instant) -> Result<u64, String> {
+    let (mut seen, mut stack, mut io_err) = (Vec::new(), vec![(scope.to_path_buf(), 3u8)], false);
+    while let Some((dir, depth)) = stack.pop() {
+        if Instant::now() >= deadline {
+            return Err("VM check timed out.".into());
+        }
+        match read_small(&dir.join("cgroup.procs")) {
+            Ok(txt) => {
+                for pid in txt.lines().filter_map(|l| l.trim().parse::<u32>().ok()) {
+                    if pid == 0 || seen.contains(&pid) || seen.len() >= 64 {
+                        continue;
+                    }
+                    seen.push(pid);
+                    // Keep only -m bytes; drop every other command-line byte.
+                    match read_small_bytes(&root.join(format!("proc/{pid}/cmdline")), 1024 * 1024) {
+                        Ok(raw) if let Some(b) = parse_qemu_mem_bytes(&raw) => return Ok(b),
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => io_err = true,
+                        _ => {}
+                    }
+                }
+            }
+            // Threaded cgroup v2 children (e.g. libvirt vcpu*) return EOPNOTSUPP on cgroup.procs.
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+                ) =>
+            {
+                io_err = true;
+            }
+            Err(_) => {}
+        }
+        if depth > 0
+            && let Ok(entries) = fs::read_dir(&dir)
+        {
+            for e in entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|f| f.is_dir()))
+            {
+                stack.push((e.path(), depth - 1));
+            }
+        }
+    }
+    Err(if io_err {
+        "Cannot read VM process command line."
+    } else {
+        "Cannot read QEMU memory size."
+    }
+    .into())
+}
+
+fn read_vm_used(scope: &Path) -> Result<u64, String> {
+    let stat = read_small(&scope.join("memory.stat")).map_err(|_| "Cannot read VM memory.stat.")?;
+    let pick = |k| {
+        stat.lines()
+            .find_map(|l| l.strip_prefix(k)?.trim().parse::<u64>().ok())
+    };
+    pick("anon ")
+        .zip(pick("shmem "))
+        .map(|(a, s)| a.saturating_add(s))
+        .ok_or_else(|| "VM memory.stat is missing anon or shmem.".into())
+}
+
+fn scan_vms(root: &Path, deadline: Instant) -> (Vec<HostMemoryVm>, Option<u64>) {
+    let entries = match fs::read_dir(root.join("sys/fs/cgroup/machine.slice")) {
+        Ok(it) => it,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (Vec::new(), None),
+        Err(_) => {
+            return (
+                vec![HostMemoryVm {
+                    name: "machine.slice".into(),
+                    cgroup: "/machine.slice".into(),
+                    error: Some("Cannot read /machine.slice.".into()),
+                    ..Default::default()
+                }],
+                None,
+            );
+        }
+    };
+    let mut vms = Vec::new();
+    for entry in entries.flatten() {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("machine-qemu")
+            || name.rsplit_once('.').is_none_or(|(_, ext)| ext != "scope")
+            || !entry.file_type().is_ok_and(|ft| ft.is_dir())
+        {
+            continue;
+        }
+        let path = entry.path();
+        if read_small(&path.join("cgroup.events"))
+            .is_ok_and(|t| t.lines().any(|l| l == "populated 0"))
+        {
+            continue;
+        }
+        let (size, used) = (read_vm_size(root, &path, deadline), read_vm_used(&path));
+        let (size_bytes, used_bytes) = (size.as_ref().ok().copied(), used.as_ref().ok().copied());
+        let held_back_bytes = size_bytes.zip(used_bytes).map(|(s, u)| s.saturating_sub(u));
+        let error = match (size.err(), used.err()) {
+            (Some(a), Some(b)) => Some(format!("{a} {b}")),
+            (Some(e), None) | (None, Some(e)) => Some(e),
+            (None, None) => None,
+        };
+        vms.push(HostMemoryVm {
+            name: vm_display_name(&name),
+            cgroup: esc(&format!("/machine.slice/{name}")),
+            size_bytes,
+            used_bytes,
+            held_back_bytes,
+            error,
+        });
+    }
+    vms.sort_by(|a, b| {
+        let k = |v: &HostMemoryVm| (v.held_back_bytes.unwrap_or(0), v.size_bytes.unwrap_or(0));
+        k(b).cmp(&k(a)).then_with(|| a.name.cmp(&b.name))
+    });
+    let sum = vms
+        .iter()
+        .filter_map(|v| v.held_back_bytes)
+        .reduce(u64::saturating_add);
+    (vms, sum)
+}
+
+pub(crate) fn read_vm_memory() -> Option<Box<VmMemory>> {
+    let root = test_root_path().unwrap_or_else(|| PathBuf::from("/"));
+    let (vms, held_bytes) = scan_vms(&root, Instant::now() + Duration::from_millis(100));
+    (!vms.is_empty()).then(|| {
+        Box::new(VmMemory {
+            count: vms.iter().filter(|v| v.held_back_bytes.is_some()).count(),
+            held_bytes,
+            uncounted: vms
+                .iter()
+                .filter(|v| v.held_back_bytes.is_none())
+                .take(64)
+                .map(|v| v.name.clone())
+                .collect(),
+        })
+    })
 }
 
 fn add_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -383,15 +600,7 @@ impl Scanner<'_> {
             return true;
         }
         if in_vm {
-            let dec = unesc_hex(name);
-            let vm = dec
-                .strip_prefix("machine-qemu-")
-                .or_else(|| dec.strip_prefix("machine-lxc-"))
-                .and_then(|s| s.strip_suffix(".scope")?.split_once('-'))
-                .filter(|(id, r)| {
-                    !id.is_empty() && !r.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
-                });
-            if let Some(entry) = self.read_entry(dir, rel, esc(vm.map_or(&dec, |(_, r)| r))) {
+            if let Some(entry) = self.read_entry(dir, rel, vm_display_name(name)) {
                 self.groups.push(HostMemoryGroup {
                     kind: "vm".into(),
                     entry,
@@ -481,6 +690,12 @@ impl Scanner<'_> {
     }
 
     fn collect(mut self) -> HostMemoryReport {
+        // Measure running VMs before reading MemAvailable so a growing VM
+        // cannot lower held-back memory and stay unreflected in MemAvailable.
+        let (vms, vm_held_bytes) = scan_vms(self.root, self.deadline);
+        if Instant::now() >= self.deadline {
+            self.trunc = true;
+        }
         let raw = read_small(&self.root.join("proc/meminfo"));
         let error = raw
             .as_ref()
@@ -516,8 +731,11 @@ impl Scanner<'_> {
             total_bytes,
             available_bytes,
             reserve_bytes,
-            free_for_new_work_bytes: sub_opt(available_bytes, reserve_bytes),
+            vm_held_bytes,
+            free_for_new_work_bytes: sub_opt(available_bytes, reserve_bytes)
+                .map(|s| s.saturating_sub(vm_held_bytes.unwrap_or(0))),
             in_use_bytes,
+            vms,
             files_in_memory,
             swap,
             unreadable_groups: self.bad,
@@ -551,5 +769,32 @@ impl Scanner<'_> {
             rpt.other_groups.remaining = rem;
         }
         rpt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_qemu_mem_bytes, vm_display_name};
+
+    #[test]
+    fn parses_qemu_memory_option_and_ignores_other_args() {
+        let (mib, gib) = (1024 * 1024, 1024 * 1024 * 1024);
+        for (s, want) in [
+            ("/usr/bin/qemu-system-x86_64|-m|4096", Some(4096 * mib)),
+            ("qemu-kvm|-machine|q35|-m|1.5G", Some(1536 * mib)),
+            (
+                "qemu-kvm|-m|slots=4,size=8388608k,maxmem=16G",
+                Some(8 * gib),
+            ),
+            ("qemu-kvm|-m|0", None),
+            ("virtiofsd|-m|4G", None),
+        ] {
+            let raw = s.replace('|', "\0");
+            assert_eq!(parse_qemu_mem_bytes(raw.as_bytes()), want, "{s}");
+        }
+        assert_eq!(
+            vm_display_name("machine-qemu\\x2d1\\x2dfedora\\x2d44.scope"),
+            "fedora-44"
+        );
     }
 }

@@ -330,7 +330,11 @@ pub(super) fn read_cgroup_limits() -> Result<(String, Vec<GroupLimit>)> {
 }
 
 fn read_host_meminfo() -> Result<(u64, u64, u64)> {
-    let info = fs::read_to_string("/proc/meminfo")?;
+    let path = host_memory::test_root_path().map_or_else(
+        || PathBuf::from("/proc/meminfo"),
+        |r| r.join("proc/meminfo"),
+    );
+    let info = fs::read_to_string(path)?;
     let bytes = |key: &str| -> Result<u64> {
         let line = info
             .lines()
@@ -354,6 +358,7 @@ pub(super) fn observe_live_service_binding(
     active_reserved: Reserved,
 ) -> Option<BindingLimit> {
     let eff = effective_limits(limits)?;
+    let vms = host_memory::read_vm_memory();
     let (available_bytes, total_memory_bytes, reserve_bytes) = read_host_meminfo().ok()?;
     let mut mem = Memory {
         total_memory_bytes: Some(total_memory_bytes),
@@ -363,6 +368,7 @@ pub(super) fn observe_live_service_binding(
         cgroup_free_bytes: eff.free_bytes,
         reserved_bytes: 0,
         reserved_used_bytes: 0,
+        vms,
         headroom_bytes: 0,
         binding_limit: None,
         static_limit: None,
@@ -373,6 +379,7 @@ pub(super) fn observe_live_service_binding(
 }
 
 fn memory_with_cgroup_impl(allow_limit_mib: bool) -> Result<MemorySample> {
+    let vms = host_memory::read_vm_memory();
     let (available_bytes, total_memory_bytes, reserve_bytes) = read_host_meminfo()?;
     let (cgroup, limits) = read_cgroup_limits()?;
     let has_hard_limit = limits.iter().any(|g| g.max_bytes.is_some());
@@ -404,6 +411,7 @@ fn memory_with_cgroup_impl(allow_limit_mib: bool) -> Result<MemorySample> {
         cgroup_free_bytes: eff.free_bytes,
         reserved_bytes: 0,
         reserved_used_bytes: 0,
+        vms,
         headroom_bytes: 0,
         binding_limit: None,
         static_limit: None,
@@ -644,6 +652,13 @@ pub fn run(
             Outcome::Deferred { .. } | Outcome::Cancelled
         ) {
             crate::stderr::write_line(format_args!("{receipt}"));
+        } else if let Some(msg) = receipt
+            .memory
+            .vms
+            .as_deref()
+            .and_then(crate::receipt::VmMemory::uncounted_sentence)
+        {
+            crate::stderr::write_line(format_args!("cede: {msg}"));
         }
     })
 }

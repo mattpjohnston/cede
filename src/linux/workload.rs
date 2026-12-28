@@ -2,8 +2,8 @@
 use super::read_limits_for_cgroup_path;
 use crate::{
     receipt::{
-        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, GuardRecord, HoldRecord, Memory,
-        Outcome, Reason, Receipt, WaitReason, WaitRecord, WaitResolution,
+        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, GuardRecord, HoldRecord, LimitKind,
+        Memory, Outcome, Reason, Receipt, VmMemory, WaitReason, WaitRecord, WaitResolution,
     },
     view::{ActionPermission, QueueWaitView, WorkloadState, WorkloadView},
 };
@@ -24,11 +24,12 @@ pub struct QueueAnnouncement {
     pub hold: Option<HoldRecord>,
     pub deadline_unix_ms: u64,
     pub binding_limit: Option<BindingLimit>,
+    pub vms: Option<Box<VmMemory>>,
 }
 
 impl QueueAnnouncement {
     pub fn format_queued_line(&self) -> String {
-        if let Some(hold) = &self.hold {
+        let mut line = if let Some(hold) = &self.hold {
             format!(
                 "cede: queued until Unix time {} ms {}",
                 self.deadline_unix_ms,
@@ -49,7 +50,24 @@ impl QueueAnnouncement {
                 self.deadline_unix_ms,
                 self.reason.phrase()
             )
+        };
+        if let Some(vm) = self.vms.as_deref() {
+            if self.reason == WaitReason::Memory
+                && self
+                    .binding_limit
+                    .as_ref()
+                    .is_some_and(|b| b.kind == LimitKind::HostMemory)
+                && let Some(msg) = vm.held_sentence()
+            {
+                line.push(' ');
+                line.push_str(&msg);
+            }
+            if let Some(msg) = vm.uncounted_sentence() {
+                line.push(' ');
+                line.push_str(&msg);
+            }
         }
+        line
     }
 }
 

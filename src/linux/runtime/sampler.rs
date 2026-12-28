@@ -50,6 +50,7 @@ pub(super) fn to_scheduler_sample(
         total_memory_bytes: sample.total_memory_bytes,
         available_bytes: sample.memory.available_bytes,
         reserve_bytes: sample.memory.reserve_bytes,
+        vm_held_bytes: sample.memory.vm_held_bytes(),
         groups: sample
             .memory
             .limits

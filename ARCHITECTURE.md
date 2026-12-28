@@ -47,6 +47,17 @@ The reserve is a starting estimate, not a guarantee. Cede records the binding
 limit as `memory_high`, `memory_max`, or `host_memory` in the receipt and shows
 it in text and JSON output.
 
+On Linux, every host memory check scans `/machine.slice` for
+`machine-qemu*.scope` virtual machines before reading `MemAvailable`. With no
+virtual machines, this is one directory read. For each running machine, Cede
+reads the `-m` size from its QEMU process without keeping any other
+command-line text and reads `anon` plus `shmem` from the scope's `memory.stat`.
+Free host memory drops by the sum of `size - used` clamped at zero, while
+`MemAvailable` stays unchanged and the virtual machine total sits in optional
+`memory.vms`. If Cede cannot read a machine's size or use, it reports
+that machine as uncounted and does not refuse all work. The memory guard still
+uses real `MemAvailable` and never pauses, stops, or starts virtual machines.
+
 A direct `cede run` holds an exclusive file lock on the state directory so one
 direct command runs at a time. When running through `cede serve`, active
 workloads take a shared file lock and reserve requested bytes atomically inside

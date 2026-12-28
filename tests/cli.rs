@@ -4778,3 +4778,111 @@ fn uncollected_service_receipt_process_identity_validates_strictly() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn status_reports_vm_memory_and_reduces_free_for_new_work() {
+    use std::fs;
+    let (state, fake) = (tempdir().unwrap(), tempdir().unwrap());
+    let (root, mib, gib) = (fake.path(), 1024u64 * 1024, 1024u64 * 1024 * 1024);
+    fs::create_dir_all(root.join("proc/self")).unwrap();
+    fs::write(root.join("proc/meminfo"), "MemTotal: 33554432 kB\nMemAvailable: 12582912 kB\nShmem: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n").unwrap();
+    fs::write(root.join("proc/swaps"), "Filename\tType\n").unwrap();
+    fs::write(root.join("proc/self/mountinfo"), "").unwrap();
+    let cg = root.join("sys/fs/cgroup");
+    write_cg(&cg, "", 0, 0, None);
+    let spare = 12 * gib - cede::host_reserve_bytes(32 * gib);
+    // 1. No VMs: optional fields omitted, no VM text.
+    let nhm = &hm_json(state.path(), root)["host_memory"];
+    assert_eq!(nhm["free_for_new_work_bytes"], spare);
+    assert!(nhm.get("vm_held_bytes").is_none() && nhm.get("vms").is_none());
+    let ntxt = String::from_utf8(run_hm(state.path(), root, &["status"])).unwrap();
+    assert!(!ntxt.contains("Virtual machines:"));
+
+    let add_vm = |scope: &str, sub: &str, anon_m, shmem_m, pid: u32, cmd: &str| {
+        write_cg(
+            &cg,
+            &format!("machine.slice/{scope}"),
+            anon_m,
+            shmem_m,
+            Some(0),
+        );
+        let pdir = cg.join("machine.slice").join(scope).join(sub);
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(pdir.join("cgroup.procs"), format!("{pid}\n")).unwrap();
+        let p = root.join(format!("proc/{pid}"));
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("cmdline"), format!("{}\0", cmd.replace('|', "\0"))).unwrap();
+    };
+    let (little, full, opaque) = (
+        "machine-qemu-1-dev\\x2dvm.scope",
+        "machine-qemu-2-full.scope",
+        "machine-qemu-3-opaque.scope",
+    );
+    // 2. Little-used, full-used, and unreadable-size VMs together.
+    let c1 = "/usr/bin/qemu-system-x86_64|-machine|pc-q35|-m|size=6144M,slots=16,maxmem=12288M|-object|secret,data=DO_NOT_LEAK";
+    add_vm(little, "libvirt/emulator", 600, 200, 4242, c1);
+    add_vm(full, "", 1536, 512, 4243, "/usr/libexec/qemu-kvm|-m|2G");
+    add_vm(
+        opaque,
+        "",
+        1024,
+        0,
+        4244,
+        "/usr/bin/qemu-system-x86_64|-name|DO_NOT_LEAK_2",
+    );
+    let raw = String::from_utf8(run_hm(state.path(), root, &["status", "--json"])).unwrap();
+    assert!(!raw.contains("DO_NOT_LEAK"));
+    let hm = &serde_json::from_str::<serde_json::Value>(&raw).unwrap()["host_memory"];
+    let held = 5344 * mib;
+    assert_eq!(hm["available_bytes"], 12 * gib);
+    assert_eq!(hm["vm_held_bytes"], held);
+    assert_eq!(hm["free_for_new_work_bytes"], spare - held);
+    let vms = hm["vms"].as_array().unwrap();
+    let by = |n| vms.iter().find(|v| v["name"] == n).unwrap();
+    let (v1, v2, v3) = (by("dev-vm"), by("full"), by("opaque"));
+    assert!(
+        vms.len() == 3
+            && v1["size_bytes"] == 6 * gib
+            && v1["used_bytes"] == 800 * mib
+            && v1["held_back_bytes"] == held
+    );
+    assert!(
+        v2["size_bytes"] == 2 * gib && v2["used_bytes"] == 2 * gib && v2["held_back_bytes"] == 0
+    );
+    assert!(
+        v3["size_bytes"].is_null()
+            && v3["used_bytes"] == gib
+            && v3["held_back_bytes"].is_null()
+            && v3["error"].is_string()
+    );
+    let txt = String::from_utf8(run_hm(state.path(), root, &["status"])).unwrap();
+    let blk = &txt[txt.find("Host memory:").unwrap()..];
+    assert!(
+        !txt.contains("DO_NOT_LEAK") && blk.lines().all(|l| l.chars().count() <= 80),
+        "{blk}"
+    );
+    for w in [
+        "Virtual machines: 5.2 GiB held back; cannot count 1 virtual machine.",
+        "dev-vm, 800 MiB of 6 GiB used, 5.2 GiB held back",
+        "full, 2 GiB of 2 GiB used, 0 bytes held back",
+        "opaque, cannot count, size unknown, 1 GiB used",
+    ] {
+        assert!(blk.contains(w), "missing {w}:\n{blk}");
+    }
+    // 3. Only unreadable VM: vm_held_bytes omitted (never silent 0).
+    for sc in [little, full] {
+        fs::remove_dir_all(cg.join("machine.slice").join(sc)).unwrap();
+    }
+    let bhm = &hm_json(state.path(), root)["host_memory"];
+    assert!(bhm.get("vm_held_bytes").is_none() && bhm["free_for_new_work_bytes"] == spare);
+    // 4. Only over-size VM: held_back clamps to 0.
+    fs::remove_dir_all(cg.join("machine.slice").join(opaque)).unwrap();
+    add_vm(full, "", 2100, 100, 4243, "/usr/libexec/qemu-kvm|-m|2048");
+    let fhm = &hm_json(state.path(), root)["host_memory"];
+    assert!(
+        fhm["vm_held_bytes"] == 0
+            && fhm["vms"][0]["held_back_bytes"] == 0
+            && fhm["free_for_new_work_bytes"] == spare
+    );
+}
