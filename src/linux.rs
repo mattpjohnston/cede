@@ -287,10 +287,8 @@ fn verify_inherited_boundary(
     expected_cgroup: &str,
     expected_limits: &[GroupLimit],
     requested_bytes: NonZeroU64,
-    competing_reserved: Reserved,
-    for_service: bool,
 ) -> std::result::Result<(), RecheckError> {
-    let mut sampled = memory_with_cgroup_impl(!for_service)?;
+    let mut sampled = memory_with_cgroup()?;
     if sampled.cgroup != expected_cgroup {
         return Err(RecheckError::Other(anyhow::anyhow!(
             "Cede left cgroup {expected_cgroup} before launch. Nothing started."
@@ -313,7 +311,7 @@ fn verify_inherited_boundary(
             )));
         }
     }
-    sampled.memory.apply_reservation(competing_reserved, None);
+    sampled.memory.apply_reservation(Reserved::default(), None);
     if sampled.memory.budget(None).decide(requested_bytes, true) != Decision::Admit {
         let message = format_recheck_refusal(&sampled.memory);
         return Err(RecheckError::Capacity {
@@ -793,7 +791,16 @@ fn supervise_direct_scoped(
         Some(dir) => dir.clone(),
         None => std::env::current_dir()?,
     };
-    let prepared = scope::prepare(state, id, requested_bytes, Some(limit_bytes), spec, None)?;
+    let prepared = scope::prepare(
+        state,
+        id,
+        requested_bytes,
+        Some(limit_bytes),
+        spec,
+        None,
+        None,
+        true,
+    )?;
     let (outcome, hold) = direct_outcome(
         state,
         &work_dir,
@@ -836,7 +843,7 @@ fn supervise_direct_scoped(
         return Err(error).context("Cede could not save the receipt. The command did not start.");
     }
     announce(&receipt);
-    let child = match prepared.launch(Reserved::default()) {
+    let child = match prepared.launch() {
         Ok(scope::ScopeOutcome::Running(child)) => child,
         Ok(scope::ScopeOutcome::LaunchFailed {
             message,
@@ -909,13 +916,8 @@ fn supervise_direct(
         return Ok(75);
     }
 
-    let recheck = verify_inherited_boundary(
-        &expected_cgroup,
-        &receipt.memory.limits,
-        requested_bytes,
-        Reserved::default(),
-        false,
-    );
+    let recheck =
+        verify_inherited_boundary(&expected_cgroup, &receipt.memory.limits, requested_bytes);
     if let Err(recheck_err) = recheck {
         let (error, recheck_memory) = match recheck_err {
             RecheckError::Capacity { message, memory } => (anyhow::anyhow!(message), Some(memory)),

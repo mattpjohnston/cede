@@ -3684,6 +3684,102 @@ fn stdout_write_error_reports_and_exits_one() {
     }
 }
 
+#[test]
+fn inspect_and_explain_accept_service_created_scope_admission_receipt_without_leaf() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let mib = 1024 * 1024u64;
+    let receipt = serde_json::json!({
+        "schema": 3,
+        "id": ID,
+        "host": "test-host",
+        "uid": 1000,
+        "sampled_at_unix_ms": 1_700_000_005_000u64,
+        "recorded_at_unix_ms": 1_700_000_005_010u64,
+        "requested_bytes": 32 * mib,
+        "memory": {
+            "total_memory_bytes": 512 * mib,
+            "available_bytes": 512 * mib,
+            "reserve_bytes": 64 * mib,
+            "ceiling_bytes": 128 * mib,
+            "cgroup_free_bytes": 88 * mib,
+            "headroom_bytes": 88 * mib,
+            "binding_limit": {
+                "kind": "memory_max",
+                "path": "/user.slice/test-slice.slice",
+                "limit_bytes": 128 * mib
+            },
+            "static_limit": {
+                "kind": "memory_max",
+                "path": "/user.slice/test-slice.slice/cede-job.scope",
+                "limit_bytes": 32 * mib
+            },
+            "limits": [
+                {
+                    "path": "/user.slice/test-slice.slice",
+                    "max_bytes": 128 * mib,
+                    "current_bytes": 40 * mib,
+                    "reclaimable_bytes": 0
+                }
+            ]
+        },
+        "boundary": {
+            "kind": "created_scope",
+            "cgroup": "/user.slice/test-slice.slice/cede-job.scope",
+            "requested_limit_bytes": 32 * mib,
+            "covers": ["command", "ordinary_children"],
+            "leaves_outside": ["caller_cgroup", "sibling_scopes", "other_cgroups", "external_services"]
+        },
+        "outcome": {"kind": "exited", "code": 0},
+        "service": true
+    });
+    std::fs::write(&file, receipt.to_string()).unwrap();
+
+    let inspect = cede_cmd()
+        .env("XDG_STATE_HOME", state.path())
+        .args(["inspect", ID, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        inspect.status.success(),
+        "inspect failed: {}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let inspect_text = cede_cmd()
+        .env("XDG_STATE_HOME", state.path())
+        .args(["inspect", ID])
+        .output()
+        .unwrap();
+    assert!(inspect_text.status.success());
+    let text = String::from_utf8(inspect_text.stdout).unwrap();
+    assert!(text.contains("Cede created scope /user.slice/test-slice.slice/cede-job.scope"));
+    assert!(text.contains("Shared ancestor limits above this scope"));
+
+    let explain = cede_cmd()
+        .env("XDG_STATE_HOME", state.path())
+        .args(["explain", ID, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        explain.status.success(),
+        "explain failed: {}",
+        String::from_utf8_lossy(&explain.stderr)
+    );
+
+    // Direct (non-service) created_scope receipts without the leaf must still be rejected.
+    let mut direct = receipt;
+    direct["service"] = serde_json::json!(false);
+    std::fs::write(&file, direct.to_string()).unwrap();
+    let bad_direct = cede_cmd()
+        .env("XDG_STATE_HOME", state.path())
+        .args(["inspect", ID, "--json"])
+        .output()
+        .unwrap();
+    assert!(!bad_direct.status.success());
+}
+
 fn wait_bounded(mut child: std::process::Child, label: &str) -> std::process::Output {
     let deadline = Instant::now() + Duration::from_secs(5);
     while child.try_wait().unwrap().is_none() {

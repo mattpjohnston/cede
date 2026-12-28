@@ -3,7 +3,7 @@ use super::{
     JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth, SamplerMessage, boottime_nanos,
     cleanup::signal_scope_once,
     connection::{JobDriverState, WorkerDropGuard, drive_job_commands},
-    sampler::{sampler_loop_with, to_scheduler_sample},
+    sampler::sampler_loop_with,
     tests::{
         MIB, TIMEOUT, drive_job_to_running, make_fake_empty_cgroup, make_memory_sample,
         recv_sample_gen, send_sample, send_sample_with_hold, start_mock_runtime, submit_job,
@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     linux::{caller::Caller, cgroup::JobCgroup, current_cgroup_path, scope::PreparedScope},
-    receipt::{Boundary, Outcome as ReceiptOutcome, Reserved},
+    receipt::{Boundary, Outcome as ReceiptOutcome},
 };
 use cede::scheduler::{
     ConnId, ExitOutcome, JobId, Outcome as SchedOutcome, ReplyId, SavePhase, ScopeInfo,
@@ -23,7 +23,6 @@ use rustix::{
     process::{Pid, PidfdFlags, pidfd_open},
 };
 use std::{
-    collections::BTreeMap,
     fs,
     num::NonZeroU64,
     process::{Command, Stdio},
@@ -462,8 +461,6 @@ fn parent_cancel_during_persisting_produces_valid_launch_failed_receipt() {
     ));
 
     let child_scope = "/user.slice/test-slice.slice/cede-child-persisting.scope";
-    let child_mem = make_memory_sample("/user.slice/test-slice.slice", 128, None, 8);
-    let child_sched = to_scheduler_sample(&child_mem, true, BTreeMap::new());
     mock.runtime
         .owner_tx
         .send(OwnerMessage::ScopePrepared(Box::new(
@@ -474,15 +471,11 @@ fn parent_cancel_during_persisting_produces_valid_launch_failed_receipt() {
                     pid: 4243,
                     start_ticks: 100,
                 },
-                sample: child_sched,
-                created_scope: true,
-                memory: Box::new(child_mem.memory),
                 boundary: Boundary::inherited_with_requested_limit(
                     child_scope.to_owned(),
                     false,
                     None,
                 ),
-                sampled_at_unix_ms: 1_000,
                 cgroup: make_fake_empty_cgroup(fake_root.path(), child_scope),
                 pidfd: Arc::new(
                     eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("fd"),
@@ -589,9 +582,7 @@ fn buffered_release_go_after_owner_death_aborts_without_launching() {
 
     // Buffer ReleaseGo, then simulate owner dying before the connection reads it.
     job_tx
-        .send(JobCommand::ReleaseGo {
-            reserved: Reserved::default(),
-        })
+        .send(JobCommand::ReleaseGo)
         .expect("buffer ReleaseGo");
     health.record_fatal("The service scheduler thread died. Stopping the service.".to_owned());
     drop(job_tx);
@@ -705,7 +696,6 @@ fn launch_failed_receipt_uses_admission_reading_not_later_tight_sample() {
     );
     let gen1 = recv_sample_gen(&mock.sampler_rx);
     let tight_sample = make_memory_sample("/user.slice/test-slice.slice", 128, None, 108);
-    let recheck_memory = Box::new(tight_sample.memory.clone());
     send_sample(
         &mock.runtime.owner_tx,
         gen1,
@@ -719,8 +709,7 @@ fn launch_failed_receipt_uses_admission_reading_not_later_tight_sample() {
         .send(OwnerMessage::LaunchFailed {
             id: id1,
             scope: None,
-            recheck_memory: Some(recheck_memory),
-            message: "Memory dropped during scope preparation.".to_owned(),
+            message: "Scope preparation failed.".to_owned(),
         })
         .expect("send launch failed");
 
