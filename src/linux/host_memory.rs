@@ -1,9 +1,9 @@
-//! Read-only whole-host memory breakdown for Linux `cede status`.
-use crate::receipt::BoundaryKind;
+//! Read-only whole-host memory breakdown and libvirt VM accounting for Linux.
+use crate::receipt::{BoundaryKind, VmMemory};
 use crate::view::{
     HOST_MEMORY_GROUP_MIN_BYTES, HostMemoryFiles, HostMemoryGroup, HostMemoryLeaf as Leaf,
     HostMemoryMount, HostMemoryRemainder, HostMemoryReport, HostMemorySwap, HostMemoryTotals,
-    HostMemoryUnreadable, WorkloadView,
+    HostMemoryUnreadable, HostMemoryVm, WorkloadView,
 };
 use rustix::fs::{Mode, OFlags, open};
 use serde_json::Value;
@@ -11,16 +11,26 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{cmp::Ordering, sync::mpsc, thread};
 use uuid::Uuid;
 
+pub(crate) type VmSizeCache = HashMap<(String, u64), u64>;
+
 type DirList = (Vec<(String, PathBuf)>, bool);
 
-fn test_root() -> (PathBuf, Option<Value>) {
+pub(crate) fn test_root_path() -> Option<PathBuf> {
     #[cfg(debug_assertions)]
-    if let Some(dir) = std::env::var_os("CEDE_TEST_HOST_MEMORY_ROOT").map(PathBuf::from) {
+    if let Some(dir) = std::env::var_os("CEDE_TEST_HOST_MEMORY_ROOT") {
+        return Some(PathBuf::from(dir));
+    }
+    None
+}
+
+fn test_root() -> (PathBuf, Option<Value>) {
+    if let Some(dir) = test_root_path() {
         let parsed = fs::read_to_string(dir.join("test.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -74,12 +84,234 @@ pub fn read_host_memory(workloads: &[WorkloadView]) -> HostMemoryReport {
     }
 }
 
-fn read_small(path: &Path) -> io::Result<String> {
+fn read_small_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let fd = open(path, flags, Mode::empty()).map_err(io::Error::from)?;
     let mut buf = Vec::new();
-    File::from(fd).take(4 * 1024 * 1024).read_to_end(&mut buf)?;
-    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    File::from(fd).take(limit).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_small(path: &Path) -> io::Result<String> {
+    String::from_utf8(read_small_bytes(path, 4 * 1024 * 1024)?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn vm_display_name(raw_name: &str) -> String {
+    let dec = unesc_hex(raw_name);
+    let vm = dec
+        .strip_prefix("machine-qemu-")
+        .or_else(|| dec.strip_prefix("machine-lxc-"))
+        .and_then(|s| s.strip_suffix(".scope")?.split_once('-'))
+        .filter(|(id, r)| {
+            !id.is_empty() && !r.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+        });
+    esc(vm.map_or(&dec, |(_, r)| r))
+}
+
+fn parse_qemu_mem_bytes(cmdline: &[u8]) -> Option<u64> {
+    let mut args = cmdline.split(|&b| b == 0).filter(|a| !a.is_empty());
+    let base = args.next()?.rsplit(|&b| b == b'/').next()?;
+    if base != b"qemu" && base != b"kvm" && !base.starts_with(b"qemu-") {
+        return None;
+    }
+    let mut found = None;
+    while let Some(arg) = args.next() {
+        if arg == b"-m" {
+            let val = std::str::from_utf8(args.next()?).ok()?;
+            let tok = val
+                .split(',')
+                .find_map(|t| t.strip_prefix("size="))
+                .or_else(|| val.split(',').next().filter(|t| !t.contains('=')))?;
+            let i = tok.find(|c: char| !c.is_ascii_digit()).unwrap_or(tok.len());
+            let (num, suf) = tok.split_at(i);
+            let unit: u64 = match suf {
+                "" | "m" | "M" => 1 << 20,
+                "b" | "B" => 1,
+                "k" | "K" => 1 << 10,
+                "g" | "G" => 1 << 30,
+                "t" | "T" => 1 << 40,
+                _ => 0,
+            };
+            found = num
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| n > 0 && unit > 0)
+                .and_then(|n| n.checked_mul(unit));
+        }
+    }
+    found
+}
+
+fn read_vm_size(root: &Path, scope: &Path, deadline: Instant) -> Option<u64> {
+    let (mut seen, mut stack) = (Vec::new(), vec![(scope.to_path_buf(), 3u8)]);
+    while let Some((dir, depth)) = stack.pop() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if let Ok(txt) = read_small(&dir.join("cgroup.procs")) {
+            for pid in txt.lines().filter_map(|l| l.trim().parse::<u32>().ok()) {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                if pid == 0 || seen.contains(&pid) || seen.len() >= 64 {
+                    continue;
+                }
+                seen.push(pid);
+                // Keep only -m bytes; drop every other command-line byte.
+                if let Ok(raw) =
+                    read_small_bytes(&root.join(format!("proc/{pid}/cmdline")), 1 << 20)
+                    && let Some(bytes) = parse_qemu_mem_bytes(&raw)
+                {
+                    return Some(bytes);
+                }
+            }
+        }
+        if depth > 0
+            && let Ok(entries) = fs::read_dir(&dir)
+        {
+            for e in entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|f| f.is_dir()))
+            {
+                stack.push((e.path(), depth - 1));
+            }
+        }
+    }
+    None
+}
+
+fn cgroup_is_empty(dir: &Path) -> bool {
+    read_small(&dir.join("cgroup.events")).is_ok_and(|t| t.lines().any(|l| l == "populated 0"))
+}
+
+fn stat_key(stat: &str, key: &str) -> Option<u64> {
+    stat.lines()
+        .find_map(|l| l.strip_prefix(key)?.trim().parse().ok())
+}
+
+fn scan_vms(
+    root: &Path,
+    deadline: Instant,
+    mut cache: Option<&mut VmSizeCache>,
+) -> (Vec<HostMemoryVm>, Option<u64>, bool) {
+    let entries = match fs::read_dir(root.join("sys/fs/cgroup/machine.slice")) {
+        Ok(it) => it,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(c) = cache {
+                c.clear();
+            }
+            return (Vec::new(), None, false);
+        }
+        Err(_) => {
+            return (
+                vec![HostMemoryVm {
+                    name: "machine.slice".into(),
+                    cgroup: "/machine.slice".into(),
+                    error: Some("Cannot read /machine.slice.".into()),
+                    ..Default::default()
+                }],
+                None,
+                false,
+            );
+        }
+    };
+    let listed: Vec<_> = entries
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let ok = n.starts_with("machine-qemu")
+                && n.rsplit_once('.').is_some_and(|(_, ext)| ext == "scope")
+                && e.file_type().is_ok_and(|ft| ft.is_dir());
+            ok.then(|| (n, e.path()))
+        })
+        .collect();
+    let (mut vms, mut live, mut timed_names, mut timed_out) =
+        (Vec::new(), HashSet::new(), HashSet::new(), false);
+    for (name, path) in listed {
+        let (disp, cgroup) = (
+            vm_display_name(&name),
+            esc(&format!("/machine.slice/{name}")),
+        );
+        if Instant::now() >= deadline {
+            timed_out = true;
+            timed_names.insert(name);
+            vms.push(HostMemoryVm {
+                name: disp,
+                cgroup,
+                error: Some("VM check timed out.".into()),
+                ..Default::default()
+            });
+            continue;
+        }
+        if cgroup_is_empty(&path) {
+            continue;
+        }
+        let key = fs::symlink_metadata(&path).ok().map(|m| (name, m.ino()));
+        let cached = key.as_ref().and_then(|k| cache.as_deref()?.get(k).copied());
+        let size_bytes = cached.or_else(|| {
+            let sz = read_vm_size(root, &path, deadline);
+            timed_out |= Instant::now() >= deadline;
+            sz
+        });
+        let used_bytes = read_small(&path.join("memory.stat"))
+            .ok()
+            .and_then(|s| Some(stat_key(&s, "anon ")?.saturating_add(stat_key(&s, "shmem ")?)));
+        // Recheck populated after reading so an exiting VM does not hold full RAM.
+        if cgroup_is_empty(&path) {
+            continue;
+        }
+        if let (Some(k), Some(c)) = (key, cache.as_deref_mut()) {
+            if let Some(sz) = size_bytes {
+                c.insert(k.clone(), sz);
+            }
+            live.insert(k);
+        }
+        let held_back_bytes = size_bytes.zip(used_bytes).map(|(s, u)| s.saturating_sub(u));
+        let error = held_back_bytes.is_none().then(|| "Cannot count VM.".into());
+        vms.push(HostMemoryVm {
+            name: disp,
+            cgroup,
+            size_bytes,
+            used_bytes,
+            held_back_bytes,
+            error,
+        });
+    }
+    if let Some(c) = cache {
+        c.retain(|k, _| live.contains(k) || timed_names.contains(&k.0));
+    }
+    vms.sort_by(|a, b| {
+        let k = |v: &HostMemoryVm| (v.held_back_bytes.unwrap_or(0), v.size_bytes.unwrap_or(0));
+        k(b).cmp(&k(a)).then_with(|| a.name.cmp(&b.name))
+    });
+    let sum = vms
+        .iter()
+        .filter_map(|v| v.held_back_bytes)
+        .reduce(u64::saturating_add);
+    (vms, sum, timed_out)
+}
+
+pub(crate) fn read_vm_memory(cache: Option<&mut VmSizeCache>) -> Option<Box<VmMemory>> {
+    let (root, deadline) = (
+        test_root_path().unwrap_or_else(|| PathBuf::from("/")),
+        Instant::now() + Duration::from_millis(100),
+    );
+    let (vms, held_bytes, _) = scan_vms(&root, deadline, cache);
+    let uncounted: Vec<_> = vms
+        .iter()
+        .filter(|v| v.held_back_bytes.is_none())
+        .take(64)
+        .map(|v| v.name.clone())
+        .collect();
+    let count = vms.iter().filter(|v| v.held_back_bytes.is_some()).count();
+    (!vms.is_empty()).then(|| {
+        Box::new(VmMemory {
+            count,
+            held_bytes,
+            uncounted,
+        })
+    })
 }
 
 fn add_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -276,9 +508,7 @@ impl Scanner<'_> {
         let stat = read_small(&dir.join("memory.stat"))
             .map_err(|e| self.err(rel, &e))
             .ok()?;
-        let pv = stat
-            .lines()
-            .find_map(|ln| ln.strip_prefix("anon ")?.trim().parse().ok());
+        let pv = stat_key(&stat, "anon ");
         let sw = read_small(&dir.join("memory.swap.current"))
             .ok()
             .and_then(|s| s.trim().parse().ok());
@@ -366,9 +596,7 @@ impl Scanner<'_> {
             return true;
         }
         if !has_stat {
-            let empty = read_small(&dir.join("cgroup.events"))
-                .is_ok_and(|txt| txt.lines().any(|ln| ln == "populated 0"));
-            if !empty || self.is_cede(rel, name) {
+            if !cgroup_is_empty(dir) || self.is_cede(rel, name) {
                 self.bad.push(HostMemoryUnreadable {
                     path: esc(rel),
                     error: "memory.stat is missing.".into(),
@@ -383,15 +611,7 @@ impl Scanner<'_> {
             return true;
         }
         if in_vm {
-            let dec = unesc_hex(name);
-            let vm = dec
-                .strip_prefix("machine-qemu-")
-                .or_else(|| dec.strip_prefix("machine-lxc-"))
-                .and_then(|s| s.strip_suffix(".scope")?.split_once('-'))
-                .filter(|(id, r)| {
-                    !id.is_empty() && !r.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
-                });
-            if let Some(entry) = self.read_entry(dir, rel, esc(vm.map_or(&dec, |(_, r)| r))) {
+            if let Some(entry) = self.read_entry(dir, rel, vm_display_name(name)) {
                 self.groups.push(HostMemoryGroup {
                     kind: "vm".into(),
                     entry,
@@ -481,6 +701,10 @@ impl Scanner<'_> {
     }
 
     fn collect(mut self) -> HostMemoryReport {
+        // Measure running VMs before reading MemAvailable so a growing VM
+        // cannot lower held-back memory and stay unreflected in MemAvailable.
+        let (vms, vm_held_bytes, vm_timed_out) = scan_vms(self.root, self.deadline, None);
+        self.trunc |= vm_timed_out;
         let raw = read_small(&self.root.join("proc/meminfo"));
         let error = raw
             .as_ref()
@@ -516,8 +740,11 @@ impl Scanner<'_> {
             total_bytes,
             available_bytes,
             reserve_bytes,
-            free_for_new_work_bytes: sub_opt(available_bytes, reserve_bytes),
+            vm_held_bytes,
+            free_for_new_work_bytes: sub_opt(available_bytes, reserve_bytes)
+                .map(|s| s.saturating_sub(vm_held_bytes.unwrap_or(0))),
             in_use_bytes,
+            vms,
             files_in_memory,
             swap,
             unreadable_groups: self.bad,
@@ -551,5 +778,32 @@ impl Scanner<'_> {
             rpt.other_groups.remaining = rem;
         }
         rpt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_qemu_mem_bytes, vm_display_name};
+
+    #[test]
+    fn parses_qemu_memory_option_and_ignores_other_args() {
+        let (mib, gib) = (1024 * 1024, 1024 * 1024 * 1024);
+        for (s, want) in [
+            ("/usr/bin/qemu-system-x86_64|-m|4096", Some(4096 * mib)),
+            ("qemu-kvm|-machine|q35|-m|4G", Some(4 * gib)),
+            (
+                "qemu-kvm|-m|slots=4,size=8388608k,maxmem=16G",
+                Some(8 * gib),
+            ),
+            ("qemu-kvm|-m|0", None),
+            ("virtiofsd|-m|4G", None),
+        ] {
+            let raw = s.replace('|', "\0");
+            assert_eq!(parse_qemu_mem_bytes(raw.as_bytes()), want, "{s}");
+        }
+        assert_eq!(
+            vm_display_name("machine-qemu\\x2d1\\x2dfedora\\x2d44.scope"),
+            "fedora-44"
+        );
     }
 }

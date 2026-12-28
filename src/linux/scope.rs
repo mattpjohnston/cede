@@ -1400,6 +1400,7 @@ mod tests {
             cgroup_free_bytes: free,
             reserved_bytes: 0,
             reserved_used_bytes: 0,
+            vms: None,
             headroom_bytes: free,
             binding_limit: None,
             static_limit: None,

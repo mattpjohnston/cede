@@ -114,6 +114,7 @@ pub struct Sample {
     pub total_memory_bytes: u64,
     pub available_bytes: u64,
     pub reserve_bytes: u64,
+    pub vm_held_bytes: u64,
     pub groups: Vec<GroupMemory>,
     pub slot_free: bool,
     pub scope_usage: BTreeMap<JobId, u64>,
@@ -1356,6 +1357,7 @@ impl SchedulerState {
                 let ab = Budget {
                     available_bytes: a_avail,
                     reserve_bytes: s.reserve_bytes,
+                    vm_held_bytes: s.vm_held_bytes,
                     cgroup_free_bytes: a_free,
                     shared_free_bytes: None,
                     reserved_bytes: ac.bytes,
@@ -1792,6 +1794,7 @@ fn budget_for(s: &Sample, eff: EffectiveLimits, comp: Reserved, shared: Option<u
     Budget {
         available_bytes: s.available_bytes,
         reserve_bytes: s.reserve_bytes,
+        vm_held_bytes: s.vm_held_bytes,
         cgroup_free_bytes: eff.free_bytes,
         shared_free_bytes: shared,
         reserved_bytes: comp.bytes,

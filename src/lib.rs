@@ -142,6 +142,8 @@ pub fn effective_cgroup_limits(groups: &[GroupMemory]) -> Option<EffectiveLimits
 pub struct Budget {
     pub available_bytes: u64,
     pub reserve_bytes: u64,
+    /// Memory running VMs may still claim beyond what they already use.
+    pub vm_held_bytes: u64,
     pub cgroup_free_bytes: u64,
     pub shared_free_bytes: Option<u64>,
     pub reserved_bytes: u64,
@@ -159,7 +161,10 @@ impl Budget {
 
     #[must_use]
     pub fn headroom(self) -> u64 {
-        let spare = self.available_bytes.saturating_sub(self.reserve_bytes);
+        let spare = self
+            .available_bytes
+            .saturating_sub(self.reserve_bytes)
+            .saturating_sub(self.vm_held_bytes);
         if let Some(shared_free) = self.shared_free_bytes {
             let shared_headroom = shared_free.min(spare).saturating_sub(self.held_back());
             self.cgroup_free_bytes.min(shared_headroom)
@@ -172,7 +177,10 @@ impl Budget {
 
     #[must_use]
     pub fn headroom_bound(self) -> HeadroomBound {
-        let spare = self.available_bytes.saturating_sub(self.reserve_bytes);
+        let spare = self
+            .available_bytes
+            .saturating_sub(self.reserve_bytes)
+            .saturating_sub(self.vm_held_bytes);
         if let Some(shared_free) = self.shared_free_bytes {
             let shared_budget = shared_free.min(spare).saturating_sub(self.held_back());
             if self.cgroup_free_bytes <= shared_budget {
