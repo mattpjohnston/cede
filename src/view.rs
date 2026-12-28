@@ -700,11 +700,14 @@ impl HostMemoryReport {
         }
         if let Some(cnt) = cj.count {
             let ps = fmt_ps(cj.private_bytes, cj.swap_including_files_bytes);
-            writeln!(f, "Cede service jobs: {cnt} ({ps}).")?;
+            writeln!(f, "Cede jobs: {cnt} ({ps}).")?;
         } else {
-            writeln!(f, "Cede service jobs: unknown.")?;
+            writeln!(f, "Cede jobs: unknown.")?;
         }
-        writeln!(f, "Direct runs are counted in the group they run in.")?;
+        writeln!(
+            f,
+            "Direct runs without --limit-mib count in the group they run in."
+        )?;
         let has_og = !og.groups.is_empty() || og.remaining.count.unwrap_or(0) > 0;
         if has_og {
             writeln!(f, "Other groups:")?;
