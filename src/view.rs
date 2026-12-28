@@ -2267,7 +2267,7 @@ impl fmt::Display for CancelReport {
             let h = self.host.escape_default();
             writeln!(
                 f,
-                "Cancellation was already requested for workload {} on {h} for user ID {}.",
+                "Cede was already stopping or cleaning up workload {} on {h} for user ID {}.",
                 self.id, self.actor
             )?;
             writeln!(

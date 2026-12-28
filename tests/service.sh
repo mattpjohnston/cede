@@ -942,7 +942,7 @@ grep -F 'does not match' td-repeat-wrong-ticks.err >/dev/null
 assert_cancel_pending td-repeat-2.json
 jq -e '.already_pending == true' td-repeat-2.json >/dev/null
 "$bin" cancel "$td_id" >td-repeat-2.txt
-grep -F 'Cancellation was already requested' td-repeat-2.txt >/dev/null
+grep -F 'Cede was already stopping or cleaning up' td-repeat-2.txt >/dev/null
 grep -F 'No signal was sent by this request.' td-repeat-2.txt >/dev/null
 if grep -F 'sent SIGTERM' td-repeat-2.txt >/dev/null; then exit 1; fi
 "$bin" cancel "$td_id" --json >td-repeat-3.json
@@ -3314,7 +3314,7 @@ ign_pending() {
 wait_for ign_pending
 "$bin" explain "$ign_id" | grep -F 'Cede is stopping the command or cleaning up what this job left running. Cede is waiting for the host to confirm exit.' >/dev/null
 "$bin" cancel "$ign_id" --json | jq -e '.state == "cancel_pending" and .already_pending == true and (.stopped_on_disconnect // false) == false' >/dev/null
-"$bin" cancel "$ign_id" | grep -F 'Cancellation was already requested' >/dev/null
+"$bin" cancel "$ign_id" | grep -F 'Cede was already stopping or cleaning up' >/dev/null
 "$bin" cancel "$ign_id" | grep -F 'No signal was sent by this request.' >/dev/null
 wait_pid_gone "$ign_main"
 wait_pid_gone "$ign_child"

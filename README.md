@@ -170,12 +170,12 @@ ended:
   stayed at 20% or higher for 3 s. Cede leaves `termination` absent for a
   guard stop so older builds still read the receipt. This field does not
   prove that no other signal or exit raced with `cgroup.kill`.
-- `stopped_on_disconnect` set to `true`: For a started job, Cede sent
-  `SIGTERM` because its `--stop-on-disconnect` client disconnected before
-  exit, and found no memory kill, owner cancel, or guard stop. It does not
-  prove that `SIGTERM` ended the command. For a queued or unstarted job, Cede
-  removed or stopped the request before launch because its client
-  disconnected.
+- `stopped_on_disconnect` set to `true`: For a started job, Cede began to
+  stop it before it exited, because a `--stop-on-disconnect` client
+  disconnected. That client may belong to this job or to the job that started
+  it. Cede found no memory kill, owner cancel, or guard stop. It does not prove
+  that a signal from Cede ended the command. For a queued or unstarted job,
+  Cede removed or stopped the request before launch for the same reason.
 
 Repeat the launch with `--need-mib 129 --limit-mib 128`. The scope cannot
 accommodate the request. Cede returns 75 without starting the command. Compare
