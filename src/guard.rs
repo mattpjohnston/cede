@@ -173,7 +173,8 @@ impl PsiWindow {
             let gap_ms = now_ms - prev_ms;
             if gap_ms > MAX_TICK_GAP_MS {
                 let short = stall_pct(total_us.saturating_sub(prev_total), gap_ms);
-                let long = self.long_pct(now_ms, total_us);
+                // The guard itself was held up, so do not average the gap away.
+                let long = short;
                 self.samples[0] = (now_ms, total_us);
                 self.head = 1;
                 self.len = 1;
@@ -1058,20 +1059,14 @@ mod tests {
         }
 
         // Gap of 1500 ms uses the normal window; gap of 1501 ms uses stall share over the
-        // gap for 1 s and spreads observed stall over 5 s, then resets the ring.
+        // gap for both windows, then resets the ring.
         let mut w = PsiWindow::new();
         assert_eq!(w.push(0, 0), StallReading::Filling);
         assert_eq!(
             w.push(1_500, 300_000),
             StallReading::Pct { short: 20, long: 6 }
         );
-        assert_eq!(
-            w.push(3_001, 900_000),
-            StallReading::Pct {
-                short: 39,
-                long: 18
-            }
-        );
+        assert_eq!(w.push(3_001, 900_000), StallReading::steady(39));
         assert_eq!(w.push(3_901, 1_500_000), StallReading::Filling);
         assert_eq!(
             w.push(4_001, 1_500_000),
@@ -1395,13 +1390,7 @@ mod tests {
         // Gap > 1.5 s computes stall share over the whole gap since the previous sample.
         let mut w = PsiWindow::new();
         assert_eq!(w.push(0, 0), StallReading::Filling);
-        assert_eq!(
-            w.push(2_000, 600_000),
-            StallReading::Pct {
-                short: 30,
-                long: 12
-            }
-        );
+        assert_eq!(w.push(2_000, 600_000), StallReading::steady(30));
         // Over a 60 s sleep, stall share is close to zero on both windows.
         assert_eq!(w.push(62_000, 605_000), StallReading::steady(0));
 
@@ -2309,5 +2298,20 @@ mod tests {
             }
         }
         assert!(paused2 && g2.any_paused());
+    }
+
+    #[test]
+    fn repeated_late_readings_above_reserve_still_pause() {
+        let mut w = PsiWindow::new();
+        let mut g = GuardState::default();
+        let mut ops = FakeOps::all_big();
+        g.add_job(J1, None, true, &mut ops);
+        assert_eq!(w.push(0, 0), StallReading::Filling);
+        // One reading every 2 s, with a 45% stall in between.
+        let r = w.push(2_000, 900_000);
+        assert_eq!(
+            g.tick(2_000, r, MemoryLevel::AboveReserve, &mut ops),
+            vec![GuardAction::Pause(J1)]
+        );
     }
 }

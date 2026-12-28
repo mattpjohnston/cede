@@ -479,7 +479,9 @@ thaw write succeeds.
   within 5 s, and a 100% stall reaches 20% of the 5 s window in about 1 s.
   Before 5 s of history exist after startup or a late gap, the guard spreads
   observed stall over 5 s so a 100% stall still pauses in 1 s while a short
-  burst stays quiet. While any job is paused, the service holds new starts
+  burst stays quiet. A late reading itself uses the stall share over the whole
+  gap for both windows, so a guard that is held up still pauses jobs. While any
+  job is paused, the service holds new starts
   with `hold.kind` set to `memory_guard`. A job that finishes launching while
   others are already paused is frozen at once when registered, and the 3 s
   stop timer waits for 3 s of high 1 s stall after every job is paused.
