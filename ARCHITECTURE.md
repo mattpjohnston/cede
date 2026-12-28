@@ -251,7 +251,10 @@ signal protocol, or extra thread. If the socket closes while the job is queued,
 Cede removes it from the queue and writes a final `cancelled` receipt with
 `stopped_on_disconnect: true`. If the socket closes while the job is preparing
 or starting before launch, Cede aborts the scope without starting the command
-and records `launch_failed` with `stopped_on_disconnect: true`. If the socket
+and records `launch_failed` with `stopped_on_disconnect: true`. Once the
+service releases launch to the scope helper, a very short command can still run
+if its client dies during startup. The service then tears the scope down and
+records the actual exit or signal instead of claiming nothing started. If the socket
 closes while the job is running or paused by the memory guard, Cede thaws the
 scope if needed, rechecks whether the command already exited on its own, and
 otherwise runs the same single `SIGTERM` round, 2 second grace period, and
@@ -277,6 +280,10 @@ other version receives a version mismatch error from either endpoint.
 On restart the service checks stored receipts before accepting requests. For
 each uncollected receipt from this host and user, Cede checks `cede-<id>.scope`
 under the user slice tree. If populated, Cede adopts it before accepting work.
+Service uncollected receipts record the first process ID and start time, so a
+restarted service verifies that process at adoption and tears down leftover
+child processes through the owner's teardown path once that process is
+confirmed gone.
 It holds full `requested_bytes`, one run slot, and shared `foreground.lock` with
 zero credited memory use until `populated 0`. Adopted jobs above `--max-running`
 are all counted until running jobs drop below the bound, while children of

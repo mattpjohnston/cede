@@ -948,6 +948,7 @@ impl Owner {
                 }
                 self.state.step(Event::JobExited(id, outcome))
             }
+            OwnerMessage::AdoptedMainExited(id) => self.state.step(Event::AdoptedMainExited(id)),
             OwnerMessage::ScopeTornDown(id) => {
                 self.remove_from_guard(id);
                 self.state.step(Event::ScopeTornDown(id))

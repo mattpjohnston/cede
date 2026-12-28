@@ -249,21 +249,22 @@ impl ChildGuard {
         self.0.take().expect("child already taken")
     }
 
-    fn finish_bounded(mut self, timeout: Duration) {
+    fn finish_bounded(mut self, timeout: Duration) -> bool {
         if let Some(mut child) = self.0.take() {
             let deadline = Instant::now() + timeout;
             loop {
                 match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => return,
+                    Ok(Some(_)) | Err(_) => return false,
                     Ok(None) if Instant::now() >= deadline => {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return;
+                        return true;
                     }
                     Ok(None) => std::thread::sleep(Duration::from_millis(10)),
                 }
             }
         }
+        false
     }
 }
 
@@ -273,6 +274,56 @@ impl Drop for ChildGuard {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+fn is_cgroup_dir_empty(dir: &Path) -> bool {
+    let Ok(events) = fs::read_to_string(dir.join("cgroup.events")) else {
+        return false;
+    };
+    events.lines().any(|line| line.trim() == "populated 0")
+}
+
+/// Stop a transient scope if it lingers empty after its helper exits or had to
+/// be killed during startup.
+fn stop_stranded_scope(unit: &str, expected_cgroup: &str, child_killed: bool) {
+    let dir = Path::new("/sys/fs/cgroup").join(expected_cgroup.trim_start_matches('/'));
+    if !child_killed {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        loop {
+            if !dir.try_exists().unwrap_or(false) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !is_cgroup_dir_empty(&dir) {
+            return;
+        }
+    } else if dir.try_exists().unwrap_or(false) && !is_cgroup_dir_empty(&dir) {
+        return;
+    }
+    if let Ok(child) = Command::new("systemctl")
+        .args(["--user", "--quiet", "stop", unit])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        let _ = ChildGuard::new(child).finish_bounded(Duration::from_secs(2));
+    }
+}
+
+fn stop_stranded_scope_for_cgroup(cgroup: &str, child_killed: bool) {
+    if let Some(unit) = cgroup.rsplit('/').next()
+        && unit
+            .strip_prefix("cede-")
+            .and_then(|rest| rest.strip_suffix(".scope"))
+            .is_some_and(|id| Uuid::parse_str(id).is_ok())
+    {
+        stop_stranded_scope(unit, cgroup, child_killed);
     }
 }
 
@@ -573,6 +624,45 @@ fn boundary_for_scope(
     }
 }
 
+fn spawn_scope_launcher(
+    exe: &Path,
+    slice_name: &str,
+    unit: &str,
+    limit_bytes: Option<NonZeroU64>,
+    sock_path: &Path,
+    stdio: Option<(OwnedFd, OwnedFd, OwnedFd)>,
+) -> Result<ChildGuard> {
+    let mut launcher = Command::new("systemd-run");
+    launcher.args([
+        "--user",
+        "--quiet",
+        "--collect",
+        "--scope",
+        "--slice",
+        slice_name,
+        "--unit",
+        unit,
+    ]);
+    if let Some(limit) = limit_bytes {
+        launcher.args(["-p", &format!("MemoryMax={limit}"), "-p", "MemorySwapMax=0"]);
+    }
+    launcher
+        .arg("--")
+        .arg(exe)
+        .arg("__enter-scope")
+        .env(SCOPE_SOCK_ENV, sock_path);
+    if let Some((input, output, error)) = stdio {
+        launcher.stdin(input).stdout(output).stderr(error);
+    }
+    // Drop launcher right after spawn so the parent never holds child stream
+    // descriptors open while waiting for the command.
+    let spawned = launcher.spawn();
+    drop(launcher);
+    Ok(ChildGuard::new(spawned.context(
+        "Cede could not start systemd-run to create a Linux memory scope. Nothing started.",
+    )?))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_with_request(
     state: &Path,
@@ -634,57 +724,52 @@ fn prepare_with_request(
         None,
     )?;
     net::bind(&listener, &SocketAddrUnix::new(&sock_path)?)?;
-    let _sock_guard = TempSocket(sock_path.clone());
+    let sock_guard = TempSocket(sock_path.clone());
     net::listen(&listener, 1)?;
 
-    let mut launcher = Command::new("systemd-run");
-    launcher.args([
-        "--user",
-        "--quiet",
-        "--collect",
-        "--scope",
-        "--slice",
+    let mut child = spawn_scope_launcher(
+        &exe,
         &slice_name,
-        "--unit",
         &unit,
-    ]);
-    if let Some(limit) = limit_bytes {
-        launcher.args(["-p", &format!("MemoryMax={limit}"), "-p", "MemorySwapMax=0"]);
-    }
-    launcher
-        .arg("--")
-        .arg(exe)
-        .arg("__enter-scope")
-        .env(SCOPE_SOCK_ENV, &sock_path);
-    if let Some((input, output, error)) = spec.stdio {
-        launcher.stdin(input).stdout(output).stderr(error);
-    }
+        limit_bytes,
+        &sock_path,
+        spec.stdio,
+    )?;
 
-    // Drop launcher right after spawn so the parent never holds child stream
-    // descriptors open while waiting for the command.
-    let spawned = launcher.spawn();
-    drop(launcher);
-    let mut child = ChildGuard::new(spawned.context(
-        "Cede could not start systemd-run to create a Linux memory scope. Nothing started.",
-    )?);
-
-    let (conn, reply) = accept_helper(&listener, child.as_mut(), &encoded, cancel_conn)?;
+    let (conn, reply) = match accept_helper(&listener, child.as_mut(), &encoded, cancel_conn) {
+        Ok(pair) => pair,
+        Err(error) => {
+            // Close and unlink the handshake socket before waiting for
+            // systemd-run so StartTransientUnit can finish and the helper can
+            // exit cleanly, avoiding a stranded empty active scope.
+            drop(listener);
+            drop(sock_guard);
+            let killed = child.finish_bounded(Duration::from_secs(1));
+            stop_stranded_scope(&unit, &expected_cgroup, killed);
+            return Err(error);
+        }
+    };
     drop(listener);
     match reply {
         ScopeReply::Refused(reason) => {
             drop(conn);
-            child.finish_bounded(Duration::from_millis(500));
+            drop(sock_guard);
+            let killed = child.finish_bounded(Duration::from_millis(500));
+            stop_stranded_scope(&unit, &expected_cgroup, killed);
             anyhow::bail!("{reason}");
         }
-        ScopeReply::Verified { memory, cgroup } => Ok(PreparedScope {
-            sock: conn,
-            child,
-            dir_pin: spec.dir_pin,
-            env: spec.env,
-            admitted_boundary: launch_boundary,
-            boundary: boundary_for_scope(cgroup, &memory, limit_bytes),
-            memory,
-        }),
+        ScopeReply::Verified { memory, cgroup } => {
+            drop(sock_guard);
+            Ok(PreparedScope {
+                sock: conn,
+                child,
+                dir_pin: spec.dir_pin,
+                env: spec.env,
+                admitted_boundary: launch_boundary,
+                boundary: boundary_for_scope(cgroup, &memory, limit_bytes),
+                memory,
+            })
+        }
     }
 }
 
@@ -714,7 +799,8 @@ impl PreparedScope {
         );
         drop(self.sock);
         drop(self.dir_pin);
-        self.child.finish_bounded(Duration::from_millis(500));
+        let killed = self.child.finish_bounded(Duration::from_millis(500));
+        stop_stranded_scope_for_cgroup(&self.boundary.cgroup, killed);
     }
 
     pub fn launch(self) -> Result<ScopeOutcome> {
