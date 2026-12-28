@@ -13,7 +13,6 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use std::{cmp::Ordering, sync::mpsc, thread};
 use uuid::Uuid;
@@ -293,25 +292,12 @@ fn scan_vms(
     (vms, sum, timed_out)
 }
 
-pub(crate) fn read_vm_memory(cache: Option<&Mutex<VmSizeCache>>) -> Option<Box<VmMemory>> {
+pub(crate) fn read_vm_memory(cache: Option<&mut VmSizeCache>) -> Option<Box<VmMemory>> {
     let (root, deadline) = (
         test_root_path().unwrap_or_else(|| PathBuf::from("/")),
         Instant::now() + Duration::from_millis(100),
     );
-    let (vms, held_bytes, _) = match cache {
-        Some(shared) => {
-            let lock = || {
-                shared
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            };
-            let mut local = lock().clone();
-            let res = scan_vms(&root, deadline, Some(&mut local));
-            *lock() = local;
-            res
-        }
-        None => scan_vms(&root, deadline, None),
-    };
+    let (vms, held_bytes, _) = scan_vms(&root, deadline, cache);
     let uncounted: Vec<_> = vms
         .iter()
         .filter(|v| v.held_back_bytes.is_none())

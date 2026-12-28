@@ -359,7 +359,9 @@ pub(super) fn observe_live_service_binding(
     vm_cache: &std::sync::Mutex<host_memory::VmSizeCache>,
 ) -> Option<BindingLimit> {
     let eff = effective_limits(limits)?;
-    let vms = host_memory::read_vm_memory(Some(vm_cache));
+    // Only the sampler saves sizes. Status may finish later with an older VM list.
+    let mut vm_sizes = lock_vm_sizes(vm_cache).clone();
+    let vms = host_memory::read_vm_memory(Some(&mut vm_sizes));
     let (available_bytes, total_memory_bytes, reserve_bytes) = read_host_meminfo().ok()?;
     let mut mem = Memory {
         total_memory_bytes: Some(total_memory_bytes),
@@ -381,7 +383,7 @@ pub(super) fn observe_live_service_binding(
 
 fn memory_with_cgroup_impl(
     allow_limit_mib: bool,
-    vm_cache: Option<&std::sync::Mutex<host_memory::VmSizeCache>>,
+    vm_cache: Option<&mut host_memory::VmSizeCache>,
 ) -> Result<MemorySample> {
     let vms = host_memory::read_vm_memory(vm_cache);
     let (available_bytes, total_memory_bytes, reserve_bytes) = read_host_meminfo()?;
@@ -436,7 +438,18 @@ pub(super) fn memory_with_cgroup() -> Result<MemorySample> {
 fn memory_with_cgroup_for_service(
     vm_cache: &std::sync::Mutex<host_memory::VmSizeCache>,
 ) -> Result<MemorySample> {
-    memory_with_cgroup_impl(false, Some(vm_cache))
+    let mut vm_sizes = lock_vm_sizes(vm_cache).clone();
+    let sample = memory_with_cgroup_impl(false, Some(&mut vm_sizes));
+    *lock_vm_sizes(vm_cache) = vm_sizes;
+    sample
+}
+
+fn lock_vm_sizes(
+    vm_cache: &std::sync::Mutex<host_memory::VmSizeCache>,
+) -> std::sync::MutexGuard<'_, host_memory::VmSizeCache> {
+    vm_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn memory() -> Result<Memory> {
