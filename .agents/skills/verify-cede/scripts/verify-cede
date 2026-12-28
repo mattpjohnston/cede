@@ -613,7 +613,11 @@ def cmd_cleanup(args: argparse.Namespace) -> NoReturn:
     slice_state = stop_slice_unit(state.get("service_slice"))
     remaining = [*stopped_service["remaining_pids"], *(p for j in stopped_jobs.values() for p in j["remaining_pids"])]
     if remaining or scope_state not in ("not-found", "none") or slice_state not in ("inactive", "none"):
-        fail("Cleanup left running processes or an active scope or slice. State and scratch files are kept so cleanup can run again.", remaining_pids=remaining, scope_load_state=scope_state, service_slice_state=slice_state)
+        fail(
+            "Cleanup left running processes or an active scope or slice. State and scratch files are kept so cleanup can run again.",
+            stopped_service=stopped_service, stopped_jobs=stopped_jobs, remaining_pids=remaining,
+            scope_load_state=scope_state, service_slice_state=slice_state,
+        )
     scratch = run_dir / "scratch"
     if scratch.exists():
         shutil.rmtree(scratch)
