@@ -19,7 +19,7 @@ use super::{
     workload::{InspectReply, QueueAnnouncement, live_limits, refresh_view_limits},
 };
 use crate::{
-    receipt::{Boundary, HoldRecord, Memory, Receipt, Reserved as ReceiptReserved, Termination},
+    receipt::{Boundary, HoldRecord, Receipt, Reserved as ReceiptReserved, Termination},
     view::{CancelReport, GuardHealth, HostChecks, WorkloadView},
 };
 use anyhow::{Context, Result};
@@ -139,10 +139,7 @@ pub(super) enum ControlAction {
 pub(super) struct PreparedScopePayload {
     pub id: JobId,
     pub live: ScopeInfo,
-    pub sample: Sample,
-    pub memory: Box<Memory>,
     pub boundary: Boundary,
-    pub sampled_at_unix_ms: u64,
     pub cgroup: Arc<JobCgroup>,
     pub pidfd: Arc<OwnedFd>,
     pub stop_fd: Option<Arc<OwnedFd>>,

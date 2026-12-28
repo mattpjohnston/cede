@@ -3,7 +3,7 @@ use super::{
     JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth, SamplerMessage, boottime_nanos,
     cleanup::signal_scope_once,
     connection::{JobDriverState, WorkerDropGuard, drive_job_commands},
-    sampler::{sampler_loop_with, to_scheduler_sample},
+    sampler::sampler_loop_with,
     tests::{
         MIB, TIMEOUT, drive_job_to_running, make_fake_empty_cgroup, make_memory_sample,
         recv_sample_gen, send_sample, send_sample_with_hold, start_mock_runtime, submit_job,
@@ -23,7 +23,6 @@ use rustix::{
     process::{Pid, PidfdFlags, pidfd_open},
 };
 use std::{
-    collections::BTreeMap,
     fs,
     num::NonZeroU64,
     process::{Command, Stdio},
@@ -462,8 +461,6 @@ fn parent_cancel_during_persisting_produces_valid_launch_failed_receipt() {
     ));
 
     let child_scope = "/user.slice/test-slice.slice/cede-child-persisting.scope";
-    let child_mem = make_memory_sample("/user.slice/test-slice.slice", 128, None, 8);
-    let child_sched = to_scheduler_sample(&child_mem, true, BTreeMap::new());
     mock.runtime
         .owner_tx
         .send(OwnerMessage::ScopePrepared(Box::new(
@@ -474,14 +471,11 @@ fn parent_cancel_during_persisting_produces_valid_launch_failed_receipt() {
                     pid: 4243,
                     start_ticks: 100,
                 },
-                sample: child_sched,
-                memory: Box::new(child_mem.memory),
                 boundary: Boundary::inherited_with_requested_limit(
                     child_scope.to_owned(),
                     false,
                     None,
                 ),
-                sampled_at_unix_ms: 1_000,
                 cgroup: make_fake_empty_cgroup(fake_root.path(), child_scope),
                 pidfd: Arc::new(
                     eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("fd"),

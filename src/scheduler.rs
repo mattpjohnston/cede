@@ -244,7 +244,6 @@ pub enum Event {
     ScopePrepared {
         id: JobId,
         live: ScopeInfo,
-        sample: Sample,
     },
     LaunchStarted(JobId),
     LaunchFailed {
@@ -472,9 +471,7 @@ impl SchedulerState {
                     self.request_sample(&mut fx);
                 }
             }
-            Event::ScopePrepared { id, live, sample } => {
-                self.on_prepared(id, live, &sample, &mut fx);
-            }
+            Event::ScopePrepared { id, live } => self.on_prepared(id, live, &mut fx),
             Event::LaunchStarted(id) => {
                 if let Some(JobPhase::Starting { live, cancel }) = self.phase_of(id) {
                     let scope = live.scope.clone();
@@ -763,25 +760,12 @@ impl SchedulerState {
             self.request_sample(fx);
         }
     }
-    fn on_prepared(&mut self, id: JobId, l: ScopeInfo, s: &Sample, fx: &mut Vec<Effect>) {
+    fn on_prepared(&mut self, id: JobId, l: ScopeInfo, fx: &mut Vec<Effect>) {
         let Some(JobPhase::Preparing(abort)) = self.phase_of(id) else {
             return;
         };
         if let Some(out) = abort {
             return self.drain(id, l.scope, Some(out), true, fx);
-        }
-        let req = self.jobs[&id].req;
-        let fits_fixed = valid_limits(&s.groups).is_some_and(|eff| {
-            static_limits(s, eff, req.limit_bytes).can_ever_fit(req.requested_bytes)
-        });
-        if !fits_fixed {
-            return self.drain(
-                id,
-                l.scope,
-                Some(Outcome::Deferred(WaitBlockReason::Memory)),
-                true,
-                fx,
-            );
         }
         let comp = self.jobs[&id].reserved;
         self.set_phase(id, JobPhase::Persisting(l, None));

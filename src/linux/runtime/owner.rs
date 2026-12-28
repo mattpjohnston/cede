@@ -25,9 +25,8 @@ use crate::{
 use cede::{
     is_same_or_descendant,
     scheduler::{
-        CancelSource, ClientNotice, ConnId, Effect, Event, ExitOutcome, JobId, JobPhase,
-        Outcome as SchedOutcome, PoolId, QueryKind, ReplyId, RunRequest, SchedulerConfig,
-        SchedulerState, ScopeInfo, TeardownRunner,
+        CancelSource, ClientNotice, ConnId, Effect, Event, ExitOutcome, JobId, JobPhase, PoolId,
+        QueryKind, ReplyId, RunRequest, SchedulerConfig, SchedulerState, ScopeInfo, TeardownRunner,
     },
 };
 use std::{
@@ -867,19 +866,11 @@ impl Owner {
                 let super::PreparedScopePayload {
                     id,
                     live,
-                    sample,
-                    memory,
                     boundary,
-                    sampled_at_unix_ms,
                     cgroup,
                     pidfd,
                     stop_fd,
                 } = *payload;
-                let scope_reading = JobReading {
-                    memory: *memory,
-                    boundary,
-                    sampled_at_unix_ms,
-                };
                 if let Some(meta) = self.jobs.get_mut(&id) {
                     meta.live = Some(live.clone());
                     meta.cgroup = Some(cgroup);
@@ -888,23 +879,14 @@ impl Owner {
                         meta.stop_fd = Some(stop_fd);
                     }
                 }
-                let effects = self.state.step(Event::ScopePrepared { id, live, sample });
-                if let Some(meta) = self.jobs.get_mut(&id) {
-                    match self.state.jobs().get(&id).map(|job| &job.phase) {
-                        Some(JobPhase::Persisting(..)) => {
-                            let reading = meta.reading.as_ref().map_or_else(
-                                || scope_reading.clone(),
-                                |admission| admitted_scope_reading(admission, &scope_reading),
-                            );
-                            meta.reading = Some(reading);
-                        }
-                        Some(JobPhase::Draining(draining))
-                            if matches!(draining.next, Some(SchedOutcome::Deferred(_))) =>
-                        {
-                            meta.reading = Some(scope_reading);
-                        }
-                        _ => {}
-                    }
+                let effects = self.state.step(Event::ScopePrepared { id, live });
+                if matches!(
+                    self.state.jobs().get(&id).map(|job| &job.phase),
+                    Some(JobPhase::Persisting(..))
+                ) && let Some(meta) = self.jobs.get_mut(&id)
+                    && let Some(admission) = meta.reading.as_ref()
+                {
+                    meta.reading = Some(admitted_scope_reading(admission, &boundary));
                 }
                 effects
             }

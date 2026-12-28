@@ -682,15 +682,18 @@ cleanup_svc() {
 trap cleanup_svc EXIT
 for _ in {1..400}; do grep -q ready "$svc_state/owner.log" && break; sleep .01; done
 "$bin" run --service --need-mib 1 --limit-mib 32 -- \
-  sed -n 's/^0:://p' /proc/self/cgroup >"$svc_state/out" 2>"$svc_state/err"
+  sh -c 'cg=$(sed -n "s/^0:://p" /proc/self/cgroup); printf "%s %s\n" "$cg" "$(cat "/sys/fs/cgroup$cg/memory.max")"' >"$svc_state/out" 2>"$svc_state/err"
 svc_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/err")
-svc_cg=$(cat "$svc_state/out")
+read -r svc_cg svc_max <"$svc_state/out"
+test "$svc_max" = 33554432
 "$bin" inspect "$svc_id" --json | jq -e --arg cg "$svc_cg" '
   .schema == 3
   and .outcome == {kind:"exited", code:0}
   and .boundary.kind == "created_scope"
   and .boundary.cgroup == $cg
-  and .memory.ceiling_bytes <= 33554432
+  and .boundary.requested_limit_bytes == 33554432
+  and .memory.static_limit.limit_bytes <= 33554432
+  and all(.memory.limits[]; .path != $cg)
 ' >/dev/null
 
 # A caller outside the pool gets a new scope inside it, with the caller's exact

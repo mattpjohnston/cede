@@ -1,9 +1,9 @@
 //! Create and verify a transient Linux systemd scope before executing a command.
 use super::{
-    LaunchSpec, PinnedDir, caller::CallerEnv, ensure_limits_preserved, format_recheck_refusal,
-    is_peer_disconnected, memory_with_cgroup, read_cgroup_limits,
+    LaunchSpec, PinnedDir, caller::CallerEnv, current_cgroup_path, ensure_limits_preserved,
+    format_recheck_refusal, is_peer_disconnected, memory_with_cgroup, read_cgroup_limits,
 };
-use crate::receipt::{Boundary, Memory, Reserved};
+use crate::receipt::{Boundary, GroupLimit, Memory, Reserved};
 use anyhow::{Context, Result, ensure};
 use cede::{Decision, preserves_all_limits};
 use rustix::{
@@ -528,13 +528,15 @@ pub fn verify_refused_scope(
         wait_ms: 0,
         stop_on_disconnect: false,
     };
-    let prepared = prepare_with_request(state, id, None, Some(limit_bytes), dummy, None, false)?;
+    let prepared =
+        prepare_with_request(state, id, None, Some(limit_bytes), dummy, None, None, false)?;
     let memory = prepared.memory.clone();
     let boundary = prepared.boundary.clone();
     prepared.abort();
     Ok((memory, boundary))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn prepare(
     state: &Path,
     id: Uuid,
@@ -542,6 +544,7 @@ pub fn prepare(
     limit_bytes: Option<NonZeroU64>,
     spec: LaunchSpec,
     cancel_conn: Option<&OwnedFd>,
+    admitted_boundary: Option<(&str, &[GroupLimit])>,
     recheck_headroom: bool,
 ) -> Result<PreparedScope> {
     prepare_with_request(
@@ -551,6 +554,7 @@ pub fn prepare(
         limit_bytes,
         spec,
         cancel_conn,
+        admitted_boundary,
         recheck_headroom,
     )
 }
@@ -568,6 +572,7 @@ fn boundary_for_scope(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_with_request(
     state: &Path,
     id: Uuid,
@@ -575,10 +580,25 @@ fn prepare_with_request(
     limit_bytes: Option<NonZeroU64>,
     spec: LaunchSpec,
     cancel_conn: Option<&OwnedFd>,
+    admitted_boundary: Option<(&str, &[GroupLimit])>,
     recheck_headroom: bool,
 ) -> Result<PreparedScope> {
     let uid = getuid().as_raw();
-    let (caller_cgroup, caller_limits) = read_cgroup_limits()?;
+    let (caller_cgroup, caller_limits) = match admitted_boundary {
+        Some((expected_cgroup, limits)) => {
+            ensure!(
+                limits.iter().any(|g| g.max_bytes.is_some()),
+                "Cede could not verify a finite memory limit before launch. Nothing started."
+            );
+            let current = current_cgroup_path()?;
+            ensure!(
+                current == expected_cgroup,
+                "Cede left cgroup {expected_cgroup} before launch. Nothing started."
+            );
+            (current, limits.to_vec())
+        }
+        None => read_cgroup_limits()?,
+    };
     let unit = format!("cede-{id}.scope");
     let (slice_name, expected_cgroup) =
         target_slice_and_expected_cgroup(&caller_cgroup, uid, &unit);
@@ -768,9 +788,27 @@ pub(super) fn host_has_swap() -> Result<bool> {
     Ok(kib > 0)
 }
 
-fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
-    let sample = memory_with_cgroup()?;
-    let (memory, leaf) = (sample.memory, sample.cgroup);
+fn check_fixed_limit(memory: &Memory, boundary: &Boundary, requested: NonZeroU64) -> Result<()> {
+    let static_limit = memory.expected_static_limit(Some(boundary));
+    if static_limit
+        .as_ref()
+        .is_none_or(|limit| requested.get() > limit.limit_bytes)
+    {
+        let message = static_limit.map_or_else(
+            || "Cede could not verify a memory limit before launch. Nothing started.".to_owned(),
+            |limit| {
+                format!(
+                    "The request exceeds {} before launch. Nothing started.",
+                    limit.phrase()
+                )
+            },
+        );
+        anyhow::bail!("{message}");
+    }
+    Ok(())
+}
+
+fn verify_scope_limits(req: &ScopeRequest, memory: &Memory, leaf: &str) -> Result<()> {
     ensure!(
         leaf == req.expected_cgroup,
         "Cede did not enter the requested scope {}. Nothing started.",
@@ -789,22 +827,6 @@ fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
                     .is_some_and(|m| m > 0 && m <= limit_bytes.get()),
             "Cede could not verify the requested memory limit on {leaf}. Nothing started."
         );
-        let swap_max = Path::new("/sys/fs/cgroup")
-            .join(leaf.trim_start_matches('/'))
-            .join("memory.swap.max");
-        if swap_max.try_exists()? {
-            let value = fs::read_to_string(&swap_max).context(
-                "Cede could not verify the swap limit on the new scope. Nothing started.",
-            )?;
-            ensure!(
-                value.trim() == "0",
-                "Cede could not verify a zero swap limit on {leaf}. Nothing started."
-            );
-        } else if host_has_swap()? {
-            anyhow::bail!(
-                "Cede could not verify the swap limit on {leaf} while host swap is enabled. Nothing started."
-            );
-        }
     }
     let caller_refs: Vec<&str> = req
         .caller_limits
@@ -812,7 +834,7 @@ fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
         .map(|entry| entry.path.as_str())
         .collect();
     ensure!(
-        preserves_all_limits(&leaf, &caller_refs),
+        preserves_all_limits(leaf, &caller_refs),
         "The new scope {leaf} left a bounded ancestor cgroup. Nothing started."
     );
     for caller in &req.caller_limits {
@@ -830,6 +852,37 @@ fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
             "The ancestor limit on {} loosened before launch. Nothing started.",
             caller.path
         );
+    }
+    if !req.recheck_headroom
+        && let Some(requested) = req.requested_bytes
+    {
+        let boundary = boundary_for_scope(leaf.to_owned(), memory, req.limit_bytes);
+        check_fixed_limit(memory, &boundary, requested)?;
+    }
+    Ok(())
+}
+
+fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
+    let sample = memory_with_cgroup()?;
+    let (memory, leaf) = (sample.memory, sample.cgroup);
+    verify_scope_limits(req, &memory, &leaf)?;
+    if req.limit_bytes.is_some() {
+        let swap_max = Path::new("/sys/fs/cgroup")
+            .join(leaf.trim_start_matches('/'))
+            .join("memory.swap.max");
+        if swap_max.try_exists()? {
+            let value = fs::read_to_string(&swap_max).context(
+                "Cede could not verify the swap limit on the new scope. Nothing started.",
+            )?;
+            ensure!(
+                value.trim() == "0",
+                "Cede could not verify a zero swap limit on {leaf}. Nothing started."
+            );
+        } else if host_has_swap()? {
+            anyhow::bail!(
+                "Cede could not verify the swap limit on {leaf} while host swap is enabled. Nothing started."
+            );
+        }
     }
     Ok((memory, leaf))
 }
@@ -891,8 +944,8 @@ fn recheck_before_exec(req: &ScopeRequest) -> std::result::Result<(), Vec<u8>> {
     let Some(requested) = req.requested_bytes else {
         return Ok(());
     };
-    let boundary = boundary_for_scope(leaf, &verified_memory, req.limit_bytes);
     if req.recheck_headroom {
+        let boundary = boundary_for_scope(leaf, &verified_memory, req.limit_bytes);
         verified_memory.apply_reservation(Reserved::default(), Some(&boundary));
         if verified_memory
             .budget(Some(&boundary))
@@ -907,23 +960,6 @@ fn recheck_before_exec(req: &ScopeRequest) -> std::result::Result<(), Vec<u8>> {
             .unwrap_or_else(|_| message.into_bytes());
             return Err(payload);
         }
-        return Ok(());
-    }
-    let static_limit = verified_memory.expected_static_limit(Some(&boundary));
-    if static_limit
-        .as_ref()
-        .is_none_or(|limit| requested.get() > limit.limit_bytes)
-    {
-        let message = static_limit.map_or_else(
-            || "Cede could not verify a memory limit before launch. Nothing started.".to_owned(),
-            |limit| {
-                format!(
-                    "The request exceeds {} before launch. Nothing started.",
-                    limit.phrase()
-                )
-            },
-        );
-        return Err(message.into_bytes());
     }
     Ok(())
 }
@@ -1193,5 +1229,91 @@ mod tests {
         only_dir.push(0);
         only_dir.extend_from_slice(b"/tmp");
         assert!(decode_scope_request(&only_dir).is_err());
+    }
+
+    #[test]
+    fn admitted_caller_limits_refuse_loosened_ancestor_and_tightened_fixed_limit() {
+        const MIB: u64 = 1024 * 1024;
+        let slice = "/user.slice/app-test.slice";
+        let leaf = "/user.slice/app-test.slice/cede-00000000-0000-0000-0000-000000000000.scope";
+        let admitted_limits = vec![GroupLimit {
+            path: slice.to_owned(),
+            max_bytes: Some(128 * MIB),
+            high_bytes: None,
+            current_bytes: 8 * MIB,
+            reclaimable_bytes: Some(0),
+        }];
+        let caller_entries = verify_caller_limits(leaf, admitted_limits).unwrap();
+        let spec = test_spec(None, b"true", &[]);
+        let encoded = encode_scope_request(
+            leaf,
+            NonZeroU64::new(256 * MIB),
+            NonZeroU64::new(32 * MIB),
+            false,
+            &caller_entries,
+            &spec,
+        )
+        .unwrap();
+        let req = decode_scope_request(&encoded).unwrap();
+        let scope_leaf = GroupLimit {
+            path: leaf.to_owned(),
+            max_bytes: Some(256 * MIB),
+            high_bytes: None,
+            current_bytes: 2 * MIB,
+            reclaimable_bytes: Some(0),
+        };
+        let make_mem = |limits: Vec<GroupLimit>, ceiling: u64, free: u64| Memory {
+            total_memory_bytes: Some(1024 * MIB),
+            available_bytes: 512 * MIB,
+            reserve_bytes: 64 * MIB,
+            inherited_limit: ceiling,
+            cgroup_free_bytes: free,
+            reserved_bytes: 0,
+            reserved_used_bytes: 0,
+            headroom_bytes: free,
+            binding_limit: None,
+            static_limit: None,
+            limits,
+        };
+
+        // Removing the 128 MiB ancestor limit between admission and launch must refuse the 256 MiB scope.
+        let loosened = make_mem(vec![scope_leaf.clone()], 256 * MIB, 254 * MIB);
+        let err = verify_scope_limits(&req, &loosened, leaf).unwrap_err();
+        assert!(err.to_string().contains("loosened before launch"), "{err}");
+
+        // Keeping the 128 MiB ancestor limit allows a short free-memory reading (10 MiB < 32 MiB).
+        let short_free = make_mem(
+            vec![
+                scope_leaf.clone(),
+                GroupLimit {
+                    path: slice.to_owned(),
+                    max_bytes: Some(128 * MIB),
+                    high_bytes: None,
+                    current_bytes: 118 * MIB,
+                    reclaimable_bytes: Some(0),
+                },
+            ],
+            128 * MIB,
+            10 * MIB,
+        );
+        verify_scope_limits(&req, &short_free, leaf).unwrap();
+
+        // Tightening the ancestor fixed limit below the 32 MiB request must refuse before launch.
+        let tightened = make_mem(
+            vec![
+                scope_leaf,
+                GroupLimit {
+                    path: slice.to_owned(),
+                    max_bytes: Some(24 * MIB),
+                    high_bytes: None,
+                    current_bytes: 4 * MIB,
+                    reclaimable_bytes: Some(0),
+                },
+            ],
+            24 * MIB,
+            20 * MIB,
+        );
+        let err = verify_scope_limits(&req, &tightened, leaf).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
     }
 }

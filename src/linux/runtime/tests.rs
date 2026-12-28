@@ -354,11 +354,9 @@ pub(super) fn drive_job_to_running_with_disconnect(
         job_rx.recv_timeout(TIMEOUT).expect("prepare"),
         JobCommand::PrepareScope { .. }
     ));
-    let mem_sample = make_memory_sample(sample_cgroup, 128, None, 8);
     let cgroup = make_fake_empty_cgroup(fake_root, scope_path);
     let pidfd = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("fd"));
     let stop_fd = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("fd"));
-    let sched_sample = to_scheduler_sample(&mem_sample, true, BTreeMap::new());
     let boundary = Boundary::inherited_with_requested_limit(scope_path.to_owned(), false, None);
     mock.runtime
         .owner_tx
@@ -370,10 +368,7 @@ pub(super) fn drive_job_to_running_with_disconnect(
                     pid: 4242,
                     start_ticks: 99,
                 },
-                sample: sched_sample,
-                memory: Box::new(mem_sample.memory.clone()),
                 boundary,
-                sampled_at_unix_ms: 1_000,
                 cgroup,
                 pidfd,
                 stop_fd: Some(Arc::clone(&stop_fd)),
@@ -1160,8 +1155,6 @@ fn start_guarded_test_job(fake_root: &Path, guard_body: &str, child_sh: &str) ->
         .unwrap(),
     );
     let stop_fd = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap());
-    let mem = make_memory_sample(&scope, 128, None, 0);
-    let sample = to_scheduler_sample(&mem, true, BTreeMap::new());
     owner_tx
         .send(OwnerMessage::ScopePrepared(Box::new(
             PreparedScopePayload {
@@ -1171,10 +1164,7 @@ fn start_guarded_test_job(fake_root: &Path, guard_body: &str, child_sh: &str) ->
                     pid,
                     start_ticks: 1,
                 },
-                sample,
-                memory: Box::new(mem.memory),
                 boundary: Boundary::inherited(scope, true),
-                sampled_at_unix_ms: 1_000,
                 cgroup: Arc::clone(&cgroup),
                 pidfd: Arc::clone(&pidfd),
                 stop_fd: Some(Arc::clone(&stop_fd)),
@@ -1829,51 +1819,99 @@ fn disconnect_during_running_sets_stopped_on_disconnect_and_oom_still_wins() {
     }
 }
 
-fn late_short_prepared_payload(
+fn prepare_and_verify_admission_receipt(
     fake_root: &Path,
     slice: &str,
-    id: JobId,
-    scope: &str,
+    req_mib: u64,
     limit_bytes: Option<NonZeroU64>,
-) -> PreparedScopePayload {
-    let (late, boundary) = if let Some(limit) = limit_bytes {
-        let mut s = make_memory_sample(slice, 128, None, 118);
-        s.memory.limits.insert(
-            0,
-            GroupLimit {
-                path: scope.to_owned(),
-                max_bytes: Some(limit.get()),
-                high_bytes: None,
-                current_bytes: 2 * MIB,
-                reclaimable_bytes: Some(0),
-            },
-        );
-        (s.memory.inherited_limit, s.memory.cgroup_free_bytes) = (limit.get(), 10 * MIB);
-        let boundary = Boundary::created_scope(scope.to_owned(), limit);
-        s.memory
-            .apply_reservation(Reserved::default(), Some(&boundary));
-        (s, boundary)
-    } else {
-        (
-            make_memory_sample(slice, 128, None, 74),
-            Boundary::inherited(scope.to_owned(), false),
-        )
-    };
-    PreparedScopePayload {
+    wait_ms: u64,
+) -> (Uuid, crate::receipt::Receipt) {
+    let mock = start_mock_runtime();
+    let (uuid, (job_tx, job_rx)) = (Uuid::new_v4(), mpsc::channel());
+    let (id, scope) = (JobId(uuid.as_u128()), format!("{slice}/cede-{uuid}.scope"));
+    mock.runtime
+        .owner_tx
+        .send(OwnerMessage::Submit {
+            connection_id: ConnId(1),
+            id,
+            uuid,
+            requested_bytes: NonZeroU64::new(req_mib * MIB).unwrap(),
+            limit_bytes,
+            wait_ms,
+            stop_on_disconnect: false,
+            caller_cgroup: slice.to_owned(),
+            ancestors: Vec::new(),
+            work_dir: None,
+            stop_fd: None,
+            job_tx,
+        })
+        .unwrap();
+    let g = recv_sample_gen(&mock.sampler_rx);
+    send_sample_at(
+        &mock.runtime.owner_tx,
+        g,
+        make_memory_sample(slice, 128, None, 40),
+        true,
+        1_234,
+        boottime_nanos(),
+    );
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::PrepareScope { .. }
+    ));
+    let boundary = limit_bytes.map_or_else(
+        || Boundary::inherited(scope.clone(), false),
+        |limit| Boundary::created_scope(scope.clone(), limit),
+    );
+    let payload = PreparedScopePayload {
         id,
         live: ScopeInfo {
-            scope: scope.to_owned(),
+            scope: scope.clone(),
             pid: 4242,
             start_ticks: 99,
         },
-        sample: to_scheduler_sample(&late, true, BTreeMap::new()),
-        memory: Box::new(late.memory),
         boundary,
-        sampled_at_unix_ms: 9_999,
-        cgroup: make_fake_empty_cgroup(fake_root, scope),
+        cgroup: make_fake_empty_cgroup(fake_root, &scope),
         pidfd: Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap()),
         stop_fd: None,
-    }
+    };
+    mock.runtime
+        .owner_tx
+        .send(OwnerMessage::ScopePrepared(Box::new(payload)))
+        .unwrap();
+    let JobCommand::SaveReceipt {
+        phase: SavePhase::Uncollected,
+        receipt,
+        ..
+    } = job_rx.recv_timeout(TIMEOUT).unwrap()
+    else {
+        panic!("expected Uncollected SaveReceipt");
+    };
+    mock.runtime
+        .owner_tx
+        .send(OwnerMessage::ReceiptSaved {
+            id,
+            phase: SavePhase::Uncollected,
+            result: Ok(()),
+        })
+        .unwrap();
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::Notify(ClientNotice::Admitted(_))
+    ));
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::ReleaseGo
+    ));
+    mock.runtime
+        .owner_tx
+        .send(OwnerMessage::LaunchStarted(id))
+        .unwrap();
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::WatchPidfd { .. }
+    ));
+    (uuid, *receipt)
 }
 
 #[test]
@@ -1882,98 +1920,195 @@ fn admitted_service_job_starts_and_saves_admission_reading_when_late_reading_is_
 
     let (fake_root, slice) = (tempfile::tempdir().unwrap(), "/user.slice/test-slice.slice");
     let cases = [
-        (
-            80u64,
-            None,
-            3_600_000u64,
-            88 * MIB,
-            BoundaryKind::InheritedCgroup,
-        ),
+        (80u64, None, 3_600_000u64, BoundaryKind::InheritedCgroup),
         (
             32u64,
             NonZeroU64::new(32 * MIB),
             0u64,
-            32 * MIB,
             BoundaryKind::CreatedScope,
         ),
     ];
-    for (req_mib, limit_bytes, wait_ms, want_headroom, want_kind) in cases {
-        let mock = start_mock_runtime();
-        let (uuid, (job_tx, job_rx)) = (Uuid::new_v4(), mpsc::channel());
-        let (id, scope) = (JobId(uuid.as_u128()), format!("{slice}/cede-{uuid}.scope"));
-        mock.runtime
-            .owner_tx
-            .send(OwnerMessage::Submit {
-                connection_id: ConnId(1),
-                id,
-                uuid,
-                requested_bytes: NonZeroU64::new(req_mib * MIB).unwrap(),
-                limit_bytes,
-                wait_ms,
-                stop_on_disconnect: false,
-                caller_cgroup: slice.to_owned(),
-                ancestors: Vec::new(),
-                work_dir: None,
-                stop_fd: None,
-                job_tx,
-            })
-            .unwrap();
-        let g = recv_sample_gen(&mock.sampler_rx);
-        let adm = make_memory_sample(slice, 128, None, 40);
-        send_sample_at(
-            &mock.runtime.owner_tx,
-            g,
-            adm,
-            true,
-            1_234,
-            boottime_nanos(),
+    for (req_mib, limit_bytes, wait_ms, want_kind) in cases {
+        let (uuid, receipt) = prepare_and_verify_admission_receipt(
+            fake_root.path(),
+            slice,
+            req_mib,
+            limit_bytes,
+            wait_ms,
         );
-        assert!(matches!(
-            job_rx.recv_timeout(TIMEOUT).unwrap(),
-            JobCommand::PrepareScope { .. }
-        ));
-        let payload = late_short_prepared_payload(fake_root.path(), slice, id, &scope, limit_bytes);
-        mock.runtime
-            .owner_tx
-            .send(OwnerMessage::ScopePrepared(Box::new(payload)))
-            .unwrap();
-        let JobCommand::SaveReceipt {
-            phase: SavePhase::Uncollected,
-            receipt,
-            ..
-        } = job_rx.recv_timeout(TIMEOUT).unwrap()
-        else {
-            panic!("expected Uncollected SaveReceipt despite short late reading");
-        };
         assert_eq!(
             (receipt.sampled_at_unix_ms, receipt.memory.headroom_bytes),
-            (1_234, want_headroom)
+            (1_234, 88 * MIB)
         );
         assert_eq!(receipt.boundary.as_ref().map(|b| b.kind), Some(want_kind));
+        assert_eq!(receipt.memory.limits.len(), 1);
+        assert_eq!(receipt.memory.limits[0].path, slice);
+        if let Some(limit) = limit_bytes {
+            let scope = format!("{slice}/cede-{uuid}.scope");
+            let static_limit = receipt.memory.static_limit.as_ref().expect("static_limit");
+            assert_eq!(static_limit.path.as_deref(), Some(scope.as_str()));
+            assert_eq!(static_limit.limit_bytes, limit.get());
+        }
         receipt.validate(uuid).unwrap();
-        mock.runtime
-            .owner_tx
-            .send(OwnerMessage::ReceiptSaved {
-                id,
-                phase: SavePhase::Uncollected,
-                result: Ok(()),
-            })
-            .unwrap();
-        assert!(matches!(
-            job_rx.recv_timeout(TIMEOUT).unwrap(),
-            JobCommand::Notify(ClientNotice::Admitted(_))
-        ));
-        assert!(matches!(
-            job_rx.recv_timeout(TIMEOUT).unwrap(),
-            JobCommand::ReleaseGo
-        ));
-        mock.runtime
-            .owner_tx
-            .send(OwnerMessage::LaunchStarted(id))
-            .unwrap();
-        assert!(matches!(
-            job_rx.recv_timeout(TIMEOUT).unwrap(),
-            JobCommand::WatchPidfd { .. }
-        ));
     }
+}
+
+fn finish_running_job(
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    id: JobId,
+    rx: &mpsc::Receiver<JobCommand>,
+) {
+    owner_tx
+        .send(OwnerMessage::JobExited {
+            id,
+            outcome: cede::scheduler::ExitOutcome::Exited(0),
+            termination: None,
+            owner_cancelled_at_reap: false,
+            disconnect_stopped_at_reap: false,
+            guard_unknown: false,
+        })
+        .unwrap();
+    assert!(matches!(
+        rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::Teardown { .. }
+    ));
+    owner_tx.send(OwnerMessage::ScopeTornDown(id)).unwrap();
+    assert!(matches!(
+        rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::SaveReceipt {
+            phase: SavePhase::Final,
+            ..
+        }
+    ));
+    owner_tx
+        .send(OwnerMessage::ReceiptSaved {
+            id,
+            phase: SavePhase::Final,
+            result: Ok(()),
+        })
+        .unwrap();
+}
+
+#[test]
+fn queued_tightened_fixed_limit_pairs_late_reading_with_live_reservations() {
+    let (mock, fake_root) = (start_mock_runtime(), tempfile::tempdir().unwrap());
+    let slice = "/user.slice/test-slice.slice";
+    let (uuid_a, uuid_b) = (Uuid::new_v4(), Uuid::new_v4());
+    let id_a = JobId(uuid_a.as_u128());
+
+    let (rx_a, _stop_a, _) = drive_job_to_running_with_disconnect(
+        &mock,
+        fake_root.path(),
+        1,
+        uuid_a,
+        40,
+        &format!("{slice}/cede-{uuid_a}.scope"),
+        false,
+    );
+    let (_, rx_b) = submit_job(&mock.runtime.owner_tx, 2, uuid_b, 32, 10_000, slice);
+    let gen_b = recv_sample_gen(&mock.sampler_rx);
+    send_sample_at(
+        &mock.runtime.owner_tx,
+        gen_b,
+        make_memory_sample(slice, 128, None, 72),
+        true,
+        1_000,
+        boottime_nanos(),
+    );
+    assert!(matches!(
+        rx_b.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::Queued(_)
+    ));
+    finish_running_job(&mock.runtime.owner_tx, id_a, &rx_a);
+    let gen_tight = recv_sample_gen(&mock.sampler_rx);
+    send_sample_at(
+        &mock.runtime.owner_tx,
+        gen_tight,
+        make_memory_sample(slice, 24, None, 4),
+        true,
+        2_000,
+        boottime_nanos(),
+    );
+    let JobCommand::SaveReceipt {
+        phase: SavePhase::Final,
+        receipt,
+        ..
+    } = rx_b.recv_timeout(TIMEOUT).unwrap()
+    else {
+        panic!("expected Final deferred receipt for B");
+    };
+    assert_eq!(
+        receipt.outcome,
+        ReceiptOutcome::Deferred {
+            reason: Reason::Memory
+        }
+    );
+    assert_eq!(
+        (
+            receipt.sampled_at_unix_ms,
+            receipt.memory.inherited_limit,
+            receipt.memory.reserved_bytes
+        ),
+        (2_000, 24 * MIB, 0)
+    );
+    receipt.validate(uuid_b).unwrap();
+}
+
+#[test]
+fn admitted_tightened_fixed_limit_keeps_admission_reading_and_reservation() {
+    let (mock, fake_root) = (start_mock_runtime(), tempfile::tempdir().unwrap());
+    let slice = "/user.slice/test-slice.slice";
+    let (uuid_a, uuid_b) = (Uuid::new_v4(), Uuid::new_v4());
+    let (id_a, id_b) = (JobId(uuid_a.as_u128()), JobId(uuid_b.as_u128()));
+
+    let (rx_a, _stop_a, _) = drive_job_to_running_with_disconnect(
+        &mock,
+        fake_root.path(),
+        1,
+        uuid_a,
+        40,
+        &format!("{slice}/cede-{uuid_a}.scope"),
+        false,
+    );
+    let (_, rx_b) = submit_job(&mock.runtime.owner_tx, 2, uuid_b, 32, 0, slice);
+    let gen_b = recv_sample_gen(&mock.sampler_rx);
+    send_sample_at(
+        &mock.runtime.owner_tx,
+        gen_b,
+        make_memory_sample(slice, 128, None, 8),
+        true,
+        3_000,
+        boottime_nanos(),
+    );
+    assert!(matches!(
+        rx_b.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::PrepareScope { .. }
+    ));
+    finish_running_job(&mock.runtime.owner_tx, id_a, &rx_a);
+    mock.runtime
+        .owner_tx
+        .send(OwnerMessage::LaunchFailed {
+            id: id_b,
+            scope: None,
+            message: "The request exceeds memory.max at 24 MiB before launch.".to_owned(),
+        })
+        .unwrap();
+    let JobCommand::SaveReceipt {
+        phase: SavePhase::Final,
+        receipt,
+        ..
+    } = rx_b.recv_timeout(TIMEOUT).unwrap()
+    else {
+        panic!("expected Final launch_failed receipt for B");
+    };
+    assert_eq!(receipt.outcome, ReceiptOutcome::LaunchFailed);
+    assert_eq!(
+        (
+            receipt.sampled_at_unix_ms,
+            receipt.memory.inherited_limit,
+            receipt.memory.reserved_bytes
+        ),
+        (3_000, 128 * MIB, 40 * MIB)
+    );
+    receipt.validate(uuid_b).unwrap();
 }

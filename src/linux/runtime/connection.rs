@@ -3,18 +3,17 @@ use super::{
     JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth,
     cleanup::teardown_cgroup,
     guard::{GuardHandle, RemoveWait, remove_and_wait_opt},
-    sampler::to_scheduler_sample,
 };
 use crate::{
     linux::{
-        LaunchSpec, MemorySample, RunNotice,
+        LaunchSpec, RunNotice,
         caller::Caller,
         cgroup::{JobCgroup, MemoryWatch, TEARDOWN_GRACE, poll_timeout},
         is_peer_disconnected,
         process::{ancestor_identities, process_identity},
-        save, scope, verify_boundary_preserved,
+        save, scope,
     },
-    receipt::{GroupLimit, Outcome as ReceiptOutcome, Receipt, now_unix_ms},
+    receipt::{GroupLimit, Outcome as ReceiptOutcome, Receipt},
 };
 use anyhow::{Context, Result};
 use cede::scheduler::{
@@ -25,7 +24,7 @@ use rustix::{
     process::{Pid, PidfdFlags, pidfd_open},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     io::Write,
     num::NonZeroU64,
     os::{fd::OwnedFd, unix::process::ExitStatusExt},
@@ -179,34 +178,29 @@ fn prepare_scope_for_job(
         #[cfg(test)]
         on_drop: None,
     };
-    let prep = parent_cgroup
-        .map_or(Ok(()), |pcg| verify_boundary_preserved(pcg, parent_limits))
-        .and_then(|()| {
-            let launch_spec = spec.ok_or_else(|| anyhow::anyhow!("Missing launch spec."))?;
-            scope::prepare(
-                state_dir,
-                uuid,
-                requested_bytes,
-                launch_spec.limit_bytes,
-                launch_spec,
-                client_conn,
-                false,
-            )
-        })
-        .map_err(|error| PrepareFailure::Launch(format!("{error:#}")))?;
+    let launch_spec =
+        spec.ok_or_else(|| PrepareFailure::Launch("Missing launch spec.".to_owned()))?;
+    let admitted_cgroup = parent_cgroup.ok_or_else(|| {
+        PrepareFailure::Launch(
+            "Cede is missing the admission cgroup limits. Nothing started.".to_owned(),
+        )
+    })?;
+    let prep = scope::prepare(
+        state_dir,
+        uuid,
+        requested_bytes,
+        launch_spec.limit_bytes,
+        launch_spec,
+        client_conn,
+        Some((admitted_cgroup, parent_limits)),
+        false,
+    )
+    .map_err(|error| PrepareFailure::Launch(format!("{error:#}")))?;
     let scope_path = prep.boundary.cgroup.clone();
     let child_pid = prep.child_pid();
-    let memory = Box::new(prep.memory.clone());
     let boundary = prep.boundary.clone();
     prep_guard.prepared = Some(prep);
     let handles = open_prepared_handles(&scope_path, child_pid, &mut prep_guard)?;
-    let sampled_at_unix_ms = now_unix_ms().map_err(PrepareFailure::Fatal)?;
-    let mem_sample = MemorySample {
-        total_memory_bytes: memory.total_memory_bytes.unwrap_or(0),
-        memory: (*memory).clone(),
-        cgroup: scope_path.clone(),
-    };
-    let sample = to_scheduler_sample(&mem_sample, true, BTreeMap::new());
     let live = ScopeInfo {
         scope: scope_path,
         pid: child_pid,
@@ -217,10 +211,7 @@ fn prepare_scope_for_job(
         PreparedScopePayload {
             id: job_id,
             live,
-            sample,
-            memory,
             boundary,
-            sampled_at_unix_ms,
             cgroup: handles.cgroup,
             pidfd: handles.pidfd,
             stop_fd: None,
