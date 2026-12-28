@@ -51,17 +51,133 @@ struct CallerLimit {
 }
 
 #[derive(Serialize, Deserialize)]
-struct ScopeRequest {
+struct ScopeRequestHeader {
     expected_cgroup: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     limit_bytes: Option<NonZeroU64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requested_bytes: Option<NonZeroU64>,
     caller_limits: Vec<CallerLimit>,
+    #[serde(default)]
+    has_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dir_identity: Option<(u64, u64)>,
+}
+
+struct ScopeRequest {
+    expected_cgroup: String,
+    limit_bytes: Option<NonZeroU64>,
+    requested_bytes: Option<NonZeroU64>,
+    caller_limits: Vec<CallerLimit>,
     dir: Option<Vec<u8>>,
     dir_identity: Option<(u64, u64)>,
     program: Vec<u8>,
     args: Vec<Vec<u8>>,
+}
+
+fn encode_scope_request(
+    expected_cgroup: &str,
+    limit_bytes: Option<NonZeroU64>,
+    requested_bytes: Option<NonZeroU64>,
+    caller_limits: &[CallerLimit],
+    spec: &LaunchSpec,
+) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct HeaderRef<'a> {
+        expected_cgroup: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limit_bytes: Option<NonZeroU64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        requested_bytes: Option<NonZeroU64>,
+        caller_limits: &'a [CallerLimit],
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        has_dir: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dir_identity: Option<(u64, u64)>,
+    }
+
+    // Encode small metadata as JSON, then raw NUL-delimited Unix byte fields
+    // (working directory when present, command, and arguments) so arbitrary
+    // bytes stay 1:1 on the wire instead of expanding as JSON numbers.
+    let header = HeaderRef {
+        expected_cgroup,
+        limit_bytes,
+        requested_bytes,
+        caller_limits,
+        has_dir: spec.dir.is_some(),
+        dir_identity: spec.dir_pin.as_ref().map(|p| (p.dev, p.ino)),
+    };
+    let mut packet = serde_json::to_vec(&header)?;
+    ensure!(
+        !packet.contains(&0),
+        "The scoped launch header contains a NUL byte. Nothing started."
+    );
+    let append_field = |packet: &mut Vec<u8>, bytes: &[u8], label: &str| -> Result<()> {
+        ensure!(
+            !bytes.contains(&0),
+            "The {label} contains a NUL byte. Nothing started."
+        );
+        ensure!(
+            packet.len().saturating_add(1).saturating_add(bytes.len()) <= MAX_SCOPE_PACKET,
+            "The scoped launch request exceeds 128 KiB. Nothing started."
+        );
+        packet.push(0);
+        packet.extend_from_slice(bytes);
+        Ok(())
+    };
+    if let Some(dir) = &spec.dir {
+        append_field(&mut packet, dir.as_os_str().as_bytes(), "working directory")?;
+    }
+    append_field(&mut packet, spec.program.as_bytes(), "command")?;
+    for arg in &spec.args {
+        append_field(&mut packet, arg.as_bytes(), "command argument")?;
+    }
+    ensure!(
+        packet.len() <= MAX_SCOPE_PACKET,
+        "The scoped launch request exceeds 128 KiB. Nothing started."
+    );
+    Ok(packet)
+}
+
+fn decode_scope_request(packet: &[u8]) -> Result<ScopeRequest> {
+    ensure!(
+        !packet.is_empty(),
+        "Cede received an empty scope verification request."
+    );
+    ensure!(
+        packet.len() <= MAX_SCOPE_PACKET,
+        "The scoped launch request exceeds 128 KiB. Nothing started."
+    );
+    let mut fields = packet.split(|&b| b == 0);
+    let header_bytes = fields
+        .next()
+        .context("Cede received an empty scope verification request.")?;
+    let header: ScopeRequestHeader = serde_json::from_slice(header_bytes)?;
+    let dir = if header.has_dir {
+        Some(
+            fields
+                .next()
+                .context("Cede received a scope request missing its working directory.")?
+                .to_vec(),
+        )
+    } else {
+        None
+    };
+    let program = fields
+        .next()
+        .context("Cede received a scope request missing its command.")?
+        .to_vec();
+    let args = fields.map(<[u8]>::to_vec).collect();
+    Ok(ScopeRequest {
+        expected_cgroup: header.expected_cgroup,
+        limit_bytes: header.limit_bytes,
+        requested_bytes: header.requested_bytes,
+        caller_limits: header.caller_limits,
+        dir,
+        dir_identity: header.dir_identity,
+        program,
+        args,
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -312,11 +428,15 @@ fn accept_helper(
         }
     }
     let mut buf = vec![0u8; MAX_SCOPE_PACKET];
-    let count = rustix::io::read(&conn, &mut buf[..])
+    let (count, full_len) = net::recv(&conn, &mut buf[..], RecvFlags::TRUNC)
         .context("Cede could not verify the new Linux memory scope in time. Nothing started.")?;
     ensure!(
         count > 0,
         "Cede could not create a verified Linux memory scope. Nothing started."
+    );
+    ensure!(
+        full_len <= buf.len(),
+        "Cede received an oversized scope verification reply. Nothing started."
     );
     let reply = serde_json::from_slice(&buf[..count])
         .context("Cede received an invalid scope verification reply. Nothing started.")?;
@@ -371,21 +491,13 @@ pub fn check_can_create_scope(
     // upfront before queueing, while letting impossible requests (> limit_bytes)
     // proceed to verify_refused_scope without encoding user command arguments.
     if limit_bytes.is_none_or(|limit| requested_bytes <= limit) {
-        let request = ScopeRequest {
-            expected_cgroup: expected_cgroup.clone(),
+        let _ = encode_scope_request(
+            &expected_cgroup,
             limit_bytes,
-            requested_bytes: Some(requested_bytes),
-            caller_limits: caller_limit_entries,
-            dir: spec.dir.as_ref().map(|d| d.as_os_str().as_bytes().to_vec()),
-            dir_identity: spec.dir_pin.as_ref().map(|p| (p.dev, p.ino)),
-            program: spec.program.as_bytes().to_vec(),
-            args: spec.args.iter().map(|a| a.as_bytes().to_vec()).collect(),
-        };
-        let encoded = serde_json::to_vec(&request)?;
-        ensure!(
-            encoded.len() <= MAX_SCOPE_PACKET,
-            "The scoped launch request exceeds 128 KiB. Nothing started."
-        );
+            Some(requested_bytes),
+            &caller_limit_entries,
+            spec,
+        )?;
     }
     Ok(expected_cgroup)
 }
@@ -466,21 +578,13 @@ fn prepare_with_request(
         pin.verify_path(dir)?;
     }
 
-    let request = ScopeRequest {
-        expected_cgroup,
+    let encoded = encode_scope_request(
+        &expected_cgroup,
         limit_bytes,
         requested_bytes,
-        caller_limits: caller_limit_entries,
-        dir: spec.dir.as_ref().map(|d| d.as_os_str().as_bytes().to_vec()),
-        dir_identity: spec.dir_pin.as_ref().map(|p| (p.dev, p.ino)),
-        program: spec.program.as_bytes().to_vec(),
-        args: spec.args.iter().map(|a| a.as_bytes().to_vec()).collect(),
-    };
-    let encoded = serde_json::to_vec(&request)?;
-    ensure!(
-        encoded.len() <= MAX_SCOPE_PACKET,
-        "The scoped launch request exceeds 128 KiB. Nothing started."
-    );
+        &caller_limit_entries,
+        &spec,
+    )?;
 
     let exe =
         std::env::current_exe().context("Cannot locate the Cede executable. Nothing started.")?;
@@ -809,23 +913,33 @@ pub fn enter_scope() -> Result<u8> {
     set_socket_timeout(&sock, Timeout::Recv, Some(Duration::from_secs(5)))?;
 
     let mut buf = vec![0u8; MAX_SCOPE_PACKET];
-    let count = rustix::io::read(&sock, &mut buf[..])
+    let (count, full_len) = net::recv(&sock, &mut buf[..], RecvFlags::TRUNC)
         .context("Cede did not receive the scope verification request.")?;
     ensure!(
         count > 0,
         "Cede received an empty scope verification request."
     );
-    let req: ScopeRequest = serde_json::from_slice(&buf[..count])?;
+    ensure!(
+        full_len <= buf.len(),
+        "The scoped launch request exceeds 128 KiB. Nothing started."
+    );
+    let req = decode_scope_request(&buf[..count])?;
 
     let reply = match verify_in_scope(&req) {
         Ok((memory, cgroup)) => ScopeReply::Verified { memory, cgroup },
         Err(error) => {
             let msg = serde_json::to_vec(&ScopeReply::Refused(format!("{error:#}")))?;
-            let _ = net::send(&sock, &msg, SendFlags::NOSIGNAL);
+            if msg.len() <= MAX_SCOPE_PACKET {
+                let _ = net::send(&sock, &msg, SendFlags::NOSIGNAL);
+            }
             return Ok(1);
         }
     };
     let encoded = serde_json::to_vec(&reply)?;
+    ensure!(
+        encoded.len() <= MAX_SCOPE_PACKET,
+        "The scope verification reply exceeds 128 KiB. Nothing started."
+    );
     net::send(&sock, &encoded, SendFlags::NOSIGNAL)?;
     // Wait without a timeout for GO or ABORT so a slow receipt sync cannot
     // make the helper exit early after the supervisor writes uncollected.
@@ -926,5 +1040,124 @@ mod tests {
             can_preserve_limits_for_new_scope(&child_cgroup, &slice_limit),
             "a new scope under app.slice preserves the slice throttle"
         );
+    }
+
+    fn test_spec(dir: Option<&[u8]>, program: &[u8], args: &[&[u8]]) -> LaunchSpec {
+        LaunchSpec {
+            dir: dir.map(|d| PathBuf::from(OsStr::from_bytes(d))),
+            dir_pin: None,
+            program: OsStr::from_bytes(program).to_os_string(),
+            args: args
+                .iter()
+                .map(|a| OsStr::from_bytes(a).to_os_string())
+                .collect(),
+            env: None,
+            stdio: None,
+            limit_bytes: NonZeroU64::new(32 * 1024 * 1024),
+            wait_ms: 0,
+            stop_on_disconnect: false,
+        }
+    }
+
+    #[test]
+    fn scope_request_roundtrips_compact_arbitrary_bytes_and_empty_args() {
+        let cgroup = "/user.slice/user-1000.slice/user@1000.service/app.slice/cede-00000000-0000-0000-0000-000000000000.scope";
+        let limits = vec![CallerLimit {
+            path: "/user.slice/user-1000.slice/user@1000.service/app.slice".to_owned(),
+            max_bytes: Some(128 * 1024 * 1024),
+            high_bytes: Some(64 * 1024 * 1024),
+        }];
+
+        // Dummy refusal request: no dir, empty program, no args.
+        let dummy = test_spec(None, b"", &[]);
+        let encoded_dummy = encode_scope_request(cgroup, dummy.limit_bytes, None, &limits, &dummy)
+            .expect("encode dummy");
+        let decoded_dummy = decode_scope_request(&encoded_dummy).expect("decode dummy");
+        assert!(decoded_dummy.dir.is_none());
+        assert_eq!(decoded_dummy.program, b"");
+        assert_eq!(decoded_dummy.args, Vec::<Vec<u8>>::new());
+
+        // Non-UTF-8 bytes in dir, program, and args, including trailing empty arg.
+        let raw_dir = b"/tmp/dir-\xff\xfe\x80";
+        let raw_prog = b"/bin/cmd-\xfe\x01";
+        let raw_arg = vec![0xffu8; 65_000];
+        let spec = test_spec(Some(raw_dir), raw_prog, &[&raw_arg, b"", b"tail", b""]);
+        let encoded = encode_scope_request(
+            cgroup,
+            spec.limit_bytes,
+            NonZeroU64::new(1024 * 1024),
+            &limits,
+            &spec,
+        )
+        .expect("65 KiB non-UTF-8 payload must fit in 128 KiB scope packet");
+        assert!(encoded.len() < 70 * 1024, "encoded len {}", encoded.len());
+        let decoded = decode_scope_request(&encoded).expect("decode raw bytes");
+        assert_eq!(decoded.expected_cgroup, cgroup);
+        assert_eq!(decoded.dir.as_deref(), Some(raw_dir.as_slice()));
+        assert_eq!(decoded.program, raw_prog);
+        assert_eq!(decoded.args.len(), 4);
+        assert_eq!(decoded.args[0], raw_arg);
+        assert_eq!(decoded.args[1], b"");
+        assert_eq!(decoded.args[2], b"tail");
+        assert_eq!(decoded.args[3], b"");
+
+        // 65,000 empty arguments fit in a 64 KiB service packet and must fit here too.
+        let empty_args = vec![OsString::new(); 65_000];
+        let many_empty = LaunchSpec {
+            dir: Some(PathBuf::from("/")),
+            dir_pin: None,
+            program: OsString::from("true"),
+            args: empty_args,
+            env: None,
+            stdio: None,
+            limit_bytes: None,
+            wait_ms: 0,
+            stop_on_disconnect: false,
+        };
+        let encoded_empty = encode_scope_request(
+            cgroup,
+            None,
+            NonZeroU64::new(1024 * 1024),
+            &limits,
+            &many_empty,
+        )
+        .expect("65,000 empty args must fit");
+        let decoded_empty = decode_scope_request(&encoded_empty).expect("decode empty args");
+        assert_eq!(decoded_empty.args.len(), 65_000);
+        assert!(decoded_empty.args.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn scope_request_enforces_size_nul_and_truncation_bounds() {
+        let cgroup = "/user.slice/user-1000.slice/user@1000.service/app.slice/cede-00000000-0000-0000-0000-000000000000.scope";
+        let too_big = vec![b'x'; MAX_SCOPE_PACKET];
+        let spec = test_spec(None, b"echo", &[&too_big]);
+        let err = encode_scope_request(cgroup, None, None, &[], &spec).unwrap_err();
+        assert!(err.to_string().contains("exceeds 128 KiB"), "{err}");
+
+        for bad in [
+            test_spec(Some(b"/bad\0dir"), b"echo", &[]),
+            test_spec(None, b"bad\0cmd", &[]),
+            test_spec(None, b"echo", &[b"bad\0arg"]),
+        ] {
+            let err = encode_scope_request(cgroup, None, None, &[], &bad).unwrap_err();
+            assert!(err.to_string().contains("NUL byte"), "{err}");
+        }
+
+        assert!(decode_scope_request(b"").is_err());
+        assert!(decode_scope_request(b"{}").is_err());
+        let missing_cmd = serde_json::to_vec(&ScopeRequestHeader {
+            expected_cgroup: cgroup.to_owned(),
+            limit_bytes: None,
+            requested_bytes: None,
+            caller_limits: Vec::new(),
+            has_dir: true,
+            dir_identity: None,
+        })
+        .unwrap();
+        let mut only_dir = missing_cmd;
+        only_dir.push(0);
+        only_dir.extend_from_slice(b"/tmp");
+        assert!(decode_scope_request(&only_dir).is_err());
     }
 }

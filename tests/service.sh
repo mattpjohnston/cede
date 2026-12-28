@@ -3449,3 +3449,65 @@ wait_for adopted_released "$da_id"
 kill_owner
 assert_no_frozen_scopes
 echo 'PASS: self-exit and adopted restart behavior verified for --stop-on-disconnect'
+
+# Commands that fit the documented 64 KiB service request packet must start
+# regardless of byte values (lowercase ASCII, non-UTF-8 high bytes, or many
+# empty arguments), while 1 byte over 64 KiB is refused upfront before queueing.
+start
+python3 - "$bin" <<'PYEOF'
+import hashlib, os, pathlib, subprocess, sys
+
+cede_bin = sys.argv[1]
+cwd = os.fsencode(os.getcwd())
+cgroup_raw = pathlib.Path("/proc/self/cgroup").read_text()
+cgroup = next(
+    line[3:].encode() for line in cgroup_raw.splitlines() if line.startswith("0::/")
+)
+MAX_PACKET = 64 * 1024
+# Fixed service run packet overhead: version(1) + flags(1) + 4*u64(32) +
+# cwd + NUL + cgroup + NUL + program + NUL-separated args.
+base_len = 34 + len(cwd) + 1 + len(cgroup)
+
+def run_cmd(extra_flags, cmd_args):
+    return subprocess.run(
+        [cede_bin, "run", "--service", "--need-mib", "1", *extra_flags, "--", *cmd_args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+# 1. Exact 64 KiB packet filled with 'x' (0x78) and non-UTF-8 high bytes,
+# tested both without and with --limit-mib.
+helper = "import hashlib, os, sys; print(hashlib.sha256(os.fsencode(sys.argv[1])).hexdigest())"
+prefix = [b"python3", b"-c", helper.encode()]
+prefix_len = sum(1 + len(part) for part in prefix)
+payload_len = MAX_PACKET - base_len - prefix_len - 1
+assert payload_len > 60_000, payload_len
+
+for extra_flags in [[], ["--limit-mib", "32"]]:
+    for label, pattern in [("ascii-x", b"x"), ("non-utf8", b"\xff\xfe\x80\x01")]:
+        payload = (pattern * (payload_len // len(pattern) + 1))[:payload_len]
+        expected_hash = hashlib.sha256(payload).hexdigest()
+        res = run_cmd(extra_flags, [*prefix, payload])
+        assert res.returncode == 0, (label, extra_flags, res.returncode, res.stderr)
+        assert res.stdout.decode().strip() == expected_hash, (label, extra_flags, res.stdout)
+
+# 2. Exact 64 KiB packet packed with empty arguments (worst case for per-arg overhead).
+sh_prefix = [b"sh", b"-c", b"echo $#", b"_"]
+sh_prefix_len = sum(1 + len(part) for part in sh_prefix)
+empty_count = MAX_PACKET - base_len - sh_prefix_len
+assert empty_count > 60_000, empty_count
+res = run_cmd(["--limit-mib", "32"], [*sh_prefix, *(b"" for _ in range(empty_count))])
+assert res.returncode == 0, (res.returncode, res.stderr)
+assert res.stdout.decode().strip() == str(empty_count), res.stdout
+
+# 3. 1 byte over 64 KiB is refused upfront before queueing with no receipt.
+over = run_cmd(["--limit-mib", "32", "--wait", "10s"], [*prefix, b"x" * (payload_len + 1)])
+assert over.returncode == 1, (over.returncode, over.stderr)
+err_text = over.stderr.decode(errors="replace")
+assert "exceeds 64 KiB" in err_text, err_text
+assert "cede: receipt " not in err_text, err_text
+PYEOF
+wait_for no_live_workloads
+kill_owner
+assert_no_frozen_scopes
+echo 'PASS: 64 KiB service requests start regardless of byte values or empty argument count'
