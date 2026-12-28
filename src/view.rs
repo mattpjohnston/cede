@@ -511,7 +511,7 @@ pub struct HostMemoryLeaf {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
-pub struct HostMemoryParentOnly {
+pub struct HostMemoryRemainder {
     pub private_bytes: Option<u64>,
     /// Parent `memory.swap.current` beyond child leaves; includes swapped `tmpfs` and shared files.
     pub swap_including_files_bytes: Option<u64>,
@@ -526,7 +526,7 @@ pub struct HostMemoryGroup {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leaves: Vec<HostMemoryLeaf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_only: Option<HostMemoryParentOnly>,
+    pub remainder: Option<HostMemoryRemainder>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -715,7 +715,7 @@ impl HostMemoryReport {
         let top = og.groups.len().min(HOST_MEMORY_TEXT_GROUPS);
         for grp in &og.groups[..top] {
             fmt_leaf(f, &format!("  {} ", grp.kind), &grp.entry)?;
-            let show_po = grp.parent_only.as_ref().is_some_and(|po| {
+            let show_po = grp.remainder.as_ref().is_some_and(|po| {
                 po.private_bytes.is_none()
                     || po.swap_including_files_bytes.is_none()
                     || po.private_bytes.unwrap_or(0) > 0
@@ -735,7 +735,7 @@ impl HostMemoryReport {
                     let noun = if rest.len() == 1 { "other" } else { "others" };
                     writeln!(f, "    {} {noun} inside it, {ps}", rest.len())?;
                 }
-                if show_po && let Some(po) = &grp.parent_only {
+                if show_po && let Some(po) = &grp.remainder {
                     let ps = fmt_ps(po.private_bytes, po.swap_including_files_bytes);
                     writeln!(f, "    the rest of this group, {ps}")?;
                 }

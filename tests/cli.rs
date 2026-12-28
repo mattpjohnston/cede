@@ -4374,9 +4374,9 @@ fn status_reports_rolled_up_host_memory_from_fake_tree() {
         ("/other_groups/groups/0/private_bytes", 5 * gib),
         ("/other_groups/groups/0/swap_including_files_bytes", 4 * gib),
         ("/other_groups/groups/0/leaf_count", 5),
-        ("/other_groups/groups/0/parent_only/private_bytes", 0),
+        ("/other_groups/groups/0/remainder/private_bytes", 0),
         (
-            "/other_groups/groups/0/parent_only/swap_including_files_bytes",
+            "/other_groups/groups/0/remainder/swap_including_files_bytes",
             2746 * mib,
         ),
     ] {

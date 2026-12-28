@@ -2,7 +2,7 @@
 use crate::receipt::BoundaryKind;
 use crate::view::{
     HOST_MEMORY_GROUP_MIN_BYTES, HostMemoryFiles, HostMemoryGroup, HostMemoryLeaf as Leaf,
-    HostMemoryMount, HostMemoryParentOnly, HostMemoryReport, HostMemorySwap, HostMemoryTotals,
+    HostMemoryMount, HostMemoryRemainder, HostMemoryReport, HostMemorySwap, HostMemoryTotals,
     HostMemoryUnreadable, WorkloadView,
 };
 use rustix::fs::{Mode, OFlags, open};
@@ -397,7 +397,7 @@ impl Scanner<'_> {
                     entry,
                     leaf_count: 1,
                     leaves: Vec::new(),
-                    parent_only: None,
+                    remainder: None,
                 });
             }
             return true;
@@ -429,7 +429,7 @@ impl Scanner<'_> {
                 entry: parent,
                 leaf_count: 1,
                 leaves: Vec::new(),
-                parent_only: None,
+                remainder: None,
             });
             return;
         }
@@ -452,10 +452,10 @@ impl Scanner<'_> {
         for lf in &lfs {
             leaf_sum.add_entry(lf);
         }
-        let parent_only = if child_bad {
-            HostMemoryParentOnly::default()
+        let remainder = if child_bad {
+            HostMemoryRemainder::default()
         } else {
-            let po = HostMemoryParentOnly {
+            let po = HostMemoryRemainder {
                 private_bytes: sub_opt(parent.private_bytes, leaf_sum.private_bytes),
                 swap_including_files_bytes: sub_opt(
                     parent.swap_including_files_bytes,
@@ -476,7 +476,7 @@ impl Scanner<'_> {
             entry: parent,
             leaf_count,
             leaves: lfs,
-            parent_only: Some(parent_only),
+            remainder: Some(remainder),
         });
     }
 
