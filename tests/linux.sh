@@ -807,14 +807,16 @@ touch "$svc_state/holder-release"
 wait "$holder_pid"
 
 # Same impossible --need-mib 40 --limit-mib 32 while direct launch holds slot:
-# with --wait 10s it refuses immediately for memory (even with a 40,000-byte arg
-# that would exceed the 128 KiB JSON scope packet if command args were encoded);
-# with --wait 0 it matches the policy and records busy.
+# with --wait 10s it refuses immediately for memory; with --wait 0 it matches
+# the policy and records busy. A feasible 40,000-byte request fits the 64 KiB
+# service packet and queues cleanly, while a request over 64 KiB is rejected
+# upfront before queueing.
 rm -f "$svc_state/direct-ready" "$svc_state/direct-release"
 "$bin" run --need-mib 1 -- sh -c "touch '$svc_state/direct-ready'; while ! test -f '$svc_state/direct-release'; do sleep .01; done" 2>"$svc_state/direct-hold.err" &
 direct_pid=$!
 for _ in {1..400}; do test -e "$svc_state/direct-ready" && break; sleep .01; done
-big_arg=$(python3 -c 'print("x" * 40000)')
+big_arg=$(python3 -c 'print("x" * 40000, end="")')
+over_64k=$(python3 -c 'print("x" * 66000, end="")')
 rc=0
 timeout 2 "$bin" run --service --need-mib 40 --limit-mib 32 --wait 10s -- echo "$big_arg" 2>"$svc_state/scoped-imp-busy.err" || rc=$?
 test "$rc" = 75
@@ -822,19 +824,35 @@ scoped_imp_busy_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-imp-b
 "$bin" inspect "$scoped_imp_busy_id" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"} and .boundary.kind == "created_scope" and .wait == null
 ' >/dev/null
-# A feasible scoped request whose encoded handshake exceeds 128 KiB is rejected
-# upfront before queueing.
 rc=0
-timeout 2 "$bin" run --service --need-mib 1 --limit-mib 32 --wait 10s -- echo "$big_arg" 2>"$svc_state/scoped-oversize.err" || rc=$?
+timeout 2 "$bin" run --service --need-mib 1 --limit-mib 32 --wait 10s -- echo "$over_64k" 2>"$svc_state/scoped-oversize.err" || rc=$?
 test "$rc" = 1
-grep -F 'exceeds 128 KiB' "$svc_state/scoped-oversize.err" >/dev/null
+grep -F 'exceeds 64 KiB' "$svc_state/scoped-oversize.err" >/dev/null
+if grep '^cede: receipt ' "$svc_state/scoped-oversize.err"; then exit 1; fi
 rc=0
 "$bin" run --service --need-mib 40 --limit-mib 32 -- true 2>"$svc_state/scoped-nowait-busy.err" || rc=$?
 test "$rc" = 75
 "$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-nowait-busy.err")" --json |
   jq -e '.outcome == {kind:"deferred", reason:"busy"} and .wait == null' >/dev/null
+"$bin" run --service --need-mib 1 --limit-mib 32 --wait 10s -- printf '%s' "$big_arg" >"$svc_state/big-q.out" 2>"$svc_state/big-q.err" &
+big_q_pid=$!
+for _ in {1..400}; do grep -q '^cede: queued ' "$svc_state/big-q.err" && break; sleep .01; done
 touch "$svc_state/direct-release"
 wait "$direct_pid"
+wait "$big_q_pid"
+test "$(wc -c <"$svc_state/big-q.out")" = 40000
+
+# Direct scoped runs also accept long arguments up to the 128 KiB scope packet
+# and reject larger ones upfront before creating a scope.
+direct_63k=$(python3 -c 'print("x" * 63000, end="")')
+"$bin" run --need-mib 1 --limit-mib 32 -- printf '%s' "$direct_63k" >"$svc_state/direct-63k.out" 2>"$svc_state/direct-63k.err"
+test "$(wc -c <"$svc_state/direct-63k.out")" = 63000
+direct_70k=$(python3 -c 'print("x" * 70000, end="")')
+rc=0
+"$bin" run --need-mib 1 --limit-mib 32 -- printf '%s%s' "$direct_70k" "$direct_70k" 2>"$svc_state/direct-oversize.err" || rc=$?
+test "$rc" = 1
+grep -F 'exceeds 128 KiB' "$svc_state/direct-oversize.err" >/dev/null
+if grep '^cede: receipt ' "$svc_state/direct-oversize.err"; then exit 1; fi
 
 rm -f "$svc_state/holder-ready" "$svc_state/holder-release" "$svc_state/scoped-q-starts"
 "$bin" run --service --need-mib 40 --limit-mib 48 -- sh "$svc_state/holder.sh" "$svc_state" 2>"$svc_state/scoped-h.err" &
