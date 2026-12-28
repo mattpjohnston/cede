@@ -441,9 +441,9 @@ set to `pacing`. Host readings carry a monotonic timestamp taken before reading
 so an older sample never clears a hold set by a newer `status` reading. If a
 reading cannot be read, `status` and `doctor` say so and Cede carries on without
 that hold. Kernels without PSI still work. Filesystem probes run off the owner
-thread on a bounded short-lived thread with a 500 ms timeout and a cap of 2
-stuck workers. Timed-out mounts return an error right away until the stuck probe
-finishes so a hung network mount cannot block the service or healthy mounts.
+thread with a 500 ms timeout and a cap of 2 workers per prober. A probe keeps
+its place until the filesystem call returns. A second request for the same
+filesystem probe key returns an error while the probe is in progress.
 `status` reports any active hold, its reading, and its level even when nothing
 is waiting.
 
