@@ -4083,13 +4083,32 @@ fn non_regular_and_damaged_receipts_do_not_block_or_hide_valid_receipts() {
 }
 
 #[test]
+fn damaged_receipt_errors_escape_terminal_controls_on_stderr() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let kind = "\x1b[31m\r\u{202e}café";
+    let outcome = serde_json::json!({"kind": kind});
+    write_offline_receipt(&dir, ID, 1_700_000_000_000, 16 << 20, &outcome);
+    for command in ["inspect", "explain"] {
+        let out = run_cede(state.path(), &[command, ID, "--json"]);
+        assert_eq!(out.status.code(), Some(1));
+        let error: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(error["error"].as_str().unwrap().contains(kind));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!stderr.contains(['\x1b', '\r', '\u{202e}']), "{stderr:?}");
+        assert!(stderr.contains(r"\u{1b}[31m\r\u{202e}café"), "{stderr:?}");
+    }
+}
+
+#[test]
 fn status_shortens_many_unresolved_receipts_and_reports_omission() {
     let state = tempdir().unwrap();
     let dir = state.path().join("cede");
     std::fs::create_dir(&dir).unwrap();
     let mib = 1024u64 * 1024;
     let total = 270usize;
-    for i in 1..=total {
+    for i in (1..=total).rev() {
         let id = format!("80000000-0000-4000-8000-{i:012}");
         write_offline_receipt(
             &dir,

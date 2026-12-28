@@ -190,6 +190,11 @@ rc=0
 test "$rc" = 1
 grep -F 'Cede could not save the receipt. The command did not start.' first-save-fail.err >/dev/null
 test ! -e unexpected
+sed -i 's/"uncollected"/"\\u001b[31m"/' cede/00000000-0000-4000-8000-000000000256.json
+rc=0
+"$bin" run --service --need-mib 80 -- touch unexpected 2>first-save-bad.err || rc=$?
+test "$rc" = 1
+grep -F '\u{1b}[31m' first-save-bad.err >/dev/null
 rm cede/00000000-0000-4000-8000-*.json
 "$bin" status --json | jq -e '.workloads == [] and .total_reserved_bytes == 0' >/dev/null
 "$bin" run --service --need-mib 80 -- true 2>after-first-save-fail.err
@@ -3959,6 +3964,18 @@ import json, os, pathlib, signal, subprocess, sys, tempfile, time
 
 cede_bin = sys.argv[1]
 
+def assert_no_frozen_receipt_scopes(receipt_home, expected_count):
+    receipts = list((pathlib.Path(receipt_home) / "cede").glob("*.json"))
+    assert len(receipts) == expected_count, receipts
+    for receipt in receipts:
+        cgroup = json.loads(receipt.read_text())["boundary"]["cgroup"]
+        control = pathlib.Path(f"/sys/fs/cgroup{cgroup}/cgroup.freeze")
+        try:
+            value = control.read_text().strip()
+        except FileNotFoundError:
+            continue
+        assert value == "0", f"scope {cgroup} was left frozen (cgroup.freeze={value})"
+
 def wait_running(env):
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
@@ -4033,6 +4050,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert svc.poll() is None
         svc.send_signal(signal.SIGTERM)
         assert svc.wait(timeout=5) == 0
+        assert_no_frozen_receipt_scopes(tmp, 4)
     finally:
         if svc.poll() is None:
             svc.kill()
@@ -4063,12 +4081,12 @@ with tempfile.TemporaryDirectory() as tmp:
         assert owner_lock.stat().st_size == 0, owner_lock.read_bytes()
         svc.send_signal(signal.SIGTERM)
         assert svc.wait(timeout=5) == 0
+        assert_no_frozen_receipt_scopes(tmp, 1)
     finally:
         if svc.poll() is None:
             svc.kill()
             svc.wait()
 PYEOF
-assert_no_frozen_scopes
 echo 'PASS: cede serve and service clients handle broken stderr pipe and closed fd 2'
 
 # Commands that fit the documented 64 KiB service request packet must start
