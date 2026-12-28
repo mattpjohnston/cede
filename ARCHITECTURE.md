@@ -132,8 +132,11 @@ older builds still read the receipt.
 
 systemd can remove a scope before Cede reads its counters. Cede then checks the
 parent slice's counters, and asks the user journal about this unit only if they
-show a kill. The journal can lag, so Cede asks again for up to 5 seconds if the
-job ended with signal 9, or half a second if it ended another way. The parent's
+show a kill. Cede points `journalctl` at the active user journal file and any
+user archive rotated near the job so lookups do not scan older archives. If none
+can be read, Cede falls back to `journalctl --user`. The journal can lag, so
+Cede asks again for up to 5 seconds if the job ended with signal 9, or half a
+second if it ended another way. The parent's
 counters name the job's own limit only when this was the only kill under that
 slice. If the job had no limit of its own and exactly one shared limit ran out,
 Cede names that one. If both the job's limit and a shared limit ran

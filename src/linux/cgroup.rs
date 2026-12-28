@@ -7,7 +7,7 @@ use rustix::{
     event::{PollFd, PollFlags, poll},
     fs::{FileType, Mode, OFlags, RawDir, fgetxattr, open, openat},
     io::{Errno, pread, read, write},
-    process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
+    process::{Pid, PidfdFlags, Signal, geteuid, pidfd_open, pidfd_send_signal},
     time::Timespec,
 };
 use serde::Deserialize;
@@ -18,7 +18,7 @@ use std::{
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Grace period between SIGTERM and cgroup.kill during teardown.
@@ -34,6 +34,12 @@ const JOURNAL_RETRY: Duration = Duration::from_millis(50);
 /// A shorter wait when the main process was not killed. The kill may belong to
 /// another job in the same slice, and this job should not end late because of it.
 const JOURNAL_WAIT_OTHER_EXIT: Duration = Duration::from_millis(500);
+/// Include rotated user journal archives modified within this window before
+/// lookup, clamped to the job's own start time when shorter.
+const JOURNAL_ROTATION_MARGIN: Duration = Duration::from_secs(60);
+/// Margin for filesystem mtime granularity when filtering rotated archives.
+const JOURNAL_MTIME_SKEW: Duration = Duration::from_secs(5);
+const MAX_JOURNAL_ROTATION_RETRIES: u8 = 2;
 const MAX_JOURNAL_BYTES: usize = 64 * 1024;
 const MSG_KERNEL_OOM: &str = "fe6faa94e7774663a0da52717891d8ef";
 const MSG_OOMD_KILL: &str = "d989611b15e44c9dbf31e3c81256e4ed";
@@ -146,6 +152,7 @@ pub struct JobCgroup {
     // True only when Cede read `max`. A failed read proves nothing.
     leaf_unlimited: bool,
     ancestors: Vec<AncestorLimit>,
+    opened_at: SystemTime,
 }
 
 impl JobCgroup {
@@ -205,6 +212,7 @@ impl JobCgroup {
             leaf_unlimited: matches!(leaf_max, Ok(None)),
             leaf_max_bytes: leaf_max.ok().flatten(),
             ancestors: snapshot_ancestors(root, &full),
+            opened_at: SystemTime::now(),
             dir,
             events,
             kill,
@@ -357,7 +365,7 @@ impl JobCgroup {
         // Read these before the wait, so a limit that another job hits while Cede
         // waits is not blamed for this one.
         let shared_hits = self.ancestor_oom_hits();
-        let cause = query_user_journal_termination(unit, wait)?;
+        let cause = query_user_journal_termination(unit, wait, self.opened_at)?;
         Some(self.refine_vanished_cause(cause, parent_delta, shared_hits.as_deref()))
     }
 
@@ -614,16 +622,125 @@ fn parse_journal_termination(bytes: &[u8], unit: &str) -> Option<TerminationCaus
     saw_memory.then_some(TerminationCause::Memory)
 }
 
-fn run_journalctl_once(unit: &str, deadline: Instant) -> Option<Vec<u8>> {
-    let mut child = Command::new("journalctl")
-        .args(["--user", "--no-pager", "-o", "json", "-n", "16"])
+enum JournalCall {
+    Ok(Vec<u8>),
+    Failed,
+    TimedOut,
+}
+
+fn journal_rotation_cutoff(now: SystemTime, job_opened_at: SystemTime) -> SystemTime {
+    let recent = now
+        .checked_sub(JOURNAL_ROTATION_MARGIN)
+        .unwrap_or(UNIX_EPOCH);
+    job_opened_at
+        .checked_sub(JOURNAL_MTIME_SKEW)
+        .filter(|&since| since <= now)
+        .map_or(recent, |since| since.max(recent))
+}
+
+fn is_safe_journal_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'@'))
+}
+
+fn default_user_journal_dirs() -> Vec<PathBuf> {
+    let Ok(raw) = fs::read_to_string("/etc/machine-id") else {
+        return Vec::new();
+    };
+    let machine_id = raw.trim();
+    if machine_id.len() != 32 || !machine_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Vec::new();
+    }
+    [
+        Path::new("/run/log/journal").join(machine_id),
+        Path::new("/var/log/journal").join(machine_id),
+    ]
+    .into_iter()
+    .filter(|dir| dir.is_dir())
+    .collect()
+}
+
+/// Select readable active `user-<uid>.journal` files and rotated archives
+/// modified at or after `cutoff` so `journalctl` avoids faulting older archives.
+fn recent_user_journal_files(dirs: &[PathBuf], uid: u32, cutoff: SystemTime) -> Vec<PathBuf> {
+    let active_name = format!("user-{uid}.journal");
+    let archive_prefix = format!("user-{uid}@");
+    let mut files = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !is_safe_journal_filename(&name) {
+                continue;
+            }
+            let is_active = name == active_name;
+            let is_archive = name.starts_with(&archive_prefix) && name.ends_with(".journal");
+            if !is_active && !is_archive {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if is_archive && !meta.modified().is_ok_and(|modified| modified >= cutoff) {
+                continue;
+            }
+            if open(
+                &path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .is_ok()
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn run_journalctl_once(files: &[PathBuf], unit: &str, deadline: Instant) -> JournalCall {
+    let mut command = Command::new("journalctl");
+    if files.is_empty() {
+        command.arg("--user");
+    } else {
+        for file in files {
+            command.arg("--file").arg(file);
+        }
+    }
+    let Ok(mut child) = command
+        .args([
+            "--no-pager",
+            "-o",
+            "json",
+            "--output-fields=USER_UNIT,MESSAGE_ID,UNIT_RESULT",
+            "-r",
+            "-n",
+            "16",
+        ])
         .arg(format!("USER_UNIT={unit}"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
+    else {
+        return JournalCall::Failed;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return JournalCall::Failed;
+    };
     let (mut output, mut chunk, mut complete) = (Vec::new(), [0u8; 4096], false);
     while Instant::now() < deadline {
         let wait = poll_timeout(deadline.saturating_duration_since(Instant::now()));
@@ -647,20 +764,58 @@ fn run_journalctl_once(unit: &str, deadline: Instant) -> Option<Vec<u8>> {
     drop(stdout);
     while complete && Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
-            return status.success().then_some(output);
+            return if status.success() {
+                JournalCall::Ok(output)
+            } else {
+                JournalCall::Failed
+            };
         }
         std::thread::sleep(Duration::from_millis(5));
     }
     let _ = child.kill();
     let _ = child.wait();
-    None
+    if Instant::now() >= deadline {
+        JournalCall::TimedOut
+    } else {
+        JournalCall::Failed
+    }
 }
 
-fn query_user_journal_termination(unit: &str, wait: Duration) -> Option<TerminationCause> {
+fn query_user_journal_termination(
+    unit: &str,
+    wait: Duration,
+    job_opened_at: SystemTime,
+) -> Option<TerminationCause> {
     let started = Instant::now();
     let deadline = started + wait.max(JOURNAL_CALL_TIMEOUT);
+    let dirs = default_user_journal_dirs();
+    let uid = geteuid().as_raw();
+    let mut use_files = !dirs.is_empty();
+    let mut rotation_retries = 0u8;
     loop {
-        let output = run_journalctl_once(unit, deadline)?;
+        let files = if use_files {
+            let cutoff = journal_rotation_cutoff(SystemTime::now(), job_opened_at);
+            recent_user_journal_files(&dirs, uid, cutoff)
+        } else {
+            Vec::new()
+        };
+        let output = match run_journalctl_once(&files, unit, deadline) {
+            JournalCall::Ok(output) => output,
+            JournalCall::Failed if !files.is_empty() => {
+                if rotation_retries < MAX_JOURNAL_ROTATION_RETRIES
+                    && files.iter().any(|path| !path.exists())
+                {
+                    rotation_retries += 1;
+                    continue;
+                }
+                use_files = false;
+                match run_journalctl_once(&[], unit, deadline) {
+                    JournalCall::Ok(output) => output,
+                    JournalCall::Failed | JournalCall::TimedOut => return None,
+                }
+            }
+            JournalCall::Failed | JournalCall::TimedOut => return None,
+        };
         let cause = parse_journal_termination(&output, unit);
         if cause.is_some() || started.elapsed() + JOURNAL_RETRY >= wait {
             return cause;
@@ -808,5 +963,59 @@ mod tests {
             Some(memory.clone())
         );
         assert_eq!(refine(&cgroup, unique), memory);
+    }
+
+    #[test]
+    fn selects_only_active_and_recently_rotated_user_journal_files() {
+        let now = UNIX_EPOCH + Duration::from_secs(10_000);
+        assert_eq!(
+            journal_rotation_cutoff(now, now - Duration::from_secs(10)),
+            now - Duration::from_secs(15)
+        );
+        assert_eq!(
+            journal_rotation_cutoff(now, now - Duration::from_secs(3_600)),
+            now - JOURNAL_ROTATION_MARGIN
+        );
+        assert_eq!(
+            journal_rotation_cutoff(now, now + Duration::from_secs(30)),
+            now - JOURNAL_ROTATION_MARGIN
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let run_dir = root.path().join("run");
+        let var_dir = root.path().join("var");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(&var_dir).unwrap();
+
+        let touch = |path: &Path, modified: SystemTime| {
+            let file = File::create(path).unwrap();
+            file.set_modified(modified).unwrap();
+        };
+        let active_run = run_dir.join("user-1000.journal");
+        let active_var = var_dir.join("user-1000.journal");
+        let recent_archive = var_dir.join("user-1000@01-02-03.journal");
+        let stale_archive = var_dir.join("user-1000@00-00-01.journal");
+        let cutoff = SystemTime::now() - Duration::from_secs(60);
+        let old = cutoff - Duration::from_secs(600);
+        let recent = cutoff + Duration::from_secs(30);
+
+        touch(&active_run, old);
+        touch(&active_var, old);
+        touch(&recent_archive, recent);
+        touch(&stale_archive, old);
+        touch(&var_dir.join("user-1000@01-02-04.journal~"), recent);
+        touch(&var_dir.join("user-1000@bad*.journal"), recent);
+        touch(&var_dir.join("user-2000.journal"), recent);
+        touch(&var_dir.join("system.journal"), recent);
+        fs::create_dir(var_dir.join("user-1000@dir.journal")).unwrap();
+        std::os::unix::fs::symlink(&recent_archive, var_dir.join("user-1000@link.journal"))
+            .unwrap();
+
+        let mut expected = vec![active_run, active_var, recent_archive];
+        expected.sort();
+        assert_eq!(
+            recent_user_journal_files(&[run_dir, var_dir], 1000, cutoff),
+            expected
+        );
     }
 }
