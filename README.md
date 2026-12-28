@@ -346,7 +346,7 @@ scripts/measure-responsiveness --window-sec 15 --need-mib 256 --limit-mib 512 --
 ## Development
 
 Install Rust with rustup, Bash and ShellCheck. The Linux checks also
-need jq and a systemd user session.
+need jq, Python 3 and a systemd user session.
 
 ```sh
 scripts/check
