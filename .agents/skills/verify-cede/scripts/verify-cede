@@ -52,12 +52,12 @@ def check_build_freshness() -> dict[str, Any]:
 
 def proc_stat(pid: int) -> tuple[int, int, int] | None:
     try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
     except OSError:
         return None
-    rparen = raw.rfind(")")
+    rparen = raw.rfind(b")")
     fields = raw[rparen + 2 :].split() if rparen != -1 else []
-    return (int(fields[2]), int(fields[3]), int(fields[19])) if len(fields) >= 20 and fields[0] not in ("Z", "X") else None
+    return (int(fields[2]), int(fields[3]), int(fields[19])) if len(fields) >= 20 and fields[0] not in (b"Z", b"X") else None
 
 
 def is_proc_alive(pid: int, start_ticks: int) -> bool:
