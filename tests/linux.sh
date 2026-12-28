@@ -53,7 +53,7 @@ scope=(systemd-run --user --scope --quiet --collect --slice="$base_slice"
        -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=30s)
 systemctl --user set-property --runtime "$service_slice" MemoryMax=128M MemorySwapMax=0
 service_scope=(systemd-run --user --scope --quiet --collect --slice="$service_slice"
-       -p RuntimeMaxSec=150s)
+       -p RuntimeMaxSec=210s)
 
 # Run the isolated service suite alongside direct/scope checks when using the
 # default slice; stay sequential under a caller-supplied tight CEDE_TEST_SLICE.

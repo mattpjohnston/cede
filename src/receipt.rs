@@ -20,6 +20,8 @@ pub const MAX_STATUS_UNRESOLVED: usize = MAX_RECEIPTS;
 const MAX_RECEIPT_BYTES: u64 = 1024 * 1024;
 const MAX_SCAN_ERRORS: usize = 10;
 const MAX_SCAN_ERROR_CHARS: usize = 300;
+const SCAN_ERROR_HEAD_CHARS: usize = 120;
+const SCAN_ERROR_TAIL_CHARS: usize = MAX_SCAN_ERROR_CHARS - SCAN_ERROR_HEAD_CHARS - 3;
 pub const CURRENT_SCHEMA: u8 = 3;
 pub const PAUSE_FILE: &str = "paused.json";
 
@@ -130,19 +132,23 @@ pub fn is_non_canonical_uuid_filename(name: &OsStr) -> bool {
 }
 
 pub fn truncate_scan_error(message: &str) -> String {
-    let mut indices = message.char_indices();
-    if let Some((cut, _)) = indices.nth(MAX_SCAN_ERROR_CHARS) {
-        let end = message[..cut]
-            .char_indices()
-            .nth(MAX_SCAN_ERROR_CHARS.saturating_sub(3))
-            .map_or(cut, |(i, _)| i);
-        let mut shortened = String::with_capacity(end + 3);
-        shortened.push_str(&message[..end]);
-        shortened.push_str("...");
-        shortened
-    } else {
-        message.to_owned()
+    if message.char_indices().nth(MAX_SCAN_ERROR_CHARS).is_none() {
+        return message.to_owned();
     }
+    let head_end = message
+        .char_indices()
+        .nth(SCAN_ERROR_HEAD_CHARS)
+        .map_or(message.len(), |(i, _)| i);
+    let tail_start = message
+        .char_indices()
+        .rev()
+        .nth(SCAN_ERROR_TAIL_CHARS - 1)
+        .map_or(message.len(), |(i, _)| i);
+    let mut shortened = String::with_capacity(head_end + 3 + (message.len() - tail_start));
+    shortened.push_str(&message[..head_end]);
+    shortened.push_str("...");
+    shortened.push_str(&message[tail_start..]);
+    shortened
 }
 
 pub fn parse_receipt_file(path: &Path, id: Uuid, bytes: &[u8]) -> Result<Receipt> {

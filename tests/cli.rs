@@ -3980,4 +3980,30 @@ fn damaged_receipt_error_is_capped_in_status() {
         "expected capped error <= 300 chars, got {}",
         err.chars().count()
     );
+
+    // A long state path (two 140-character folders) must still keep the
+    // receipt filename and unsupported schema message inside the 300-char cap.
+    let long_state = state.path().join("a".repeat(140)).join("b".repeat(140));
+    let long_dir = long_state.join("cede");
+    std::fs::create_dir_all(&long_dir).unwrap();
+    let old_id = "91000000-0000-4000-8000-000000000002";
+    std::fs::write(long_dir.join(format!("{old_id}.json")), r#"{"schema":2}"#).unwrap();
+
+    for args in [&["status", "--json"][..], &["doctor", "--json"][..]] {
+        let out = run_cede(&long_state, args);
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(val["receipt_scan_ok"], false, "args={args:?}");
+        let msg = val["receipt_scan_error"].as_str().unwrap();
+        assert!(
+            msg.chars().count() <= 300,
+            "args={args:?} len={} msg={msg}",
+            msg.chars().count()
+        );
+        assert!(
+            msg.contains(old_id)
+                && msg.contains("unsupported schema 2")
+                && msg.contains("Cede supports only schema 3."),
+            "args={args:?} msg={msg}"
+        );
+    }
 }
