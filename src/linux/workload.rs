@@ -52,17 +52,18 @@ impl QueueAnnouncement {
             )
         };
         if let Some(vm) = self.vms.as_deref() {
-            if self.reason == WaitReason::Memory
+            let show_held = self.reason == WaitReason::Memory
                 && self
                     .binding_limit
                     .as_ref()
-                    .is_some_and(|b| b.kind == LimitKind::HostMemory)
-                && let Some(msg) = vm.held_sentence()
+                    .is_some_and(|b| b.kind == LimitKind::HostMemory);
+            for msg in [
+                show_held.then(|| vm.held_sentence()).flatten(),
+                vm.uncounted_sentence(),
+            ]
+            .into_iter()
+            .flatten()
             {
-                line.push(' ');
-                line.push_str(&msg);
-            }
-            if let Some(msg) = vm.uncounted_sentence() {
                 line.push(' ');
                 line.push_str(&msg);
             }

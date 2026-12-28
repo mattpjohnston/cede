@@ -4367,10 +4367,27 @@ grep -F 'A running virtual machine may still use 54 MiB' vm-wait.err >/dev/null
 vm_qid=$(awk '/^cede: receipt / {print $3}' vm-wait.err)
 "$bin" explain "$vm_qid" | grep -F 'A running virtual machine may still use 54 MiB' >/dev/null
 test ! -e "$state/vm-wait.ran"
+# Service caches VM size by name and inode so removing cmdline keeps holding 54 MiB.
+rm -f "$vm_fake/proc/7702/cmdline"
+rc=0
+"$bin" run --service --need-mib 50 -- true 2>vm-cached.err || rc=$?
+test "$rc" = 75
+grep -F 'A running virtual machine may still use 54 MiB' vm-cached.err >/dev/null
 rm -rf "$vm_scope"
 wait "$client"
 client=''
 test -e "$state/vm-wait.ran"
 wait_for service_idle
+# New scope inode drops old cache; failed cmdline read is retried on next sample.
+mkdir -p "$vm_scope/libvirt/emulator"
+printf 'anon %d\nshmem 0\n' "$((10 * 1024 * 1024))" >"$vm_scope/memory.stat"
+printf '7702\n' >"$vm_scope/libvirt/emulator/cgroup.procs"
+"$bin" run --service --need-mib 16 -- true 2>vm-miss.err
+grep -F 'Cede could not count virtual machine win.' vm-miss.err >/dev/null
+printf '%s\0' /usr/bin/qemu-system-x86_64 -m 64M >"$vm_fake/proc/7702/cmdline"
+rc=0
+"$bin" run --service --need-mib 50 -- true 2>vm-retry.err || rc=$?
+test "$rc" = 75
+wait_for service_idle
 kill_owner
-echo 'PASS: service --wait queued behind a VM and started once the VM stopped'
+echo 'PASS: service --wait queued behind a VM, cached its size by inode, retried failures, and started when it stopped'

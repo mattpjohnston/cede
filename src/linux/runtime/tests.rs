@@ -82,6 +82,7 @@ pub(super) fn start_mock_runtime() -> MockRuntime {
         sampler_tx,
         disk_prober: Arc::new(crate::linux::host::DiskProber::new()),
         health,
+        vm_cache: Arc::new(Mutex::new(crate::linux::host_memory::VmSizeCache::new())),
         guard: None,
         guard_health: Arc::new(Mutex::new(None)),
         guard_done: Mutex::new(None),

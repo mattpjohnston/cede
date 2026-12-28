@@ -214,9 +214,11 @@ minus its `anon` and `shmem` use so far. Both `cede serve` and direct
 `cede run` subtract that held-back total from free host memory without changing
 `MemAvailable`, and Cede reports any virtual machine it cannot count instead of
 treating it as zero. To ask Cede before starting a virtual machine, run the
-start command with `cede run --service --wait DURATION --need-mib VM_SIZE -- <start-command>`,
-which holds the reservation until the command finishes and Cede sees the
-running virtual machine itself.
+start command with `cede run --service --wait DURATION --need-mib VM_SIZE -- <start-command>`.
+That holds the reservation until the command finishes and Cede sees the
+running virtual machine itself. While that start command is still exiting after
+the virtual machine appears, Cede briefly holds both the start reservation and
+the virtual machine's unclaimed memory.
 
 Cede keeps up to 256 receipts in `$XDG_STATE_HOME/cede` or `~/.local/state/cede`.
 It keeps unresolved attempts even when newer receipts arrive.

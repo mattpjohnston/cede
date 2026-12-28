@@ -1080,30 +1080,29 @@ pub struct VmMemory {
 impl VmMemory {
     pub fn held_sentence(&self) -> Option<String> {
         let held = format_bytes(self.held_bytes.filter(|&b| b > 0)?);
-        let subj = match self.count {
-            1 => "A running virtual machine".into(),
-            n => format!("{n} running virtual machines"),
+        let subj = if self.count == 1 {
+            "A running virtual machine".into()
+        } else {
+            format!("{} running virtual machines", self.count)
         };
         Some(format!("{subj} may still use {held}."))
     }
 
     pub fn uncounted_sentence(&self) -> Option<String> {
-        if self.uncounted.is_empty() {
-            return None;
-        }
-        let ns: Vec<String> = self
+        let ns: Vec<_> = self
             .uncounted
             .iter()
             .map(|n| sanitize_terminal_text(n))
             .collect();
-        Some(match ns.as_slice() {
-            [one] => format!("Cede could not count virtual machine {one}."),
-            _ => format!(
-                "Cede could not count {} virtual machines: {}.",
-                ns.len(),
-                ns.join(", ")
-            ),
-        })
+        let noun = match ns.len() {
+            0 => return None,
+            1 => "machine",
+            _ => "machines",
+        };
+        Some(format!(
+            "Cede could not count virtual {noun} {}.",
+            ns.join(", ")
+        ))
     }
 }
 
@@ -1382,14 +1381,14 @@ impl Memory {
             vm_held_bytes: 0,
             ..b
         };
-        if b.vm_held_bytes > 0
-            && b.headroom() < no_vm.headroom()
-            && let Some(msg) = self.vms.as_deref().and_then(VmMemory::held_sentence)
-        {
-            format!(" {msg}")
-        } else {
-            String::new()
+        if b.vm_held_bytes > 0 && b.headroom() < no_vm.headroom() {
+            return self
+                .vms
+                .as_deref()
+                .and_then(VmMemory::held_sentence)
+                .map_or_else(String::new, |msg| format!(" {msg}"));
         }
+        String::new()
     }
 
     pub fn expected_binding_limit(&self, boundary: Option<&Boundary>) -> Option<BindingLimit> {
@@ -2315,6 +2314,20 @@ impl Receipt {
         }
     }
     fn fmt_limits_and_recheck(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(vm) = self.memory.vms.as_deref() {
+            let shown = matches!(
+                self.outcome,
+                Outcome::Deferred {
+                    reason: Reason::Memory
+                }
+            ) && !self.memory.vm_tail(self.boundary.as_ref()).is_empty();
+            if !shown && let Some(msg) = vm.held_sentence() {
+                write!(f, "\n{msg}")?;
+            }
+            if let Some(msg) = vm.uncounted_sentence() {
+                write!(f, "\n{msg}")?;
+            }
+        }
         for group in &self.memory.limits {
             match (group.max_bytes, group.high_bytes) {
                 (Some(max), Some(high)) => write!(
@@ -2361,32 +2374,13 @@ impl Receipt {
                 f.write_str(&format_recheck_reserved(recheck))?;
             }
             if let Some(vm) = recheck.vms.as_deref() {
-                if let Some(msg) = vm.held_sentence() {
-                    write!(f, " {msg}")?;
-                }
-                if let Some(msg) = vm.uncounted_sentence() {
+                for msg in [vm.held_sentence(), vm.uncounted_sentence()]
+                    .into_iter()
+                    .flatten()
+                {
                     write!(f, " {msg}")?;
                 }
             }
-        }
-        Ok(())
-    }
-
-    fn fmt_vm_notes(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Some(vm) = self.memory.vms.as_deref() else {
-            return Ok(());
-        };
-        let shown = matches!(
-            self.outcome,
-            Outcome::Deferred {
-                reason: Reason::Memory
-            }
-        ) && !self.memory.vm_tail(self.boundary.as_ref()).is_empty();
-        if !shown && let Some(msg) = vm.held_sentence() {
-            write!(f, "\n{msg}")?;
-        }
-        if let Some(msg) = vm.uncounted_sentence() {
-            write!(f, "\n{msg}")?;
         }
         Ok(())
     }
@@ -2477,7 +2471,6 @@ impl Receipt {
                 )
             )?;
         }
-        self.fmt_vm_notes(f)?;
         self.fmt_limits_and_recheck(f)?;
         self.fmt_boundary(f)
     }

@@ -836,24 +836,17 @@ impl HostMemoryReport {
             (Some(h), 0) => writeln!(f, "Virtual machines: {} held back.", cb(h))?,
             (Some(h), n) => writeln!(
                 f,
-                "Virtual machines: {} held back; cannot count {n} virtual machine{}.",
-                cb(h),
-                s_if(n)
+                "Virtual machines: {} held back; cannot count {n}.",
+                cb(h)
             )?,
-            (None, n) => writeln!(
-                f,
-                "Virtual machines: Cede cannot count {n} virtual machine{}.",
-                s_if(n)
-            )?,
+            (None, n) => writeln!(f, "Virtual machines: cannot count {n}.")?,
         }
         for vm in &self.vms {
             let tail = match (vm.size_bytes, vm.used_bytes, vm.held_back_bytes) {
                 (Some(s), Some(u), Some(h)) => {
                     format!("{} of {} used, {} held back", cb(u), cb(s), cb(h))
                 }
-                (None, Some(u), _) => format!("cannot count, size unknown, {} used", cb(u)),
-                (Some(s), None, _) => format!("cannot count, {} size, use unknown", cb(s)),
-                _ => "cannot count, size and use unknown".into(),
+                _ => "cannot count".into(),
             };
             fmt_row(f, "  ", &vm.name, &tail)?;
         }
@@ -1622,17 +1615,7 @@ fn explain_queued(
                     .binding_limit
                     .as_ref()
                     .or(receipt.memory.binding_limit.as_ref());
-                let vm_tail = if binding.is_some_and(|b| b.kind == LimitKind::HostMemory)
-                    && let Some(msg) = receipt
-                        .memory
-                        .vms
-                        .as_deref()
-                        .and_then(VmMemory::held_sentence)
-                {
-                    format!(" {msg}")
-                } else {
-                    String::new()
-                };
+                let vm_tail = receipt.memory.vm_tail(receipt.boundary.as_ref());
                 if let Some(binding) = binding {
                     format!(
                         "The command has not started. It is queued at position {} waiting for memory. You requested {req}. Headroom at the last check was {headroom} {}.{vm_tail}",

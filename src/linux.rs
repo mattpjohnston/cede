@@ -356,9 +356,10 @@ fn read_host_meminfo() -> Result<(u64, u64, u64)> {
 pub(super) fn observe_live_service_binding(
     limits: &[GroupLimit],
     active_reserved: Reserved,
+    vm_cache: &std::sync::Mutex<host_memory::VmSizeCache>,
 ) -> Option<BindingLimit> {
     let eff = effective_limits(limits)?;
-    let vms = host_memory::read_vm_memory();
+    let vms = host_memory::read_vm_memory(Some(vm_cache));
     let (available_bytes, total_memory_bytes, reserve_bytes) = read_host_meminfo().ok()?;
     let mut mem = Memory {
         total_memory_bytes: Some(total_memory_bytes),
@@ -378,8 +379,11 @@ pub(super) fn observe_live_service_binding(
     mem.binding_limit
 }
 
-fn memory_with_cgroup_impl(allow_limit_mib: bool) -> Result<MemorySample> {
-    let vms = host_memory::read_vm_memory();
+fn memory_with_cgroup_impl(
+    allow_limit_mib: bool,
+    vm_cache: Option<&std::sync::Mutex<host_memory::VmSizeCache>>,
+) -> Result<MemorySample> {
+    let vms = host_memory::read_vm_memory(vm_cache);
     let (available_bytes, total_memory_bytes, reserve_bytes) = read_host_meminfo()?;
     let (cgroup, limits) = read_cgroup_limits()?;
     let has_hard_limit = limits.iter().any(|g| g.max_bytes.is_some());
@@ -426,15 +430,17 @@ fn memory_with_cgroup_impl(allow_limit_mib: bool) -> Result<MemorySample> {
 }
 
 pub(super) fn memory_with_cgroup() -> Result<MemorySample> {
-    memory_with_cgroup_impl(true)
+    memory_with_cgroup_impl(true, None)
 }
 
-fn memory_with_cgroup_for_service() -> Result<MemorySample> {
-    memory_with_cgroup_impl(false)
+fn memory_with_cgroup_for_service(
+    vm_cache: &std::sync::Mutex<host_memory::VmSizeCache>,
+) -> Result<MemorySample> {
+    memory_with_cgroup_impl(false, Some(vm_cache))
 }
 
 fn memory() -> Result<Memory> {
-    Ok(memory_with_cgroup_impl(false)?.memory)
+    Ok(memory_with_cgroup_impl(false, None)?.memory)
 }
 
 pub(super) fn try_acquire_shared_slot(state: &Path) -> Result<Option<File>> {

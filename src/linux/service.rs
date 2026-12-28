@@ -734,7 +734,8 @@ fn build_live_status(
         Ok(v) => v,
         Err(error) => return ControlReply::Error(format!("{error:#}")),
     };
-    let binding_limit = observe_live_service_binding(&enforced_limits, total_reserved);
+    let binding_limit =
+        observe_live_service_binding(&enforced_limits, total_reserved, service.runtime.vm_cache());
     if !cancel_authorized {
         for w in &mut workloads {
             w.permissions.retain(|p| *p != ActionPermission::Cancel);
