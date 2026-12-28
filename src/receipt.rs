@@ -409,7 +409,7 @@ fn format_scan_errors(errors: &[String], omitted: usize) -> Option<String> {
 pub struct ReceiptScan {
     pub unresolved: Vec<Receipt>,
     pub resolved: Vec<Receipt>,
-    pub omitted_unresolved: usize,
+    pub omitted_unresolved: Vec<Uuid>,
     pub ok: bool,
     pub error: Option<String>,
 }
@@ -424,12 +424,19 @@ fn newest_first(receipt: &Receipt) -> ReceiptOrder {
     )
 }
 
-fn keep_latest(receipts: &mut BTreeMap<ReceiptOrder, Receipt>, limit: usize, saved: Receipt) {
-    if limit > 0 {
-        receipts.insert(newest_first(&saved), saved);
-        if receipts.len() > limit {
-            receipts.pop_last();
-        }
+fn keep_latest(
+    receipts: &mut BTreeMap<ReceiptOrder, Receipt>,
+    limit: usize,
+    saved: Receipt,
+) -> Option<Uuid> {
+    if limit == 0 {
+        return Some(saved.id);
+    }
+    receipts.insert(newest_first(&saved), saved);
+    if receipts.len() > limit {
+        receipts.pop_last().map(|(_, receipt)| receipt.id)
+    } else {
+        None
     }
 }
 
@@ -440,19 +447,18 @@ pub fn scan_status_receipts(
     exclude: impl Fn(&Uuid) -> bool,
 ) -> ReceiptScan {
     let (mut unresolved, mut resolved) = (BTreeMap::new(), BTreeMap::new());
-    let mut unresolved_count = 0;
+    let mut omitted_unresolved = Vec::new();
     let error = scan_receipts(state, |saved| {
         if !exclude(&saved.id) {
             if matches!(saved.outcome, Outcome::Uncollected) {
-                unresolved_count += 1;
-                keep_latest(&mut unresolved, unresolved_limit, saved);
+                omitted_unresolved.extend(keep_latest(&mut unresolved, unresolved_limit, saved));
             } else {
-                keep_latest(&mut resolved, recent_limit, saved);
+                let _ = keep_latest(&mut resolved, recent_limit, saved);
             }
         }
     });
     ReceiptScan {
-        omitted_unresolved: unresolved_count - unresolved.len(),
+        omitted_unresolved,
         unresolved: unresolved.into_values().collect(),
         resolved: resolved.into_values().collect(),
         ok: error.is_none(),

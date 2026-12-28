@@ -1015,7 +1015,7 @@ impl StatusReport {
                 ActionPermission::Explain,
             ],
             workloads,
-            omitted_unresolved_receipts: scan.omitted_unresolved,
+            omitted_unresolved_receipts: scan.omitted_unresolved.len(),
             host_memory: None,
             recent,
         }
