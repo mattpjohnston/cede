@@ -2111,6 +2111,7 @@ echo 'PASS: adopted watcher released finished scope and restart after job finish
 # survive untouched and keep truthful uncollected receipts.
 start
 # 1. Main process exits after restart and before restart with SIGTERM-ignoring children.
+# shellcheck disable=SC2016 # The job shell expands these.
 "$bin" run --service --need-mib 80 -- sh -c '
   sh -c "trap \"\" TERM; echo \$\$ >\"$1/adopt-after.pid\"; exec sleep 30" _ "$1" &
   while ! test -f "$1/adopt-after-release"; do sleep .01; done
@@ -2138,6 +2139,7 @@ assert_dead "$(<adopt-after.pid)" "adopted leftover child after restart"
 ' >/dev/null
 "$bin" run --service --need-mib 80 -- true 2>after-adopt-after.err
 
+# shellcheck disable=SC2016 # The job shell expands these.
 "$bin" run --service --need-mib 80 -- sh -c '
   sh -c "trap \"\" TERM; echo \$\$ >\"$1/adopt-before.pid\"; exec sleep 30" _ "$1" &
   while ! test -f "$1/adopt-before-release"; do sleep .01; done
@@ -2265,6 +2267,7 @@ wait_for test -s adopt-reused-tid.info
 read -r reuse_worker_tid reuse_worker_ticks <adopt-reused-tid.info
 
 for reuse_case in normal tid; do
+  # shellcheck disable=SC2016 # The job shell expands these.
   "$bin" run --service --need-mib 8 -- sh -c '
     sh -c "trap \"\" TERM; echo \$\$ >\"\$1\"; exec sleep 30" _ "$1" &
     while ! test -f "$2"; do sleep .01; done
@@ -2303,6 +2306,7 @@ reuse_mt_pid=''
 # 5. Cancel during adopted cleanup sends no second SIGTERM round, refuses new
 # work from the stopping scope, lets the working sibling survive, and leaves the
 # uncollected receipt uncancelled.
+# shellcheck disable=SC2016 # The job shell expands these.
 "$bin" run --service --need-mib 8 -- sh -c '
   echo "$$" >"$1/adopt-cc-work.pid"
   while ! test -f "$1/adopt-cc-work-rel"; do sleep .01; done
@@ -2331,6 +2335,7 @@ echo "$$" >"$state/adopt-cc-child.pid"
 while :; do sleep 0.05; done
 SH
 chmod +x adopt-cc-child.sh
+# shellcheck disable=SC2016 # The job shell expands these.
 "$bin" run --service --need-mib 8 -- sh -c '
   "$1/adopt-cc-child.sh" "$2" "$1" &
   while ! test -f "$1/adopt-cc-main-rel"; do sleep .01; done
@@ -3251,6 +3256,7 @@ assert_no_frozen_scopes
 # Main exit while an adopted job is paused by the memory guard must clear the
 # guard hold right away so new work is not blocked during the teardown grace period.
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+# shellcheck disable=SC2016 # The job shell expands these.
 "$bin" run --service --need-mib 8 -- sh -c '
   sh -c "trap \"\" TERM; echo \$\$ >\"$1/guard-adexit-child.pid\"; exec sleep 30" _ "$1" &
   echo "$$" >"$1/guard-adexit-main.pid"
