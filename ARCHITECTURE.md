@@ -28,6 +28,19 @@ private Unix socket instead of the `systemd-run` command line so systemd does
 not expand variables in them. If any check fails, the helper exits without
 starting the command.
 
+Before starting a command, Cede raises `/proc/self/oom_score_adj` to `1000` in
+the helper process that replaces itself with the command, so child processes
+inherit `1000`. This applies to service jobs and to direct `cede run` with or
+without `--limit-mib`, and leaves the caller, `cede serve`, and `cede __guard`
+unchanged. Cede never lowers an existing score. If reading or writing the file
+fails, Cede starts the command anyway and writes one warning to the service log,
+or to stderr for a direct run. Raising `oom_score_adj` affects only the Linux
+kernel out-of-memory killer. `systemd-oomd` ignores `oom_score_adj` and kills
+eligible descendant cgroups by highest swap usage above 5% for swap limits, or
+by most reclaim activity for memory pressure. It honours `ManagedOOMPreference`
+only when a unit's cgroup belongs to root or to the same user as the monitored
+ancestor cgroup, so Cede cannot steer `systemd-oomd` on its own.
+
 The Linux reader checks each visible ancestor for both the `memory.max` hard
 limit and the `memory.high` throttle. Admission requires at least one finite
 `memory.max` hard limit in the visible tree, and creating a new scope preserves

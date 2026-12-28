@@ -985,7 +985,7 @@ fn supervise_direct(
         finish_launch_failed(state, &mut receipt, None)?;
         return Err(error);
     }
-    let env = match spec.env.map(|env| env.vars()).transpose() {
+    let env = match spec.env.as_ref().map(CallerEnv::vars).transpose() {
         Ok(env) => env,
         Err(error) => {
             finish_launch_failed(state, &mut receipt, None)?;
@@ -993,11 +993,27 @@ fn supervise_direct(
         }
     };
 
-    let mut command = Command::new(&spec.program);
-    command.args(&spec.args);
+    run_direct_exec(state, &mut receipt, spec, env)
+}
+
+fn run_direct_exec(
+    state: &Path,
+    receipt: &mut Receipt,
+    spec: LaunchSpec,
+    env: Option<Vec<(OsString, OsString)>>,
+) -> Result<u8> {
+    let exe =
+        std::env::current_exe().context("Cannot locate the Cede executable. Nothing started.")?;
+    let err_path = state.join(format!("cede-e-{}.err", receipt.id));
+    let mut command = Command::new(exe);
+    command
+        .args(["__exec", "--"])
+        .arg(&spec.program)
+        .args(&spec.args);
     if let Some(env) = env {
         command.env_clear().envs(env);
     }
+    command.env(scope::EXEC_ERR_ENV, &err_path);
     if let Some(pin) = &spec.dir_pin {
         // Resolve the child working directory through the pinned O_PATH fd so
         // a concurrent directory swap after verify_path cannot redirect spawn.
@@ -1016,14 +1032,20 @@ fn supervise_direct(
     let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
-            finish_launch_failed(state, &mut receipt, None)?;
+            finish_launch_failed(state, receipt, None)?;
             return Err(error).context("Cede could not launch the command.");
         }
     };
     let status = child
         .wait()
+        .inspect_err(|_| drop(fs::remove_file(&err_path)))
         .context("Cede lost the exit status. Check the command before you retry.")?;
-    finish_receipt(state, &mut receipt, status, None)
+    if let Ok(msg) = fs::read_to_string(&err_path) {
+        let _ = fs::remove_file(&err_path);
+        finish_launch_failed(state, receipt, None)?;
+        return Err(anyhow::anyhow!(msg)).context("Cede could not launch the command.");
+    }
+    finish_receipt(state, receipt, status, None)
 }
 
 pub fn status(state: &Path, recent_limit: Option<usize>) -> Result<StatusReport> {

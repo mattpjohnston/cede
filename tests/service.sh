@@ -4391,3 +4391,24 @@ test "$rc" = 75
 wait_for service_idle
 kill_owner
 echo 'PASS: service --wait queued behind a VM, cached its size by inode, retried failures, and started when it stopped'
+
+# Service jobs raise oom_score_adj to 1000 in the job and its child without
+# changing the service, guard, or caller, and log a write failure once.
+orig_oom=$(</proc/self/oom_score_adj); test "$orig_oom" -lt 1000
+oom_probe='import pathlib, subprocess; print(pathlib.Path("/proc/self/oom_score_adj").read_text().strip(), subprocess.check_output(["cat", "/proc/self/oom_score_adj"], text=True).strip())'
+(cd / && exec "$bin" serve) >owner.log 2>&1 &
+owner=$!
+wait_for grep -q 'ready' owner.log
+gpid=$(guard_pid_of "$owner")
+"$bin" run --service --need-mib 1 -- python3 -c "$oom_probe" >svc-oom.out 2>svc-oom.err && test "$(<svc-oom.out)" = '1000 1000'
+"$bin" run --service --need-mib 1 --limit-mib 16 -- python3 -c "$oom_probe" >svc-oom-scoped.out 2>svc-oom-scoped.err && test "$(<svc-oom-scoped.out)" = '1000 1000'
+test "$(<"/proc/$owner/oom_score_adj")" = "$orig_oom" && test "$(<"/proc/$gpid/oom_score_adj")" = "$orig_oom" && test "$(</proc/self/oom_score_adj)" = "$orig_oom" && if grep -Fq 'oom_score_adj' owner.log; then exit 1; fi
+wait_for service_idle; kill_owner
+(cd / && exec env CEDE_TEST_OOM_SCORE_ADJ_PATH="$state/missing/oom" "$bin" serve) >owner.log 2>&1 &
+owner=$!
+wait_for grep -q 'ready' owner.log
+for k in 1 2; do "$bin" run --service --need-mib 1 -- echo "ok$k" >"svc-oom-fail$k.out" 2>"svc-oom-fail$k.err" && test "$(<"svc-oom-fail$k.out")" = "ok$k"; done
+if grep -F 'oom_score_adj' svc-oom-fail1.err svc-oom-fail2.err; then exit 1; fi
+test "$(grep -Fc 'Could not raise oom_score_adj to 1000' owner.log)" = 1
+wait_for service_idle; kill_owner
+echo 'PASS: service jobs raise oom_score_adj to 1000 and log write failure once'

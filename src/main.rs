@@ -203,6 +203,11 @@ enum Action {
     },
     #[command(name = "__enter-scope", hide = true)]
     EnterScope,
+    #[command(name = "__exec", hide = true)]
+    Exec {
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<OsString>,
+    },
     #[command(name = "__guard", hide = true)]
     Guard,
 }
@@ -358,8 +363,13 @@ fn execute(json_out: &mut bool) -> Result<u8> {
         }
     };
     *json_out = wants_json(&cli.action);
-    if matches!(cli.action, Action::Guard) {
-        return execute_guard();
+    match &cli.action {
+        Action::Guard => return execute_guard(),
+        #[cfg(target_os = "linux")]
+        Action::Exec { command } => return linux::scope::exec_direct(command),
+        #[cfg(not(target_os = "linux"))]
+        Action::Exec { .. } => anyhow::bail!("The Linux launch helper requires Linux."),
+        _ => {}
     }
     let Some(state_root) = env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -437,7 +447,7 @@ fn execute(json_out: &mut bool) -> Result<u8> {
             #[cfg(not(target_os = "linux"))]
             anyhow::bail!("The Linux scope helper requires Linux.")
         }
-        Action::Guard => unreachable!(),
+        Action::Guard | Action::Exec { .. } => unreachable!(),
     }
 }
 

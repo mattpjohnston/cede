@@ -1385,7 +1385,7 @@ set -o errtrace
 trap 'report_failure "$LINENO"' ERR
 mkdir -p "$tdir" "$tdir/no-journal" "$tdir/spy-journal"
 export XDG_STATE_HOME="$tdir"
-oom_py='import pathlib; pathlib.Path("/proc/self/oom_score_adj").write_text("500"); b = bytearray(14 << 20); b[::4096] = b"1" * (len(b) // 4096)'
+oom_py='import pathlib; pathlib.Path("/proc/self/oom_score_adj").write_text("1000"); b = bytearray(14 << 20); b[::4096] = b"1" * (len(b) // 4096)'
 rid() { awk '/^cede: receipt / {print $3}' "$1"; }
 wait_path() { for _ in {1..2000}; do if test "$1" "$2"; then return 0; fi; sleep .01; done; return 1; }
 
@@ -1546,7 +1546,7 @@ if [[ -n $active_journal ]]; then
 fi
 vanish_case vanish-slow "$tdir/slow-journal:" "$oom_py" none job_limit 137
 # The same, when a child is killed and the job itself exits 0. Only the first three answers are empty.
-child_oom='import os, signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); pid = os.fork(); pid or (open("/proc/self/oom_score_adj", "w").write("500"), bytearray(b"1") * (14 << 20)); pid and os.waitpid(pid, 0)'
+child_oom='import os, signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); pid = os.fork(); pid or (open("/proc/self/oom_score_adj", "w").write("1000"), bytearray(b"1") * (14 << 20)); pid and os.waitpid(pid, 0)'
 printf '5\n' >"$tdir/late-calls"
 vanish_case vanish-late-child "$tdir/late-journal:" "$child_oom" none job_limit 0
 rm -f "$tdir/archive-calls"
@@ -1569,7 +1569,7 @@ vanish_case vanish-nojournal "$tdir/no-journal:" "$oom_py" none none 137
 # These idle processes are its next choice, so it does not take an innocent job.
 # Use the highest scores, because GitHub's runner starts every step at 500.
 decoys=()
-for _ in 1 2 3 4 5 6; do sh -c 'echo 900 >/proc/self/oom_score_adj; exec sleep 60' & decoys+=($!); done
+for _ in 1 2 3 4 5 6; do sh -c 'echo 1000 >/proc/self/oom_score_adj; exec sleep 60' & decoys+=($!); done
 tsvc="$tdir/svc"
 mkdir -p "$tsvc"
 export XDG_STATE_HOME="$tsvc"
@@ -1585,7 +1585,7 @@ cleanup_tsvc() {
 }
 trap cleanup_tsvc EXIT
 for _ in {1..400}; do if grep -q ready "$tsvc/owner.log"; then break; fi; sleep .01; done
-"$bin" run --service --need-mib 4 -- python3 -c "import pathlib, time; pathlib.Path('$tsvc/sib-ready').touch(); [time.sleep(0.01) for _ in iter(lambda: not pathlib.Path('$tsvc/sib-rel').exists(), False)]" 2>"$tsvc/sib.err" &
+"$bin" run --service --need-mib 4 -- sh -c 'touch "$1"; while ! test -e "$2"; do sleep .01; done' _ "$tsvc/sib-ready" "$tsvc/sib-rel" 2>"$tsvc/sib.err" &
 sib_pid=$!
 wait_path -e "$tsvc/sib-ready"
 "$bin" run --service --need-mib 1 -- sh -c "echo \$\$ >'$tsvc/k9sib.pid'; sleep 20" 2>"$tsvc/k9sib.err" &
@@ -1810,3 +1810,18 @@ printf '%s\0' /usr/bin/qemu-system-x86_64 -name box >"$fake/proc/7701/cmdline"
 grep -F 'Cede could not count virtual machine box.' "$st/bad.err" >/dev/null
 VMSCRIPT
 echo 'PASS: direct cede run refuses when a VM holds back memory and warns on unreadable VMs'
+
+# Direct runs raise oom_score_adj to 1000 in the job and its child without
+# changing the caller or Cede client process, and warn once if the write fails.
+oom_state="$state/oom-state"; mkdir -p "$oom_state"
+oom_probe='import os, pathlib, subprocess; r = lambda p: pathlib.Path(p).read_text().strip(); print(r("/proc/self/oom_score_adj"), subprocess.check_output(["cat", "/proc/self/oom_score_adj"], text=True).strip(), r(f"/proc/{os.getppid()}/oom_score_adj"))'
+orig_oom=$(</proc/self/oom_score_adj); test "$orig_oom" -lt 1000
+"${scope[@]}" --unit="$unit-direct-oom" -- env XDG_STATE_HOME="$oom_state" "$bin" run --need-mib 1 -- python3 -c "$oom_probe" >"$oom_state/inh.out" 2>"$oom_state/inh.err"
+test "$(<"$oom_state/inh.out")" = "1000 1000 $orig_oom" && test "$(</proc/self/oom_score_adj)" = "$orig_oom"
+systemd-run --user --quiet --collect --scope --slice="$parent_slice" --unit="$unit-direct-oom-scoped" -p RuntimeMaxSec=20s -- env XDG_STATE_HOME="$oom_state" "$bin" run --need-mib 1 --limit-mib 16 -- python3 -c "$oom_probe" >"$oom_state/scoped.out" 2>"$oom_state/scoped.err"
+test "$(<"$oom_state/scoped.out")" = "1000 1000 $orig_oom" && test "$(</proc/self/oom_score_adj)" = "$orig_oom" && if grep -Fq 'oom_score_adj' "$oom_state/inh.err" "$oom_state/scoped.err"; then exit 1; fi
+"${scope[@]}" --unit="$unit-direct-oom-fail" -- env XDG_STATE_HOME="$oom_state" CEDE_TEST_OOM_SCORE_ADJ_PATH="$oom_state/missing/oom" "$bin" run --need-mib 1 -- echo ok >"$oom_state/inh-fail.out" 2>"$oom_state/inh-fail.err"
+test "$(<"$oom_state/inh-fail.out")" = ok && grep -Fq 'Could not raise oom_score_adj to 1000' "$oom_state/inh-fail.err"
+systemd-run --user --quiet --collect --scope --slice="$parent_slice" --unit="$unit-direct-oom-scoped-fail" -p RuntimeMaxSec=20s -- env XDG_STATE_HOME="$oom_state" CEDE_TEST_OOM_SCORE_ADJ_PATH="$oom_state/missing/oom" "$bin" run --need-mib 1 --limit-mib 16 -- echo ok >"$oom_state/scoped-fail.out" 2>"$oom_state/scoped-fail.err"
+test "$(<"$oom_state/scoped-fail.out")" = ok && grep -Fq 'Could not raise oom_score_adj to 1000' "$oom_state/scoped-fail.err"
+echo 'PASS: direct cede run raises oom_score_adj to 1000 in jobs and children and warns on failure'

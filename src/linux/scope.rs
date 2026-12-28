@@ -23,15 +23,20 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
     fs,
-    io::{IoSlice, IoSliceMut},
+    io::{IoSlice, IoSliceMut, Write},
     mem::MaybeUninit,
     num::NonZeroU64,
     os::{
         fd::{AsFd, OwnedFd},
-        unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -41,6 +46,8 @@ const GO: u8 = 1;
 const GO_WITH_ENV: u8 = 2;
 const ABORT: u8 = 0;
 const SCOPE_SOCK_ENV: &str = "CEDE_SCOPE_SOCK";
+pub(super) const EXEC_ERR_ENV: &str = "CEDE_EXEC_ERR";
+const JOB_OOM_SCORE_ADJ: i32 = 1000;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct CallerLimit {
@@ -213,6 +220,7 @@ enum ScopeLaunchError {
         message: String,
         memory: Box<Memory>,
     },
+    OomScoreWarning(String),
 }
 
 pub enum ScopeOutcome {
@@ -843,7 +851,23 @@ impl PreparedScope {
         .context("Cede lost contact with the scope launcher before starting the command.")?;
         drop(env);
         let mut buf = vec![0u8; MAX_SCOPE_PACKET];
-        match rustix::io::read(&sock, &mut buf[..]) {
+        let mut oom_warned = false;
+        let read = loop {
+            match rustix::io::read(&sock, &mut buf[..]) {
+                Ok(count) if count > 0 && !oom_warned => {
+                    if let Ok(ScopeLaunchError::OomScoreWarning(detail)) =
+                        serde_json::from_slice::<ScopeLaunchError>(&buf[..count])
+                    {
+                        oom_warned = true;
+                        warn_oom_score_adj_once(&detail);
+                        continue;
+                    }
+                    break Ok(count);
+                }
+                other => break other,
+            }
+        };
+        match read {
             Ok(0) => {
                 // The CLOEXEC socket closed without an error packet: either exec
                 // replaced the helper or an external signal ended it before exec.
@@ -857,6 +881,7 @@ impl PreparedScope {
                         Ok(ScopeLaunchError::MemoryRecheck { message, memory }) => {
                             (message, Some(memory))
                         }
+                        Ok(ScopeLaunchError::OomScoreWarning(detail)) => (detail, None),
                         Err(_) => (String::from_utf8_lossy(&buf[..count]).into_owned(), None),
                     };
                 drop(sock);
@@ -1113,6 +1138,49 @@ fn exec_command(program: &OsStr, args: &[OsString], env: Option<&CallerEnv>) -> 
     command.env_remove(SCOPE_SOCK_ENV).args(args).exec().into()
 }
 
+fn raise_oom_score_adj_at(path: &Path) -> Result<()> {
+    let current = fs::read_to_string(path)?.trim().parse::<i32>()?;
+    if current < JOB_OOM_SCORE_ADJ {
+        let mut file = fs::File::options().write(true).truncate(true).open(path)?;
+        file.write_all(format!("{JOB_OOM_SCORE_ADJ}\n").as_bytes())?;
+    }
+    Ok(())
+}
+
+fn raise_oom_score_adj() -> Result<()> {
+    let path = std::env::var_os("CEDE_TEST_OOM_SCORE_ADJ_PATH")
+        .map_or_else(|| PathBuf::from("/proc/self/oom_score_adj"), PathBuf::from);
+    raise_oom_score_adj_at(&path)
+}
+
+fn warn_oom_score_adj_once(detail: &str) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        crate::stderr::write_line(format_args!(
+            "cede: Could not raise oom_score_adj to {JOB_OOM_SCORE_ADJ}. Starting the command anyway. {detail}"
+        ));
+    }
+}
+
+pub fn exec_direct(command: &[OsString]) -> Result<u8> {
+    let (program, args) = command.split_first().context("missing command")?;
+    let err_path = std::env::var_os(EXEC_ERR_ENV)
+        .map(PathBuf::from)
+        .context("Cede did not receive the launch error path.")?;
+    if let Err(error) = raise_oom_score_adj() {
+        warn_oom_score_adj_once(&format!("{error:#}"));
+    }
+    let error = Command::new(program)
+        .env_remove(EXEC_ERR_ENV)
+        .args(args)
+        .exec();
+    let mut f = fs::File::options();
+    if let Ok(mut file) = f.write(true).create_new(true).mode(0o600).open(&err_path) {
+        let _ = write!(file, "{error}");
+    }
+    Ok(1)
+}
+
 pub fn enter_scope() -> Result<u8> {
     let sock_path = std::env::var_os(SCOPE_SOCK_ENV)
         .map(PathBuf::from)
@@ -1199,6 +1267,13 @@ pub fn enter_scope() -> Result<u8> {
         .iter()
         .map(|a| OsString::from(OsStr::from_bytes(a)))
         .collect();
+    if let Err(error) = raise_oom_score_adj()
+        && let Ok(payload) =
+            serde_json::to_vec(&ScopeLaunchError::OomScoreWarning(format!("{error:#}")))
+        && payload.len() <= MAX_SCOPE_PACKET
+    {
+        let _ = net::send(&sock, &payload, SendFlags::NOSIGNAL);
+    }
     let error = exec_command(&program, &args, env.as_ref());
     let _ = net::send(&sock, format!("{error:#}").as_bytes(), SendFlags::NOSIGNAL);
     Ok(1)
@@ -1208,6 +1283,25 @@ pub fn enter_scope() -> Result<u8> {
 mod tests {
     use super::*;
     use crate::receipt::GroupLimit;
+
+    #[test]
+    fn raise_oom_score_adj_never_lowers_and_errors_without_creating() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("oom_score_adj");
+        for (before, after) in [
+            ("0\n", "1000\n"),
+            ("1000\n", "1000\n"),
+            ("1001\n", "1001\n"),
+        ] {
+            fs::write(&path, before).unwrap();
+            raise_oom_score_adj_at(&path).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), after);
+        }
+        fs::write(&path, "bad\n").unwrap();
+        assert!(raise_oom_score_adj_at(&path).is_err());
+        let missing = dir.path().join("missing");
+        assert!(raise_oom_score_adj_at(&missing).is_err() && !missing.exists());
+    }
 
     #[test]
     fn can_preserve_limits_detects_throttled_delegated_scope_ancestor() {
