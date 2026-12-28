@@ -135,11 +135,13 @@ of a kill there is no `termination`.
 
 Cede serialises updates to the receipt directory. It writes a private temporary
 file, syncs it, renames it and syncs the directory. Only canonical lowercase
-hyphenated `<uuid>.json` regular files count as valid receipts. Cede never
-follows symlinks or opens non-regular entries. When space runs out, Cede
-removes the oldest completed records first and leaves unresolved, damaged,
-unsupported, and non-regular entries untouched. If 256 records remain after
-pruning completed ones, Cede refuses the new launch.
+hyphenated `<uuid>.json` regular files count as valid receipts. On Linux, Cede
+opens receipt files with `O_NOFOLLOW` and `O_NONBLOCK` and checks the open
+descriptor, so it never follows symlinks or blocks on non-regular entries. On
+macOS and Windows, offline reads check file type before opening without those
+flags. When space runs out, Cede removes the oldest completed records first and
+leaves unresolved, damaged, unsupported, and non-regular entries untouched. If
+256 records remain after pruning completed ones, Cede refuses the new launch.
 
 When reading or saving a receipt, Cede checks the ID, schema, memory arithmetic
 and outcome. A consistent receipt does not prove who wrote it. Cede supports
@@ -275,8 +277,9 @@ as its children. If the scope is empty or gone with cgroupfs mounted, Cede holds
 nothing and starts. Cede never writes a new outcome or replays a command, and
 `inspect` and `explain` say the result was lost when the service stopped. If
 Cede cannot tell because of an unreadable cgroup, missing cgroupfs, non-scope
-boundary, wrong host or user, unsupported schema, non-regular entry, or bad
-JSON, it changes no receipt, names the file and what to do, and exits `1`. A second crash adopts surviving
+boundary, wrong host or user, unsupported schema, non-regular entry,
+non-canonical UUID filename, or bad JSON, it changes no receipt, names the file
+and what to do, and exits `1`. A second crash adopts surviving
 scopes again. A restart forgets which job submitted which, so cancelling an
 adopted job does not stop jobs it submitted before the crash. Cancel those by
 their own ID. An adopted job has also lost its client socket, so Cede keeps it

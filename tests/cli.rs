@@ -3952,3 +3952,32 @@ fn every_command_agrees_on_canonical_receipt_filenames() {
         }
     }
 }
+
+#[test]
+fn damaged_receipt_error_is_capped_in_status() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+
+    let giant_id = "91000000-0000-4000-8000-000000000001";
+    let mut payload = String::with_capacity(1_048_570);
+    payload.push_str("{\"uid\":\"");
+    for _ in 0..524_280 {
+        payload.push_str("\\\\");
+    }
+    payload.push_str("\"}");
+    assert_eq!(payload.len(), 1_048_570);
+    std::fs::write(dir.join(format!("{giant_id}.json")), payload).unwrap();
+
+    let out = run_cede(state.path(), &["status", "--json"]);
+    assert!(out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["receipt_scan_ok"], false);
+    let err = parsed["receipt_scan_error"].as_str().unwrap();
+    assert!(err.contains(giant_id), "{err}");
+    assert!(
+        err.chars().count() <= 300,
+        "expected capped error <= 300 chars, got {}",
+        err.chars().count()
+    );
+}

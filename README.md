@@ -55,11 +55,13 @@ stops new launches while running and starting workloads carry on, and
 time, staleness flag, enforced limits, and permitted actions. `inspect` includes
 the same live metadata under `view` for saved schema 3 receipts and active
 workloads. Cede supports only receipt schema 3 and treats only canonical
-lowercase hyphenated `<uuid>.json` regular files as receipts. It never follows
-symlinks or opens non-regular receipt entries. When Cede finds an older,
-damaged, or non-regular receipt entry, it reports the file without modifying or
-deleting it, `status` and `inspect` still show other valid receipts, and new
-runs still start while the store has room. `explain`
+lowercase hyphenated `<uuid>.json` regular files as receipts. On Linux, Cede
+never follows symlinks or blocks on non-regular receipt entries. On macOS and
+Windows, offline reads check that the path is a regular file before opening,
+without `O_NOFOLLOW` or `O_NONBLOCK`. When Cede finds an older, damaged, or
+non-regular receipt entry, it reports the file without modifying or deleting
+it, `status` and `inspect` still show other valid receipts, and new runs still
+start while the store has room. `explain`
 also reports check-time `headroom_bytes`, `reserved_bytes`,
 `reserved_used_bytes` when running jobs already use part of that, and
 `sampled_at_unix_ms`, and labels historical check-time limits separately from

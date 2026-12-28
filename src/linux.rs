@@ -448,7 +448,12 @@ pub(super) fn save(state: &Path, receipt: &Receipt) -> Result<()> {
     directory.lock()?;
     let target = receipt_path(state, receipt.id);
     let target_exists = match target.symlink_metadata() {
-        Ok(_) => true,
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(NonRegularReceipt { path: target }.into());
+            }
+            true
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error.into()),
     };

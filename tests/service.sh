@@ -26,7 +26,7 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" "$state/store-final-rel" 2>/dev/null || true
   if [[ -n ${to_gpid:-} ]]; then
     kill -CONT "$to_gpid" 2>/dev/null || true
   fi
@@ -3525,6 +3525,14 @@ grep -F "$fifo_rec_id.json" fifo-rec.err >/dev/null
 test -p "cede/$fifo_rec_id.json"
 rm "cede/$fifo_rec_id.json"
 
+# A non-canonical UUID filename must also refuse startup recovery untouched.
+upper_rec_file="cede/BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBB00.json"
+printf '{}\n' >"$upper_rec_file"
+expect_serve_refused upper-rec.err 1
+grep -F "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBB00.json" upper-rec.err >/dev/null
+test -f "$upper_rec_file"
+rm "$upper_rec_file"
+
 start
 "$bin" run --service --need-mib 1 -- true 2>store-seed.err
 store_seed_id=$(awk '/^cede: receipt / {print $3}' store-seed.err)
@@ -3618,6 +3626,60 @@ rc=0
 "$bin" inspect "$upper_id" 2>store-upper.err || rc=$?
 test "$rc" = 1
 rm -f "cede/BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBB01.json"
+
+# One damaged receipt whose serde error echoes ~1 MiB of escaped backslashes
+# must have its error capped so live status stays reachable.
+giant_err_id='22222222-2222-4222-8222-222222222209'
+python3 - "cede/$giant_err_id.json" <<'PYEOF'
+import pathlib, sys
+pathlib.Path(sys.argv[1]).write_text('{"uid":"' + '\\\\' * 524280 + '"}', encoding="utf-8")
+PYEOF
+"$bin" status --json | jq -e --arg g "$giant_err_id" '
+  .service_state == "running"
+  and .stale == false
+  and .receipt_scan_ok == false
+  and (.receipt_scan_error | contains($g))
+  and (.receipt_scan_error | length) <= 300
+' >/dev/null
+rm -f "cede/$giant_err_id.json"
+
+# Saving a final result must not replace a symlink, FIFO, or folder at that
+# receipt path.
+for kind in symlink fifo dir; do
+  rm -f store-final-ready store-final-rel store-final.err "$state/outside-final-target"
+  # shellcheck disable=SC2016
+  "$bin" run --service --need-mib 4 -- sh -c '
+    touch "$1/store-final-ready"
+    while ! test -f "$1/store-final-rel"; do sleep .01; done
+  ' _ "$state" 2>store-final.err &
+  client=$!
+  wait_for test -e store-final-ready
+  wait_for grep -q '^cede: receipt ' store-final.err
+  final_id=$(awk '/^cede: receipt / {print $3}' store-final.err)
+  rm -f "cede/$final_id.json"
+  case $kind in
+    symlink) ln -s "$state/outside-final-target" "cede/$final_id.json" ;;
+    fifo) mkfifo "cede/$final_id.json" ;;
+    dir) mkdir "cede/$final_id.json" ;;
+  esac
+  touch store-final-rel
+  rc=0
+  wait "$client" || rc=$?
+  client=''
+  test "$rc" = 1
+  grep -F 'The command ran. Cede could not save the result.' store-final.err >/dev/null
+  grep -F 'Expected a regular receipt file' store-final.err >/dev/null
+  case $kind in
+    symlink)
+      test -L "cede/$final_id.json"
+      test ! -e "$state/outside-final-target"
+      ;;
+    fifo) test -p "cede/$final_id.json" ;;
+    dir) test -d "cede/$final_id.json" ;;
+  esac
+  rm -rf "cede/$final_id.json"
+done
+"$bin" status --json | jq -e '.service_state == "running" and .total_reserved_bytes == 0' >/dev/null
 
 # 2,500 old unresolved receipts must not make live status report unreachable;
 # status reports running, real reserved memory, the live job, and omission count.

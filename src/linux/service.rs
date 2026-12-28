@@ -12,8 +12,9 @@ use super::{
 };
 use crate::{
     receipt::{
-        MAX_STATUS_UNRESOLVED, NonRegularReceipt, Receipt, UnsupportedSchema, now_unix_ms,
-        read_receipt_file_if_present, receipt_files, receipt_path, scan_receipts,
+        MAX_STATUS_UNRESOLVED, NonRegularReceipt, Receipt, UnsupportedSchema,
+        is_non_canonical_uuid_filename, now_unix_ms, read_receipt_file_if_present, receipt_files,
+        receipt_path, scan_receipts, truncate_scan_error,
     },
     view::{
         ActionPermission, CancelReport, GuardHealth, ServiceHealth, StatusReport, WorkloadView,
@@ -768,7 +769,7 @@ fn build_live_status(
                         } else {
                             format!("Receipt {} could not be validated. {error:#}", saved.id)
                         };
-                    (true, Some(detail))
+                    (true, Some(truncate_scan_error(&detail)))
                 }
             }
         },
@@ -1142,6 +1143,22 @@ fn check_recovery_in_root(
 ) -> Result<Vec<AdoptedJob>> {
     let directory = File::open(state)?;
     directory.lock()?;
+    let mut non_canonical: Vec<PathBuf> = fs::read_dir(state)?
+        .filter_map(|entry| match entry {
+            Ok(entry) if is_non_canonical_uuid_filename(&entry.file_name()) => {
+                Some(Ok(entry.path()))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    non_canonical.sort_unstable();
+    if let Some(path) = non_canonical.first() {
+        anyhow::bail!(
+            "Receipt file {} does not use a canonical lowercase hyphenated UUID filename. {RECOVERY_HINT}",
+            path.display()
+        );
+    }
     let listing = receipt_files(state)?;
     if let Some(bad) = listing.errors.first() {
         if bad.error.is::<NonRegularReceipt>() {
@@ -1691,9 +1708,8 @@ mod tests {
             &populated_scope,
         );
 
-        // Non-canonical UUID filenames are ignored by recovery, while a
-        // non-regular canonical <uuid>.json entry fails fast without following
-        // symlinks or opening FIFOs.
+        // Non-canonical UUID filenames and non-regular canonical <uuid>.json
+        // entries both refuse startup recovery without opening or changing them.
         let upper_id = Uuid::new_v4();
         let upper_scope = format!("{slice_dir}/cede-{upper_id}.scope");
         let upper_file =
@@ -1703,7 +1719,11 @@ mod tests {
             upper_id.hyphenated().to_string().to_uppercase()
         ));
         fs::rename(&upper_file, &upper_renamed).unwrap();
-        assert!(run_check(&service_cgroup).unwrap().is_empty());
+        let upper_err = run_check(&service_cgroup).err().unwrap().to_string();
+        assert!(
+            upper_err.contains(&upper_renamed.display().to_string()),
+            "{upper_err}"
+        );
         fs::remove_file(&upper_renamed).unwrap();
 
         let dir_entry = state_dir.path().join(format!("{}.json", Uuid::new_v4()));

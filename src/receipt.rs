@@ -19,6 +19,7 @@ pub const MAX_RECEIPTS: usize = 256;
 pub const MAX_STATUS_UNRESOLVED: usize = MAX_RECEIPTS;
 const MAX_RECEIPT_BYTES: u64 = 1024 * 1024;
 const MAX_SCAN_ERRORS: usize = 10;
+const MAX_SCAN_ERROR_CHARS: usize = 300;
 pub const CURRENT_SCHEMA: u8 = 3;
 pub const PAUSE_FILE: &str = "paused.json";
 
@@ -114,6 +115,34 @@ pub fn parse_receipt_filename(name: &OsStr) -> Option<Uuid> {
     let id = Uuid::parse_str(stem).ok()?;
     let mut buf = Uuid::encode_buffer();
     (id.hyphenated().encode_lower(&mut buf) == stem).then_some(id)
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_non_canonical_uuid_filename(name: &OsStr) -> bool {
+    let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".json")) else {
+        return false;
+    };
+    let Ok(id) = Uuid::parse_str(stem) else {
+        return false;
+    };
+    let mut buf = Uuid::encode_buffer();
+    id.hyphenated().encode_lower(&mut buf) != stem
+}
+
+pub fn truncate_scan_error(message: &str) -> String {
+    let mut indices = message.char_indices();
+    if let Some((cut, _)) = indices.nth(MAX_SCAN_ERROR_CHARS) {
+        let end = message[..cut]
+            .char_indices()
+            .nth(MAX_SCAN_ERROR_CHARS.saturating_sub(3))
+            .map_or(cut, |(i, _)| i);
+        let mut shortened = String::with_capacity(end + 3);
+        shortened.push_str(&message[..end]);
+        shortened.push_str("...");
+        shortened
+    } else {
+        message.to_owned()
+    }
 }
 
 pub fn parse_receipt_file(path: &Path, id: Uuid, bytes: &[u8]) -> Result<Receipt> {
@@ -359,16 +388,20 @@ fn format_scan_errors(errors: &[String]) -> Option<String> {
     if errors.is_empty() {
         return None;
     }
-    if errors.len() <= MAX_SCAN_ERRORS {
-        return Some(errors.join(" "));
+    let shown: Vec<String> = errors
+        .iter()
+        .take(MAX_SCAN_ERRORS)
+        .map(|err| truncate_scan_error(err))
+        .collect();
+    let mut joined = shown.join(" ");
+    if errors.len() > MAX_SCAN_ERRORS {
+        let omitted = errors.len() - MAX_SCAN_ERRORS;
+        let noun = if omitted == 1 { "error" } else { "errors" };
+        let _ = fmt::Write::write_fmt(
+            &mut joined,
+            format_args!(" Cede omitted {omitted} more receipt {noun}."),
+        );
     }
-    let omitted = errors.len() - MAX_SCAN_ERRORS;
-    let noun = if omitted == 1 { "error" } else { "errors" };
-    let mut joined = errors[..MAX_SCAN_ERRORS].join(" ");
-    let _ = fmt::Write::write_fmt(
-        &mut joined,
-        format_args!(" Cede omitted {omitted} more receipt {noun}."),
-    );
     Some(joined)
 }
 
