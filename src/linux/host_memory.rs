@@ -1,0 +1,481 @@
+//! Read-only whole-host memory breakdown for Linux `cede status`.
+use crate::receipt::BoundaryKind;
+use crate::view::{
+    HOST_MEMORY_GROUP_MIN_BYTES, HostMemoryFiles, HostMemoryGroup, HostMemoryLeaf as Leaf,
+    HostMemoryMount, HostMemoryReport, HostMemorySwap, HostMemoryTotals, HostMemoryUnreadable,
+    WorkloadView,
+};
+use rustix::fs::{Mode, OFlags, open};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use std::{cmp::Ordering, sync::mpsc, thread};
+use uuid::Uuid;
+
+type DirList = (Vec<(String, PathBuf)>, bool);
+
+fn test_root() -> (PathBuf, Option<Value>) {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("CEDE_TEST_HOST_MEMORY_ROOT").map(PathBuf::from) {
+        let parsed = fs::read_to_string(dir.join("test.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Value::Null);
+        return (dir, Some(parsed));
+    }
+    (PathBuf::from("/"), None)
+}
+
+pub fn read_host_memory(workloads: &[WorkloadView]) -> HostMemoryReport {
+    let scopes: HashSet<String> = workloads
+        .iter()
+        .filter_map(|w| match w.boundary.as_ref() {
+            Some(b) if b.kind == BoundaryKind::CreatedScope => Some(b.cgroup.clone()),
+            _ => None,
+        })
+        .collect();
+    let (root, cfg) = test_root();
+    let ms = |k| cfg.as_ref().and_then(|v| v.get(k)?.as_u64());
+    let budget = Duration::from_millis(ms("budget_ms").unwrap_or(200));
+    let delay = ms("delay_ms").unwrap_or(0);
+    let (tx, rx) = mpsc::channel();
+    let ok = thread::Builder::new().spawn(move || {
+        let deadline = Instant::now() + budget * 4 / 5;
+        if delay > 0 {
+            thread::sleep(Duration::from_millis(delay));
+        }
+        let sc = Scanner {
+            root: &root,
+            scopes: &scopes,
+            cfg: cfg.as_ref(),
+            deadline,
+            trunc: false,
+            cede: HostMemoryTotals::ZERO,
+            groups: Vec::new(),
+            bad: Vec::new(),
+        };
+        let _ = tx.send(sc.collect());
+    });
+    match ok.map(|_| rx.recv_timeout(budget)) {
+        Ok(Ok(report)) => report,
+        Ok(Err(mpsc::RecvTimeoutError::Timeout)) => HostMemoryReport {
+            truncated: true,
+            error: Some("Host memory check stopped at 200 ms.".into()),
+            ..Default::default()
+        },
+        _ => HostMemoryReport {
+            error: Some("Host memory reader failed.".into()),
+            ..Default::default()
+        },
+    }
+}
+
+fn read_small(path: &Path) -> io::Result<String> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = open(path, flags, Mode::empty()).map_err(io::Error::from)?;
+    let mut buf = Vec::new();
+    File::from(fd).take(4 * 1024 * 1024).read_to_end(&mut buf)?;
+    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn add_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    Some(a?.saturating_add(b?))
+}
+
+fn sub_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    Some(a?.saturating_sub(b?))
+}
+
+fn esc(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() {
+            let _ = write!(out, "\\u{{{:x}}}", u32::from(ch));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn unesc_hex(raw: &str) -> String {
+    let (mut out, bytes, mut idx) = (Vec::with_capacity(raw.len()), raw.as_bytes(), 0);
+    while idx < bytes.len() {
+        if let Some(&[b'\\', b'x', hi, lo]) = bytes.get(idx..idx + 4)
+            && let Ok(hx) = std::str::from_utf8(&[hi, lo])
+            && let Ok(val) = u8::from_str_radix(hx, 16)
+            && (0x20..0x7F).contains(&val)
+        {
+            out.push(val);
+            idx += 4;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn rank(entry: &Leaf) -> u64 {
+    let pv = entry.private_bytes.unwrap_or(0);
+    pv.saturating_add(entry.swap_including_files_bytes.unwrap_or(0))
+}
+
+fn cmp_entry(a: &Leaf, b: &Leaf) -> Ordering {
+    (rank(b), &a.cgroup).cmp(&(rank(a), &b.cgroup))
+}
+
+struct Scanner<'a> {
+    root: &'a Path,
+    scopes: &'a HashSet<String>,
+    cfg: Option<&'a Value>,
+    deadline: Instant,
+    trunc: bool,
+    cede: HostMemoryTotals,
+    groups: Vec<HostMemoryGroup>,
+    bad: Vec<HostMemoryUnreadable>,
+}
+
+impl Scanner<'_> {
+    fn err(&mut self, rel: &str, err: &io::Error) {
+        if err.kind() != io::ErrorKind::NotFound {
+            let (path, error) = (esc(rel), err.to_string());
+            self.bad.push(HostMemoryUnreadable { path, error });
+        }
+    }
+
+    fn read_swap(&self, mem: &HashMap<&str, u64>, mem_ok: bool) -> HostMemorySwap {
+        let total_bytes = mem.get("SwapTotal").copied();
+        let used_bytes = sub_opt(total_bytes, mem.get("SwapFree").copied());
+        let swaps = read_small(&self.root.join("proc/swaps")).ok();
+        let (mut orig, mut ram, mut ok) = (0u64, 0u64, mem_ok && swaps.is_some());
+        let parse = |s: Option<&str>| s?.parse::<u64>().ok();
+        for ln in swaps.as_deref().unwrap_or("").lines().skip(1) {
+            let dev = ln.split_whitespace().next().unwrap_or("");
+            if let Some(num) = dev.strip_prefix("/dev/zram")
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+            {
+                let mm = read_small(&self.root.join(format!("sys/block/zram{num}/mm_stat"))).ok();
+                let mut it = mm.as_deref().unwrap_or("").split_whitespace();
+                if let (Some(d_orig), Some(d_ram)) = (parse(it.next()), parse(it.nth(1))) {
+                    orig = orig.saturating_add(d_orig);
+                    ram = ram.saturating_add(d_ram);
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        let zv = |k| mem.get(k).copied().unwrap_or(0);
+        HostMemorySwap {
+            total_bytes,
+            used_bytes,
+            compressed_orig_bytes: ok.then(|| orig.saturating_add(zv("Zswapped"))),
+            compressed_ram_bytes: ok.then(|| ram.saturating_add(zv("Zswap"))),
+            outside_live_groups_bytes: None,
+        }
+    }
+
+    fn read_files(&mut self, mem: &HashMap<&str, u64>) -> HostMemoryFiles {
+        let mut fi = HostMemoryFiles {
+            in_ram_bytes: mem.get("Shmem").copied(),
+            ..Default::default()
+        };
+        let Ok(text) = read_small(&self.root.join("proc/self/mountinfo")) else {
+            return fi;
+        };
+        let (mut seen, mut total) = (HashSet::new(), 0u64);
+        for ln in text.lines() {
+            if Instant::now() >= self.deadline {
+                self.trunc = true;
+                break;
+            }
+            if let Some((left, right)) = ln.split_once(" - ")
+                && let Some(fs_ty @ ("tmpfs" | "ramfs")) = right.split(' ').next()
+                && let mut lp = left.split(' ')
+                && let (Some(dev), Some(raw_mp)) = (lp.nth(2), lp.nth(1))
+                && seen.insert(dev)
+            {
+                let mp = raw_mp.replace("\\040", " ").replace("\\011", "\t");
+                let mp = mp.replace("\\012", "\n").replace("\\134", "\\");
+                let path = esc(&mp);
+                let res = if fs_ty == "ramfs" {
+                    Err("ramfs reports no size.".into())
+                } else if let Some(val) = self.cfg {
+                    let ent = &val["statvfs"][&mp];
+                    if let Some(err) = ent["error"].as_str() {
+                        Err(err.into())
+                    } else {
+                        ent["used_bytes"]
+                            .as_u64()
+                            .zip(ent["total_bytes"].as_u64())
+                            .ok_or_else(|| "missing".into())
+                    }
+                } else {
+                    rustix::fs::statvfs(mp.as_str())
+                        .map_err(|err| err.to_string())
+                        .and_then(|st| {
+                            let unit = if st.f_frsize > 0 {
+                                st.f_frsize
+                            } else {
+                                st.f_bsize
+                            };
+                            if unit == 0 || st.f_blocks == 0 {
+                                return Err("Zero total blocks.".into());
+                            }
+                            let mul = |cnt| {
+                                u64::try_from(u128::from(cnt) * u128::from(unit))
+                                    .unwrap_or(u64::MAX)
+                            };
+                            let tot = mul(st.f_blocks);
+                            Ok((mul(st.f_blocks.saturating_sub(st.f_bfree)).min(tot), tot))
+                        })
+                };
+                match res {
+                    Ok((used_bytes, total_bytes)) => {
+                        total = total.saturating_add(used_bytes);
+                        if used_bytes > 0 {
+                            fi.mounts.push(HostMemoryMount {
+                                path,
+                                used_bytes,
+                                total_bytes,
+                            });
+                        }
+                    }
+                    Err(error) => fi
+                        .unreadable_mounts
+                        .push(HostMemoryUnreadable { path, error }),
+                }
+            }
+        }
+        fi.mounts
+            .sort_by(|a, b| (b.used_bytes, &a.path).cmp(&(a.used_bytes, &b.path)));
+        fi.tmpfs_used_bytes = (!self.trunc && fi.unreadable_mounts.is_empty()).then_some(total);
+        fi
+    }
+
+    fn read_entry(&mut self, dir: &Path, rel: &str, name: String) -> Option<Leaf> {
+        let stat = read_small(&dir.join("memory.stat"))
+            .map_err(|e| self.err(rel, &e))
+            .ok()?;
+        let pv = stat
+            .lines()
+            .find_map(|ln| ln.strip_prefix("anon ")?.trim().parse().ok());
+        let sw = read_small(&dir.join("memory.swap.current"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        Some(Leaf {
+            name,
+            cgroup: esc(rel),
+            private_bytes: pv,
+            swap_including_files_bytes: sw,
+        })
+    }
+
+    fn list(&mut self, dir: &Path, rel: &str) -> Option<DirList> {
+        if Instant::now() >= self.deadline {
+            self.trunc = true;
+            return None;
+        }
+        let (mut dirs, mut has_stat) = (Vec::new(), false);
+        for entry in fs::read_dir(dir)
+            .map_err(|e| self.err(rel, &e))
+            .ok()?
+            .flatten()
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "memory.stat" {
+                has_stat = true;
+            } else if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                dirs.push((name, entry.path()));
+            }
+        }
+        Some((dirs, has_stat))
+    }
+
+    fn leaves(&mut self, dir: &Path, rel: &str, lrel: &str, listed: DirList, out: &mut Vec<Leaf>) {
+        let (dirs, has_stat) = listed;
+        let mut had_kid = false;
+        for (name, path) in dirs {
+            let (crel, bad_n) = (format!("{rel}/{name}"), self.bad.len());
+            if let Some((sd, true)) = self.list(&path, &crel) {
+                had_kid = true;
+                let next = [lrel, &name].join("/").trim_start_matches('/').to_owned();
+                self.leaves(&path, &crel, &next, (sd, true), out);
+            } else if self.bad.len() > bad_n {
+                had_kid = true;
+            }
+            if self.trunc {
+                return;
+            }
+        }
+        if has_stat
+            && !had_kid
+            && let Some(lf) = self.read_entry(dir, rel, esc(&unesc_hex(lrel)))
+        {
+            if !lrel.is_empty() && self.scopes.contains(rel) {
+                self.cede.add_entry(&lf);
+            } else {
+                out.push(lf);
+            }
+        }
+    }
+
+    fn walk(&mut self, dir: &Path, rel: &str, name: &str, in_vm: bool) -> bool {
+        let Some((dirs, has_stat)) = self.list(dir, rel) else {
+            return false;
+        };
+        let is_slice = |s: &str| s.rsplit_once('.').is_some_and(|(_, ext)| ext == "slice");
+        if rel == "/" || is_slice(name) || dirs.iter().any(|(s, _)| is_slice(s)) {
+            let base = if rel == "/" { "" } else { rel };
+            for (cname, path) in dirs {
+                let crel = format!("{base}/{cname}");
+                self.walk(&path, &crel, &cname, in_vm || crel == "/machine.slice");
+                if self.trunc {
+                    break;
+                }
+            }
+            return true;
+        }
+        if !has_stat {
+            return true;
+        }
+        let cede_scope = name
+            .strip_prefix("cede-")
+            .and_then(|s| s.strip_suffix(".scope"))
+            .is_some_and(|s| Uuid::try_parse(s).is_ok_and(|u| u.hyphenated().to_string() == s));
+        if self.scopes.contains(rel) || cede_scope {
+            if let Some(lf) = self.read_entry(dir, rel, String::new()) {
+                self.cede.add_entry(&lf);
+            }
+            return true;
+        }
+        let (kind, entry, leaf_count, leaves) = if in_vm {
+            let dec = unesc_hex(name);
+            let vm = dec
+                .strip_prefix("machine-qemu-")
+                .or_else(|| dec.strip_prefix("machine-lxc-"))
+                .and_then(|s| s.strip_suffix(".scope")?.split_once('-'))
+                .filter(|(id, r)| {
+                    !id.is_empty() && !r.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+                });
+            let Some(ent) = self.read_entry(dir, rel, esc(vm.map_or(&dec, |(_, r)| r))) else {
+                return true;
+            };
+            ("vm", ent, 1, Vec::new())
+        } else {
+            let mut lfs = Vec::new();
+            self.leaves(dir, rel, "", (dirs, has_stat), &mut lfs);
+            if self.trunc || lfs.is_empty() {
+                return true;
+            }
+            let (mut sum, cnt) = (HostMemoryTotals::ZERO, lfs.len());
+            for lf in &lfs {
+                sum.add_entry(lf);
+            }
+            if cnt == 1 && lfs[0].name.is_empty() {
+                lfs.clear();
+            } else {
+                lfs.sort_by(cmp_entry);
+            }
+            let kind = match name.rsplit_once('.').map(|(_, ext)| ext) {
+                Some("scope") if name.starts_with("session-") => "session",
+                _ if rel.contains("/session.slice/") => "session",
+                Some("service") => "service",
+                Some("scope") => "scope",
+                _ => "other",
+            };
+            let ent = Leaf {
+                name: esc(&unesc_hex(name)),
+                cgroup: esc(rel),
+                private_bytes: sum.private_bytes,
+                swap_including_files_bytes: sum.swap_including_files_bytes,
+            };
+            (kind, ent, cnt, lfs)
+        };
+        self.groups.push(HostMemoryGroup {
+            kind: kind.into(),
+            entry,
+            leaf_count,
+            leaves,
+        });
+        true
+    }
+
+    fn collect(mut self) -> HostMemoryReport {
+        let raw = read_small(&self.root.join("proc/meminfo"));
+        let error = raw
+            .as_ref()
+            .err()
+            .map(|err| format!("Cannot read /proc/meminfo: {err}."));
+        let mut mem = HashMap::new();
+        for ln in raw.as_deref().unwrap_or("").lines() {
+            if let Some((key, rest)) = ln.split_once(':')
+                && let mut it = rest.split_whitespace()
+                && let Some(num) = it.next().and_then(|s| s.parse::<u64>().ok())
+                && let Some(val) = match it.next() {
+                    Some("kB") => num.checked_mul(1024),
+                    None => Some(num),
+                    _ => None,
+                }
+            {
+                mem.insert(key, val);
+            }
+        }
+        let total_bytes = mem.get("MemTotal").copied();
+        let available_bytes = mem.get("MemAvailable").copied();
+        let reserve_bytes = total_bytes.map(cede::host_reserve_bytes);
+        let in_use_bytes = sub_opt(total_bytes, available_bytes);
+        let swap = self.read_swap(&mem, raw.is_ok());
+        let files_in_memory = self.read_files(&mem);
+        let root_ok = self.walk(&self.root.join("sys/fs/cgroup"), "/", "", false);
+        if !root_ok && !self.trunc && self.bad.is_empty() {
+            let (path, error) = ("/".into(), "Cannot read /sys/fs/cgroup.".into());
+            self.bad.push(HostMemoryUnreadable { path, error });
+        }
+        self.groups.sort_by(|a, b| cmp_entry(&a.entry, &b.entry));
+        let mut rpt = HostMemoryReport {
+            total_bytes,
+            available_bytes,
+            reserve_bytes,
+            free_for_new_work_bytes: sub_opt(available_bytes, reserve_bytes),
+            in_use_bytes,
+            files_in_memory,
+            swap,
+            unreadable_groups: self.bad,
+            truncated: self.trunc,
+            error,
+            ..Default::default()
+        };
+        let (mut tot, mut rem) = (HostMemoryTotals::ZERO, HostMemoryTotals::ZERO);
+        for grp in self.groups {
+            tot.add_entry(&grp.entry);
+            if rank(&grp.entry) > HOST_MEMORY_GROUP_MIN_BYTES {
+                rpt.other_groups.groups.push(grp);
+            } else {
+                rem.add_entry(&grp.entry);
+            }
+        }
+        if root_ok && !self.trunc {
+            let lsw = add_opt(
+                self.cede.swap_including_files_bytes,
+                tot.swap_including_files_bytes,
+            );
+            rpt.swap.outside_live_groups_bytes = sub_opt(rpt.swap.used_bytes, lsw);
+            let pv = add_opt(self.cede.private_bytes, tot.private_bytes);
+            let fx = add_opt(
+                rpt.files_in_memory.in_ram_bytes,
+                rpt.swap.compressed_ram_bytes,
+            );
+            rpt.unaccounted_bytes = sub_opt(in_use_bytes, add_opt(pv, fx));
+            rpt.cede_jobs = self.cede;
+            rpt.other_groups.totals = tot;
+            rpt.other_groups.remaining = rem;
+        }
+        rpt
+    }
+}

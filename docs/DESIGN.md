@@ -17,8 +17,11 @@ from a fresh terminal without copying a UUID from stderr first.
 Respect the user's terminal font and colour scheme. Never rely on colour, ANSI
 art, or column position to convey state or permission. Print explicit units
 with human-readable MiB or GiB values alongside exact byte counts, and print
-relative age alongside exact Unix timestamps. Keep UUIDs, cgroup paths, and
-copyable commands plain without ligatures or decorative punctuation.
+relative age alongside exact Unix timestamps. In the whole-host memory block of
+`cede status`, use compact GiB, MiB, KiB, or byte units in text and keep exact
+byte counts in `status --json` so the block fits within 80 columns. Keep UUIDs,
+cgroup paths, and copyable commands plain without ligatures or decorative
+punctuation.
 
 ## Live views, future GUI, and web pages
 

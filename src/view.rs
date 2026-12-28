@@ -496,6 +496,287 @@ impl WorkloadView {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub const HOST_MEMORY_GROUP_MIN_BYTES: u64 = 64 * 1024 * 1024;
+const HOST_MEMORY_TEXT_GROUPS: usize = 5;
+const HOST_MEMORY_TEXT_LEAVES: usize = 3;
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct HostMemoryLeaf {
+    pub name: String,
+    pub cgroup: String,
+    pub private_bytes: Option<u64>,
+    /// Cgroup v2 `memory.swap.current`; includes swapped `tmpfs` and shared files.
+    pub swap_including_files_bytes: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct HostMemoryGroup {
+    pub kind: String,
+    #[serde(flatten)]
+    pub entry: HostMemoryLeaf,
+    pub leaf_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leaves: Vec<HostMemoryLeaf>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct HostMemoryTotals {
+    pub count: Option<usize>,
+    pub private_bytes: Option<u64>,
+    /// Sum of cgroup v2 `memory.swap.current`; includes swapped `tmpfs` and shared files.
+    pub swap_including_files_bytes: Option<u64>,
+}
+
+impl HostMemoryTotals {
+    pub const ZERO: Self = Self {
+        count: Some(0),
+        private_bytes: Some(0),
+        swap_including_files_bytes: Some(0),
+    };
+
+    pub fn add_entry(&mut self, e: &HostMemoryLeaf) {
+        let sum = |a: Option<u64>, b: Option<u64>| Some(a?.saturating_add(b?));
+        self.count = self.count.map(|n| n + 1);
+        self.private_bytes = sum(self.private_bytes, e.private_bytes);
+        self.swap_including_files_bytes = sum(
+            self.swap_including_files_bytes,
+            e.swap_including_files_bytes,
+        );
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct HostMemoryOtherGroups {
+    #[serde(flatten)]
+    pub totals: HostMemoryTotals,
+    pub groups: Vec<HostMemoryGroup>,
+    pub remaining: HostMemoryTotals,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct HostMemoryMount {
+    pub path: String,
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct HostMemoryUnreadable {
+    pub path: String,
+    pub error: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct HostMemoryFiles {
+    pub in_ram_bytes: Option<u64>,
+    pub tmpfs_used_bytes: Option<u64>,
+    pub mounts: Vec<HostMemoryMount>,
+    pub unreadable_mounts: Vec<HostMemoryUnreadable>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+// JSON fields carry explicit _bytes units (2026-12-28).
+#[allow(clippy::struct_field_names)]
+pub struct HostMemorySwap {
+    pub total_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+    pub compressed_orig_bytes: Option<u64>,
+    pub compressed_ram_bytes: Option<u64>,
+    pub outside_live_groups_bytes: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct HostMemoryReport {
+    pub total_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
+    pub reserve_bytes: Option<u64>,
+    pub free_for_new_work_bytes: Option<u64>,
+    pub in_use_bytes: Option<u64>,
+    pub cede_jobs: HostMemoryTotals,
+    pub other_groups: HostMemoryOtherGroups,
+    pub files_in_memory: HostMemoryFiles,
+    pub swap: HostMemorySwap,
+    pub unaccounted_bytes: Option<u64>,
+    pub unreadable_groups: Vec<HostMemoryUnreadable>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn compact_bytes(b: u64) -> String {
+    for (u, lbl) in [(1 << 30, "GiB"), (1 << 20, "MiB")] {
+        if b >= u {
+            let t = (u128::from(b) * 10 + u128::from(u) / 2) / u128::from(u);
+            return if t.is_multiple_of(10) {
+                format!("{} {lbl}", t / 10)
+            } else {
+                format!("{}.{} {lbl}", t / 10, t % 10)
+            };
+        }
+    }
+    if b >= 1024 {
+        format!("{} KiB", (u128::from(b) + 512) / 1024)
+    } else {
+        format!("{b} bytes")
+    }
+}
+
+fn opt_unit(val: Option<u64>, unit: &str, unk: &str) -> String {
+    val.map_or_else(|| unk.into(), |b| format!("{} {unit}", compact_bytes(b)))
+}
+
+fn fmt_ps(priv_b: Option<u64>, swap_b: Option<u64>) -> String {
+    let ps = priv_b.map_or_else(|| "unknown".into(), compact_bytes);
+    format!("{ps}, {}", opt_unit(swap_b, "swap", "unknown swap"))
+}
+
+fn s_if(cnt: usize) -> &'static str {
+    if cnt == 1 { "" } else { "s" }
+}
+
+fn fmt_leaf(f: &mut fmt::Formatter<'_>, pre: &str, lf: &HostMemoryLeaf) -> fmt::Result {
+    let ps = fmt_ps(lf.private_bytes, lf.swap_including_files_bytes);
+    let max = 80usize.saturating_sub(pre.len() + 2 + ps.len());
+    if lf.name.chars().count() > max && max >= 4 {
+        let cut: String = lf.name.chars().take(max - 3).collect();
+        return writeln!(f, "{pre}{cut}..., {ps}");
+    }
+    writeln!(f, "{pre}{}, {ps}", lf.name)
+}
+
+impl HostMemoryReport {
+    fn fmt_block(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (cb, cj, og) = (compact_bytes, &self.cede_jobs, &self.other_groups);
+        match (
+            self.free_for_new_work_bytes,
+            self.available_bytes,
+            self.reserve_bytes,
+        ) {
+            (Some(fr), Some(av), Some(rs)) => {
+                let (fr, av, rs) = (cb(fr), cb(av), cb(rs));
+                writeln!(
+                    f,
+                    "Host memory: {fr} free for new work ({av} available, {rs} reserve)."
+                )?;
+            }
+            _ => writeln!(f, "Host memory: free for new work is unknown.")?,
+        }
+        let tot = opt_unit(self.total_bytes, "RAM", "RAM total unknown");
+        let unacc = opt_unit(self.unaccounted_bytes, "unaccounted", "unaccounted unknown");
+        let cede = cj.count.zip(cj.private_bytes).map_or_else(
+            || "Cede jobs unknown".into(),
+            |(cnt, pv)| {
+                let ps = fmt_ps(Some(pv), cj.swap_including_files_bytes);
+                format!("{cnt} Cede job{} ({ps})", s_if(cnt))
+            },
+        );
+        let has_og = !og.groups.is_empty() || og.remaining.count.unwrap_or(0) > 0;
+        let suf = if has_og { " Other:" } else { "" };
+        writeln!(f, "{tot}: {cede}, {unacc}.{suf}")?;
+        let top = og.groups.len().min(HOST_MEMORY_TEXT_GROUPS);
+        for grp in &og.groups[..top] {
+            fmt_leaf(f, &format!("  {} ", grp.kind), &grp.entry)?;
+            if grp.leaves.len() > 1 {
+                for lf in grp.leaves.iter().take(HOST_MEMORY_TEXT_LEAVES) {
+                    fmt_leaf(f, "    ", lf)?;
+                }
+                if grp.leaves.len() > HOST_MEMORY_TEXT_LEAVES {
+                    let rest = &grp.leaves[HOST_MEMORY_TEXT_LEAVES..];
+                    let mut sum = HostMemoryTotals::ZERO;
+                    for lf in rest {
+                        sum.add_entry(lf);
+                    }
+                    let ps = fmt_ps(sum.private_bytes, sum.swap_including_files_bytes);
+                    let noun = if rest.len() == 1 { "leaf" } else { "leaves" };
+                    writeln!(f, "    {} other {noun}, {ps}", rest.len())?;
+                }
+            }
+        }
+        let extra = &og.groups[top..];
+        if !extra.is_empty() || og.remaining.count.unwrap_or(0) > 0 {
+            let mut rem = og.remaining.clone();
+            for grp in extra {
+                rem.add_entry(&grp.entry);
+            }
+            let cnt = rem.count.unwrap_or(extra.len());
+            let ps = fmt_ps(rem.private_bytes, rem.swap_including_files_bytes);
+            writeln!(f, "  {cnt} smaller group{}, {ps}", s_if(cnt))?;
+        }
+        self.fmt_files_and_swap(f)
+    }
+
+    fn fmt_files_and_swap(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (cb, fi, sw) = (compact_bytes, &self.files_in_memory, &self.swap);
+        let ram = opt_unit(fi.in_ram_bytes, "RAM", "unknown RAM");
+        let mut fline = format!("Files use {ram}. Tmpfs ");
+        if let Some(tot) = fi.tmpfs_used_bytes {
+            fline.push_str("holds ");
+            fline.push_str(&cb(tot));
+            for (idx, mnt) in fi.mounts.iter().take(3).enumerate() {
+                let sep = if idx == 0 { ": " } else { ", " };
+                let piece = format!("{sep}{} {}", mnt.path, cb(mnt.used_bytes));
+                if fline.chars().count() + piece.chars().count() < 80 {
+                    fline.push_str(&piece);
+                }
+            }
+        } else {
+            let cnt = fi.unreadable_mounts.len();
+            fline.push_str("total unknown");
+            if cnt > 0 {
+                let tail = format!(", {cnt} mount{} unreadable", s_if(cnt));
+                fline.push_str(&tail);
+            }
+        }
+        writeln!(f, "{fline}.")?;
+        match (sw.total_bytes, sw.used_bytes) {
+            (Some(0), _) => write!(f, "Swap is not enabled.")?,
+            (Some(tot), Some(used)) => {
+                let tail = match (sw.compressed_orig_bytes, sw.compressed_ram_bytes) {
+                    (Some(0), Some(0)) => " with no compressed swap.".into(),
+                    (Some(orig), Some(ram_b)) => {
+                        format!("; {} compressed takes {} RAM.", cb(orig), cb(ram_b))
+                    }
+                    _ => "; compressed swap RAM cost is unknown.".into(),
+                };
+                write!(f, "Swap uses {} of {}{tail}", cb(used), cb(tot))?;
+            }
+            _ => write!(f, "Swap usage is unknown.")?,
+        }
+        if let Some(out) = sw
+            .outside_live_groups_bytes
+            .filter(|&v| v > 0 && sw.total_bytes != Some(0))
+        {
+            let why = if self.unreadable_groups.is_empty() && !self.truncated {
+                "left from ended processes; files in /tmp are a common cause"
+            } else {
+                "outside readable live groups"
+            };
+            write!(f, "\n{} swap is {why}.", cb(out))?;
+        }
+        if self.truncated {
+            write!(
+                f,
+                "\nHost memory scan stopped at 200 ms; totals may be incomplete."
+            )?;
+        } else if let Some(err) = &self.error {
+            write!(f, "\n{err}")?;
+        }
+        if !self.unreadable_groups.is_empty() {
+            let (n, s) = (
+                self.unreadable_groups.len(),
+                s_if(self.unreadable_groups.len()),
+            );
+            write!(
+                f,
+                "\nCede could not read {n} cgroup{s}; unreadable RAM stays in unaccounted RAM."
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_zero_usize(value: &usize) -> bool {
     *value == 0
@@ -528,6 +809,8 @@ pub struct StatusReport {
     pub workloads: Vec<WorkloadView>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub omitted_unresolved_receipts: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory: Option<HostMemoryReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent: Option<Vec<WorkloadView>>,
 }
@@ -584,6 +867,7 @@ impl StatusReport {
             ],
             workloads,
             omitted_unresolved_receipts,
+            host_memory: None,
             recent,
         }
     }
@@ -989,6 +1273,10 @@ impl fmt::Display for StatusReport {
                 }
                 fmt_workload_view(f, w, now_ms)?;
             }
+        }
+        if let Some(host_memory) = &self.host_memory {
+            writeln!(f)?;
+            host_memory.fmt_block(f)?;
         }
         if let Some(recent) = &self.recent {
             if recent.is_empty() {
