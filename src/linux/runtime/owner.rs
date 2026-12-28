@@ -659,6 +659,10 @@ impl Owner {
                                 } else {
                                     None
                                 };
+                                let vms = meta
+                                    .reading
+                                    .as_ref()
+                                    .and_then(|reading| reading.memory.vms.clone());
                                 Self::wake_job(
                                     meta,
                                     JobCommand::Queued(QueueAnnouncement {
@@ -667,6 +671,7 @@ impl Owner {
                                         hold,
                                         deadline_unix_ms,
                                         binding_limit,
+                                        vms,
                                     }),
                                 );
                             }

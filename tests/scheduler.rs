@@ -28,6 +28,7 @@ fn pool(max: u64, cur: u64) -> Sample {
         total_memory_bytes: 200 * MIB,
         available_bytes: 200 * MIB,
         reserve_bytes: 0,
+        vm_held_bytes: 0,
         groups: vec![g],
         slot_free: true,
         scope_usage: BTreeMap::new(),
@@ -3260,4 +3261,21 @@ fn admitted_job_starts_when_late_reading_is_short_on_free_memory() {
             }
         )
     )));
+}
+
+#[test]
+fn vm_held_memory_queues_waiter_and_promotes_when_vm_stops() {
+    let mut d = Driver::default();
+    let mut s = pool(128 * MIB, 0);
+    (s.available_bytes, s.vm_held_bytes) = (120 * MIB, 80 * MIB);
+    d.submit(1, req(1, None, 60 * MIB, 5_000));
+    assert!(queued_as(
+        &d.reply(s.clone(), 1_000),
+        1,
+        WaitBlockReason::Memory
+    ));
+    let at = d.timer.expect("poll timer");
+    d.step(Event::TimerFired(at));
+    s.vm_held_bytes = 0;
+    assert!(prepared(&d.reply(s, at), 1));
 }

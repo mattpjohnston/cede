@@ -4371,3 +4371,48 @@ client=''
 rm -f cede/88000000-0000-4000-8000-*.json
 kill_owner
 echo 'PASS: bad receipt entries, non-canonical names, and 2,500 unresolved receipts handled safely'
+
+# Service --wait queues a job that fits MemAvailable when a VM holds back memory,
+# explains why, and promotes it once the VM stops.
+vm_fake="$state/svc-vm-fake"
+vm_scope="$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-win.scope"
+mkdir -p "$vm_fake/proc/7702" "$vm_scope/libvirt/emulator"
+printf 'MemTotal: 204800 kB\nMemAvailable: 122880 kB\n' >"$vm_fake/proc/meminfo"
+printf 'anon %d\nshmem 0\n' "$((10 * 1024 * 1024))" >"$vm_scope/memory.stat"
+printf '7702\n' >"$vm_scope/libvirt/emulator/cgroup.procs"
+printf '%s\0' /usr/bin/qemu-system-x86_64 -m 64M >"$vm_fake/proc/7702/cmdline"
+(cd / && exec env CEDE_TEST_HOST_MEMORY_ROOT="$vm_fake" "$bin" serve) >owner.log 2>&1 &
+owner=$!
+wait_for grep -q 'ready' owner.log
+rm -f vm-wait.err vm-wait.ran
+"$bin" run --service --need-mib 50 --wait 5s -- touch "$state/vm-wait.ran" 2>vm-wait.err &
+client=$!
+wait_for grep -q '^cede: queued ' vm-wait.err
+grep -F 'A running virtual machine may still use 54 MiB' vm-wait.err >/dev/null
+vm_qid=$(awk '/^cede: receipt / {print $3}' vm-wait.err)
+"$bin" explain "$vm_qid" | grep -F 'A running virtual machine may still use 54 MiB' >/dev/null
+test ! -e "$state/vm-wait.ran"
+# Service caches VM size by name and inode so removing cmdline keeps holding 54 MiB.
+rm -f "$vm_fake/proc/7702/cmdline"
+rc=0
+"$bin" run --service --need-mib 50 -- true 2>vm-cached.err || rc=$?
+test "$rc" = 75
+grep -F 'A running virtual machine may still use 54 MiB' vm-cached.err >/dev/null
+rm -rf "$vm_scope"
+wait "$client"
+client=''
+test -e "$state/vm-wait.ran"
+wait_for service_idle
+# New scope inode drops old cache; failed cmdline read is retried on next sample.
+mkdir -p "$vm_scope/libvirt/emulator"
+printf 'anon %d\nshmem 0\n' "$((10 * 1024 * 1024))" >"$vm_scope/memory.stat"
+printf '7702\n' >"$vm_scope/libvirt/emulator/cgroup.procs"
+"$bin" run --service --need-mib 16 -- true 2>vm-miss.err
+grep -F 'Cede could not count virtual machine win.' vm-miss.err >/dev/null
+printf '%s\0' /usr/bin/qemu-system-x86_64 -m 64M >"$vm_fake/proc/7702/cmdline"
+rc=0
+"$bin" run --service --need-mib 50 -- true 2>vm-retry.err || rc=$?
+test "$rc" = 75
+wait_for service_idle
+kill_owner
+echo 'PASS: service --wait queued behind a VM, cached its size by inode, retried failures, and started when it stopped'

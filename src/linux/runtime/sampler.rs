@@ -50,6 +50,7 @@ pub(super) fn to_scheduler_sample(
         total_memory_bytes: sample.total_memory_bytes,
         available_bytes: sample.memory.available_bytes,
         reserve_bytes: sample.memory.reserve_bytes,
+        vm_held_bytes: sample.memory.vm_held_bytes(),
         groups: sample
             .memory
             .limits
@@ -91,13 +92,14 @@ pub(super) fn sampler_loop(
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: Arc<RuntimeHealth>,
     disk_prober: &DiskProber,
+    vm_cache: &std::sync::Mutex<crate::linux::host_memory::VmSizeCache>,
 ) {
     sampler_loop_inner(
         state_dir,
         sampler_rx,
         owner_tx,
         health,
-        memory_with_cgroup_for_service,
+        || memory_with_cgroup_for_service(vm_cache),
         Some(disk_prober),
     );
 }

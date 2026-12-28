@@ -330,7 +330,11 @@ pub(super) fn read_cgroup_limits() -> Result<(String, Vec<GroupLimit>)> {
 }
 
 fn read_host_meminfo() -> Result<(u64, u64, u64)> {
-    let info = fs::read_to_string("/proc/meminfo")?;
+    let path = host_memory::test_root_path().map_or_else(
+        || PathBuf::from("/proc/meminfo"),
+        |r| r.join("proc/meminfo"),
+    );
+    let info = fs::read_to_string(path)?;
     let bytes = |key: &str| -> Result<u64> {
         let line = info
             .lines()
@@ -352,8 +356,12 @@ fn read_host_meminfo() -> Result<(u64, u64, u64)> {
 pub(super) fn observe_live_service_binding(
     limits: &[GroupLimit],
     active_reserved: Reserved,
+    vm_cache: &std::sync::Mutex<host_memory::VmSizeCache>,
 ) -> Option<BindingLimit> {
     let eff = effective_limits(limits)?;
+    // Only the sampler saves sizes. Status may finish later with an older VM list.
+    let mut vm_sizes = lock_vm_sizes(vm_cache).clone();
+    let vms = host_memory::read_vm_memory(Some(&mut vm_sizes));
     let (available_bytes, total_memory_bytes, reserve_bytes) = read_host_meminfo().ok()?;
     let mut mem = Memory {
         total_memory_bytes: Some(total_memory_bytes),
@@ -363,6 +371,7 @@ pub(super) fn observe_live_service_binding(
         cgroup_free_bytes: eff.free_bytes,
         reserved_bytes: 0,
         reserved_used_bytes: 0,
+        vms,
         headroom_bytes: 0,
         binding_limit: None,
         static_limit: None,
@@ -372,7 +381,11 @@ pub(super) fn observe_live_service_binding(
     mem.binding_limit
 }
 
-fn memory_with_cgroup_impl(allow_limit_mib: bool) -> Result<MemorySample> {
+fn memory_with_cgroup_impl(
+    allow_limit_mib: bool,
+    vm_cache: Option<&mut host_memory::VmSizeCache>,
+) -> Result<MemorySample> {
+    let vms = host_memory::read_vm_memory(vm_cache);
     let (available_bytes, total_memory_bytes, reserve_bytes) = read_host_meminfo()?;
     let (cgroup, limits) = read_cgroup_limits()?;
     let has_hard_limit = limits.iter().any(|g| g.max_bytes.is_some());
@@ -404,6 +417,7 @@ fn memory_with_cgroup_impl(allow_limit_mib: bool) -> Result<MemorySample> {
         cgroup_free_bytes: eff.free_bytes,
         reserved_bytes: 0,
         reserved_used_bytes: 0,
+        vms,
         headroom_bytes: 0,
         binding_limit: None,
         static_limit: None,
@@ -418,15 +432,28 @@ fn memory_with_cgroup_impl(allow_limit_mib: bool) -> Result<MemorySample> {
 }
 
 pub(super) fn memory_with_cgroup() -> Result<MemorySample> {
-    memory_with_cgroup_impl(true)
+    memory_with_cgroup_impl(true, None)
 }
 
-fn memory_with_cgroup_for_service() -> Result<MemorySample> {
-    memory_with_cgroup_impl(false)
+fn memory_with_cgroup_for_service(
+    vm_cache: &std::sync::Mutex<host_memory::VmSizeCache>,
+) -> Result<MemorySample> {
+    let mut vm_sizes = lock_vm_sizes(vm_cache).clone();
+    let sample = memory_with_cgroup_impl(false, Some(&mut vm_sizes));
+    *lock_vm_sizes(vm_cache) = vm_sizes;
+    sample
+}
+
+fn lock_vm_sizes(
+    vm_cache: &std::sync::Mutex<host_memory::VmSizeCache>,
+) -> std::sync::MutexGuard<'_, host_memory::VmSizeCache> {
+    vm_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn memory() -> Result<Memory> {
-    Ok(memory_with_cgroup_impl(false)?.memory)
+    Ok(memory_with_cgroup_impl(false, None)?.memory)
 }
 
 pub(super) fn try_acquire_shared_slot(state: &Path) -> Result<Option<File>> {
@@ -644,6 +671,13 @@ pub fn run(
             Outcome::Deferred { .. } | Outcome::Cancelled
         ) {
             crate::stderr::write_line(format_args!("{receipt}"));
+        } else if let Some(msg) = receipt
+            .memory
+            .vms
+            .as_deref()
+            .and_then(crate::receipt::VmMemory::uncounted_sentence)
+        {
+            crate::stderr::write_line(format_args!("cede: {msg}"));
         }
     })
 }

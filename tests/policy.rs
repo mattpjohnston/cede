@@ -35,6 +35,7 @@ fn admission_matches_the_capacity_contract() {
                     let budget = Budget {
                         available_bytes: available,
                         reserve_bytes: reserve,
+                        vm_held_bytes: 0,
                         cgroup_free_bytes: free,
                         shared_free_bytes: None,
                         reserved_bytes: reserved,
@@ -61,12 +62,30 @@ fn admission_matches_the_capacity_contract() {
             }
         }
     }
+    for (avail, res, vm, req, want) in [
+        (100, 15, 0, 85, Decision::Admit),
+        (100, 15, 50, 35, Decision::Admit),
+        (100, 15, 50, 36, Decision::InsufficientMemory),
+        (100, 15, u64::MAX, 1, Decision::InsufficientMemory),
+    ] {
+        let b = Budget {
+            available_bytes: avail,
+            reserve_bytes: res,
+            vm_held_bytes: vm,
+            cgroup_free_bytes: 100,
+            shared_free_bytes: None,
+            reserved_bytes: 0,
+            reserved_used_bytes: 0,
+        };
+        assert_eq!(b.decide(NonZeroU64::new(req).unwrap(), true), want);
+    }
 
     // Scoped budget: competing reservations subtract from shared limits only,
     // never from the newly created scope's private limit.
     let scoped = Budget {
         available_bytes: 500,
         reserve_bytes: 50,
+        vm_held_bytes: 0,
         cgroup_free_bytes: 47,
         shared_free_bytes: Some(100),
         reserved_bytes: 40,
@@ -271,6 +290,7 @@ fn wait_policy_refuses_impossible_requests_and_matches_immediate() {
                             let budget = Budget {
                                 available_bytes: avail,
                                 reserve_bytes: reserve,
+                                vm_held_bytes: 0,
                                 cgroup_free_bytes: free,
                                 shared_free_bytes: None,
                                 reserved_bytes: reserved,
@@ -496,6 +516,7 @@ fn cgroup_limits_count_memory_high_throttle_and_ancestors() {
     let incident_budget = Budget {
         available_bytes: 32_768 * mib,
         reserve_bytes: 4_096 * mib,
+        vm_held_bytes: 0,
         cgroup_free_bytes: incident.free_bytes,
         shared_free_bytes: None,
         reserved_bytes: 0,
@@ -552,6 +573,7 @@ fn cgroup_limits_count_memory_high_throttle_and_ancestors() {
     let scoped = Budget {
         available_bytes: 500,
         reserve_bytes: 50,
+        vm_held_bytes: 0,
         cgroup_free_bytes: 63,
         shared_free_bytes: Some(70),
         reserved_bytes: 20,
@@ -630,6 +652,7 @@ fn hold_hysteresis_and_disk_floor_rules() {
     let bdg = Budget {
         available_bytes: 100,
         reserve_bytes: 0,
+        vm_held_bytes: 0,
         cgroup_free_bytes: 100,
         shared_free_bytes: None,
         reserved_bytes: 0,

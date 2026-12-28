@@ -352,6 +352,7 @@ pub struct Runtime {
     sampler_tx: mpsc::Sender<SamplerMessage>,
     disk_prober: Arc<DiskProber>,
     health: Arc<RuntimeHealth>,
+    vm_cache: Arc<Mutex<super::host_memory::VmSizeCache>>,
     guard: Option<guard::GuardHandle>,
     guard_health: Arc<Mutex<Option<GuardHealth>>>,
     guard_done: Mutex<Option<mpsc::Receiver<()>>>,
@@ -390,6 +391,8 @@ impl Runtime {
         let sampler_dir = state_dir.clone();
         let disk_prober = Arc::new(DiskProber::new());
         let sampler_prober = Arc::clone(&disk_prober);
+        let vm_cache = Arc::new(Mutex::new(super::host_memory::VmSizeCache::new()));
+        let sampler_vm_cache = Arc::clone(&vm_cache);
         thread::Builder::new()
             .name("cede-sampler".to_owned())
             .spawn(move || {
@@ -399,6 +402,7 @@ impl Runtime {
                     &sampler_owner_tx,
                     sampler_health,
                     &sampler_prober,
+                    &sampler_vm_cache,
                 );
             })
             .context("Cannot start the sampler thread.")?;
@@ -456,6 +460,7 @@ impl Runtime {
             sampler_tx: test_sampler_tx,
             disk_prober,
             health,
+            vm_cache,
             guard: guard_handle,
             guard_health: shared_guard_health,
             guard_done: Mutex::new(guard_done_rx),
@@ -469,6 +474,10 @@ impl Runtime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(super) fn vm_cache(&self) -> &Mutex<super::host_memory::VmSizeCache> {
+        &self.vm_cache
     }
 
     pub fn wait_guard_stopped(&self, timeout: std::time::Duration) {
