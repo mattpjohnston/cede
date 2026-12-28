@@ -2579,7 +2579,10 @@ if label:
 n = 0
 while not rel_path.exists():
     n += 1
-    ticks_path.write_text(f"{n}\n")
+    # Replace the file in one step. A pause after a truncate would leave it empty.
+    next_path = ticks_path.with_suffix(".next")
+    next_path.write_text(f"{n}\n")
+    next_path.replace(ticks_path)
     time.sleep(0.02)
 if label:
     print(label, flush=True)
