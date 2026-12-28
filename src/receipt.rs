@@ -688,7 +688,7 @@ impl HoldRecord {
                 target: DiskTarget::WorkingDir,
                 ..
             } => "free disk space on the working directory filesystem",
-            Self::Pacing => "the post-hold start gap",
+            Self::Pacing => "its turn to start",
         }
     }
     pub fn sentence(&self, live: bool) -> String {

@@ -16,15 +16,22 @@ impl FromStr for JobId {
     type Err = &'static str;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        if let Ok(id) = Uuid::parse_str(input) {
-            return Ok(Self::Full(id));
+        let plain = input.bytes().all(|b| b.is_ascii_hexdigit());
+        // A misplaced hyphen can mean a missing digit, and so another job.
+        let hyphenated = input.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+        if plain || hyphenated {
+            if let Ok(id) = Uuid::parse_str(input) {
+                return Ok(Self::Full(id));
+            }
+            let short = input.replace('-', "").to_ascii_lowercase();
+            if (MIN_CHARS..32).contains(&short.len()) {
+                return Ok(Self::Short(short));
+            }
         }
-        let short = input.replace('-', "").to_ascii_lowercase();
-        if !(MIN_CHARS..32).contains(&short.len()) || !short.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err("Use a full job ID, or at least its first 8 characters.");
-        }
-        Ok(Self::Short(short))
+        Err("Use a job ID as Cede prints it, or at least its first 8 characters.")
     }
 }
 

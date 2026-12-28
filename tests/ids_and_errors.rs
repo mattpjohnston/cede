@@ -59,7 +59,13 @@ fn a_short_id_finds_one_job_and_never_guesses() {
     let (code, text) = cede(state.path(), &["inspect", "99999999"]);
     assert_eq!(code, Some(1));
     assert!(text.contains("cede status --recent"), "{text}");
-    for bad in ["21522c2", "21522c24x", "../../21522c24"] {
+    for bad in [
+        "21522c2",
+        "21522c24x",
+        "6bb9593-165b6",
+        "6bb9593165b6-",
+        "../../21522c24",
+    ] {
         assert_eq!(cede(state.path(), &["inspect", bad]).0, Some(2), "{bad}");
     }
     // A damaged receipt still counts, so a short ID cannot skip past it.
@@ -80,11 +86,12 @@ fn a_saved_pause_does_not_tell_you_to_lift_a_newer_one() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::fs::{Mode, OFlags, fcntl_getfl, fcntl_setfl};
     use rustix::net::sockopt::{Timeout, set_socket_timeout};
     use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
     use std::{
-        io::{Read, Write, pipe},
+        io::{PipeReader, Read, Write, pipe},
         os::{fd::OwnedFd, unix::process::ExitStatusExt},
         process::{Child, Stdio},
         thread::{self, sleep},
@@ -111,6 +118,7 @@ mod linux {
     /// Accept one request, and send one reply.
     fn answer(listener: &OwnedFd, reply: &str) -> OwnedFd {
         let conn = net::accept_with(listener, SocketFlags::CLOEXEC).unwrap();
+        set_socket_timeout(&conn, Timeout::Recv, Some(LIMIT)).unwrap();
         assert_ne!(rustix::io::read(&conn, &mut vec![0; 65536][..]), Ok(0));
         net::send(&conn, reply.as_bytes(), net::SendFlags::NOSIGNAL).unwrap();
         conn
@@ -121,6 +129,57 @@ mod linux {
         while !ready() {
             assert!(Instant::now() < deadline, "timed out");
             sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Read until the client closes the pipe, or has printed this many bytes.
+    fn read_up_to(reader: &mut PipeReader, limit: usize) -> String {
+        let mut text = Vec::new();
+        let timeout = Timespec::try_from(LIMIT).unwrap();
+        while text.len() < limit {
+            let mut ready = [PollFd::new(reader, PollFlags::IN)];
+            assert_eq!(poll(&mut ready, Some(&timeout)), Ok(1), "timed out");
+            let mut chunk = vec![0; limit.min(text.len() + 65536) - text.len()];
+            match reader.read(&mut chunk).unwrap() {
+                0 => break,
+                count => text.extend_from_slice(&chunk[..count]),
+            }
+        }
+        String::from_utf8(text).unwrap()
+    }
+
+    /// What a service says about the job named LOST.
+    fn live_view(changes: &Value) -> String {
+        let (_, text) = cede(seeded().path(), &["status", "--json"]);
+        let mut view = serde_json::from_str::<Value>(&text).unwrap()["workloads"][0].take();
+        for (key, value) in changes.as_object().unwrap() {
+            view[key] = value.clone();
+        }
+        json!({"Inspect": view}).to_string()
+    }
+
+    #[test]
+    fn a_waiting_job_is_cancelled_before_it_is_sent_again() {
+        for (permission, may_send_again) in [("cancel", true), ("inspect", false)] {
+            let state = seeded();
+            let listener = listen(state.path());
+            let view = live_view(&json!({
+                "state": "queued", "permissions": [permission],
+                "queue": {"queued_at_unix_ms": 1000, "wait_ms": 9000, "deadline_unix_ms": 10000,
+                    "queue_position": 1, "reason": "memory", "sampled_at_unix_ms": 1000,
+                    "headroom_bytes": 0, "reserved_bytes": 0}
+            }));
+            let server = thread::spawn(move || drop(answer(&listener, &view)));
+            let (_, text) = cede(state.path(), &["explain", LOST]);
+            server.join().unwrap();
+            assert!(text.contains("Wait for memory"), "{text}");
+            let again = "If Cede says that it never started, you can send it again";
+            assert_eq!(text.contains(again), may_send_again, "{text}");
+            assert_eq!(
+                text.matches(" again").count(),
+                usize::from(may_send_again),
+                "{text}"
+            );
         }
     }
 
@@ -165,6 +224,7 @@ mod linux {
         Command::new("env")
             .env("XDG_STATE_HOME", state)
             .args([sigint, BIN, "run", "--service", "--need-mib", "1"])
+            .arg("--stop-on-disconnect")
             .args(["--", "true"])
             .stderr(stderr)
             .spawn()
@@ -198,16 +258,51 @@ mod linux {
             });
         } else {
             // The client prints its job ID only after it handles Ctrl-C.
-            reader.read_exact(&mut vec![0; id_line.len() + 1]).unwrap();
+            read_up_to(&mut reader, id_line.len() + 1);
         }
         interrupt(&child);
-        let served = reply.map(|reply| answer(&listener, reply));
+        // The client reads a reply until the service closes the connection.
+        if let Some(reply) = reply {
+            drop(answer(&listener, reply));
+        }
         wait_until(|| child.try_wait().unwrap().is_some());
         assert_eq!(child.wait().unwrap().signal(), Some(2));
-        drop((run, served));
-        let mut text = String::new();
-        reader.read_to_string(&mut text).unwrap();
-        text
+        drop(run);
+        read_up_to(&mut reader, usize::MAX)
+    }
+
+    #[test]
+    fn ctrl_c_claims_no_stop_after_the_service_restarted() {
+        // The new service adopted the job, and never had this client's connection.
+        let running = live_view(&json!({"state": "running", "adopted": true}));
+        let text = press_ctrl_c(false, Some(&running));
+        assert!(text.contains("may still be running"), "{text}");
+        assert!(text.contains(&format!("cede inspect {LOST}")), "{text}");
+        assert!(!text.contains("asked the service"), "{text}");
+    }
+
+    #[test]
+    fn a_client_that_cannot_handle_ctrl_c_starts_nothing() {
+        let state = tempfile::tempdir().unwrap();
+        let listener = listen(state.path());
+        let server = thread::spawn(move || {
+            let conn = net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
+            set_socket_timeout(&conn, Timeout::Recv, Some(LIMIT)).unwrap();
+            rustix::io::read(&conn, &mut [0; 8])
+        });
+        // The socket, the environment and /dev/null leave one free descriptor.
+        let script = r#"exec 3>&- 4>&- 5>&- 6>&-; ulimit -n 7
+            exec "$0" run --service --need-mib 1 -- true"#;
+        let mut command = Command::new("sh");
+        command.env("XDG_STATE_HOME", state.path());
+        let out = command.args(["-c", script, BIN]).output().unwrap();
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(server.join().unwrap(), Ok(0), "sent a request: {text}");
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            text.contains("Ctrl-C") && text.contains("Nothing started."),
+            "{text}"
+        );
     }
 
     #[test]
@@ -231,6 +326,7 @@ mod linux {
         interrupt(&child);
         sleep(Duration::from_millis(100));
         net::send(&run, &[0], net::SendFlags::NOSIGNAL).unwrap();
+        wait_until(|| child.try_wait().unwrap().is_some());
         assert_eq!(child.wait().unwrap().code(), Some(0));
     }
 }

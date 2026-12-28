@@ -22,17 +22,18 @@ pub struct Progress {
 
 /// Handle Ctrl-C on its own thread, because the reader may be stuck writing to
 /// a terminal that stopped reading. A second Ctrl-C ends the client at once.
+/// Call this before sending the request, so no job starts without it.
 pub fn watch(
     state: PathBuf,
     client: Arc<OwnedFd>,
     stop: bool,
     progress: Arc<Progress>,
-) -> Option<JoinHandle<()>> {
+) -> io::Result<Option<JoinHandle<()>>> {
     // A script's background client starts with Ctrl-C ignored. Keep it so.
-    if sigint_ignored() {
-        return None;
+    if sigint_ignored()? {
+        return Ok(None);
     }
-    let (mut wake, signal) = UnixStream::pair().ok()?;
+    let (mut wake, signal) = UnixStream::pair()?;
     let interrupted = Arc::clone(&progress.interrupted);
     let handler = move || {
         if wake.read_exact(&mut [0]).is_err() {
@@ -47,46 +48,51 @@ pub fn watch(
         say(&message(id, seen, stop));
         let _ = low_level::emulate_default_handler(SIGINT);
     };
-    let thread = thread::Builder::new().spawn(handler).ok()?;
-    low_level::pipe::register(SIGINT, signal).ok()?;
+    let thread = thread::Builder::new().spawn(handler)?;
+    low_level::pipe::register(SIGINT, signal)?;
     // One signal runs these in order, so only the last may set the flag. If the
     // thread above set it, the first Ctrl-C could already count as the second.
-    flag::register_conditional_default(SIGINT, Arc::clone(&interrupted)).ok()?;
-    flag::register(SIGINT, interrupted).ok()?;
-    Some(thread)
+    flag::register_conditional_default(SIGINT, Arc::clone(&interrupted))?;
+    flag::register(SIGINT, interrupted)?;
+    Ok(Some(thread))
 }
 
-fn sigint_ignored() -> bool {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+fn sigint_ignored() -> io::Result<bool> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
     let mask = status.lines().find_map(|l| l.strip_prefix("SigIgn:"));
-    mask.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
-        .is_some_and(|mask| mask & (1 << (SIGINT - 1)) != 0)
+    Ok(mask
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask & (1 << (SIGINT - 1)) != 0))
 }
 
 /// Only the service knows whether the job is still waiting, so it decides.
-/// None means that it did not say.
-fn leave_queue(state: &Path, id: Uuid) -> Option<WorkloadState> {
+/// The flag says that a restarted service adopted the job, so it never had this
+/// client's connection. None means that the service did not say.
+fn leave_queue(state: &Path, id: Uuid) -> Option<(WorkloadState, bool)> {
     let token = read_owner_token(state).ok()?;
     match send_control_optional(state, &ControlRequest::CancelWaiting { token, id }) {
-        Ok(Some(ControlReply::Cancel(report))) => Some(report.state),
-        Ok(Some(ControlReply::Inspect(Some(view)))) => Some(view.state),
+        Ok(Some(ControlReply::Cancel(report))) => Some((report.state, report.adopted)),
+        Ok(Some(ControlReply::Inspect(Some(view)))) => Some((view.state, view.facts.adopted)),
         _ => None,
     }
 }
 
-fn message(id: Option<Uuid>, seen: Option<WorkloadState>, stop: bool) -> String {
+fn message(id: Option<Uuid>, seen: Option<(WorkloadState, bool)>, stop: bool) -> String {
     use WorkloadState::{Cancelled, Running, Starting};
     let Some(id) = id else {
         return "cede: Disconnected before a job ID arrived, so the command may still run. Run cede status to check.".to_owned();
     };
     let next = match seen {
-        Some(Cancelled) => {
+        Some((Cancelled, _)) => {
             return format!("cede: Removed job {id} from the queue. It never started.");
         }
-        Some(Running | Starting) if stop => {
+        Some((Running | Starting, false)) if stop => {
             format!("Cede asked the service to stop it. Run cede inspect {id} to check.")
         }
-        Some(Running | Starting) => format!(
+        Some((Running | Starting, _)) if stop => format!(
+            "It may still be running. Run cede inspect {id} to check, or cede cancel {id} to stop it."
+        ),
+        Some((Running | Starting, _)) => format!(
             "It carries on in the service. Run cede inspect {id} to read the result, or cede cancel {id} to stop it."
         ),
         Some(_) => {

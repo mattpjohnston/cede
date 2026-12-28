@@ -290,6 +290,10 @@ Ctrl-C while a job waits removes it from the queue, because it never started.
 Once the job starts, Ctrl-C disconnects the client and prints the job ID. A
 second Ctrl-C ends the client at once.
 
+The client and `cede serve` must be the same build for Ctrl-C to remove a
+waiting job, and for the last line that explains a command's own exit 75. After
+you replace the binary, restart `cede serve`.
+
 When `NOTIFY_SOCKET` is set, `cede serve` sends `READY=1` only after startup
 recovery finishes and `owner.sock` accepts requests, and sends `STOPPING=1`
 when stopping. On `SIGTERM`, `cede serve` stops taking requests, removes

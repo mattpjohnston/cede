@@ -3714,7 +3714,7 @@ start_client_with_int "$bin" run --service --need-mib 80 --wait 30s -- touch "$s
 client=$!
 wait_for grep -q '^cede: queued ' int-wait.err
 int_id=$(awk '/^cede: receipt / {print $3}' int-wait.err)
-"$bin" explain "${int_id:0:8}" | grep -F 'Wait for memory, or submit it again with a smaller --need-mib' >/dev/null
+"$bin" explain "${int_id:0:8}" | grep -F 'If Cede says that it never started, you can send it again with a smaller --need-mib' >/dev/null
 int_twin="${int_id:0:8}-0000-4000-8000-000000000000"
 cp "$state/cede/$dq_id.json" "$state/cede/$int_twin.json"
 if "$bin" cancel "${int_id:0:8}" 2>int-cancel.err; then exit 1; fi

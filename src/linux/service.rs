@@ -296,6 +296,8 @@ pub fn submit(
     let client = Arc::new(client);
     let progress = Arc::new(interrupt::Progress::default());
     let (stop, err) = (stop_on_disconnect, &mut io::stderr());
+    let ctrl_c = interrupt::watch(state.to_owned(), client.clone(), stop, progress.clone())
+        .context("Cannot set up Ctrl-C handling. Nothing started.")?;
     if let Err(error) = net::sendmsg(
         &client,
         &[IoSlice::new(&packet)],
@@ -311,7 +313,6 @@ pub fn submit(
         }
         return Err(error).context("Cannot send the request to the Cede service. Nothing started.");
     }
-    let ctrl_c = interrupt::watch(state.to_owned(), client.clone(), stop, progress.clone());
     // Release the client's stdin and stdout descriptors once the service owns
     // them so closing child pipes delivers EOF before the client exits.
     if let Err(error) = rustix::stdio::dup2_stdin(&null) {
