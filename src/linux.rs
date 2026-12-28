@@ -12,10 +12,11 @@ pub mod workload;
 
 use crate::{
     receipt::{
-        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, HoldRecord, MAX_RECEIPTS, Memory,
-        NonRegularReceipt, Outcome, PAUSE_FILE, PauseFile, Reason, Receipt, Reserved,
-        UnsupportedSchema, effective_limits, now_unix_ms, pause_hold_record, read_pause_file,
-        read_receipt_file_if_present, receipt_files, receipt_path, scan_receipts,
+        BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, HoldRecord, MAX_RECEIPT_BYTES,
+        MAX_RECEIPTS, MAX_STATUS_UNRESOLVED, Memory, NonRegularReceipt, Outcome, PAUSE_FILE,
+        PauseFile, Reason, Receipt, Reserved, UnsupportedSchema, effective_limits, now_unix_ms,
+        pause_hold_record, read_pause_file, read_receipt_file_if_present, receipt_files,
+        receipt_path, scan_status_receipts, scan_unresolved_ids,
     },
     view::{ActionPermission, DoctorReport, HostChecks, PauseReport, ServiceHealth, StatusReport},
 };
@@ -483,6 +484,12 @@ pub(super) fn save(state: &Path, receipt: &Receipt) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error.into()),
     };
+    let mut tmp = tempfile::NamedTempFile::new_in(state)?;
+    serde_json::to_writer(&mut tmp, receipt)?;
+    ensure!(
+        tmp.as_file().metadata()?.len() <= MAX_RECEIPT_BYTES,
+        "The receipt exceeds the 1 MiB size limit."
+    );
     if !target_exists {
         let listing = receipt_files(state)?;
         let mut remaining = listing.files.len() + listing.errors.len();
@@ -544,8 +551,6 @@ pub(super) fn save(state: &Path, receipt: &Receipt) -> Result<()> {
             );
         }
     }
-    let mut tmp = tempfile::NamedTempFile::new_in(state)?;
-    serde_json::to_writer(&mut tmp, receipt)?;
     tmp.as_file().sync_all()?;
     tmp.persist(target)?;
     directory.sync_all()?;
@@ -1058,7 +1063,10 @@ fn status_without_host_memory(state: &Path, recent_limit: Option<usize>) -> Resu
     let service_state = match service::query_status(state)? {
         service::StatusQuery::Live(mut report) => {
             if let Some(limit) = recent_limit {
-                report.attach_recent(scan_receipts(state), limit);
+                let scan = scan_status_receipts(state, 0, limit, |id| {
+                    report.workloads.iter().any(|w| w.id == *id)
+                });
+                report.attach_recent(scan);
             }
             return Ok(*report);
         }
@@ -1068,7 +1076,12 @@ fn status_without_host_memory(state: &Path, recent_limit: Option<usize>) -> Resu
     let uid = getuid().as_raw();
     let host = hostname()?;
     let observed_at_unix_ms = now_unix_ms()?;
-    let scan = scan_receipts(state);
+    let scan = scan_status_receipts(
+        state,
+        MAX_STATUS_UNRESOLVED,
+        recent_limit.unwrap_or(0),
+        |_| false,
+    );
     Ok(StatusReport::offline(
         host,
         Some(uid),
@@ -1110,7 +1123,7 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
     let (service_state, cancel_authorized, guard) = service::ping_service(state)?;
     let obs = host::read_host_observation(state, &host::DiskProber::new());
     let host_checks = HostChecks::from_observation(&obs);
-    let scan = scan_receipts(state);
+    let (unresolved_receipts, receipt_scan_error) = scan_unresolved_ids(state);
     let mut permissions = vec![
         ActionPermission::Doctor,
         ActionPermission::Status,
@@ -1137,9 +1150,9 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
         enforced_limits,
         pause: pause_hold_record(&obs.pause),
         host_checks: Some(host_checks),
-        receipt_scan_ok: scan.ok,
-        receipt_scan_error: scan.error,
-        unresolved_receipts: scan.unresolved.into_iter().map(|r| r.id).collect(),
+        receipt_scan_ok: receipt_scan_error.is_none(),
+        receipt_scan_error,
+        unresolved_receipts,
         permissions,
     })
 }
@@ -1148,6 +1161,35 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn save_keeps_the_previous_receipt_when_the_new_one_is_too_large() {
+        let state = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let mut receipt: Receipt = serde_json::from_value(serde_json::json!({
+            "schema": 3, "id": id, "host": "test", "uid": 1000,
+            "sampled_at_unix_ms": 1, "recorded_at_unix_ms": 2, "requested_bytes": 1,
+            "memory": {
+                "available_bytes": 10, "reserve_bytes": 1, "ceiling_bytes": 4,
+                "cgroup_free_bytes": 4, "headroom_bytes": 4,
+                "limits": [{"path": "/pool", "max_bytes": 4, "current_bytes": 0}]
+            },
+            "boundary": Boundary::inherited("/pool".to_owned(), true),
+            "outcome": {"kind": "uncollected"}
+        }))
+        .unwrap();
+        let base_size = serde_json::to_vec(&receipt).unwrap().len() - receipt.host.len();
+        receipt.host = "x".repeat((1 << 20) - base_size);
+        save(state.path(), &receipt).unwrap();
+        let path = receipt_path(state.path(), id);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 1 << 20);
+        assert!(read_receipt_file_if_present(&path, id).unwrap().is_some());
+
+        receipt.host.push('x');
+        let error = save(state.path(), &receipt).unwrap_err();
+        assert!(error.to_string().contains("1 MiB size limit"));
+        assert_eq!(fs::metadata(&path).unwrap().len(), 1 << 20);
+    }
 
     #[test]
     fn pinned_dir_handles_search_only_and_avoids_post_verify_swap() {
