@@ -224,7 +224,8 @@ fn probe_adopted_main(proc: ProcessIdentity, cgroup: &JobCgroup) -> AdoptedMainS
     // /proc can hide a live process, for example with hidepid. The scope still
     // lists it, so a missing /proc entry is proof only when the scope agrees.
     let missing = || match cgroup.processes() {
-        Ok(pids) if !pids.contains(&proc.pid) => AdoptedMainState::ProvenGone,
+        // An empty list means it could not be read, as this scope is not empty.
+        Ok(pids) if !pids.is_empty() && !pids.contains(&proc.pid) => AdoptedMainState::ProvenGone,
         _ => AdoptedMainState::Unknown,
     };
     // Check /proc/<pid>/stat as raw bytes before opening a pidfd so a reused
