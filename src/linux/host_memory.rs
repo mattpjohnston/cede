@@ -2,8 +2,8 @@
 use crate::receipt::BoundaryKind;
 use crate::view::{
     HOST_MEMORY_GROUP_MIN_BYTES, HostMemoryFiles, HostMemoryGroup, HostMemoryLeaf as Leaf,
-    HostMemoryMount, HostMemoryReport, HostMemorySwap, HostMemoryTotals, HostMemoryUnreadable,
-    WorkloadView,
+    HostMemoryMount, HostMemoryParentOnly, HostMemoryReport, HostMemorySwap, HostMemoryTotals,
+    HostMemoryUnreadable, WorkloadView,
 };
 use rustix::fs::{Mode, OFlags, open};
 use serde_json::Value;
@@ -90,6 +90,10 @@ fn sub_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     Some(a?.saturating_sub(b?))
 }
 
+fn max_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    Some(a?.max(b?))
+}
+
 fn esc(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -148,6 +152,14 @@ impl Scanner<'_> {
         }
     }
 
+    fn is_cede(&self, rel: &str, name: &str) -> bool {
+        let scope_uuid = name
+            .strip_prefix("cede-")
+            .and_then(|s| s.strip_suffix(".scope"))
+            .is_some_and(|s| Uuid::try_parse(s).is_ok_and(|u| u.hyphenated().to_string() == s));
+        self.scopes.contains(rel) || scope_uuid
+    }
+
     fn read_swap(&self, mem: &HashMap<&str, u64>, mem_ok: bool) -> HostMemorySwap {
         let total_bytes = mem.get("SwapTotal").copied();
         let used_bytes = sub_opt(total_bytes, mem.get("SwapFree").copied());
@@ -170,13 +182,15 @@ impl Scanner<'_> {
                 }
             }
         }
-        let zv = |k| mem.get(k).copied().unwrap_or(0);
+        let zpair = ok
+            .then(|| mem.get("Zswapped").copied().zip(mem.get("Zswap").copied()))
+            .flatten();
         HostMemorySwap {
             total_bytes,
             used_bytes,
-            compressed_orig_bytes: ok.then(|| orig.saturating_add(zv("Zswapped"))),
-            compressed_ram_bytes: ok.then(|| ram.saturating_add(zv("Zswap"))),
-            outside_live_groups_bytes: None,
+            compressed_orig_bytes: zpair.map(|(z_orig, _)| orig.saturating_add(z_orig)),
+            compressed_ram_bytes: zpair.map(|(_, z_ram)| ram.saturating_add(z_ram)),
+            outside_groups_bytes: None,
         }
     }
 
@@ -297,32 +311,42 @@ impl Scanner<'_> {
         Some((dirs, has_stat))
     }
 
-    fn leaves(&mut self, dir: &Path, rel: &str, lrel: &str, listed: DirList, out: &mut Vec<Leaf>) {
-        let (dirs, has_stat) = listed;
+    fn child_leaves(
+        &mut self,
+        rel: &str,
+        lrel: &str,
+        dirs: Vec<(String, PathBuf)>,
+        out: &mut Vec<Leaf>,
+        nested_cede: &mut HostMemoryTotals,
+    ) -> bool {
         let mut had_kid = false;
         for (name, path) in dirs {
             let (crel, bad_n) = (format!("{rel}/{name}"), self.bad.len());
             if let Some((sd, true)) = self.list(&path, &crel) {
                 had_kid = true;
-                let next = [lrel, &name].join("/").trim_start_matches('/').to_owned();
-                self.leaves(&path, &crel, &next, (sd, true), out);
+                if self.is_cede(&crel, &name) {
+                    if let Some(lf) = self.read_entry(&path, &crel, String::new()) {
+                        self.cede.add_entry(&lf);
+                        nested_cede.add_entry(&lf);
+                    }
+                } else {
+                    let next = [lrel, &name].join("/").trim_start_matches('/').to_owned();
+                    let sub_kid = self.child_leaves(&crel, &next, sd, out, nested_cede);
+                    if !sub_kid
+                        && !self.trunc
+                        && let Some(lf) = self.read_entry(&path, &crel, esc(&unesc_hex(&next)))
+                    {
+                        out.push(lf);
+                    }
+                }
             } else if self.bad.len() > bad_n {
                 had_kid = true;
             }
             if self.trunc {
-                return;
+                return had_kid;
             }
         }
-        if has_stat
-            && !had_kid
-            && let Some(lf) = self.read_entry(dir, rel, esc(&unesc_hex(lrel)))
-        {
-            if !lrel.is_empty() && self.scopes.contains(rel) {
-                self.cede.add_entry(&lf);
-            } else {
-                out.push(lf);
-            }
-        }
+        had_kid
     }
 
     fn walk(&mut self, dir: &Path, rel: &str, name: &str, in_vm: bool) -> bool {
@@ -342,19 +366,23 @@ impl Scanner<'_> {
             return true;
         }
         if !has_stat {
+            let empty = read_small(&dir.join("cgroup.events"))
+                .is_ok_and(|txt| txt.lines().any(|ln| ln == "populated 0"));
+            if !empty || self.is_cede(rel, name) {
+                self.bad.push(HostMemoryUnreadable {
+                    path: esc(rel),
+                    error: "memory.stat is missing.".into(),
+                });
+            }
             return true;
         }
-        let cede_scope = name
-            .strip_prefix("cede-")
-            .and_then(|s| s.strip_suffix(".scope"))
-            .is_some_and(|s| Uuid::try_parse(s).is_ok_and(|u| u.hyphenated().to_string() == s));
-        if self.scopes.contains(rel) || cede_scope {
+        if self.is_cede(rel, name) {
             if let Some(lf) = self.read_entry(dir, rel, String::new()) {
                 self.cede.add_entry(&lf);
             }
             return true;
         }
-        let (kind, entry, leaf_count, leaves) = if in_vm {
+        if in_vm {
             let dec = unesc_hex(name);
             let vm = dec
                 .strip_prefix("machine-qemu-")
@@ -363,47 +391,93 @@ impl Scanner<'_> {
                 .filter(|(id, r)| {
                     !id.is_empty() && !r.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
                 });
-            let Some(ent) = self.read_entry(dir, rel, esc(vm.map_or(&dec, |(_, r)| r))) else {
-                return true;
-            };
-            ("vm", ent, 1, Vec::new())
-        } else {
-            let mut lfs = Vec::new();
-            self.leaves(dir, rel, "", (dirs, has_stat), &mut lfs);
-            if self.trunc || lfs.is_empty() {
-                return true;
+            if let Some(entry) = self.read_entry(dir, rel, esc(vm.map_or(&dec, |(_, r)| r))) {
+                self.groups.push(HostMemoryGroup {
+                    kind: "vm".into(),
+                    entry,
+                    leaf_count: 1,
+                    leaves: Vec::new(),
+                    parent_only: None,
+                });
             }
-            let (mut sum, cnt) = (HostMemoryTotals::ZERO, lfs.len());
-            for lf in &lfs {
-                sum.add_entry(lf);
-            }
-            if cnt == 1 && lfs[0].name.is_empty() {
-                lfs.clear();
-            } else {
-                lfs.sort_by(cmp_entry);
-            }
-            let kind = match name.rsplit_once('.').map(|(_, ext)| ext) {
-                Some("scope") if name.starts_with("session-") => "session",
-                _ if rel.contains("/session.slice/") => "session",
-                Some("service") => "service",
-                Some("scope") => "scope",
-                _ => "other",
-            };
-            let ent = Leaf {
-                name: esc(&unesc_hex(name)),
-                cgroup: esc(rel),
-                private_bytes: sum.private_bytes,
-                swap_including_files_bytes: sum.swap_including_files_bytes,
-            };
-            (kind, ent, cnt, lfs)
+            return true;
+        }
+        self.collect_group(dir, rel, name, dirs);
+        true
+    }
+
+    fn collect_group(&mut self, dir: &Path, rel: &str, name: &str, dirs: Vec<(String, PathBuf)>) {
+        let Some(mut parent) = self.read_entry(dir, rel, esc(&unesc_hex(name))) else {
+            return;
         };
+        let (mut lfs, mut nested_cede) = (Vec::new(), HostMemoryTotals::ZERO);
+        let bad_before = self.bad.len();
+        let had_kid = self.child_leaves(rel, "", dirs, &mut lfs, &mut nested_cede);
+        if self.trunc {
+            return;
+        }
+        let kind = match name.rsplit_once('.').map(|(_, ext)| ext) {
+            Some("scope") if name.starts_with("session-") => "session",
+            _ if rel.contains("/session.slice/") => "session",
+            Some("service") => "service",
+            Some("scope") => "scope",
+            _ => "other",
+        };
+        if !had_kid {
+            self.groups.push(HostMemoryGroup {
+                kind: kind.into(),
+                entry: parent,
+                leaf_count: 1,
+                leaves: Vec::new(),
+                parent_only: None,
+            });
+            return;
+        }
+        let child_bad = self.bad.len() > bad_before;
+        if nested_cede.count.unwrap_or(0) > 0 {
+            parent.private_bytes = sub_opt(parent.private_bytes, nested_cede.private_bytes);
+            parent.swap_including_files_bytes = sub_opt(
+                parent.swap_including_files_bytes,
+                nested_cede.swap_including_files_bytes,
+            );
+        }
+        if lfs.is_empty()
+            && !child_bad
+            && parent.private_bytes == Some(0)
+            && parent.swap_including_files_bytes == Some(0)
+        {
+            return;
+        }
+        let mut leaf_sum = HostMemoryTotals::ZERO;
+        for lf in &lfs {
+            leaf_sum.add_entry(lf);
+        }
+        let parent_only = if child_bad {
+            HostMemoryParentOnly::default()
+        } else {
+            let po = HostMemoryParentOnly {
+                private_bytes: sub_opt(parent.private_bytes, leaf_sum.private_bytes),
+                swap_including_files_bytes: sub_opt(
+                    parent.swap_including_files_bytes,
+                    leaf_sum.swap_including_files_bytes,
+                ),
+            };
+            parent.private_bytes = max_opt(parent.private_bytes, leaf_sum.private_bytes);
+            parent.swap_including_files_bytes = max_opt(
+                parent.swap_including_files_bytes,
+                leaf_sum.swap_including_files_bytes,
+            );
+            po
+        };
+        lfs.sort_by(cmp_entry);
+        let leaf_count = lfs.len();
         self.groups.push(HostMemoryGroup {
             kind: kind.into(),
-            entry,
+            entry: parent,
             leaf_count,
-            leaves,
+            leaves: lfs,
+            parent_only: Some(parent_only),
         });
-        true
     }
 
     fn collect(mut self) -> HostMemoryReport {
@@ -460,12 +534,12 @@ impl Scanner<'_> {
                 rem.add_entry(&grp.entry);
             }
         }
-        if root_ok && !self.trunc {
+        if root_ok && !self.trunc && rpt.unreadable_groups.is_empty() {
             let lsw = add_opt(
                 self.cede.swap_including_files_bytes,
                 tot.swap_including_files_bytes,
             );
-            rpt.swap.outside_live_groups_bytes = sub_opt(rpt.swap.used_bytes, lsw);
+            rpt.swap.outside_groups_bytes = sub_opt(rpt.swap.used_bytes, lsw);
             let pv = add_opt(self.cede.private_bytes, tot.private_bytes);
             let fx = add_opt(
                 rpt.files_in_memory.in_ram_bytes,

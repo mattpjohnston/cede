@@ -544,16 +544,24 @@ blocking `status`. Offline `status` on macOS and Windows omits `host_memory`.
 
 The collector reads `/proc/meminfo`, `/proc/swaps`, active `/dev/zram*`
 `mm_stat`, `/proc/self/mountinfo` with deduplicated `statvfs` on `tmpfs`, and
-`/sys/fs/cgroup`. It never follows symlinks, reads `/proc/<pid>`, or hard-codes
-tool names. It rolls leaves up by service or scope, stops at unit level under
-`/machine.slice/`, escapes control characters, and sets unknown or truncated
-totals to `null` with `truncated: true`. RAM buckets (`anon`, `Shmem`, zram
-`mem_used_total` and `Zswap`) are disjoint, and the rest is `unaccounted_bytes`.
-Cgroup v2 `memory.swap.current` includes swapped `tmpfs` and shared pages owned
-by live processes in that group, so those bytes appear in both
-`swap_including_files_bytes` and `files_in_memory.tmpfs_used_bytes`. Text output
-never adds those two numbers together. Cede reports swap outside live groups as
-left from ended processes, with files in `/tmp` as a common cause.
+`/sys/fs/cgroup`. It opens each file with `O_NOFOLLOW` so final-component
+symlinks are not followed, while parent directory symlinks in sysfs such as
+`/sys/block/zram0` are traversed. It never reads `/proc/<pid>` or hard-codes
+tool names. It rolls groups up by service or scope, stops at unit level under
+`/machine.slice/`, and escapes control characters. For groups with child memory
+groups, it reads both the parent's counters and the children so parent-only
+memory and swap appear under the parent. `cede_jobs` counts Cede-created scopes
+for service jobs and scoped `--limit-mib` runs; direct runs without
+`--limit-mib` stay in the group they run in. Any total with an unreadable or
+missing part is `null` in JSON and printed as "at least" or "unknown" in text,
+never `0`. Compressed swap totals stay `null` when `Zswap` or `Zswapped` is
+absent from `/proc/meminfo`. RAM buckets (`anon`, `Shmem`, zram
+`mem_used_total` and `Zswap`) are disjoint, and the rest is
+`unaccounted_bytes`. Cgroup v2 `memory.swap.current` includes swapped `tmpfs`
+and shared pages owned by live processes in that group, so those bytes appear in
+both `swap_including_files_bytes` and `files_in_memory.tmpfs_used_bytes`. Text
+output never adds those two numbers together. Cede reports swap outside the
+shown groups under `outside_groups_bytes` without claiming a cause.
 
 ## What Cede does not decide
 
