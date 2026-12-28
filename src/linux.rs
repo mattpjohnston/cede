@@ -12,9 +12,9 @@ pub mod workload;
 use crate::{
     receipt::{
         BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, HoldRecord, MAX_RECEIPTS, Memory,
-        Outcome, PAUSE_FILE, PauseFile, Reason, Receipt, Reserved, UnsupportedSchema,
-        effective_limits, now_unix_ms, pause_hold_record, read_pause_file, read_receipt_file,
-        receipt_files, scan_receipts,
+        NonRegularReceipt, Outcome, PAUSE_FILE, PauseFile, Reason, Receipt, Reserved,
+        UnsupportedSchema, effective_limits, now_unix_ms, pause_hold_record, read_pause_file,
+        read_receipt_file_if_present, receipt_files, receipt_path, scan_receipts,
     },
     view::{ActionPermission, DoctorReport, HostChecks, PauseReport, ServiceHealth, StatusReport},
 };
@@ -446,22 +446,40 @@ pub(super) fn save(state: &Path, receipt: &Receipt) -> Result<()> {
     receipt.validate(receipt.id)?;
     let directory = File::open(state)?;
     directory.lock()?;
-    let target = state.join(format!("{}.json", receipt.id));
-    if !target.try_exists()? {
-        let entries = receipt_files(state)?;
-        let mut remaining = entries.len();
+    let target = receipt_path(state, receipt.id);
+    let target_exists = match target.symlink_metadata() {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if !target_exists {
+        let listing = receipt_files(state)?;
+        let mut remaining = listing.files.len() + listing.errors.len();
         let mut unsupported_error: Option<anyhow::Error> = None;
-        let mut unreadable_error: Option<String> = None;
-        for (_, path, id) in entries {
+        let mut unreadable_error: Option<String> = listing.errors.first().map(|bad| {
+            if bad.error.is::<NonRegularReceipt>() {
+                format!("{:#}", bad.error)
+            } else {
+                format!(
+                    "Receipt file {} could not be validated. {:#}",
+                    bad.path.display(),
+                    bad.error
+                )
+            }
+        });
+        for (_, path, id) in listing.files {
             if remaining < MAX_RECEIPTS {
                 break;
             }
-            match read_receipt_file(&path, id) {
-                Ok(old) if !matches!(old.outcome, Outcome::Uncollected) => {
+            match read_receipt_file_if_present(&path, id) {
+                Ok(Some(old)) if !matches!(old.outcome, Outcome::Uncollected) => {
                     fs::remove_file(path)?;
                     remaining -= 1;
                 }
-                Ok(_) => {}
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    remaining -= 1;
+                }
                 Err(error) if error.is::<UnsupportedSchema>() => {
                     if unsupported_error.is_none() {
                         unsupported_error = Some(error);
@@ -469,10 +487,14 @@ pub(super) fn save(state: &Path, receipt: &Receipt) -> Result<()> {
                 }
                 Err(error) => {
                     if unreadable_error.is_none() {
-                        unreadable_error = Some(format!(
-                            "Receipt file {} could not be validated. {error:#}",
-                            path.display()
-                        ));
+                        unreadable_error = Some(if error.is::<NonRegularReceipt>() {
+                            format!("{error:#}")
+                        } else {
+                            format!(
+                                "Receipt file {} could not be validated. {error:#}",
+                                path.display()
+                            )
+                        });
                     }
                 }
             }

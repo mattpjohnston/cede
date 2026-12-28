@@ -7,6 +7,7 @@ use cede::{
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
+    ffi::OsStr,
     fmt, fs, io,
     num::NonZeroU64,
     path::{Path, PathBuf},
@@ -14,8 +15,10 @@ use std::{
 };
 use uuid::Uuid;
 
-#[cfg(target_os = "linux")]
 pub const MAX_RECEIPTS: usize = 256;
+pub const MAX_STATUS_UNRESOLVED: usize = MAX_RECEIPTS;
+const MAX_RECEIPT_BYTES: u64 = 1024 * 1024;
+const MAX_SCAN_ERRORS: usize = 10;
 pub const CURRENT_SCHEMA: u8 = 3;
 pub const PAUSE_FILE: &str = "paused.json";
 
@@ -85,6 +88,34 @@ impl fmt::Display for UnsupportedSchema {
 
 impl std::error::Error for UnsupportedSchema {}
 
+#[derive(Debug)]
+pub struct NonRegularReceipt {
+    pub path: PathBuf,
+}
+
+impl fmt::Display for NonRegularReceipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Expected a regular receipt file at {}.",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for NonRegularReceipt {}
+
+pub fn receipt_path(state: &Path, id: Uuid) -> PathBuf {
+    state.join(format!("{id}.json"))
+}
+
+pub fn parse_receipt_filename(name: &OsStr) -> Option<Uuid> {
+    let stem = name.to_str()?.strip_suffix(".json")?;
+    let id = Uuid::parse_str(stem).ok()?;
+    let mut buf = Uuid::encode_buffer();
+    (id.hyphenated().encode_lower(&mut buf) == stem).then_some(id)
+}
+
 pub fn parse_receipt_file(path: &Path, id: Uuid, bytes: &[u8]) -> Result<Receipt> {
     if let Ok(probe) = serde_json::from_slice::<SchemaProbe>(bytes)
         && probe.schema != u64::from(CURRENT_SCHEMA)
@@ -100,9 +131,71 @@ pub fn parse_receipt_file(path: &Path, id: Uuid, bytes: &[u8]) -> Result<Receipt
     Ok(receipt)
 }
 
-pub fn read_receipt_file(path: &Path, id: Uuid) -> Result<Receipt> {
-    let bytes = fs::read(path)?;
-    parse_receipt_file(path, id, &bytes)
+pub fn read_regular_receipt_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !meta.is_file() {
+        return Err(NonRegularReceipt {
+            path: path.to_path_buf(),
+        }
+        .into());
+    }
+    #[cfg(target_os = "linux")]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        match open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fs::File::from(fd),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::ISDIR | rustix::io::Errno::NXIO) => {
+                return Err(NonRegularReceipt {
+                    path: path.to_path_buf(),
+                }
+                .into());
+            }
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = {
+        if let Ok(canonical) = fs::canonicalize(path)
+            && canonical.file_name() != path.file_name()
+        {
+            return Ok(None);
+        }
+        match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    };
+    if !file.metadata()?.is_file() {
+        return Err(NonRegularReceipt {
+            path: path.to_path_buf(),
+        }
+        .into());
+    }
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(file, MAX_RECEIPT_BYTES + 1), &mut bytes)?;
+    ensure!(
+        u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= MAX_RECEIPT_BYTES,
+        "Receipt file {} exceeds the 1 MiB size limit.",
+        path.display()
+    );
+    Ok(Some(bytes))
+}
+
+pub fn read_receipt_file_if_present(path: &Path, id: Uuid) -> Result<Option<Receipt>> {
+    let Some(bytes) = read_regular_receipt_bytes(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(parse_receipt_file(path, id, &bytes)?))
 }
 
 const MIB: u64 = 1024 * 1024;
@@ -207,27 +300,76 @@ pub fn format_timestamp(unix_ms: u64, now_ms: Option<u64>) -> String {
     }
 }
 
-pub fn receipt_files(state: &Path) -> Result<Vec<(SystemTime, PathBuf, Uuid)>> {
-    let mut entries = Vec::new();
+pub struct ReceiptDirError {
+    pub path: PathBuf,
+    pub id: Uuid,
+    pub error: anyhow::Error,
+}
+
+pub struct ReceiptDirListing {
+    pub files: Vec<(SystemTime, PathBuf, Uuid)>,
+    pub errors: Vec<ReceiptDirError>,
+}
+
+pub fn receipt_files(state: &Path) -> Result<ReceiptDirListing> {
+    let mut files = Vec::new();
+    let mut errors = Vec::new();
     for entry in fs::read_dir(state)? {
         let entry = entry?;
+        let Some(id) = parse_receipt_filename(&entry.file_name()) else {
+            continue;
+        };
         let path = entry.path();
-        if let Some(id) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".json"))
-            .and_then(|name| Uuid::parse_str(name).ok())
-        {
-            ensure!(
-                entry.file_type()?.is_file(),
-                "Expected a regular receipt file at {}.",
-                path.display()
-            );
-            entries.push((entry.metadata()?.modified()?, path, id));
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                errors.push(ReceiptDirError {
+                    path,
+                    id,
+                    error: error.into(),
+                });
+                continue;
+            }
+        };
+        if !file_type.is_file() {
+            errors.push(ReceiptDirError {
+                path: path.clone(),
+                id,
+                error: NonRegularReceipt { path }.into(),
+            });
+            continue;
+        }
+        match entry.metadata().and_then(|meta| meta.modified()) {
+            Ok(modified) => files.push((modified, path, id)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => errors.push(ReceiptDirError {
+                path,
+                id,
+                error: error.into(),
+            }),
         }
     }
-    entries.sort_unstable();
-    Ok(entries)
+    files.sort_unstable();
+    errors.sort_unstable_by(|a, b| a.id.cmp(&b.id).then_with(|| a.path.cmp(&b.path)));
+    Ok(ReceiptDirListing { files, errors })
+}
+
+fn format_scan_errors(errors: &[String]) -> Option<String> {
+    if errors.is_empty() {
+        return None;
+    }
+    if errors.len() <= MAX_SCAN_ERRORS {
+        return Some(errors.join(" "));
+    }
+    let omitted = errors.len() - MAX_SCAN_ERRORS;
+    let noun = if omitted == 1 { "error" } else { "errors" };
+    let mut joined = errors[..MAX_SCAN_ERRORS].join(" ");
+    let _ = fmt::Write::write_fmt(
+        &mut joined,
+        format_args!(" Cede omitted {omitted} more receipt {noun}."),
+    );
+    Some(joined)
 }
 
 pub struct ReceiptScan {
@@ -257,8 +399,8 @@ pub fn scan_receipts(state: &Path) -> ReceiptScan {
         }
         Ok(_) => {}
     }
-    let entries = match receipt_files(state) {
-        Ok(entries) => entries,
+    let listing = match receipt_files(state) {
+        Ok(listing) => listing,
         Err(error) => {
             return ReceiptScan {
                 unresolved: Vec::new(),
@@ -271,17 +413,28 @@ pub fn scan_receipts(state: &Path) -> ReceiptScan {
     let mut unresolved = Vec::new();
     let mut resolved = Vec::new();
     let mut errors = Vec::new();
-    for (_, path, id) in entries {
-        match read_receipt_file(&path, id) {
-            Ok(saved) => {
+    for bad in listing.errors {
+        if bad.error.is::<NonRegularReceipt>() {
+            errors.push(format!("{:#}", bad.error));
+        } else {
+            errors.push(format!(
+                "Receipt {} could not be validated. {:#}",
+                bad.id, bad.error
+            ));
+        }
+    }
+    for (_, path, id) in listing.files {
+        match read_receipt_file_if_present(&path, id) {
+            Ok(Some(saved)) => {
                 if matches!(saved.outcome, Outcome::Uncollected) {
                     unresolved.push(saved);
                 } else {
                     resolved.push(saved);
                 }
             }
+            Ok(None) => {}
             Err(error) => {
-                if error.is::<UnsupportedSchema>() {
+                if error.is::<UnsupportedSchema>() || error.is::<NonRegularReceipt>() {
                     errors.push(format!("{error:#}"));
                 } else {
                     errors.push(format!("Receipt {id} could not be validated. {error:#}"));
@@ -298,7 +451,7 @@ pub fn scan_receipts(state: &Path) -> ReceiptScan {
     };
     unresolved.sort_by_key(newest_first);
     resolved.sort_by_key(newest_first);
-    let error = (!errors.is_empty()).then(|| errors.join(" "));
+    let error = format_scan_errors(&errors);
     ReceiptScan {
         unresolved,
         resolved,
