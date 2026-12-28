@@ -87,7 +87,7 @@ fn inspect_rejects_missing_mismatched_or_inconsistent_receipts() {
     };
     let missing = inspect();
     assert!(!missing.status.success());
-    assert_eq!(missing.stdout, b"");
+    assert_error_stdout(&["--json"], &missing.stdout);
 
     let dir = state.path().join("cede");
     std::fs::create_dir(&dir).unwrap();
@@ -164,7 +164,7 @@ fn inspect_rejects_missing_mismatched_or_inconsistent_receipts() {
         !impossible.status.success(),
         "accepted more headroom than the host or group had"
     );
-    assert_eq!(impossible.stdout, b"");
+    assert_error_stdout(&["--json"], &impossible.stdout);
 
     invalid = receipt.clone();
     invalid["outcome"] = serde_json::json!({"kind":"deferred","reason":"memory"});
@@ -178,7 +178,7 @@ fn inspect_rejects_missing_mismatched_or_inconsistent_receipts() {
     std::fs::write(&file, receipt.to_string()).unwrap();
     let mismatch = inspect();
     assert!(!mismatch.status.success());
-    assert_eq!(mismatch.stdout, b"");
+    assert_error_stdout(&["--json"], &mismatch.stdout);
 }
 
 #[test]
@@ -1617,7 +1617,7 @@ fn control_commands_report_protocol_version_mismatch_against_old_service() {
     ] {
         let out = run_cede(state.path(), &args);
         assert_eq!(out.status.code(), Some(1), "args: {args:?}");
-        assert_eq!(out.stdout, b"", "args: {args:?}");
+        assert_error_stdout(&args, &out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.contains("version is unsupported") && stderr.contains("control version 6"),
@@ -2114,7 +2114,7 @@ fn old_receipt_schemas_are_reported_untouched_without_blocking_other_receipts() 
         ] {
             let out = run_cede(state.path(), &args);
             assert_eq!(out.status.code(), Some(1), "args: {args:?}");
-            assert_eq!(out.stdout, b"", "args: {args:?}");
+            assert_error_stdout(&args, &out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert_eq!(stderr.lines().count(), 1, "expected one line: {stderr}");
             assert!(
@@ -4042,7 +4042,7 @@ fn non_regular_and_damaged_receipts_do_not_block_or_hide_valid_receipts() {
             let out = run_cede_with_timeout(state.path(), &args, Duration::from_secs(3));
             let err = String::from_utf8_lossy(&out.stderr);
             assert_eq!(out.status.code(), Some(1), "args={args:?} stderr={err}");
-            assert_eq!(out.stdout, b"", "args={args:?}");
+            assert_error_stdout(&args, &out.stdout);
             assert!(
                 err.contains("Expected a regular receipt file") && err.contains(bad_id),
                 "args={args:?} stderr={err}"
@@ -4500,4 +4500,110 @@ fn status_host_memory_handles_unknowns_unreadable_groups_and_timeout() {
     assert!(
         rhm["reserve_bytes"] == cede::host_reserve_bytes(total) && rhm.get("truncated").is_none()
     );
+}
+
+fn assert_error_stdout(args: &[&str], stdout: &[u8]) {
+    if args.contains(&"--json") {
+        let val: serde_json::Value = serde_json::from_slice(stdout).unwrap();
+        assert_eq!(val["ok"], false, "args: {args:?}");
+    } else {
+        assert_eq!(stdout, b"", "args: {args:?}");
+    }
+}
+
+fn jcmd(root: &Path, args: &[&str]) -> (Option<i32>, serde_json::Value) {
+    let o = run_cede(root, args);
+    (o.status.code(), serde_json::from_slice(&o.stdout).unwrap())
+}
+
+fn put_rcpt(dir: &Path, id: &str, ts: u64, out: &str, kv: Option<(&str, &str)>) {
+    write_offline_receipt(dir, id, ts, 16 << 20, &serde_json::from_str(out).unwrap());
+    if let Some((k, v)) = kv {
+        let p = dir.join(format!("{id}.json"));
+        let mut r: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        r[k] = serde_json::from_str(v).unwrap();
+        std::fs::write(&p, r.to_string()).unwrap();
+    }
+}
+
+#[test]
+fn clear_messages_truth_errors_and_escaping() {
+    use serde_json::json;
+    let (state, bad) = (tempdir().unwrap(), tempdir().unwrap());
+    let (dir, bdir) = (state.path().join("cede"), bad.path().join("cede"));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(&bdir).unwrap();
+    let txt = |p: &Path, a: &[&str]| String::from_utf8(run_cede(p, a).stdout).unwrap();
+    let clean = |s: &str| !s.contains(['\x1b', '\x07', '\r', '\u{202e}']);
+    let ok = r#"{"kind":"exited","code":0}"#;
+    let s15 = r#"{"kind":"signaled","signal":15}"#;
+    let s9 = r#"{"kind":"signaled","signal":9}"#;
+    let gd = r#"{"stopped":true,"pause_count":2,"pause_total_ms":4500}"#;
+    let (oc, dk) = (r#"{"cause":"owner_cancel"}"#, "stopped_on_disconnect");
+    for (n, out, kv, want) in [
+        (1, ok, None, None),
+        (2, s15, Some(("termination", oc)), Some("owner_cancel")),
+        (3, s9, Some(("guard", gd)), Some("memory_guard")),
+        (4, ok, Some((dk, "true")), Some("client_disconnect")),
+    ] {
+        let id = format!("a1000000-0000-4000-8000-00000000000{n}");
+        put_rcpt(&dir, &id, 1_700_000_000_000 + n * 1000, out, kv);
+        let i = jcmd(state.path(), &["inspect", &id, "--json"]).1;
+        let e = jcmd(state.path(), &["explain", &id, "--json"]).1;
+        let (wb, ws) = (want.map(|_| json!(true)), want.map(|s| json!(s)));
+        for v in [&i["view"], &e] {
+            assert_eq!(v.get("stopped_by_cede"), wb.as_ref());
+            assert_eq!(v.get("cede_stop_reason"), ws.as_ref());
+        }
+    }
+    let rec = jcmd(state.path(), &["status", "--recent", "10", "--json"]).1;
+    let list = rec["recent"].as_array().unwrap();
+    assert!(
+        list.iter()
+            .any(|w| w["cede_stop_reason"] == "memory_guard" && w["stopped_by_cede"] == true)
+    );
+    let t = 1_700_000_005_000;
+    let wb = wait_block(t, t + 30_000, 30_000, t + 100, "memory", "aborted");
+    let ab = wait_receipt(
+        16 << 20,
+        &json!({"kind": "deferred", "reason": "aborted"}),
+        &wb,
+    );
+    std::fs::write(dir.join(format!("{ID}.json")), ab.to_string()).unwrap();
+    assert!(txt(state.path(), &["explain", ID]).contains("cede serve"));
+    let eid = "a1000000-0000-4000-8000-000000000006";
+    let h = r#"{"kind":"paused","error":"\u001b[31mRED\u001b[0m\rOVER\nLINE\u001b]0;T\u0007\u202eEVIL"}"#;
+    let busy = r#"{"kind":"deferred","reason":"busy"}"#;
+    put_rcpt(&dir, eid, 1_700_000_006_000, busy, Some(("hold", h)));
+    for c in ["inspect", "explain"] {
+        assert!(clean(&txt(state.path(), &[c, eid])));
+    }
+    assert!(clean(&txt(state.path(), &["status", "--recent", "10"])));
+    #[cfg(unix)]
+    std::fs::set_permissions(&bdir, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let m = "00000000-0000-4000-8000-000000000000";
+    for a in [
+        &["inspect", m, "--json"][..],
+        &["explain", m, "--json"][..],
+        &["pause", "--json"][..],
+        &["resume", "--json"][..],
+    ] {
+        let (code, val) = jcmd(bad.path(), a);
+        assert_eq!((code, val["ok"].as_bool()), (Some(1), Some(false)));
+        assert_ne!(val["error"].as_str().unwrap_or(""), "");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let er = state.path().join("p\x1b[31mRED\x1b[0m\r\u{202e}DIR");
+        let ec = er.join("cede");
+        std::fs::create_dir_all(&ec).unwrap();
+        std::fs::set_permissions(&ec, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        std::fs::write(ec.join("paused.json"), "BAD").unwrap();
+        let (ps, rs) = (txt(&er, &["pause"]), txt(&er, &["resume"]));
+        assert!(clean(&ps) && ps.contains("service is not running"));
+        assert!(rs.contains("service is not running") && !rs.contains("Waiting jobs can start"));
+        for cmd in ["pause", "resume"] {
+            assert_eq!(jcmd(&er, &[cmd, "--json"]).1["service_state"], "stopped");
+        }
+    }
 }

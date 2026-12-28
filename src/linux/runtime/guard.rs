@@ -264,45 +264,69 @@ fn poll_ts(dur: Duration) -> Timespec {
     }
 }
 
+#[derive(Default)]
+struct GuardDetails(Option<String>, Option<String>);
+impl GuardDetails {
+    fn combined(&self) -> Option<String> {
+        match (&self.0, &self.1) {
+            (Some(a), Some(b)) => Some(format!("{a} {b}")),
+            (a, b) => a.clone().or_else(|| b.clone()),
+        }
+    }
+}
+
 fn handle_guard_line(
     line: &str,
     child: &mut GuardChild,
     health: &mut GuardHealth,
+    details: &mut GuardDetails,
     tracked: &mut BTreeMap<JobId, TrackedJob>,
     pending_removals: &mut BTreeMap<JobId, PendingRemoval>,
     owner_tx: &mpsc::Sender<OwnerMessage>,
 ) {
     let at_ms = now_boot_ms();
     if let Some(rest) = line.strip_prefix("ready ") {
-        let (mut locked, mut psi_ok) = (None, true);
+        let (mut locked, mut psi_ok, mut lock_errno) = (None, true, None::<i32>);
         for tok in rest.split_whitespace() {
             if let Some(v) = tok.strip_prefix("locked=") {
                 locked = matches!(v, "true" | "false").then_some(v == "true");
             } else if let Some(v) = tok.strip_prefix("psi=") {
                 psi_ok = v == "ok";
+            } else if let Some(v) = tok.strip_prefix("lock_errno=") {
+                lock_errno = v.parse().ok();
             }
         }
         if let Some(locked) = locked {
             child.ready = true;
+            details.0 = (!locked).then(|| {
+                let risk = "Under heavy memory pressure the guard may stall on page faults. Raise LimitMEMLOCK in the service systemd unit.";
+                lock_errno.map_or_else(
+                    || risk.to_owned(),
+                    |c| format!("Locking failed with {}. {risk}", std::io::Error::from_raw_os_error(c)),
+                )
+            });
+            details.1 = (!psi_ok).then(|| {
+                "The memory guard cannot read /proc/pressure/memory and cannot act.".to_owned()
+            });
             *health = GuardHealth {
                 running: true,
                 locked,
-                detail: (!psi_ok).then(|| {
-                    "The memory guard cannot read /proc/pressure/memory and cannot act.".to_owned()
-                }),
+                detail: details.combined(),
             };
             let _ = owner_tx.send(OwnerMessage::GuardHealth(health.clone()));
         }
     } else if let Some(msg) = line.strip_prefix("psi unavailable") {
         let msg = msg.trim();
-        health.detail = Some(if msg.is_empty() {
+        details.1 = Some(if msg.is_empty() {
             "The memory guard cannot read /proc/pressure/memory and cannot act.".to_owned()
         } else {
             format!("{msg} The memory guard cannot act.")
         });
+        health.detail = details.combined();
         let _ = owner_tx.send(OwnerMessage::GuardHealth(health.clone()));
     } else if line.trim() == "psi ok" {
-        health.detail = None;
+        details.1 = None;
+        health.detail = details.combined();
         let _ = owner_tx.send(OwnerMessage::GuardHealth(health.clone()));
     } else if let Some(id) = line
         .strip_prefix("paused ")
@@ -396,6 +420,7 @@ fn supervisor_loop(
         RestartLimiter::new(),
     );
     let (mut disabled, mut restart_at, mut next_seq) = (false, None::<Instant>, 0u64);
+    let mut details = GuardDetails::default();
     let mut health = GuardHealth {
         running: false,
         locked: false,
@@ -582,6 +607,7 @@ fn supervisor_loop(
                                         line.trim_end_matches(['\r', '\n']),
                                         c,
                                         &mut health,
+                                        &mut details,
                                         &mut tracked,
                                         &mut pending_removals,
                                         owner_tx,
@@ -611,6 +637,7 @@ fn supervisor_loop(
                 c.stop_and_reap();
             }
             ready_deadline = None;
+            details = GuardDetails::default();
             thaw_all(&tracked);
             drain_pending_removals(&mut pending_removals);
             let _ = owner_tx.send(OwnerMessage::GuardDied {

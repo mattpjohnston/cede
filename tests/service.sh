@@ -932,6 +932,7 @@ assert_cancel_pending() {
 }
 "$bin" cancel "$td_id" --expect-pid "$td_repeat_pid" --expect-start-ticks "$td_repeat_start" --json >td-repeat-1.json
 assert_cancel_pending td-repeat-1.json
+jq -e '(.already_pending // false) == false' td-repeat-1.json >/dev/null
 wait_for test -e td-repeat.cleaning
 if "$bin" cancel "$td_id" --expect-pid 1 2>td-repeat-wrong-pid.err; then exit 1; fi
 grep -F 'does not match' td-repeat-wrong-pid.err >/dev/null
@@ -939,8 +940,13 @@ if "$bin" cancel "$td_id" --expect-pid "$td_repeat_pid" --expect-start-ticks "$(
 grep -F 'does not match' td-repeat-wrong-ticks.err >/dev/null
 "$bin" cancel "$td_id" --expect-pid "$td_repeat_pid" --expect-start-ticks "$td_repeat_start" --json >td-repeat-2.json
 assert_cancel_pending td-repeat-2.json
+jq -e '.already_pending == true' td-repeat-2.json >/dev/null
+"$bin" cancel "$td_id" >td-repeat-2.txt
+grep -F 'already pending' td-repeat-2.txt >/dev/null
+grep -F 'No new signal was sent.' td-repeat-2.txt >/dev/null
 "$bin" cancel "$td_id" --json >td-repeat-3.json
 assert_cancel_pending td-repeat-3.json
+jq -e '.already_pending == true' td-repeat-3.json >/dev/null
 touch td-repeat-release
 rc=0
 wait "$client" || rc=$?
@@ -1115,7 +1121,8 @@ r1=$!
 wait_for grep -q '^cede: queued ' cap-wait.1.err
 cap_w1_id=$(awk '/^cede: receipt / {print $3}' cap-wait.1.err)
 queue_detached cap-wait 2 64 1
-"$bin" status --json | jq -e '.service_state == "running" and ([.workloads[] | select(.state == "running")] | length) == 16 and ([.workloads[] | select(.state == "queued")] | length) == 64 and all(.workloads[] | select(.state == "queued"); .queue.reason == "busy")' >/dev/null
+"$bin" status --json | jq -e '.service_state == "running" and .running_jobs == 16 and .max_running == 16 and ([.workloads[] | select(.state == "running")] | length) == 16 and ([.workloads[] | select(.state == "queued")] | length) == 64 and all(.workloads[] | select(.state == "queued"); .queue.reason == "busy")' >/dev/null
+"$bin" status | grep -F 'Running jobs use 16 of 16 running places.' >/dev/null
 "$bin" inspect "$cap_w1_id" --json | jq -e '.outcome == {kind:"queued", reason:"busy"} and .view.queue.reason == "busy"' >/dev/null
 "$bin" explain "$cap_w1_id" | grep -F 'waiting for a free place to run' >/dev/null
 rc=0
@@ -2001,13 +2008,15 @@ start
     .workloads[];
     .id == $id
     and .state == "running"
+    and .adopted == true
     and .stale == false
     and .pid == null
     and (.permissions | index("cancel") != null)
   )
 ' >/dev/null
-"$bin" inspect "$id" | grep -F 'result was lost when the service stopped' >/dev/null
-"$bin" explain "$id" | grep -F 'result was lost when the service stopped' >/dev/null
+"$bin" inspect "$id" --json | jq -e '.view.adopted == true' >/dev/null
+"$bin" explain "$id" --json | jq -e '.adopted == true' >/dev/null
+"$bin" inspect "$id" | grep -F 'cannot collect its exit status when it finishes' >/dev/null && "$bin" explain "$id" | grep -F 'still running after a service restart' >/dev/null
 rc=0
 "$bin" run --service --need-mib 80 -- touch unexpected 2>adopt-comp.err || rc=$?
 test "$rc" = 75
@@ -2038,6 +2047,8 @@ if "$bin" cancel "$id" --expect-start-ticks 1 2>/dev/null; then exit 1; fi
 "$bin" cancel "$id" --json | jq -e --arg id "$id" '
   .id == $id
   and .state == "cancel_pending"
+  and .adopted == true
+  and (.already_pending // false) == false
   and .pid == null
   and .start_time_ticks == null
 ' >/dev/null
@@ -2049,7 +2060,12 @@ rm -f td-crash.pid
   .outcome.kind == "uncollected"
   and .termination == null
   and .view.state == "unknown"
+  and .view.confirmed_not_running == true
 ' >/dev/null
+"$bin" explain "$id" --json | jq -e '.state == "unknown" and .confirmed_not_running == true' >/dev/null
+"$bin" status --json | jq -e --arg id "$id" 'any(.workloads[]; .id == $id and .confirmed_not_running == true)' >/dev/null
+exp_gone=$("$bin" explain "$id")
+printf '%s\n' "$exp_gone" | grep -F 'no longer running' >/dev/null && ! printf '%s\n' "$exp_gone" | grep -F 'cannot confirm whether' >/dev/null
 "$bin" run --need-mib 1 -- true
 "$bin" run --service --need-mib 80 -- true 2>after-adopt.err
 printf 'once\n' | cmp - crash-starts
@@ -2348,21 +2364,29 @@ test "$rc" = 75
 test ! -e "$state/unexpected"
 grep -F 'could not be read' pause-unread.err >/dev/null
 "$bin" inspect "$(awk '/^cede: receipt / {print $3}' pause-unread.err)" --json | jq -e '.hold.kind == "paused" and (.hold.error | length > 0)' >/dev/null
-"$bin" resume --json | jq -e '.paused == false and .changed == true' >/dev/null
+"$bin" resume --json | jq -e '.paused == false and .changed == true and .service_state == "running"' >/dev/null
 "$bin" run --service --need-mib 4 -- true 2>pause-after-unread.err
-kill_owner
+kill -KILL "$owner"; wait "$owner" 2>/dev/null || true; owner=''
+for pcmd in pause resume; do
+  "$bin" "$pcmd" --json | jq -e '.service_state == "unreachable"' >/dev/null
+  "$bin" "$pcmd" | grep -F 'service is unreachable' >/dev/null
+done
+rm -f "$state/cede/owner.sock"
 echo 'PASS: pause and resume worked across direct runs, children, dual holds, crash restart, and unreadable file'
 
 # Permanent config refusals exit 78; NOTIFY_SOCKET sends READY=1 and STOPPING=1;
 # SIGTERM exits 0 and SIGINT keeps default signal termination.
-mkdir -p "$state/badmode/cede" "$state/nonsock/cede"
+mkdir -p "$state/badmode/cede" "$state/nonsock/cede" "$state/lockdir/cede/owner.lock"
 chmod 755 "$state/badmode/cede"
-chmod 700 "$state/nonsock/cede"
+chmod 700 "$state/nonsock/cede" "$state/lockdir/cede"
 : >"$state/nonsock/cede/owner.sock"
 rc=0; XDG_STATE_HOME="$state/badmode" timeout 2 "$bin" serve 2>badmode.err || rc=$?
 test "$rc" = 78
 rc=0; XDG_STATE_HOME="$state/nonsock" timeout 2 "$bin" serve 2>nonsock.err || rc=$?
 test "$rc" = 78
+rc=0; XDG_STATE_HOME="$state/lockdir" timeout 2 "$bin" serve 2>lockdir.err || rc=$?
+test "$rc" = 78
+grep -F 'owner.lock' lockdir.err >/dev/null
 
 python3 - "$bin" "$state" "$quiet_host" <<'PYEOF'
 import os, pathlib, signal, socket, subprocess, sys, time
@@ -2635,10 +2659,10 @@ grep -F 'removed 11111111-1111-4111-8111-111111111111' guard-reject.out >/dev/nu
 (cd / && ulimit -l 0 && exec "$bin" serve) >owner.log 2>&1 &
 owner=$!
 wait_for grep -q 'ready' owner.log
-"$bin" status --json | jq -e '.guard.running == true and .guard.locked == false' >/dev/null
-"$bin" doctor --json | jq -e '.guard.running == true and .guard.locked == false' >/dev/null
+"$bin" status --json | jq -e '.guard.running == true and .guard.locked == false and (.guard.detail | contains("LimitMEMLOCK"))' >/dev/null
+"$bin" doctor --json | jq -e '.guard.running == true and .guard.locked == false and (.guard.detail | contains("LimitMEMLOCK"))' >/dev/null
 "$bin" status | grep -F 'memory is not locked' >/dev/null
-"$bin" doctor | grep -F 'memory is not locked' >/dev/null
+"$bin" doctor | grep -F 'memory is not locked' | grep -F 'page faults' | grep -F 'LimitMEMLOCK' >/dev/null
 kill_owner
 
 # Unreadable PSI makes the guard say it cannot act in status and doctor.
@@ -2884,10 +2908,10 @@ assert_advancing "$state/guard-psi.ticks"
 # Readings return: warning clears and guard pauses the job again on high stall.
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 psi_recovered() {
-  "$bin" status --json | jq -e '.guard.running == true and .guard.detail == null' >/dev/null
+  "$bin" status --json | jq -e '.guard.running == true and ((.guard.detail // "") | contains("cannot act") | not) and (if .guard.locked then .guard.detail == null else (.guard.detail | contains("LimitMEMLOCK")) end)' >/dev/null
 }
 wait_for psi_recovered
-"$bin" doctor --json | jq -e '.guard.running == true and .guard.detail == null' >/dev/null
+"$bin" doctor --json | jq -e '.guard.running == true and ((.guard.detail // "") | contains("cannot act") | not) and (if .guard.locked then .guard.detail == null else (.guard.detail | contains("LimitMEMLOCK")) end)' >/dev/null
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 wait_for psi_paused
 assert_stopped_progress "$state/guard-psi.ticks"
@@ -3236,6 +3260,9 @@ for sig in TERM INT KILL; do
   kill "-$sig" "$client"
   wait "$client" 2>/dev/null || true
   client=''
+  if [[ $sig == INT ]]; then
+    grep -F "Disconnected on interrupt and asked the service to stop $disc_id." "disc-$sig.err" >/dev/null
+  fi
   wait_pid_gone "$main_pid"
   wait_pid_gone "$child_pid"
   disc_done() {
@@ -3243,6 +3270,8 @@ for sig in TERM INT KILL; do
       .outcome == {kind:"signaled", signal:15}
       and .termination == null
       and .stopped_on_disconnect == true
+      and .view.stopped_by_cede == true
+      and .view.cede_stop_reason == "client_disconnect"
       and .view.state == "completed"
     ' >/dev/null
   }
@@ -3269,6 +3298,13 @@ read -r ign_main ign_child <disc-ign.pids
 kill -KILL "$client"
 wait "$client" 2>/dev/null || true
 client=''
+ign_pending() {
+  "$bin" explain "$ign_id" --json | jq -e '.state == "cancel_pending" and .stopped_on_disconnect == true' >/dev/null
+}
+wait_for ign_pending
+"$bin" explain "$ign_id" | grep -F 'client disconnected' >/dev/null
+"$bin" cancel "$ign_id" --json | jq -e '.state == "cancel_pending" and .already_pending == true and .stopped_on_disconnect == true' >/dev/null
+"$bin" cancel "$ign_id" | grep -F 'client disconnected. No new signal was sent.' >/dev/null
 wait_pid_gone "$ign_main"
 wait_pid_gone "$ign_child"
 ign_done() {
@@ -3496,6 +3532,7 @@ wait "$owner" 2>/dev/null || true
 owner=''
 wait "$client" 2>/dev/null || true
 client=''
+grep -F 'could not confirm that the job stopped on disconnect' disc-adopt.err >/dev/null
 start
 sleep 0.2
 kill -0 "$da_pid"

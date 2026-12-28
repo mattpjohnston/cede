@@ -1,7 +1,8 @@
 //! Create and verify a transient Linux systemd scope before executing a command.
 use super::{
-    LaunchSpec, PinnedDir, caller::CallerEnv, ensure_limits_preserved, format_recheck_refusal,
-    is_peer_disconnected, memory_with_cgroup, read_cgroup_limits,
+    LaunchSpec, PinnedDir, caller::CallerEnv, current_cgroup_path, ensure_limits_preserved,
+    format_recheck_refusal, is_peer_disconnected, memory_with_cgroup, parse_cgroup_limit_file,
+    read_cgroup_limits,
 };
 use crate::receipt::{Boundary, GroupLimit, Memory, Reserved};
 use anyhow::{Context, Result, ensure};
@@ -894,6 +895,22 @@ fn verify_scope_limits(req: &ScopeRequest, memory: &Memory, leaf: &str) -> Resul
 }
 
 fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
+    if let Some(limit_bytes) = req.limit_bytes {
+        let leaf = current_cgroup_path()?;
+        ensure!(
+            leaf == req.expected_cgroup,
+            "Cede did not enter the requested scope {}. Nothing started.",
+            req.expected_cgroup
+        );
+        let max = Path::new("/sys/fs/cgroup")
+            .join(leaf.trim_start_matches('/'))
+            .join("memory.max");
+        ensure!(
+            parse_cgroup_limit_file(&max)?.is_some(),
+            "systemd did not apply a finite memory limit for --limit-mib {} on {leaf}. Nothing started. Choose a smaller --limit-mib.",
+            limit_bytes.get() / (1024 * 1024)
+        );
+    }
     let sample = memory_with_cgroup()?;
     let (memory, leaf) = (sample.memory, sample.cgroup);
     verify_scope_limits(req, &memory, &leaf)?;

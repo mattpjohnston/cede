@@ -5,7 +5,8 @@ use super::{
     LaunchSpec, Outcome, PinnedDir, RunNotice,
     caller::{Caller, CallerEnv},
     cgroup::{ScopeProbe, probe_scope_in_root},
-    hostname, memory, observe_live_service_binding, prepare, read_cgroup_limits,
+    hostname, is_scope_empty_for, memory, observe_live_service_binding, prepare,
+    read_cgroup_limits,
     runtime::{AdoptedJob, Runtime},
     scope,
     workload::InspectReply,
@@ -186,10 +187,17 @@ fn parse_receipt_id(message: &str) -> Option<Uuid> {
     })
 }
 
-fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>) -> String {
+fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>, stop: bool) -> String {
     if pre_send {
         "The Cede service closed the connection before receiving the request. Nothing started."
             .to_owned()
+    } else if stop {
+        match receipt_id {
+            Some(id) => format!(
+                "Cede lost contact with the service after sending the request. Cede could not confirm that the job stopped on disconnect, and it may still be running. Run cede inspect {id} to check the receipt, or cede cancel {id} after the service restarts. Do not retry automatically."
+            ),
+            None => "Cede lost contact with the service after sending the request. No receipt ID arrived, and Cede could not confirm that the job stopped on disconnect. Check cede status first. Do not retry automatically.".to_owned(),
+        }
     } else if let Some(id) = receipt_id {
         format!(
             "Cede lost contact with the service after sending the request. The outcome is unknown. Run cede inspect {id} to check the receipt. Do not retry automatically."
@@ -200,18 +208,65 @@ fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>) -> String {
     }
 }
 
-fn read_replies_to(client: &OwnedFd, pre_send: bool, out: &mut impl Write) -> Result<u8> {
-    let mut reply = vec![0; MAX_PACKET];
-    let mut receipt_id = None;
+struct SigIntGuard(OwnedFd, signal_hook::SigId);
+impl Drop for SigIntGuard {
+    fn drop(&mut self) {
+        signal_hook::low_level::unregister(self.1);
+    }
+}
+
+fn watch_sigint() -> Option<SigIntGuard> {
+    let hex = fs::read_to_string("/proc/self/status").ok()?;
+    let mask = hex.lines().find_map(|l| l.strip_prefix("SigIgn:"))?;
+    if u64::from_str_radix(mask.trim(), 16).is_ok_and(|m| m & 2 != 0) {
+        return None;
+    }
+    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+    let (r, w) = net::socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None).ok()?;
+    let id = signal_hook::low_level::pipe::register(signal_hook::consts::SIGINT, w).ok()?;
+    Some(SigIntGuard(r, id))
+}
+
+fn read_replies_to(
+    client: &OwnedFd,
+    pre_send: bool,
+    stop: bool,
+    out: &mut impl Write,
+) -> Result<u8> {
+    let sigint = (!pre_send && stop).then(watch_sigint).flatten();
+    let (mut reply, mut receipt_id) = (vec![0; MAX_PACKET], None);
     loop {
+        if let Some(ref g) = sigint {
+            let mut fds = [
+                PollFd::new(client, PollFlags::IN),
+                PollFd::new(&g.0, PollFlags::IN),
+            ];
+            match poll(&mut fds, None) {
+                Err(rustix::io::Errno::INTR) => continue,
+                Ok(_) if fds[1].revents().intersects(PollFlags::IN) => {
+                    let _ = net::shutdown(client, Shutdown::Both);
+                    let msg = receipt_id.map_or_else(
+                        || "cede: Disconnected on interrupt and asked the service to stop the job. No receipt ID arrived yet. Run cede status to confirm it stopped.".to_owned(),
+                        |id| format!("cede: Disconnected on interrupt and asked the service to stop {id}. Run cede inspect {id} to confirm it stopped."),
+                    );
+                    let _ = writeln!(out, "{msg}").and_then(|()| out.flush());
+                    drop(sigint);
+                    let _ = signal_hook::low_level::emulate_default_handler(
+                        signal_hook::consts::SIGINT,
+                    );
+                    return Ok(130);
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
         let count = match rustix::io::read(client, &mut reply[..]) {
             Ok(count) => count,
             Err(rustix::io::Errno::INTR) => continue,
-            Err(_) if pre_send => anyhow::bail!("{}", disconnect_message(true, None)),
-            Err(error) => return Err(error).context(disconnect_message(false, receipt_id)),
+            Err(_) if pre_send => anyhow::bail!("{}", disconnect_message(true, None, stop)),
+            Err(error) => return Err(error).context(disconnect_message(false, receipt_id, stop)),
         };
         match &reply[..count] {
-            [] => anyhow::bail!("{}", disconnect_message(pre_send, receipt_id)),
+            [] => anyhow::bail!("{}", disconnect_message(pre_send, receipt_id, stop)),
             [code] => return Ok(*code),
             message => {
                 let text = String::from_utf8_lossy(message);
@@ -224,8 +279,8 @@ fn read_replies_to(client: &OwnedFd, pre_send: bool, out: &mut impl Write) -> Re
     }
 }
 
-fn read_replies(client: &OwnedFd, pre_send: bool) -> Result<u8> {
-    read_replies_to(client, pre_send, &mut io::stderr())
+fn read_replies(client: &OwnedFd, pre_send: bool, stop_on_disconnect: bool) -> Result<u8> {
+    read_replies_to(client, pre_send, stop_on_disconnect, &mut io::stderr())
 }
 
 pub fn submit(
@@ -286,7 +341,7 @@ pub fn submit(
             rustix::io::Errno::PIPE | rustix::io::Errno::CONNRESET
         ) {
             // The service rejected or closed the socket before reading the request.
-            return read_replies(&client, true);
+            return read_replies(&client, true, stop_on_disconnect);
         }
         return Err(error).context("Cannot send the request to the Cede service. Nothing started.");
     }
@@ -306,7 +361,7 @@ pub fn submit(
     drop(env);
     // Diagnostics arrive before the one-byte exit status. Never resubmit if
     // the connection is lost after the request crossed the socket.
-    read_replies(&client, false)
+    read_replies(&client, false, stop_on_disconnect)
 }
 
 #[cfg(test)]
@@ -333,7 +388,7 @@ mod client_tests {
         }
         drop(server);
         let mut out = Vec::new();
-        let res = read_replies_to(&client, pre_send, &mut out);
+        let res = read_replies_to(&client, pre_send, false, &mut out);
         (res, String::from_utf8(out).unwrap())
     }
 
@@ -713,6 +768,7 @@ fn build_live_status(
         snap.host_checks,
         snap.guard,
     );
+    let (running_jobs, max_running) = (snap.running_jobs, snap.max_running);
     let (cgroup, enforced_limits) = match read_cgroup_limits() {
         Ok(v) => v,
         Err(error) => return ControlReply::Error(format!("{error:#}")),
@@ -744,6 +800,8 @@ fn build_live_status(
         enforced_limits,
         binding_limit,
         total_reserved_bytes: Some(total_reserved.bytes),
+        running_jobs: Some(running_jobs),
+        max_running: Some(max_running),
         holds,
         host_checks,
         receipt_scan_ok: scan.ok,
@@ -779,6 +837,12 @@ fn build_live_status(
             }
         },
     );
+    for w in &mut report.workloads {
+        if w.state == crate::view::WorkloadState::Unknown && !live_ids.contains(&w.id) {
+            w.facts.confirmed_not_running =
+                is_scope_empty_for(w.id, &w.host, w.actor, w.boundary.as_ref());
+        }
+    }
     ControlReply::Status(Box::new(report))
 }
 
@@ -1228,12 +1292,13 @@ enum ServeError {
 }
 
 fn classify_io_error(error: anyhow::Error) -> ServeError {
-    if let Some(io_err) = error.downcast_ref::<io::Error>()
+    if let Some(io_err) = error.root_cause().downcast_ref::<io::Error>()
         && !matches!(
             io_err.kind(),
             io::ErrorKind::PermissionDenied
                 | io::ErrorKind::AlreadyExists
                 | io::ErrorKind::NotADirectory
+                | io::ErrorKind::IsADirectory
                 | io::ErrorKind::ReadOnlyFilesystem
                 | io::ErrorKind::InvalidInput
         )
@@ -1347,7 +1412,8 @@ fn claim_locks(state: &Path) -> std::result::Result<(File, File), ServeError> {
         .create(true)
         .append(true)
         .open(state.join("owner.lock"))
-        .map_err(|e| classify_io_error(e.into()))?;
+        .context("Cannot open lock file owner.lock in the state directory. Check its permissions and remove any non-file entry there.")
+        .map_err(classify_io_error)?;
     match owner.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -1365,7 +1431,8 @@ fn claim_locks(state: &Path) -> std::result::Result<(File, File), ServeError> {
         .create(true)
         .append(true)
         .open(state.join("foreground.lock"))
-        .map_err(|e| classify_io_error(e.into()))?;
+        .context("Cannot open lock file foreground.lock in the state directory. Check its permissions and remove any non-file entry there.")
+        .map_err(classify_io_error)?;
     slot.try_lock()
         .context("Another Cede command is active in this state directory.")
         .map_err(ServeError::Transient)?;
@@ -1783,6 +1850,8 @@ mod tests {
             enforced_limits: Vec::new(),
             binding_limit: None,
             total_reserved_bytes: Some(4 * 1024 * 1024),
+            running_jobs: Some(1),
+            max_running: Some(16),
             holds: Vec::new(),
             host_checks: None,
             receipt_scan_ok: true,

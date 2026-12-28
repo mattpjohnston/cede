@@ -542,14 +542,31 @@ fn prepare(state: &Path) -> Result<()> {
     check_state_dir(&state.symlink_metadata()?)
 }
 
+pub fn is_scope_empty_for(id: Uuid, host: &str, uid: u32, boundary: Option<&Boundary>) -> bool {
+    let (Ok(cur_host), Some(scope)) = (hostname(), boundary.map(|b| b.cgroup.as_str())) else {
+        return false;
+    };
+    let cur_uid = getuid().as_raw();
+    host == cur_host
+        && uid == cur_uid
+        && scope::is_job_scope_cgroup(scope, cur_uid, id)
+        && matches!(
+            cgroup::probe_scope_in_root(Path::new("/sys/fs/cgroup"), scope),
+            Ok(cgroup::ScopeProbe::EmptyOrGone)
+        )
+}
+
 pub fn set_pause(state: &Path, pause: bool) -> Result<PauseReport> {
     let (host, actor, observed_at_unix_ms) = (hostname()?, getuid().as_raw(), now_unix_ms()?);
+    let service_state =
+        service::ping_service(state).map_or(ServiceHealth::Unreachable, |(s, _, _)| s);
     let mut report = PauseReport {
         host,
         actor,
         observed_at_unix_ms,
         paused: pause,
         changed: false,
+        service_state,
         paused_at_unix_ms: None,
         error: None,
     };

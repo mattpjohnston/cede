@@ -15,7 +15,10 @@ use crate::{
         Boundary, BoundaryKind, CURRENT_SCHEMA, HoldRecord, Memory, Outcome as ReceiptOutcome,
         Reason, Receipt, Reserved as ReceiptReserved, WaitReason, WaitResolution, now_unix_ms,
     },
-    view::{ActionPermission, CancelReport, GuardHealth, HostChecks, WorkloadState, WorkloadView},
+    view::{
+        ActionPermission, CancelReport, GuardHealth, HostChecks, WorkloadFacts, WorkloadState,
+        WorkloadView,
+    },
 };
 use cede::scheduler::{
     CancelSource, ControlSnapshot, JobId, JobPhase, JobView, Outcome as SchedOutcome, PoolId,
@@ -408,9 +411,9 @@ pub(super) fn build_job_view(
                 JobView::Unknown => WorkloadState::Unknown,
                 _ => WorkloadState::Starting,
             };
+            let adopted = matches!(phase, JobPhase::Adopted { .. });
             let can_cancel = view_kind.can_cancel()
-                && (meta.pidfd.is_some()
-                    || (matches!(phase, JobPhase::Adopted { .. }) && meta.cgroup.is_some()));
+                && (meta.pidfd.is_some() || (adopted && meta.cgroup.is_some()));
             let child = view_kind
                 .can_cancel()
                 .then(|| meta.live.as_ref().map(|live| (live.pid, live.start_ticks)))
@@ -420,10 +423,17 @@ pub(super) fn build_job_view(
                 .as_ref()
                 .filter(|w| w.reason == WaitReason::Busy)
                 .and(meta.last_hold.as_ref());
+            let stopped_on_disconnect = state == WorkloadState::CancelPending
+                && job.cancel_source() == Some(CancelSource::ClientDisconnect);
             let active = ActiveWorkload {
                 id: meta.uuid,
                 state,
+                facts: WorkloadFacts {
+                    adopted,
+                    ..WorkloadFacts::default()
+                },
                 paused: meta.guard_paused_since_ms.is_some(),
+                stopped_on_disconnect,
                 guard: meta.guard_record(boottime_nanos() / 1_000_000),
                 requested_bytes: meta.requested_bytes,
                 memory: meta.reading.as_ref().map(|reading| &reading.memory),
@@ -466,6 +476,8 @@ pub(super) fn send_control_reply(
             ControlSnapshot::Status {
                 total_reserved,
                 total_used,
+                running_jobs,
+                max_running,
                 jobs: listed_jobs,
                 holds,
                 ..
@@ -491,6 +503,8 @@ pub(super) fn send_control_reply(
                     bytes: total_reserved,
                     used_bytes: total_used,
                 },
+                running_jobs,
+                max_running,
                 workloads,
                 holds,
                 host_checks,
@@ -525,9 +539,13 @@ pub(super) fn send_control_reply(
                 enforced_limits,
                 live,
             },
-            ControlSnapshot::CancelAccepted(_, view),
+            ControlSnapshot::CancelAccepted(_, view, already_pending),
         ) => {
             let uuid = Uuid::from_u128(id.0);
+            let job = state.jobs().get(&id);
+            let adopted = job.is_some_and(|j| matches!(j.phase, JobPhase::Adopted { .. }));
+            let stopped_on_disconnect =
+                job.is_some_and(|j| j.cancel_source() == Some(CancelSource::ClientDisconnect));
             let (state, permissions, pid, start_time_ticks) = match view {
                 JobView::CancelPending => (
                     WorkloadState::CancelPending,
@@ -553,6 +571,9 @@ pub(super) fn send_control_reply(
                 observed_at_unix_ms: now_ms,
                 stale: true,
                 state,
+                adopted,
+                already_pending: already_pending.then_some(true),
+                stopped_on_disconnect,
                 permissions,
                 enforced_limits,
                 pid,

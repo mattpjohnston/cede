@@ -48,13 +48,20 @@ receipts from a fresh terminal with `cede status --recent`:
 ./target/debug/cede resume
 ```
 
-Add `--json` to any of those commands for machine-readable output. `cede pause`
+Add `--json` to any of those commands for machine-readable output. When a
+command with `--json` fails with exit `1`, Cede writes `{"ok":false,"error":"..."}`
+to stdout alongside the stderr message. `cede pause`
 stops new launches while running and starting workloads carry on, and
-`cede resume` allows them again. `status`,
+`cede resume` allows them again. Both report `service_state` and say when
+`cede serve` is stopped or unreachable. `status`,
 `explain`, `cancel`, and `doctor` report the host, actor user ID, observation
-time, staleness flag, enforced limits, and permitted actions. `inspect` includes
+time, staleness flag, enforced limits, and permitted actions. Live `status`
+also reports `running_jobs` and `max_running`. `inspect` includes
 the same live metadata under `view` for saved schema 3 receipts and active
-workloads. Cede supports only receipt schema 3 and treats only canonical
+workloads. Live adopted workloads carry `adopted: true`, and `status`,
+`inspect`, and `explain` set `stopped_by_cede: true` and `cede_stop_reason`
+(`owner_cancel`, `memory_guard`, or `client_disconnect`) whenever Cede stopped
+a started job. Cede supports only receipt schema 3 and treats only canonical
 lowercase hyphenated `<uuid>.json` regular files as receipts. On Linux, Cede
 never follows symlinks or blocks on non-regular receipt entries. On macOS and
 Windows, offline reads check that the path is a regular file before opening,
@@ -103,7 +110,10 @@ IDs.
   cgroup limit or controller on `run`, a failed command launch, an unreachable
   service on `run --service` or `cancel`, a protocol version mismatch with the
   service, a full wait queue of 64 waiting requests, a queued workload
-  cancelled before launch, a state directory error on `pause` or `resume`, a
+  cancelled before launch, a queued workload aborted because `cede serve`
+  stopped or could not recheck host capacity (saved with `outcome.kind` set to
+  `"deferred"` and `reason` set to `"aborted"`), a state directory error on
+  `pause` or `resume`, a
   missing or invalid receipt on `inspect` or `explain`, or `doctor` when the
   Linux memory controller is not ready. For `cede serve`, exit `1` covers
   failures that a restart may fix: an active direct `cede run`, a missing
@@ -130,7 +140,10 @@ IDs.
   Unix socket limit.
 - Child exit code (`0` to `255`) or `128 + signal`: The command started and
   finished with that status or signal. If the job was killed for memory or
-  cancelled, and Cede has proof, `termination.cause` in the receipt says so.
+  cancelled by `cede cancel`, and Cede has proof, `termination.cause` in the
+  receipt says so. Memory guard stops set `guard.stopped` to `true`, and
+  disconnect stops set `stopped_on_disconnect` to `true`, with `stopped_by_cede`
+  and `cede_stop_reason` set in JSON views.
   Retry with a higher `--limit-mib` only when the cause is `job_limit`.
 
 Repeat the launch with `--need-mib 129 --limit-mib 128`. The scope cannot

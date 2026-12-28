@@ -125,8 +125,12 @@ Cede writes it only for a job in its own scope, and only with evidence:
   which limit ran out or whether the whole host did.
 - `owner_cancel`: Cede accepted a cancel before the job exited and found no
   memory kill.
-- `memory_guard`: the emergency memory guard stopped a paused job with
-  `cgroup.kill` after host 1 s memory stalls stayed at 20% or higher for 3 s.
+
+Memory guard stops record `guard.stopped: true` and disconnect stops record
+`stopped_on_disconnect: true`, leaving `termination` empty so older builds
+still read the receipt. `status`, `inspect`, and `explain` JSON views expose
+`stopped_by_cede: true` and `cede_stop_reason` (`owner_cancel`, `memory_guard`,
+or `client_disconnect`) for any started job stopped by Cede.
 
 systemd can remove a scope before Cede reads its counters. Cede then checks the
 parent slice's counters, and asks the user journal about this unit only if they
@@ -280,12 +284,15 @@ under the user slice tree. If populated, Cede adopts it before accepting work.
 It holds full `requested_bytes`, one run slot, and shared `foreground.lock` with
 zero credited memory use until `populated 0`. Adopted jobs above `--max-running`
 are all counted until running jobs drop below the bound, while children of
-adopted jobs can still run up to the nested cap. `status` shows them.
+adopted jobs can still run up to the nested cap. `status`, `inspect`, `explain`,
+and `cancel` mark adopted jobs with `adopted: true` in JSON.
 Unfiltered `cancel` runs one `SIGTERM` round, grace period, and `cgroup.kill`,
 PID and start-time filters are refused, and requests from inside the scope run
 as its children. If the scope is empty or gone with cgroupfs mounted, Cede holds
-nothing and starts. Cede never writes a new outcome or replays a command, and
-`inspect` and `explain` say the result was lost when the service stopped. If
+nothing and starts. Cede never writes a new outcome or replays a command. While
+the scope is empty or gone on this host, `status`, `inspect`, and `explain`
+report `confirmed_not_running: true` and say the job is no longer running and
+its exit status was lost when the earlier service stopped. If
 Cede cannot tell because of an unreadable cgroup, missing cgroupfs, non-scope
 boundary, wrong host or user, unsupported schema, non-regular entry,
 non-canonical UUID filename, or bad JSON, it changes no receipt, names the file

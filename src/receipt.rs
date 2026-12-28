@@ -499,6 +499,28 @@ pub fn scan_receipts(state: &Path) -> ReceiptScan {
     }
 }
 
+pub(crate) fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let hide = ch.is_control()
+            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}');
+        if hide {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CedeStopReason {
+    OwnerCancel,
+    MemoryGuard,
+    ClientDisconnect,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitReason {
@@ -689,7 +711,9 @@ impl HoldRecord {
                 format_timestamp(*ts, now_unix_ms().ok())
             ),
             Self::Paused { error, .. } => {
-                let d = error.as_deref().map_or(String::new(), |e| format!(" {e}"));
+                let d = error
+                    .as_deref()
+                    .map_or(String::new(), |e| format!(" {}", sanitize_terminal_text(e)));
                 format!(
                     "New jobs {are} paused because the pause file could not be read.{d} Run cede resume to clear it and allow new jobs."
                 )
@@ -2102,6 +2126,27 @@ impl Receipt {
 
     pub const fn disconnect_stop_advice() -> &'static str {
         "Check what changed before you decide whether to run it again."
+    }
+
+    pub fn cede_stop_reason(&self) -> Option<CedeStopReason> {
+        matches!(
+            self.outcome,
+            Outcome::Exited { .. } | Outcome::Signaled { .. }
+        )
+        .then(|| {
+            if self.guard.is_some_and(|g| g.stopped) {
+                Some(CedeStopReason::MemoryGuard)
+            } else if self
+                .termination
+                .as_ref()
+                .is_some_and(|t| t.cause == TerminationCause::OwnerCancel)
+            {
+                Some(CedeStopReason::OwnerCancel)
+            } else {
+                self.stopped_on_disconnect
+                    .then_some(CedeStopReason::ClientDisconnect)
+            }
+        })?
     }
 
     pub fn termination_summary(&self) -> Option<(String, &'static str)> {
