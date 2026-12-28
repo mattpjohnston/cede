@@ -3881,7 +3881,14 @@ deadline = time.monotonic() + 5.0
 while time.monotonic() < deadline and (existing_scopes() - baseline):
     time.sleep(0.05)
 
-survivors = sorted(existing_scopes() - baseline)
+def is_empty(scope):
+    try:
+        with open(os.path.join(scope, "cgroup.events")) as events:
+            return "populated 0" in events.read()
+    except OSError:
+        return False
+
+survivors = sorted(s for s in existing_scopes() - baseline if is_empty(s))
 for scope in survivors:
     subprocess.run(["systemctl", "--user", "stop", os.path.basename(scope)], capture_output=True)
 assert not survivors, f"stranded empty scopes left behind: {survivors}"

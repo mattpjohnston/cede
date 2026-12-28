@@ -219,12 +219,20 @@ enum AdoptedMainState {
     Unknown,
 }
 
-fn probe_adopted_main(proc: ProcessIdentity, scope_path: &str) -> AdoptedMainState {
+fn probe_adopted_main(proc: ProcessIdentity, cgroup: &JobCgroup) -> AdoptedMainState {
+    let scope_path = cgroup.path();
+    // /proc can hide a live process, for example with hidepid. The scope still
+    // lists it, so a missing /proc entry is proof only when the scope agrees.
+    let missing = || match cgroup.processes() {
+        Ok(pids) if !pids.contains(&proc.pid) => AdoptedMainState::ProvenGone,
+        _ => AdoptedMainState::Unknown,
+    };
     // Check /proc/<pid>/stat as raw bytes before opening a pidfd so a reused
     // PID (including a worker thread TID) is proven gone by start time alone.
     match probe_process_start_ticks(proc.pid) {
         ProcStatProbe::Running(ticks) if ticks == proc.start_time_ticks => {}
-        ProcStatProbe::Running(_) | ProcStatProbe::Gone => return AdoptedMainState::ProvenGone,
+        ProcStatProbe::Running(_) => return AdoptedMainState::ProvenGone,
+        ProcStatProbe::Gone => return missing(),
         ProcStatProbe::Unclear => return AdoptedMainState::Unknown,
     }
     let Some(pid) = i32::try_from(proc.pid).ok().and_then(Pid::from_raw) else {
@@ -245,7 +253,8 @@ fn probe_adopted_main(proc: ProcessIdentity, scope_path: &str) -> AdoptedMainSta
     // itself becomes readable.
     match probe_process_start_ticks(proc.pid) {
         ProcStatProbe::Running(ticks) if ticks == proc.start_time_ticks => {}
-        ProcStatProbe::Running(_) | ProcStatProbe::Gone => return AdoptedMainState::ProvenGone,
+        ProcStatProbe::Running(_) => return AdoptedMainState::ProvenGone,
+        ProcStatProbe::Gone => return missing(),
         ProcStatProbe::Unclear => return AdoptedMainState::Unknown,
     }
     match std::fs::read_to_string(format!("/proc/{}/cgroup", proc.pid)) {
@@ -260,7 +269,7 @@ fn probe_adopted_main(proc: ProcessIdentity, scope_path: &str) -> AdoptedMainSta
                 AdoptedMainState::ProvenGone
             }
         }
-        Err(err) if is_gone_io_error(&err) => AdoptedMainState::ProvenGone,
+        Err(err) if is_gone_io_error(&err) => missing(),
         Err(_) => AdoptedMainState::Unknown,
     }
 }
@@ -275,7 +284,7 @@ struct AdoptedEntry {
 impl AdoptedEntry {
     fn new(watch: AdoptedWatch) -> Self {
         let (main_pidfd, main_gone) = match watch.main_process {
-            Some(proc) => match probe_adopted_main(proc, watch.cgroup.path()) {
+            Some(proc) => match probe_adopted_main(proc, &watch.cgroup) {
                 AdoptedMainState::Watching(pidfd) => (Some(pidfd), false),
                 AdoptedMainState::ProvenGone => (None, true),
                 AdoptedMainState::Unknown => (None, false),
