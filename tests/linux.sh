@@ -1033,7 +1033,8 @@ XDG_STATE_HOME="$bounded_svc" "${scope[@]}" --unit="$unit-bounded-serve" -- \
     "$bin" serve 2>"$state/bounded-serve.err" || rc=$?
 test "$rc" = 78
 grep -F 'has its own memory limit' "$state/bounded-serve.err" >/dev/null
-grep -F 'systemctl --user set-property' "$state/bounded-serve.err" >/dev/null
+grep -F 'Try the Linux service' "$state/bounded-serve.err" >/dev/null
+if grep -F 'systemctl --user set-property' "$state/bounded-serve.err"; then exit 1; fi
 test ! -e "$bounded_svc/cede/owner.sock"
 echo 'PASS: cede serve refused to start inside a scope with its own memory limit'
 

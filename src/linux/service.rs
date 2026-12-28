@@ -1494,7 +1494,7 @@ fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, Serv
     let (service_cgroup, service_limits) = read_cgroup_limits().map_err(ServeError::Transient)?;
     if !scope::can_preserve_limits_for_new_scope(&service_cgroup, &service_limits) {
         return Err(ServeError::Permanent(anyhow::anyhow!(
-            "The service cgroup {service_cgroup} has its own memory limit, which sibling job scopes would leave behind. Put MemoryMax and MemorySwapMax=0 on a systemd user slice instead: run 'systemctl --user set-property --runtime app-cede.slice MemoryMax=128M MemorySwapMax=0' and start cede serve inside 'systemd-run --user --scope --collect --slice=app-cede.slice -- cede serve'."
+            "The service cgroup {service_cgroup} has its own memory limit, which sibling job scopes would leave behind. Start the service in a new systemd user slice with a memory limit sized for its jobs. See 'Try the Linux service' in the Cede README."
         )));
     }
     let (adopted, initial_slot) = check_recovery(state, &service_cgroup, slot)?;

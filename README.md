@@ -230,12 +230,14 @@ See [Security and recovery](docs/SECURITY.md).
 By default, the client waits for the command and records its exit. With
 `--service`, a separate process does that work. Put the memory limit on a
 disposable systemd user slice rather than on the service scope itself, because
-every service job runs in a sibling scope under that slice. Keep this shell
-open while trying the service.
+every service job runs in a sibling scope under that slice. Use a fresh slice
+and choose a limit that fits your jobs. This example uses 128 MiB for a
+disposable job. Keep this shell open while trying the service.
 
 ```sh
-slice="app-cede-try-$$.slice"
-systemctl --user set-property --runtime "$slice" MemoryMax=128M MemorySwapMax=0
+slice_id=$(tr -d '-' </proc/sys/kernel/random/uuid) &&
+slice="app-cede-try_$slice_id.slice" &&
+systemctl --user set-property --runtime "$slice" MemoryMax=128M MemorySwapMax=0 &&
 systemd-run --user --scope --collect --slice="$slice" -- bash
 export XDG_STATE_HOME="$(mktemp -d)"
 ./target/debug/cede serve &
