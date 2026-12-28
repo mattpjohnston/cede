@@ -277,6 +277,10 @@ other version receives a version mismatch error from either endpoint.
 On restart the service checks stored receipts before accepting requests. For
 each uncollected receipt from this host and user, Cede checks `cede-<id>.scope`
 under the user slice tree. If populated, Cede adopts it before accepting work.
+Service uncollected receipts record the first process ID and start time, so a
+restarted service verifies that process at adoption and tears down leftover
+child processes through the owner's teardown path once that process is
+confirmed gone.
 It holds full `requested_bytes`, one run slot, and shared `foreground.lock` with
 zero credited memory use until `populated 0`. Adopted jobs above `--max-running`
 are all counted until running jobs drop below the bound, while children of

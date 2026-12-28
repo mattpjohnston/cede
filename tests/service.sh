@@ -26,9 +26,12 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/guard-above-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" "$state/store-final-rel" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/adopt-after-release" "$state/adopt-before-release" "$state/adopt-nonascii-rel" "$state/adopt-mt-rel" "$state/adopt-reused-rel" "$state/adopt-reuse-normal-rel" "$state/adopt-reuse-tid-rel" "$state/adopt-cc-main-rel" "$state/adopt-cc-work-rel" "$state/guard-adexit-rel" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/guard-above-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" "$state/store-final-rel" 2>/dev/null || true
   if [[ -n ${to_gpid:-} ]]; then
     kill -CONT "$to_gpid" 2>/dev/null || true
+  fi
+  if [[ -n ${reuse_mt_pid:-} ]]; then
+    kill -KILL "$reuse_mt_pid" 2>/dev/null || true
   fi
   local rf rcg
   for rf in "$state"/cede/*.json; do
@@ -2102,6 +2105,276 @@ printf 'alone\n' | cmp - alone-starts
 kill_owner
 echo 'PASS: adopted watcher released finished scope and restart after job finished alone held nothing'
 
+# Leftover child processes of an adopted job must be torn down automatically once
+# its first process is confirmed gone, while working jobs (non-ASCII names,
+# multithreaded jobs after pthread_exit, reused PIDs, and cancel during cleanup)
+# survive untouched and keep truthful uncollected receipts.
+start
+# 1. Main process exits after restart and before restart with SIGTERM-ignoring children.
+"$bin" run --service --need-mib 80 -- sh -c '
+  sh -c "trap \"\" TERM; echo \$\$ >\"$1/adopt-after.pid\"; exec sleep 30" _ "$1" &
+  while ! test -f "$1/adopt-after-release"; do sleep .01; done
+  exit 0
+' _ "$state" 2>adopt-after.err &
+client=$!
+wait_for test -s adopt-after.pid
+wait_for grep -q '^cede: receipt ' adopt-after.err
+adopt_after_id=$(awk '/^cede: receipt / {print $3}' adopt-after.err)
+kill_owner
+wait "$client" 2>/dev/null || true
+client=''
+start
+"$bin" status --json | jq -e --arg id "$adopt_after_id" '
+  .total_reserved_bytes == 83886080
+  and any(.workloads[]; .id == $id and .state == "running")
+' >/dev/null
+touch adopt-after-release
+wait_for adopted_released "$adopt_after_id"
+assert_dead "$(<adopt-after.pid)" "adopted leftover child after restart"
+"$bin" inspect "$adopt_after_id" --json | jq -e '
+  .outcome == {kind:"uncollected"}
+  and .termination == null
+  and (.stopped_on_disconnect // false) == false
+' >/dev/null
+"$bin" run --service --need-mib 80 -- true 2>after-adopt-after.err
+
+"$bin" run --service --need-mib 80 -- sh -c '
+  sh -c "trap \"\" TERM; echo \$\$ >\"$1/adopt-before.pid\"; exec sleep 30" _ "$1" &
+  while ! test -f "$1/adopt-before-release"; do sleep .01; done
+  exit 0
+' _ "$state" 2>adopt-before.err &
+client=$!
+wait_for test -s adopt-before.pid
+wait_for grep -q '^cede: receipt ' adopt-before.err
+adopt_before_id=$(awk '/^cede: receipt / {print $3}' adopt-before.err)
+kill_owner
+wait "$client" 2>/dev/null || true
+client=''
+touch adopt-before-release
+sleep 0.2
+start
+wait_for adopted_released "$adopt_before_id"
+assert_dead "$(<adopt-before.pid)" "adopted leftover child before restart"
+"$bin" inspect "$adopt_before_id" --json | jq -e '
+  .outcome == {kind:"uncollected"}
+  and .termination == null
+  and (.stopped_on_disconnect // false) == false
+' >/dev/null
+"$bin" run --service --need-mib 80 -- true 2>after-adopt-before.err
+
+# 2. Non-ASCII truncated process name (invalid UTF-8 in /proc/<pid>/stat) survives restart.
+"$bin" run --service --need-mib 8 -- python3 -c '
+import ctypes, os, sys, time
+ctypes.CDLL(None).prctl(15, "abcdefghijklmné".encode("utf-8"), 0, 0, 0)
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write(f"{os.getpid()}\n")
+while not os.path.exists(sys.argv[2]):
+    time.sleep(0.01)
+with open(sys.argv[3], "w", encoding="utf-8") as f:
+    f.write("survived\n")
+' "$state/adopt-nonascii.pid" "$state/adopt-nonascii-rel" "$state/adopt-nonascii.done" 2>adopt-nonascii.err &
+client=$!
+wait_for test -s adopt-nonascii.pid
+wait_for grep -q '^cede: receipt ' adopt-nonascii.err
+na_id=$(awk '/^cede: receipt / {print $3}' adopt-nonascii.err)
+na_pid=$(<adopt-nonascii.pid)
+kill_owner
+wait "$client" 2>/dev/null || true
+client=''
+start
+sleep 0.25
+kill -0 "$na_pid"
+"$bin" status --json | jq -e --arg id "$na_id" '
+  any(.workloads[]; .id == $id and .state == "running")
+' >/dev/null
+touch adopt-nonascii-rel
+wait_for test -e adopt-nonascii.done
+wait_for adopted_released "$na_id"
+
+# 3. Multithreaded job whose main thread calls pthread_exit while a worker thread
+# continues survives restart, then tears down its leftover child once the worker finishes.
+# shellcheck disable=SC2016
+"$bin" run --service --need-mib 8 -- python3 -c '
+import ctypes, os, subprocess, sys, threading, time
+child_pid_file, main_pid_file, rel_file, done_file = sys.argv[1:5]
+subprocess.Popen(["sh", "-c", "trap \"\" TERM; echo $$ >\"$1\"; exec sleep 30", "_", child_pid_file])
+ready = threading.Event()
+def worker():
+    with open(main_pid_file, "w", encoding="utf-8") as f:
+        f.write(f"{os.getpid()}\n")
+        f.flush()
+    ready.set()
+    while not os.path.exists(rel_file):
+        time.sleep(0.01)
+    with open(done_file, "w", encoding="utf-8") as f:
+        f.write("worker-done\n")
+threading.Thread(target=worker).start()
+ready.wait()
+libc = ctypes.CDLL(None)
+libc.pthread_exit.argtypes = [ctypes.c_void_p]
+libc.pthread_exit(None)
+' "$state/adopt-mt-child.pid" "$state/adopt-mt.pid" "$state/adopt-mt-rel" "$state/adopt-mt.done" 2>adopt-mt.err &
+client=$!
+wait_for test -s adopt-mt.pid
+wait_for test -s adopt-mt-child.pid
+wait_for grep -q '^cede: receipt ' adopt-mt.err
+mt_id=$(awk '/^cede: receipt / {print $3}' adopt-mt.err)
+mt_pid=$(<adopt-mt.pid)
+mt_child_pid=$(<adopt-mt-child.pid)
+mt_main_zombied() {
+  python3 -c 'import sys; raw = open(f"/proc/{sys.argv[1]}/stat", "rb").read(); st = raw[raw.rfind(b")")+2:].decode().split()[0]; sys.exit(0 if st == "Z" else 1)' "$mt_pid"
+}
+wait_for mt_main_zombied
+kill_owner
+wait "$client" 2>/dev/null || true
+client=''
+start
+sleep 0.25
+kill -0 "$mt_pid"
+kill -0 "$mt_child_pid"
+"$bin" status --json | jq -e --arg id "$mt_id" '
+  any(.workloads[]; .id == $id and .state == "running")
+' >/dev/null
+touch adopt-mt-rel
+wait_for test -e adopt-mt.done
+wait_for adopted_released "$mt_id"
+assert_dead "$mt_child_pid" "adopted multithreaded leftover child"
+
+# 4. Reused PID (both an unrelated process and a non-leader worker thread TID
+# where pidfd_open returns ENOENT even with matching start ticks): service starts,
+# live unrelated processes survive, and the adopted leftover child is torn down.
+sleep 30 &
+bystander=$!
+python3 -c '
+import os, sys, threading, time
+info_file, rel_file = sys.argv[1], sys.argv[2]
+def worker():
+    tid = threading.get_native_id()
+    raw = open(f"/proc/{tid}/stat", "rb").read()
+    ticks = raw[raw.rfind(b")")+2:].decode().split()[19]
+    with open(info_file, "w", encoding="utf-8") as f:
+        f.write(f"{tid} {ticks}\n")
+    while not os.path.exists(rel_file):
+        time.sleep(0.01)
+t = threading.Thread(target=worker)
+t.start()
+t.join()
+' "$state/adopt-reused-tid.info" "$state/adopt-reused-rel" &
+reuse_mt_pid=$!
+wait_for test -s adopt-reused-tid.info
+read -r reuse_worker_tid reuse_worker_ticks <adopt-reused-tid.info
+
+for reuse_case in normal tid; do
+  "$bin" run --service --need-mib 8 -- sh -c '
+    sh -c "trap \"\" TERM; echo \$\$ >\"\$1\"; exec sleep 30" _ "$1" &
+    while ! test -f "$2"; do sleep .01; done
+    exit 0
+  ' _ "$state/adopt-reuse-$reuse_case-child.pid" "$state/adopt-reuse-$reuse_case-rel" 2>"adopt-reuse-$reuse_case.err" &
+  client=$!
+  wait_for test -s "adopt-reuse-$reuse_case-child.pid"
+  wait_for grep -q '^cede: receipt ' "adopt-reuse-$reuse_case.err"
+  reuse_id=$(awk '/^cede: receipt / {print $3}' "adopt-reuse-$reuse_case.err")
+  kill_owner
+  wait "$client" 2>/dev/null || true
+  client=''
+  touch "adopt-reuse-$reuse_case-rel"
+  sleep 0.15
+  if [[ $reuse_case == normal ]]; then
+    jq --argjson pid "$bystander" '.process.pid = $pid' "cede/$reuse_id.json" >"cede/$reuse_id.tmp"
+  else
+    jq --argjson pid "$reuse_worker_tid" --argjson ticks "$reuse_worker_ticks" \
+      '.process = {pid: $pid, start_time_ticks: $ticks}' "cede/$reuse_id.json" >"cede/$reuse_id.tmp"
+  fi
+  mv "cede/$reuse_id.tmp" "cede/$reuse_id.json"
+  start
+  wait_for adopted_released "$reuse_id"
+  assert_dead "$(<"adopt-reuse-$reuse_case-child.pid")" "adopted reused-pid ($reuse_case) leftover child"
+  kill -0 "$bystander"
+  kill -0 "$reuse_mt_pid"
+  rm -f "cede/$reuse_id.json" "adopt-reuse-$reuse_case-child.pid"
+done
+touch adopt-reused-rel
+kill "$bystander" 2>/dev/null || true
+wait "$bystander" 2>/dev/null || true
+bystander=''
+wait "$reuse_mt_pid" 2>/dev/null || true
+reuse_mt_pid=''
+
+# 5. Cancel during adopted cleanup sends no second SIGTERM round, refuses new
+# work from the stopping scope, lets the working sibling survive, and leaves the
+# uncollected receipt uncancelled.
+"$bin" run --service --need-mib 8 -- sh -c '
+  echo "$$" >"$1/adopt-cc-work.pid"
+  while ! test -f "$1/adopt-cc-work-rel"; do sleep .01; done
+  touch "$1/adopt-cc-work.done"
+' _ "$state" 2>adopt-cc-work.err &
+r1=$!
+wait_for test -s adopt-cc-work.pid
+wait_for grep -q '^cede: receipt ' adopt-cc-work.err
+cc_work_id=$(awk '/^cede: receipt / {print $3}' adopt-cc-work.err)
+cc_work_pid=$(<adopt-cc-work.pid)
+
+cat >adopt-cc-child.sh <<'SH'
+#!/bin/sh
+bin=$1 state=$2
+on_term() {
+  echo term >>"$state/adopt-cc-terms"
+  if "$bin" run --service --need-mib 4 -- touch "$state/adopt-cc-escape" 2>"$state/adopt-cc-escape.err"; then
+    touch "$state/adopt-cc-escape-admitted"
+  fi
+  sleep 0.6 || touch "$state/adopt-cc-broken"
+  touch "$state/adopt-cc-cleanup-done"
+  exit 0
+}
+trap on_term TERM
+echo "$$" >"$state/adopt-cc-child.pid"
+while :; do sleep 0.05; done
+SH
+chmod +x adopt-cc-child.sh
+"$bin" run --service --need-mib 8 -- sh -c '
+  "$1/adopt-cc-child.sh" "$2" "$1" &
+  while ! test -f "$1/adopt-cc-main-rel"; do sleep .01; done
+  exit 0
+' _ "$state" "$bin" 2>adopt-cc.err &
+client=$!
+wait_for test -s adopt-cc-child.pid
+wait_for grep -q '^cede: receipt ' adopt-cc.err
+cc_id=$(awk '/^cede: receipt / {print $3}' adopt-cc.err)
+kill_owner
+wait "$client" 2>/dev/null || true
+client=''
+wait "$r1" 2>/dev/null || true
+r1=''
+start
+touch adopt-cc-main-rel
+wait_for test -s adopt-cc-terms
+"$bin" cancel "$cc_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+cc_released() {
+  "$bin" status --json | jq -e --arg id "$cc_id" '
+    any(.workloads[]; .id == $id and .state == "unknown")
+  ' >/dev/null
+}
+wait_for cc_released
+test -e adopt-cc-cleanup-done
+test ! -e adopt-cc-broken
+test "$(wc -l <adopt-cc-terms)" = 1
+test ! -e adopt-cc-escape
+test ! -e adopt-cc-escape-admitted
+kill -0 "$cc_work_pid"
+"$bin" inspect "$cc_id" --json | jq -e '
+  .outcome == {kind:"uncollected"}
+  and .termination == null
+  and (.stopped_on_disconnect // false) == false
+' >/dev/null
+touch adopt-cc-work-rel
+wait_for test -e adopt-cc-work.done
+wait_for adopted_released "$cc_work_id"
+
+kill_owner
+rm -f "cede/$adopt_after_id.json" "cede/$adopt_before_id.json" "cede/$na_id.json" "cede/$mt_id.json" "cede/$cc_id.json" "cede/$cc_work_id.json" \
+  adopt-after.pid adopt-before.pid adopt-nonascii.pid adopt-mt.pid adopt-mt-child.pid adopt-cc-work.pid adopt-cc-child.pid
+echo 'PASS: adopted watcher tore down leftover children through owner while preserving working jobs'
+
 # Refuse startup untouched when Cede cannot verify a receipt: non-scope or bad JSON.
 rm -f "cede/$id.json" "cede/$alone_id.json"
 nonscope_id='33333333-3333-4333-8333-333333333333'
@@ -2974,6 +3247,58 @@ touch "$state/guard-adopt-rel"
 wait_for test -e "$state/guard-adopt-done"
 wait_for adopted_released "$ad_id"
 assert_no_frozen_scopes
+
+# Main exit while an adopted job is paused by the memory guard must clear the
+# guard hold right away so new work is not blocked during the teardown grace period.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+"$bin" run --service --need-mib 8 -- sh -c '
+  sh -c "trap \"\" TERM; echo \$\$ >\"$1/guard-adexit-child.pid\"; exec sleep 30" _ "$1" &
+  echo "$$" >"$1/guard-adexit-main.pid"
+  while ! test -f "$1/guard-adexit-rel"; do sleep .01; done
+' _ "$state" 2>guard-adexit.err &
+r1=$!
+wait_for test -s guard-adexit-main.pid
+wait_for test -s guard-adexit-child.pid
+wait_for grep -q '^cede: receipt ' guard-adexit.err
+adexit_id=$(awk '/^cede: receipt / {print $3}' guard-adexit.err)
+adexit_main=$(<guard-adexit-main.pid)
+adexit_child=$(<guard-adexit-child.pid)
+kill_owner
+wait "$r1" 2>/dev/null || true
+r1=''
+start
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"guard_min_stop_bytes":1048576,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+adexit_paused() {
+  "$bin" status --json | jq -e --arg id "$adexit_id" '
+    any((.holds // [])[]; .kind == "memory_guard")
+    and any(.workloads[]; .id == $id and .paused == true)
+  ' >/dev/null
+}
+wait_for adexit_paused
+# Paused adopted job survives while its main process is alive.
+sleep 0.3
+kill -0 "$adexit_main"
+# Keep guard stall pressure high while killing the main process so only the
+# owner teardown path clears the guard hold during the 2 s grace period.
+kill -KILL "$adexit_main"
+adexit_hold_cleared() {
+  "$bin" status --json | jq -e --arg id "$adexit_id" '
+    (any((.holds // [])[]; .kind == "memory_guard") | not)
+    and (any(.workloads[]; .id == $id and .paused == true) | not)
+  ' >/dev/null
+}
+wait_for adexit_hold_cleared
+"$bin" run --service --need-mib 4 -- true 2>guard-adexit-new.err
+wait_for adopted_released "$adexit_id"
+assert_dead "$adexit_child" "paused adopted leftover child"
+"$bin" inspect "$adexit_id" --json | jq -e '
+  .outcome == {kind:"uncollected"}
+  and .termination == null
+  and (.stopped_on_disconnect // false) == false
+' >/dev/null
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+assert_no_frozen_scopes
+rm -f "cede/$adexit_id.json" guard-adexit-main.pid guard-adexit-child.pid
 
 # A direct `cede run --limit-mib` adopted after crash must never be guarded.
 kill_owner

@@ -3,15 +3,21 @@ use super::{
     OwnerMessage, RuntimeHealth,
     guard::{GuardHandle, remove_and_wait_opt},
 };
-use crate::linux::{
-    cgroup::{JobCgroup, TEARDOWN_GRACE, poll_timeout},
-    process::process_identity,
+use crate::{
+    linux::{
+        cgroup::{JobCgroup, TEARDOWN_GRACE, poll_timeout},
+        process::{ProcStatProbe, is_gone_io_error, probe_process_start_ticks, process_identity},
+    },
+    receipt::ProcessIdentity,
 };
 use anyhow::{Context, Result};
-use cede::scheduler::{JobId, ScopeInfo};
+use cede::{
+    is_same_or_descendant,
+    scheduler::{JobId, ScopeInfo},
+};
 use rustix::{
     event::{PollFd, PollFlags, poll},
-    process::{Signal, pidfd_send_signal},
+    process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
 };
 use std::{
     os::fd::OwnedFd,
@@ -201,13 +207,99 @@ pub(super) fn signal_scope_once(
     cgroup.send_sigterm(&others);
 }
 
+pub(super) struct AdoptedWatch {
+    pub id: JobId,
+    pub cgroup: Arc<JobCgroup>,
+    pub main_process: Option<ProcessIdentity>,
+}
+
+enum AdoptedMainState {
+    Watching(OwnedFd),
+    ProvenGone,
+    Unknown,
+}
+
+fn probe_adopted_main(proc: ProcessIdentity, scope_path: &str) -> AdoptedMainState {
+    // Check /proc/<pid>/stat as raw bytes before opening a pidfd so a reused
+    // PID (including a worker thread TID) is proven gone by start time alone.
+    match probe_process_start_ticks(proc.pid) {
+        ProcStatProbe::Running(ticks) if ticks == proc.start_time_ticks => {}
+        ProcStatProbe::Running(_) | ProcStatProbe::Gone => return AdoptedMainState::ProvenGone,
+        ProcStatProbe::Unclear => return AdoptedMainState::Unknown,
+    }
+    let Some(pid) = i32::try_from(proc.pid).ok().and_then(Pid::from_raw) else {
+        return AdoptedMainState::ProvenGone;
+    };
+    let pidfd = match pidfd_open(pid, PidfdFlags::empty()) {
+        Ok(fd) => fd,
+        // ESRCH means the process vanished; ENOENT means the PID now belongs
+        // to a non-leader thread of another process. Other errors are unclear.
+        Err(rustix::io::Errno::SRCH | rustix::io::Errno::NOENT) => {
+            return AdoptedMainState::ProvenGone;
+        }
+        Err(_) => return AdoptedMainState::Unknown,
+    };
+    // Re-verify start time and scope membership after pidfd_open to close the
+    // TOCTOU window. Never treat /proc stat 'Z' as exit because a multithreaded
+    // job whose main thread called pthread_exit keeps working until the pidfd
+    // itself becomes readable.
+    match probe_process_start_ticks(proc.pid) {
+        ProcStatProbe::Running(ticks) if ticks == proc.start_time_ticks => {}
+        ProcStatProbe::Running(_) | ProcStatProbe::Gone => return AdoptedMainState::ProvenGone,
+        ProcStatProbe::Unclear => return AdoptedMainState::Unknown,
+    }
+    match std::fs::read_to_string(format!("/proc/{}/cgroup", proc.pid)) {
+        Ok(membership) => {
+            let Some(relative) = membership.lines().find_map(|s| s.strip_prefix("0::/")) else {
+                return AdoptedMainState::Unknown;
+            };
+            let cg = format!("/{relative}");
+            if is_same_or_descendant(&cg, scope_path) {
+                AdoptedMainState::Watching(pidfd)
+            } else {
+                AdoptedMainState::ProvenGone
+            }
+        }
+        Err(err) if is_gone_io_error(&err) => AdoptedMainState::ProvenGone,
+        Err(_) => AdoptedMainState::Unknown,
+    }
+}
+
+struct AdoptedEntry {
+    watch: AdoptedWatch,
+    main_pidfd: Option<OwnedFd>,
+    main_gone: bool,
+    exit_reported: bool,
+}
+
+impl AdoptedEntry {
+    fn new(watch: AdoptedWatch) -> Self {
+        let (main_pidfd, main_gone) = match watch.main_process {
+            Some(proc) => match probe_adopted_main(proc, watch.cgroup.path()) {
+                AdoptedMainState::Watching(pidfd) => (Some(pidfd), false),
+                AdoptedMainState::ProvenGone => (None, true),
+                AdoptedMainState::Unknown => (None, false),
+            },
+            None => (None, false),
+        };
+        Self {
+            watch,
+            main_pidfd,
+            main_gone,
+            exit_reported: false,
+        }
+    }
+}
+
 /// Poll adopted job scopes off the owner thread until each confirms `populated 0`,
-/// notifying the owner thread with `ScopeTornDown` and exiting once none remain.
+/// reporting `AdoptedMainExited` to the owner once the recorded first process is
+/// confirmed gone, reporting `ScopeTornDown` when empty, and exiting once none remain.
 pub(super) fn spawn_adopted_watcher(
     owner_tx: mpsc::Sender<OwnerMessage>,
     health: Arc<RuntimeHealth>,
-    mut watched: Vec<(JobId, Arc<JobCgroup>)>,
+    watched: Vec<AdoptedWatch>,
 ) -> Result<()> {
+    let mut entries: Vec<AdoptedEntry> = watched.into_iter().map(AdoptedEntry::new).collect();
     thread::Builder::new()
         .name("cede-adopted".to_owned())
         .spawn(move || {
@@ -215,40 +307,77 @@ pub(super) fn spawn_adopted_watcher(
                 health.record_fatal(message.clone());
                 let _ = owner_tx.send(OwnerMessage::SamplerDied(message));
             };
-            while !watched.is_empty() && !health.is_exiting() {
-                let mut remaining = Vec::with_capacity(watched.len());
-                for (id, cgroup) in watched.drain(..) {
-                    match cgroup.is_empty() {
+            while !entries.is_empty() && !health.is_exiting() {
+                let mut remaining = Vec::with_capacity(entries.len());
+                for mut entry in entries.drain(..) {
+                    match entry.watch.cgroup.is_empty() {
                         Ok(true) => {
-                            if owner_tx.send(OwnerMessage::ScopeTornDown(id)).is_err() {
+                            if owner_tx
+                                .send(OwnerMessage::ScopeTornDown(entry.watch.id))
+                                .is_err()
+                            {
                                 return;
                             }
+                            continue;
                         }
-                        Ok(false) => remaining.push((id, cgroup)),
+                        Ok(false) => {}
                         Err(error) => {
                             record_fatal(format!("Adopted scope check failed. {error:#}"));
                             return;
                         }
                     }
+                    if entry.main_gone && !entry.exit_reported {
+                        entry.exit_reported = true;
+                        if owner_tx
+                            .send(OwnerMessage::AdoptedMainExited(entry.watch.id))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    remaining.push(entry);
                 }
-                watched = remaining;
-                if watched.is_empty() {
+                entries = remaining;
+                if entries.is_empty() {
                     break;
                 }
-                let mut poll_fds = Vec::with_capacity(watched.len() + 1);
-                poll_fds.push(PollFd::new(health.shutdown_fd(), PollFlags::IN));
-                for (_, cgroup) in &watched {
-                    poll_fds.push(PollFd::new(
-                        cgroup.events_fd(),
-                        PollFlags::PRI | PollFlags::ERR,
-                    ));
-                }
-                let timeout = poll_timeout(Duration::from_millis(50));
-                if let Err(error) = poll(&mut poll_fds, Some(&timeout))
-                    && error != rustix::io::Errno::INTR
-                {
-                    record_fatal(format!("Adopted scope poll failed. {error}."));
-                    return;
+                let pidfd_events: Vec<(usize, PollFlags)> = {
+                    let mut poll_fds = Vec::with_capacity(entries.len() * 2 + 1);
+                    poll_fds.push(PollFd::new(health.shutdown_fd(), PollFlags::IN));
+                    let mut pidfd_slots: Vec<(usize, usize)> = Vec::new();
+                    for (idx, entry) in entries.iter().enumerate() {
+                        poll_fds.push(PollFd::new(
+                            entry.watch.cgroup.events_fd(),
+                            PollFlags::PRI | PollFlags::ERR,
+                        ));
+                        if let Some(pidfd) = &entry.main_pidfd {
+                            pidfd_slots.push((idx, poll_fds.len()));
+                            poll_fds.push(PollFd::new(pidfd, PollFlags::IN));
+                        }
+                    }
+                    let timeout = poll_timeout(Duration::from_millis(50));
+                    if let Err(error) = poll(&mut poll_fds, Some(&timeout))
+                        && error != rustix::io::Errno::INTR
+                    {
+                        record_fatal(format!("Adopted scope poll failed. {error}."));
+                        return;
+                    }
+                    pidfd_slots
+                        .into_iter()
+                        .filter_map(|(entry_idx, fd_idx)| {
+                            let revents = poll_fds[fd_idx].revents();
+                            (!revents.is_empty()).then_some((entry_idx, revents))
+                        })
+                        .collect()
+                };
+                for (entry_idx, revents) in pidfd_events {
+                    if revents.contains(PollFlags::IN) {
+                        entries[entry_idx].main_pidfd = None;
+                        entries[entry_idx].main_gone = true;
+                    } else if revents.intersects(PollFlags::ERR | PollFlags::NVAL) {
+                        // Unclear poll error: stop polling this pidfd and leave the job alone.
+                        entries[entry_idx].main_pidfd = None;
+                    }
                 }
             }
         })

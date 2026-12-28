@@ -173,6 +173,7 @@ pub(super) fn starting_snapshot(
         guard: None,
         stopped_on_disconnect: false,
         service: true,
+        process: None,
     })
 }
 
@@ -224,6 +225,7 @@ pub(super) fn queued_snapshot(queued: &QueuedWorkload<'_>, host: &str, actor: u3
         guard: None,
         stopped_on_disconnect: false,
         service: true,
+        process: None,
     }
 }
 
@@ -302,5 +304,6 @@ pub(super) fn wait_receipt(
         guard: None,
         stopped_on_disconnect: false,
         service: true,
+        process: None,
     }
 }

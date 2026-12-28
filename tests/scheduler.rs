@@ -411,6 +411,7 @@ impl TraceGen {
                 let ex = [ExitOutcome::Exited(0), ExitOutcome::Lost][usize::from(hit(16))];
                 Event::JobExited(id, ex)
             }
+            JobPhase::Adopted { cancel: false, .. } if hit(2) => Event::AdoptedMainExited(id),
             JobPhase::Draining(_) | JobPhase::Adopted { .. } => Event::ScopeTornDown(id),
             JobPhase::Finalizing(..) => Event::ReceiptSaved(id, SavePhase::Final, io(hit(10))),
             JobPhase::Uncollected(_) if g.is_none() => Event::WorkerDied(id),
@@ -690,6 +691,20 @@ impl RefModel {
                     self.reserving.insert(*id, (None, requested_bytes.get()));
                     self.announced.insert(*id);
                     self.uncollected.insert(*id);
+                }
+            }
+            Event::AdoptedMainExited(id) if ph(id).is_some_and(is_adopted) => {
+                let Some(JobPhase::Adopted { cancel, .. }) = ph(id) else {
+                    return false;
+                };
+                if *cancel {
+                    ctx.ok(ctx.fx.is_empty(), "adopted main exited already stopping");
+                } else {
+                    ctx.ok(
+                        detached(ctx.fx, id.0, true) && no_out(ctx.fx, id.0),
+                        "adopted main exited teardown",
+                    );
+                    self.check_desc(st, ctx, *id, false);
                 }
             }
             Event::ScopeTornDown(id) if ph(id).is_some_and(is_adopted) => {
@@ -2182,8 +2197,44 @@ fn adopted_jobs_rules() {
     driver.torn_down(10);
     assert!(!prepared(&driver.reply(base.clone(), 3_900), 21));
     driver.torn_down(11);
-    assert!(prepared(&driver.reply(base, 4_000), 21));
+    assert!(prepared(&driver.reply(base.clone(), 4_000), 21));
     assert!(no_teardown(&driver.step(Event::ServiceStopRequested), 12));
+
+    // Adopted main exit starts one detached SIGTERM teardown through the owner,
+    // rejects new child work, prevents a second SIGTERM round on later cancel,
+    // and is a no-op if the job was already cancelled.
+    let mut d = Driver::default();
+    adopt(&mut d, 100, 40);
+    let main_exit_fx = d.step(Event::AdoptedMainExited(JobId(100)));
+    assert!(detached(&main_exit_fx, 100, true));
+    assert!(!has_sig(&main_exit_fx, JobId(100)));
+    assert!(no_out(&main_exit_fx, 100));
+    // Repeat AdoptedMainExited is a no-op.
+    assert_eq!(d.step(Event::AdoptedMainExited(JobId(100))), Vec::new());
+    // Explicit cancel during cleanup does not send a second SIGTERM round.
+    let mid_cancel = d.cancel(50, 100, 5_000);
+    assert!(repeat_ok(&mid_cancel, 50, 100));
+    assert!(!has_sig(&mid_cancel, JobId(100)));
+    assert!(no_teardown(&mid_cancel, 100));
+    // New child work submitted from the stopping adopted scope is refused.
+    let child_sub = d.step(Event::RunSubmitted(
+        ConnId(101),
+        req(101, Some(100), 8 * MIB, 0),
+    ));
+    assert!(child_sub.iter().any(|e| matches!(
+        e,
+        Effect::NotifyClient(ConnId(101), ClientNotice::Rejected(JobId(101), _))
+    )));
+    // Scope teardown releases reservation without writing a cancelled receipt.
+    let td_fx = d.torn_down(100);
+    assert!(no_out(&td_fx, 100));
+    assert_eq!(d.st.total_reserved_bytes(), 0);
+
+    // AdoptedMainExited after explicit cancel sends no extra teardown.
+    adopt(&mut d, 200, 40);
+    let c200 = d.cancel(60, 200, 6_000);
+    assert!(has_sig(&c200, JobId(200)) && detached(&c200, 200, false));
+    assert_eq!(d.step(Event::AdoptedMainExited(JobId(200))), Vec::new());
 }
 
 fn driver_with_nested(max_running: usize, max_nested_extra: usize, max_waiting: usize) -> Driver {

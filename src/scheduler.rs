@@ -252,6 +252,7 @@ pub enum Event {
     },
     ReceiptSaved(JobId, SavePhase, Result<(), String>),
     JobExited(JobId, ExitOutcome),
+    AdoptedMainExited(JobId),
     ScopeTornDown(JobId),
     CancelRequested {
         reply: ReplyId,
@@ -486,6 +487,7 @@ impl SchedulerState {
             Event::LaunchFailed { id, scope } => self.on_failed(id, scope, &mut fx),
             Event::ReceiptSaved(id, ph, r) => self.on_saved(id, ph, r, &mut fx),
             Event::JobExited(id, o) => self.on_exited(id, o, &mut fx),
+            Event::AdoptedMainExited(id) => self.on_adopted_main_exited(id, &mut fx),
             Event::ScopeTornDown(id) => self.on_torn_down(id, &mut fx),
             Event::CancelRequested {
                 reply,
@@ -876,6 +878,31 @@ impl SchedulerState {
             }
             _ => {}
         }
+    }
+    fn on_adopted_main_exited(&mut self, id: JobId, fx: &mut Vec<Effect>) {
+        let Some(JobPhase::Adopted {
+            scope,
+            cancel: false,
+        }) = self.phase_of(id)
+        else {
+            return;
+        };
+        let _ = self.abort_descendants(id, true, None, fx);
+        let sigterm = !self.jobs[&id].signaled;
+        self.mark_signaled(id);
+        self.set_phase(
+            id,
+            JobPhase::Adopted {
+                scope: scope.clone(),
+                cancel: true,
+            },
+        );
+        fx.push(teardown_by(
+            id,
+            &scope,
+            sigterm,
+            TeardownRunner::DetachedCleanup,
+        ));
     }
     fn on_torn_down(&mut self, id: JobId, fx: &mut Vec<Effect>) {
         match self.phase_of(id) {
