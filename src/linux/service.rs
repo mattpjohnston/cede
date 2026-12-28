@@ -11,7 +11,11 @@ use super::{
     workload::InspectReply,
 };
 use crate::{
-    receipt::{UnsupportedSchema, now_unix_ms, read_receipt_file, receipt_files, scan_receipts},
+    receipt::{
+        MAX_STATUS_UNRESOLVED, NonRegularReceipt, Receipt, UnsupportedSchema,
+        is_non_canonical_uuid_filename, now_unix_ms, read_receipt_file_if_present, receipt_files,
+        receipt_path, scan_receipts, truncate_scan_error,
+    },
     view::{
         ActionPermission, CancelReport, GuardHealth, ServiceHealth, StatusReport, WorkloadView,
     },
@@ -33,6 +37,7 @@ use rustix::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     ffi::{OsStr, OsString},
     fs::{self, File, TryLockError},
     io::{self, IoSlice, IoSliceMut, Write},
@@ -288,10 +293,14 @@ pub fn submit(
     // Release the client's stdin and stdout descriptors once the service owns
     // them so closing child pipes delivers EOF before the client exits.
     if let Err(error) = rustix::stdio::dup2_stdin(&null) {
-        eprintln!("cede: Cannot redirect client stdin to /dev/null: {error}");
+        crate::stderr::write_line(format_args!(
+            "cede: Cannot redirect client stdin to /dev/null: {error}"
+        ));
     }
     if let Err(error) = rustix::stdio::dup2_stdout(&null) {
-        eprintln!("cede: Cannot redirect client stdout to /dev/null: {error}");
+        crate::stderr::write_line(format_args!(
+            "cede: Cannot redirect client stdout to /dev/null: {error}"
+        ));
     }
     drop(null);
     drop(env);
@@ -619,6 +628,72 @@ impl Drop for RunSlotGuard<'_> {
     }
 }
 
+fn append_unresolved_within_budget(
+    report: &mut StatusReport,
+    unresolved: Vec<Receipt>,
+    live_ids: &HashSet<Uuid>,
+    max_unresolved: usize,
+    reply_budget: usize,
+    mut recheck: impl FnMut(&Receipt) -> (bool, Option<String>),
+) {
+    // Keep the serialized reply strictly below reply_budget so any number of
+    // old unresolved receipts never makes a live service look unreachable.
+    // Active service workloads already in report.workloads are always kept.
+    let budget = reply_budget.saturating_sub(128);
+    let mut used_bytes = serde_json::to_vec(&ControlReply::Status(Box::new(report.clone())))
+        .map_or(budget, |encoded| encoded.len());
+    let mut added_sizes: Vec<usize> = Vec::new();
+    let mut omitted = 0usize;
+    let mut full = used_bytes >= budget;
+    for saved in unresolved {
+        if live_ids.contains(&saved.id) {
+            continue;
+        }
+        if added_sizes.len() >= max_unresolved || full {
+            omitted += 1;
+            continue;
+        }
+        let (still_unresolved, scan_err) = recheck(&saved);
+        if let Some(message) = scan_err {
+            report.receipt_scan_ok = false;
+            if report.receipt_scan_error.is_none() {
+                let err_len =
+                    serde_json::to_vec(&message).map_or(message.len() + 2, |v| v.len()) + 24;
+                used_bytes = used_bytes.saturating_add(err_len);
+                report.receipt_scan_error = Some(message);
+                while used_bytes > budget && !added_sizes.is_empty() {
+                    if let Some(removed_len) = added_sizes.pop() {
+                        used_bytes = used_bytes.saturating_sub(removed_len);
+                        report.workloads.pop();
+                        omitted += 1;
+                    }
+                }
+                if used_bytes >= budget {
+                    full = true;
+                }
+            }
+        }
+        if !still_unresolved {
+            continue;
+        }
+        if full {
+            omitted += 1;
+            continue;
+        }
+        let view = WorkloadView::from_receipt(saved);
+        let view_len = serde_json::to_vec(&view).map_or(budget, |encoded| encoded.len() + 1);
+        if used_bytes.saturating_add(view_len) > budget {
+            full = true;
+            omitted += 1;
+            continue;
+        }
+        used_bytes = used_bytes.saturating_add(view_len);
+        added_sizes.push(view_len);
+        report.workloads.push(view);
+    }
+    report.omitted_unresolved_receipts = omitted;
+}
+
 fn build_live_status(
     service: &ServiceState,
     host: String,
@@ -648,34 +723,7 @@ fn build_live_status(
             w.permissions.retain(|p| *p != ActionPermission::Cancel);
         }
     }
-    let mut receipt_scan_ok = scan.ok;
-    let mut receipt_scan_error = scan.error;
-    for saved in scan.unresolved {
-        if workloads.iter().any(|w| w.id == saved.id) {
-            continue;
-        }
-        // Re-read the receipt once so a workload that finished between
-        // scanning receipts and snapshotting reservations is not reported as
-        // unresolved. Treat read or validation failures conservatively.
-        let latest = read_receipt_file(&service.dir.join(format!("{}.json", saved.id)), saved.id);
-        let still_unresolved = match latest {
-            Ok(receipt) => matches!(receipt.outcome, Outcome::Uncollected),
-            Err(error) => {
-                receipt_scan_ok = false;
-                if receipt_scan_error.is_none() {
-                    receipt_scan_error = Some(if error.is::<UnsupportedSchema>() {
-                        format!("{error:#}")
-                    } else {
-                        format!("Receipt {} could not be validated. {error:#}", saved.id)
-                    });
-                }
-                true
-            }
-        };
-        if still_unresolved {
-            workloads.push(WorkloadView::from_receipt(saved));
-        }
-    }
+    let live_ids: HashSet<Uuid> = workloads.iter().map(|w| w.id).collect();
     let mut permissions = vec![
         ActionPermission::Doctor,
         ActionPermission::Status,
@@ -685,7 +733,7 @@ fn build_live_status(
     if cancel_authorized {
         permissions.push(ActionPermission::Cancel);
     }
-    ControlReply::Status(Box::new(StatusReport {
+    let mut report = StatusReport {
         host,
         actor: Some(uid),
         observed_at_unix_ms: now_ms,
@@ -698,12 +746,39 @@ fn build_live_status(
         total_reserved_bytes: Some(total_reserved.bytes),
         holds,
         host_checks,
-        receipt_scan_ok,
-        receipt_scan_error,
+        receipt_scan_ok: scan.ok,
+        receipt_scan_error: scan.error,
         permissions,
         workloads,
+        omitted_unresolved_receipts: 0,
         recent: None,
-    }))
+    };
+    append_unresolved_within_budget(
+        &mut report,
+        scan.unresolved,
+        &live_ids,
+        MAX_STATUS_UNRESOLVED,
+        MAX_CONTROL_REPLY,
+        |saved| {
+            // Re-read the receipt once so a workload that finished between
+            // scanning receipts and snapshotting reservations is not reported as
+            // unresolved. Treat read or validation failures conservatively.
+            match read_receipt_file_if_present(&receipt_path(&service.dir, saved.id), saved.id) {
+                Ok(Some(receipt)) => (matches!(receipt.outcome, Outcome::Uncollected), None),
+                Ok(None) => (false, None),
+                Err(error) => {
+                    let detail =
+                        if error.is::<UnsupportedSchema>() || error.is::<NonRegularReceipt>() {
+                            format!("{error:#}")
+                        } else {
+                            format!("Receipt {} could not be validated. {error:#}", saved.id)
+                        };
+                    (true, Some(truncate_scan_error(&detail)))
+                }
+            }
+        },
+    );
+    ControlReply::Status(Box::new(report))
 }
 
 struct ControlContext<'a> {
@@ -795,14 +870,17 @@ fn handle_control(payload: &[u8], service: &ServiceState) -> ControlReply {
             {
                 Ok(Some(report)) => ControlReply::Cancel(report),
                 Ok(None) => {
-                    let receipt_path = service.dir.join(format!("{id}.json"));
-                    match read_receipt_file(&receipt_path, id) {
-                        Ok(saved) if !matches!(saved.outcome, Outcome::Uncollected) => {
+                    let path = receipt_path(&service.dir, id);
+                    match read_receipt_file_if_present(&path, id) {
+                        Ok(Some(saved)) if !matches!(saved.outcome, Outcome::Uncollected) => {
                             ControlReply::Error(format!(
                                 "Workload {id} already finished. Nothing cancelled."
                             ))
                         }
-                        Err(error) if error.is::<UnsupportedSchema>() => {
+                        Err(error)
+                            if error.is::<UnsupportedSchema>()
+                                || error.is::<NonRegularReceipt>() =>
+                        {
                             ControlReply::Error(format!("{error} Nothing cancelled."))
                         }
                         _ => ControlReply::Error(format!(
@@ -1069,14 +1147,42 @@ fn check_recovery_in_root(
 ) -> Result<Vec<AdoptedJob>> {
     let directory = File::open(state)?;
     directory.lock()?;
+    let mut non_canonical: Vec<PathBuf> = fs::read_dir(state)?
+        .filter_map(|entry| match entry {
+            Ok(entry) if is_non_canonical_uuid_filename(&entry.file_name()) => {
+                Some(Ok(entry.path()))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    non_canonical.sort_unstable();
+    if let Some(path) = non_canonical.first() {
+        anyhow::bail!(
+            "Receipt file {} does not use a canonical lowercase hyphenated UUID filename. {RECOVERY_HINT}",
+            path.display()
+        );
+    }
+    let listing = receipt_files(state)?;
+    if let Some(bad) = listing.errors.first() {
+        if bad.error.is::<NonRegularReceipt>() {
+            anyhow::bail!("{} {RECOVERY_HINT}", bad.error);
+        }
+        anyhow::bail!(
+            "Receipt file {} could not be read. {:#} {RECOVERY_HINT}",
+            bad.path.display(),
+            bad.error
+        );
+    }
     let mut adopted = Vec::new();
-    for (_, path, id) in receipt_files(state)? {
+    for (_, path, id) in listing.files {
         let refusal = |reason: &str| {
             anyhow::anyhow!("Receipt file {} {reason} {RECOVERY_HINT}", path.display())
         };
-        let saved = match read_receipt_file(&path, id) {
-            Ok(saved) => saved,
-            Err(error) if error.is::<UnsupportedSchema>() => {
+        let saved = match read_receipt_file_if_present(&path, id) {
+            Ok(Some(saved)) => saved,
+            Ok(None) => return Err(refusal("disappeared during recovery.")),
+            Err(error) if error.is::<UnsupportedSchema>() || error.is::<NonRegularReceipt>() => {
                 anyhow::bail!("{error} {RECOVERY_HINT}");
             }
             Err(error) => return Err(refusal(&format!("could not be read. {error:#}"))),
@@ -1156,7 +1262,9 @@ fn notify_socket_to(raw: &OsStr, state: &str) {
     };
     let _ = set_socket_timeout(&sock, Timeout::Send, Some(Duration::from_millis(500)));
     if let Err(error) = net::sendto(&sock, state.as_bytes(), SendFlags::NOSIGNAL, &addr) {
-        eprintln!("cede: Cannot notify systemd with {state}: {error}");
+        crate::stderr::write_line(format_args!(
+            "cede: Cannot notify systemd with {state}: {error}"
+        ));
     }
 }
 
@@ -1322,7 +1430,7 @@ pub fn serve(state: &Path, max_running: usize) -> Result<u8> {
     match serve_inner(state, max_running) {
         Ok(code) => Ok(code),
         Err(ServeError::Permanent(error)) => {
-            eprintln!("cede: {error:#}");
+            crate::stderr::write_line(format_args!("cede: {error:#}"));
             Ok(EXIT_CONFIG)
         }
         Err(ServeError::Transient(error)) => Err(error),
@@ -1361,7 +1469,7 @@ fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, Serv
         return stop_service(listener, &sock_path, &service);
     }
     notify_systemd("READY=1");
-    eprintln!("cede: service ready");
+    crate::stderr::write_line(format_args!("cede: service ready"));
     loop {
         if term.triggered() {
             return stop_service(listener, &sock_path, &service);
@@ -1381,7 +1489,9 @@ fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, Serv
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => continue,
             Err(error) => {
-                eprintln!("cede: Cannot poll the service socket: {error}");
+                crate::stderr::write_line(format_args!(
+                    "cede: Cannot poll the service socket: {error}"
+                ));
                 thread::sleep(Duration::from_secs(1));
                 continue;
             }
@@ -1397,7 +1507,7 @@ fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, Serv
             Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => continue,
             Err(error) => {
                 // Admission failures must not take down the exit collector.
-                eprintln!("cede: Cannot accept a request: {error}");
+                crate::stderr::write_line(format_args!("cede: Cannot accept a request: {error}"));
                 thread::sleep(Duration::from_secs(1));
                 continue;
             }
@@ -1418,7 +1528,9 @@ fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, Serv
             drop(service);
             drop(handler_connection);
         }) {
-            eprintln!("cede: Cannot start a request handler: {error}");
+            crate::stderr::write_line(format_args!(
+                "cede: Cannot start a request handler: {error}"
+            ));
             reject(
                 &connection,
                 b"cede: The service cannot start a request handler. Nothing started.",
@@ -1604,6 +1716,119 @@ mod tests {
             1000,
             &populated_scope,
             &populated_scope,
+        );
+
+        // Non-canonical UUID filenames and non-regular canonical <uuid>.json
+        // entries both refuse startup recovery without opening or changing them.
+        let upper_id = Uuid::new_v4();
+        let upper_scope = format!("{slice_dir}/cede-{upper_id}.scope");
+        let upper_file =
+            write_uncollected_receipt(state_dir.path(), upper_id, "other-host", 1000, &upper_scope);
+        let upper_renamed = state_dir.path().join(format!(
+            "{}.json",
+            upper_id.hyphenated().to_string().to_uppercase()
+        ));
+        fs::rename(&upper_file, &upper_renamed).unwrap();
+        let upper_err = run_check(&service_cgroup).err().unwrap().to_string();
+        assert!(
+            upper_err.contains(&upper_renamed.display().to_string()),
+            "{upper_err}"
+        );
+        fs::remove_file(&upper_renamed).unwrap();
+
+        let dir_entry = state_dir.path().join(format!("{}.json", Uuid::new_v4()));
+        fs::create_dir(&dir_entry).unwrap();
+        let dir_err = run_check(&service_cgroup).err().unwrap().to_string();
+        assert!(
+            dir_err.contains("Expected a regular receipt file")
+                && dir_err.contains(&dir_entry.display().to_string()),
+            "{dir_err}"
+        );
+        fs::remove_dir(&dir_entry).unwrap();
+    }
+
+    #[test]
+    fn live_status_shortens_unresolved_receipts_within_byte_budget() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let live_id = Uuid::new_v4();
+        let finished_id = Uuid::new_v4();
+        let mut unresolved = Vec::new();
+        for i in 0..25 {
+            let id = if i == 0 {
+                live_id
+            } else if i == 1 {
+                finished_id
+            } else {
+                Uuid::new_v4()
+            };
+            let path = write_uncollected_receipt(
+                state_dir.path(),
+                id,
+                "test-host",
+                1000,
+                "/user.slice/cede-job.scope",
+            );
+            unresolved.push(read_receipt_file_if_present(&path, id).unwrap().unwrap());
+        }
+        let live_view = WorkloadView::from_receipt(unresolved[0].clone());
+        let mut report = StatusReport {
+            host: "test-host".to_owned(),
+            actor: Some(1000),
+            observed_at_unix_ms: 100,
+            stale: false,
+            service_state: ServiceHealth::Running,
+            service_cgroup: Some("/user.slice/svc.scope".to_owned()),
+            guard: None,
+            enforced_limits: Vec::new(),
+            binding_limit: None,
+            total_reserved_bytes: Some(4 * 1024 * 1024),
+            holds: Vec::new(),
+            host_checks: None,
+            receipt_scan_ok: true,
+            receipt_scan_error: None,
+            permissions: vec![ActionPermission::Status],
+            workloads: vec![live_view],
+            omitted_unresolved_receipts: 0,
+            recent: None,
+        };
+        let live_ids = HashSet::from([live_id]);
+        let tight_budget = 4096usize;
+        let mut rechecked = 0usize;
+        append_unresolved_within_budget(
+            &mut report,
+            unresolved,
+            &live_ids,
+            MAX_STATUS_UNRESOLVED,
+            tight_budget,
+            |saved| {
+                rechecked += 1;
+                if saved.id == finished_id {
+                    (false, None)
+                } else if rechecked == 3 {
+                    (
+                        true,
+                        Some(format!("Receipt {} could not be validated. bad", saved.id)),
+                    )
+                } else {
+                    (true, None)
+                }
+            },
+        );
+        assert_eq!(report.workloads[0].id, live_id);
+        assert!(report.workloads.iter().all(|w| w.id != finished_id));
+        assert!(!report.receipt_scan_ok);
+        assert!(report.receipt_scan_error.is_some());
+        assert!(report.omitted_unresolved_receipts > 0);
+        // 25 total minus 1 live minus 1 finished = 23 non-live unresolved receipts.
+        assert_eq!(
+            (report.workloads.len() - 1) + report.omitted_unresolved_receipts,
+            23
+        );
+        let encoded = serde_json::to_vec(&ControlReply::Status(Box::new(report))).unwrap();
+        assert!(
+            encoded.len() <= tight_budget,
+            "encoded {} > budget {tight_budget}",
+            encoded.len()
         );
     }
 }

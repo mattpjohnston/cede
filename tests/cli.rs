@@ -3779,3 +3779,494 @@ fn inspect_and_explain_accept_service_created_scope_admission_receipt_without_le
         .unwrap();
     assert!(!bad_direct.status.success());
 }
+
+fn wait_bounded(mut child: std::process::Child, label: &str) -> std::process::Output {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("command did not exit within 5s: {label}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn run_with_closed_stderr(home: &Path, state: &Path, args: &[&str]) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = cede_cmd()
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", state)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+    wait_bounded(child, &format!("closed-stderr {args:?}"))
+}
+
+#[test]
+fn closed_stderr_never_panics_or_changes_exit_code() {
+    let home = tempdir().unwrap();
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let missing_id = "99999999-9999-4999-8999-999999999999";
+    let cases: &[(&[&str], i32)] = &[
+        (&["inspect", missing_id], 1),
+        (&["explain", missing_id], 1),
+        (&["cancel", missing_id], 1),
+        (&["run", "--service", "--need-mib", "1", "--", "true"], 1),
+        (&["run", "--need-mib", "1", "--wait", "1s", "--", "true"], 2),
+        (
+            &[
+                "run",
+                "--need-mib",
+                "1",
+                "--stop-on-disconnect",
+                "--",
+                "true",
+            ],
+            2,
+        ),
+        (&["--not-a-flag"], 2),
+    ];
+    for &(args, expected) in cases {
+        let out = run_with_closed_stderr(home.path(), state.path(), args);
+        assert_eq!(out.status.code(), Some(expected), "args={args:?}");
+        assert_eq!(out.stdout, b"", "args={args:?}");
+    }
+
+    // Permanent serve config error (wrong state directory mode on Linux, or
+    // unsupported OS elsewhere) must exit 78 even with closed stderr, using
+    // private HOME and XDG_STATE_HOME.
+    let bad_state = tempdir().unwrap();
+    let bad_dir = bad_state.path().join("cede");
+    std::fs::create_dir(&bad_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let bad_serve = run_with_closed_stderr(home.path(), bad_state.path(), &["serve"]);
+    assert_eq!(bad_serve.status.code(), Some(78));
+    assert_eq!(bad_serve.stdout, b"");
+    assert!(!bad_dir.join("owner.lock").exists());
+    assert!(!bad_dir.join("owner.sock").exists());
+
+    #[cfg(target_os = "linux")]
+    assert_linux_unwritable_stderr(
+        home.path(),
+        state.path(),
+        bad_state.path(),
+        cases,
+        missing_id,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_linux_unwritable_stderr(
+    home: &Path,
+    state: &Path,
+    bad_state: &Path,
+    cases: &[(&[&str], i32)],
+    missing_id: &str,
+) {
+    // Failing stdout (/dev/full) combined with closed stderr must still exit 1.
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = cede_cmd()
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", state)
+        .args(["status"])
+        .stdout(full)
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+    let both_fail = wait_bounded(child, "dev/full stdout + closed stderr status");
+    assert_eq!(both_fail.status.code(), Some(1));
+
+    // /dev/full as stderr must never panic or alter exit codes.
+    for (state_dir, args, expected) in cases
+        .iter()
+        .map(|&(args, expected)| (state, args, expected))
+        .chain(std::iter::once((bad_state, &["serve"][..], 78)))
+    {
+        let full_err = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let child = cede_cmd()
+            .env("HOME", home)
+            .env("XDG_STATE_HOME", state_dir)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(full_err)
+            .spawn()
+            .unwrap();
+        let out = wait_bounded(child, &format!("dev/full stderr {args:?}"));
+        assert_eq!(out.status.code(), Some(expected), "dev/full args={args:?}");
+        assert_eq!(out.stdout, b"", "dev/full args={args:?}");
+    }
+
+    // Literally closed fd 2 (2>&-) must preserve exit codes too.
+    for &(state_dir, args, expected) in &[
+        (state, &["inspect", missing_id][..], 1),
+        (
+            state,
+            &["run", "--need-mib", "1", "--wait", "1s", "--", "true"][..],
+            2,
+        ),
+        (bad_state, &["serve"][..], 78),
+    ] {
+        let child = Command::new("sh")
+            .env("HOME", home)
+            .env("XDG_STATE_HOME", state_dir)
+            .env("CEDE_TEST_HOST_READINGS", quiet_host_readings())
+            .args(["-c", "exec \"$@\" 2>&-", "_", BIN])
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = wait_bounded(child, &format!("2>&- {args:?}"));
+        assert_eq!(out.status.code(), Some(expected), "2>&- args={args:?}");
+        assert_eq!(out.stdout, b"", "2>&- args={args:?}");
+    }
+}
+
+fn run_cede_with_timeout(state: &Path, args: &[&str], limit: Duration) -> std::process::Output {
+    let mut child = cede_cmd()
+        .env("XDG_STATE_HOME", state)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + limit;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("cede {args:?} hung past {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn non_regular_and_damaged_receipts_do_not_block_or_hide_valid_receipts() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let mib = 1024u64 * 1024;
+
+    let valid_uncollected = "70000000-0000-4000-8000-000000000001";
+    let valid_completed = "70000000-0000-4000-8000-000000000002";
+    let dir_id = "70000000-0000-4000-8000-000000000003";
+    let corrupt_id = "70000000-0000-4000-8000-000000000004";
+
+    write_offline_receipt(
+        &dir,
+        valid_uncollected,
+        1_700_000_001_000,
+        16 * mib,
+        &serde_json::json!({"kind": "uncollected"}),
+    );
+    write_offline_receipt(
+        &dir,
+        valid_completed,
+        1_700_000_002_000,
+        16 * mib,
+        &serde_json::json!({"kind": "exited", "code": 0}),
+    );
+    std::fs::create_dir(dir.join(format!("{dir_id}.json"))).unwrap();
+    std::fs::write(dir.join(format!("{corrupt_id}.json")), "{bad-json\n").unwrap();
+
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut non_regular_ids = vec![dir_id];
+
+    #[cfg(unix)]
+    let (fifo_id, sym_fifo_id, sym_valid_id, sym_dangling_id) = (
+        "70000000-0000-4000-8000-000000000005",
+        "70000000-0000-4000-8000-000000000006",
+        "70000000-0000-4000-8000-000000000007",
+        "70000000-0000-4000-8000-000000000008",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let fifo_path = dir.join(format!("{fifo_id}.json"));
+        let status = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+        symlink(&fifo_path, dir.join(format!("{sym_fifo_id}.json"))).unwrap();
+
+        let outside = state.path().join("outside-valid.json");
+        write_offline_receipt(
+            state.path(),
+            sym_valid_id,
+            1_700_000_003_000,
+            16 * mib,
+            &serde_json::json!({"kind": "uncollected"}),
+        );
+        std::fs::rename(state.path().join(format!("{sym_valid_id}.json")), &outside).unwrap();
+        symlink(&outside, dir.join(format!("{sym_valid_id}.json"))).unwrap();
+        symlink(
+            state.path().join("does-not-exist.json"),
+            dir.join(format!("{sym_dangling_id}.json")),
+        )
+        .unwrap();
+        non_regular_ids.extend([fifo_id, sym_fifo_id, sym_valid_id, sym_dangling_id]);
+    }
+
+    for bad_id in &non_regular_ids {
+        for args in [
+            vec!["inspect", bad_id],
+            vec!["inspect", bad_id, "--json"],
+            vec!["explain", bad_id],
+            vec!["explain", bad_id, "--json"],
+        ] {
+            let out = run_cede_with_timeout(state.path(), &args, Duration::from_secs(3));
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "args={args:?} stderr={err}");
+            assert_eq!(out.stdout, b"", "args={args:?}");
+            assert!(
+                err.contains("Expected a regular receipt file") && err.contains(bad_id),
+                "args={args:?} stderr={err}"
+            );
+        }
+    }
+
+    let status_out = run_cede_with_timeout(
+        state.path(),
+        &["status", "--recent", "10", "--json"],
+        Duration::from_secs(3),
+    );
+    assert!(status_out.status.success());
+    let status_val: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_val["receipt_scan_ok"], false);
+    let scan_err = status_val["receipt_scan_error"].as_str().unwrap();
+    assert!(scan_err.contains(dir_id), "{scan_err}");
+    assert!(scan_err.contains(corrupt_id), "{scan_err}");
+    for bad_id in &non_regular_ids {
+        assert!(scan_err.contains(bad_id), "missing {bad_id} in {scan_err}");
+    }
+    assert_eq!(status_val["workloads"].as_array().unwrap().len(), 1);
+    assert_eq!(status_val["workloads"][0]["id"], valid_uncollected);
+    assert_eq!(status_val["recent"].as_array().unwrap().len(), 1);
+    assert_eq!(status_val["recent"][0]["id"], valid_completed);
+
+    let doc_out =
+        run_cede_with_timeout(state.path(), &["doctor", "--json"], Duration::from_secs(3));
+    let doc_val: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_val["receipt_scan_ok"], false);
+    assert_eq!(
+        doc_val["unresolved_receipts"],
+        serde_json::json!([valid_uncollected])
+    );
+}
+
+#[test]
+fn status_shortens_many_unresolved_receipts_and_reports_omission() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let mib = 1024u64 * 1024;
+    let total = 270usize;
+    for i in 1..=total {
+        let id = format!("80000000-0000-4000-8000-{i:012}");
+        write_offline_receipt(
+            &dir,
+            &id,
+            1_700_000_000_000 + u64::try_from(i).unwrap() * 1_000,
+            16 * mib,
+            &serde_json::json!({"kind": "uncollected"}),
+        );
+    }
+
+    let json_out = run_cede(state.path(), &["status", "--json"]);
+    assert!(json_out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["receipt_scan_ok"], true);
+    assert_eq!(parsed["workloads"].as_array().unwrap().len(), 256);
+    assert_eq!(
+        parsed["workloads"][0]["id"],
+        format!("80000000-0000-4000-8000-{total:012}")
+    );
+    assert_eq!(parsed["omitted_unresolved_receipts"], 14);
+
+    let text_out = run_cede(state.path(), &["status"]);
+    assert!(text_out.status.success());
+    let text = String::from_utf8(text_out.stdout).unwrap();
+    assert!(
+        text.contains("Cede shortened the workload list and left out 14 unresolved receipts."),
+        "{text}"
+    );
+
+    // Exactly 1 omitted unresolved receipt uses singular phrasing, and >10 bad
+    // entries are summarized without growing unboundedly.
+    for i in 258..=total {
+        std::fs::remove_file(dir.join(format!("80000000-0000-4000-8000-{i:012}.json"))).unwrap();
+    }
+    let one_text = String::from_utf8(run_cede(state.path(), &["status"]).stdout).unwrap();
+    assert!(
+        one_text.contains("Cede shortened the workload list and left out 1 unresolved receipt."),
+        "{one_text}"
+    );
+    for i in 1..=12usize {
+        std::fs::write(
+            dir.join(format!("81000000-0000-4000-8000-{i:012}.json")),
+            "{bad\n",
+        )
+        .unwrap();
+    }
+    let many_err_out = run_cede(state.path(), &["status", "--json"]);
+    assert!(many_err_out.status.success());
+    let many_err: serde_json::Value = serde_json::from_slice(&many_err_out.stdout).unwrap();
+    assert_eq!(many_err["receipt_scan_ok"], false);
+    assert!(
+        many_err["receipt_scan_error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("Cede omitted 2 more receipt errors.")),
+        "{many_err}"
+    );
+}
+
+#[test]
+fn every_command_agrees_on_canonical_receipt_filenames() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let mib = 1024u64 * 1024;
+
+    let valid_completed = "90000000-0000-4000-8000-000000000001";
+    let valid_uncollected = "90000000-0000-4000-8000-000000000002";
+    write_offline_receipt(
+        &dir,
+        valid_completed,
+        1_700_000_001_000,
+        16 * mib,
+        &serde_json::json!({"kind": "exited", "code": 0}),
+    );
+    write_offline_receipt(
+        &dir,
+        valid_uncollected,
+        1_700_000_002_000,
+        16 * mib,
+        &serde_json::json!({"kind": "uncollected"}),
+    );
+
+    let non_canonical = [
+        (
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01",
+            "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAA01.json",
+            serde_json::json!({"kind": "exited", "code": 0}),
+        ),
+        (
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb02",
+            "bbbbbbbbbbbb4bbb8bbbbbbbbbbbbb02.json",
+            serde_json::json!({"kind": "uncollected"}),
+        ),
+        (
+            "cccccccc-cccc-4ccc-8ccc-cccccccccc03",
+            "{cccccccc-cccc-4ccc-8ccc-cccccccccc03}.json",
+            serde_json::json!({"kind": "uncollected"}),
+        ),
+    ];
+    for (id, filename, outcome) in &non_canonical {
+        write_offline_receipt(&dir, id, 1_700_000_003_000, 16 * mib, outcome);
+        std::fs::rename(dir.join(format!("{id}.json")), dir.join(filename)).unwrap();
+    }
+
+    let status_out = run_cede(state.path(), &["status", "--recent", "10", "--json"]);
+    assert!(status_out.status.success());
+    let status_val: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_val["receipt_scan_ok"], true);
+    assert_eq!(status_val["workloads"].as_array().unwrap().len(), 1);
+    assert_eq!(status_val["workloads"][0]["id"], valid_uncollected);
+    assert_eq!(status_val["recent"].as_array().unwrap().len(), 1);
+    assert_eq!(status_val["recent"][0]["id"], valid_completed);
+
+    let doc_out = run_cede(state.path(), &["doctor", "--json"]);
+    let doc_val: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_val["receipt_scan_ok"], true);
+    assert_eq!(
+        doc_val["unresolved_receipts"],
+        serde_json::json!([valid_uncollected])
+    );
+
+    for (id, _, _) in &non_canonical {
+        for cmd in ["inspect", "explain"] {
+            let out = run_cede(state.path(), &[cmd, id, "--json"]);
+            assert_eq!(out.status.code(), Some(1), "{cmd} {id}");
+        }
+    }
+}
+
+#[test]
+fn damaged_receipt_error_is_capped_in_status() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+
+    let giant_id = "91000000-0000-4000-8000-000000000001";
+    let mut payload = String::with_capacity(1_048_570);
+    payload.push_str("{\"uid\":\"");
+    for _ in 0..524_280 {
+        payload.push_str("\\\\");
+    }
+    payload.push_str("\"}");
+    assert_eq!(payload.len(), 1_048_570);
+    std::fs::write(dir.join(format!("{giant_id}.json")), payload).unwrap();
+
+    let out = run_cede(state.path(), &["status", "--json"]);
+    assert!(out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["receipt_scan_ok"], false);
+    let err = parsed["receipt_scan_error"].as_str().unwrap();
+    assert!(err.contains(giant_id), "{err}");
+    assert!(
+        err.chars().count() <= 300,
+        "expected capped error <= 300 chars, got {}",
+        err.chars().count()
+    );
+
+    // A long state path (two 140-character folders) must still keep the
+    // receipt filename and unsupported schema message inside the 300-char cap.
+    let long_state = state.path().join("a".repeat(140)).join("b".repeat(140));
+    let long_dir = long_state.join("cede");
+    std::fs::create_dir_all(&long_dir).unwrap();
+    let old_id = "91000000-0000-4000-8000-000000000002";
+    std::fs::write(long_dir.join(format!("{old_id}.json")), r#"{"schema":2}"#).unwrap();
+
+    for args in [&["status", "--json"][..], &["doctor", "--json"][..]] {
+        let out = run_cede(&long_state, args);
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(val["receipt_scan_ok"], false, "args={args:?}");
+        let msg = val["receipt_scan_error"].as_str().unwrap();
+        assert!(
+            msg.chars().count() <= 300,
+            "args={args:?} len={} msg={msg}",
+            msg.chars().count()
+        );
+        assert!(
+            msg.contains(old_id)
+                && msg.contains("unsupported schema 2")
+                && msg.contains("Cede supports only schema 3."),
+            "args={args:?} msg={msg}"
+        );
+    }
+}

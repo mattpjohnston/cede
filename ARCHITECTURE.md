@@ -139,9 +139,14 @@ out, or Cede cannot read a shared limit, the cause is `memory`. Without proof
 of a kill there is no `termination`.
 
 Cede serialises updates to the receipt directory. It writes a private temporary
-file, syncs it, renames it and syncs the directory. When space runs out, Cede
-removes the oldest completed records first. If every record is unresolved,
-Cede refuses the new launch.
+file, syncs it, renames it and syncs the directory. Only canonical lowercase
+hyphenated `<uuid>.json` regular files count as valid receipts. On Linux, Cede
+opens receipt files with `O_NOFOLLOW` and `O_NONBLOCK` and checks the open
+descriptor, so it never follows symlinks or blocks on non-regular entries. On
+macOS and Windows, offline reads check file type before opening without those
+flags. When space runs out, Cede removes the oldest completed records first and
+leaves unresolved, damaged, unsupported, and non-regular entries untouched. If
+256 records remain after pruning completed ones, Cede refuses the new launch.
 
 When reading or saving a receipt, Cede checks the ID, schema, memory arithmetic
 and outcome. A consistent receipt does not prove who wrote it. Cede supports
@@ -162,9 +167,9 @@ leaves outside. Each cgroup limit entry records optional
 `memory_high`, `memory_max`, or `host_memory`, along with the cgroup path when
 applicable and the byte limit. Earlier schema 3 receipts without optional
 readings remain readable without inventing missing values. If Cede finds a
-receipt with an unsupported schema, it reports the schema number and file path
-without modifying or deleting the file, and `status` and `inspect` still show
-other valid receipts.
+receipt with an unsupported schema, a damaged receipt, or a non-regular
+`<uuid>.json` entry, it reports the file without modifying or deleting it, and
+`status` and `inspect` still show other valid receipts.
 
 ## What the checks establish
 
@@ -282,8 +287,9 @@ as its children. If the scope is empty or gone with cgroupfs mounted, Cede holds
 nothing and starts. Cede never writes a new outcome or replays a command, and
 `inspect` and `explain` say the result was lost when the service stopped. If
 Cede cannot tell because of an unreadable cgroup, missing cgroupfs, non-scope
-boundary, wrong host or user, unsupported schema, or bad JSON, it changes no
-receipt, names the file and what to do, and exits `1`. A second crash adopts surviving
+boundary, wrong host or user, unsupported schema, non-regular entry,
+non-canonical UUID filename, or bad JSON, it changes no receipt, names the file
+and what to do, and exits `1`. A second crash adopts surviving
 scopes again. A restart forgets which job submitted which, so cancelling an
 adopted job does not stop jobs it submitted before the crash. Cancel those by
 their own ID. An adopted job has also lost its client socket, so Cede keeps it

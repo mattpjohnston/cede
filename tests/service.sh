@@ -26,7 +26,7 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" "$state/store-final-rel" 2>/dev/null || true
   if [[ -n ${to_gpid:-} ]]; then
     kill -CONT "$to_gpid" 2>/dev/null || true
   fi
@@ -84,6 +84,18 @@ cleanup() {
   rm -rf "$state"
 }
 trap cleanup EXIT
+# Without this, a failed check ends the run with no sign of where it stopped.
+set -o errtrace
+report_failure() {
+  local rc=$1 line=$2 command=$3
+  # Some steps turn errexit off because they expect a failure.
+  if [[ $- != *e* ]]; then return 0; fi
+  trap - ERR
+  echo "Service check failed with exit $rc at line $line: ${command:0:300}" >&2
+  echo "Called from lines: ${BASH_LINENO[*]}" >&2
+  "$bin" status --json 2>/dev/null | jq -c '{service_state, hold, workloads: [.workloads[] | {id, state, paused, guard}]}' >&2 || true
+}
+trap 'report_failure "$?" "$LINENO" "$BASH_COMMAND"' ERR
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 143; fi' TERM
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 130; fi' INT
 cd "$state"
@@ -3450,6 +3462,125 @@ kill_owner
 assert_no_frozen_scopes
 echo 'PASS: self-exit and adopted restart behavior verified for --stop-on-disconnect'
 
+# cede serve and cede run --service must keep running and preserve exit codes
+# when stderr is a broken pipe or closed fd 2 (2>&-).
+python3 - "$bin" <<'PYEOF'
+import json, os, pathlib, signal, subprocess, sys, tempfile, time
+
+cede_bin = sys.argv[1]
+
+def wait_running(env):
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        st = subprocess.run(
+            [cede_bin, "status", "--json"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if st.returncode == 0:
+            data = json.loads(st.stdout)
+            if data.get("service_state") == "running" and not data.get("stale"):
+                return data
+        time.sleep(0.02)
+    raise AssertionError("service did not become ready")
+
+# 1. cede serve with a broken stderr pipe and an unreachable NOTIFY_SOCKET
+# stays up, serves normal/broken-stderr/closed-fd-2 clients, and exits 0 on SIGTERM.
+with tempfile.TemporaryDirectory() as tmp:
+    env = os.environ.copy()
+    env["XDG_STATE_HOME"] = tmp
+    env["NOTIFY_SOCKET"] = os.path.join(tmp, "missing-notify.sock")
+    r, w = os.pipe()
+    os.close(r)
+    svc = subprocess.Popen([cede_bin, "serve"], env=env, stdout=subprocess.DEVNULL, stderr=w)
+    os.close(w)
+    try:
+        wait_running(env)
+        assert svc.poll() is None
+
+        # Normal client against service with broken stderr pipe.
+        ok = subprocess.run(
+            [cede_bin, "run", "--service", "--need-mib", "1", "--", "echo", "SVC_UP"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert ok.returncode == 0, (ok.returncode, ok.stderr)
+        assert ok.stdout == b"SVC_UP\n", ok.stdout
+
+        # Client with broken stderr pipe (running and deferred).
+        cr, cw = os.pipe()
+        os.close(cr)
+        try:
+            c_ok = subprocess.run(
+                [cede_bin, "run", "--service", "--need-mib", "1", "--", "sh", "-c", "printf 'CLI_PIPE\\n'; exit 19"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=cw,
+            )
+            c_def = subprocess.run(
+                [cede_bin, "run", "--service", "--need-mib", "17", "--limit-mib", "16", "--", "true"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=cw,
+            )
+        finally:
+            os.close(cw)
+        assert c_ok.returncode == 19, c_ok.returncode
+        assert c_ok.stdout == b"CLI_PIPE\n", c_ok.stdout
+        assert c_def.returncode == 75, c_def.returncode
+
+        # Client with literally closed fd 2 (2>&-) must start and finish cleanly.
+        c_fd2 = subprocess.run(
+            ["sh", "-c", 'exec "$@" 2>&-', "_", cede_bin, "run", "--service", "--need-mib", "1", "--", "echo", "CLI_FD2"],
+            env=env,
+            stdout=subprocess.PIPE,
+        )
+        assert c_fd2.returncode == 0, c_fd2.returncode
+        assert c_fd2.stdout == b"CLI_FD2\n", c_fd2.stdout
+
+        assert svc.poll() is None
+        svc.send_signal(signal.SIGTERM)
+        assert svc.wait(timeout=5) == 0
+    finally:
+        if svc.poll() is None:
+            svc.kill()
+            svc.wait()
+
+# 2. cede serve started with literally closed fd 2 (2>&-) stays up, keeps
+# owner.lock clean, runs a job, and exits 0 on SIGTERM.
+with tempfile.TemporaryDirectory() as tmp:
+    env = os.environ.copy()
+    env["XDG_STATE_HOME"] = tmp
+    svc = subprocess.Popen(
+        ["sh", "-c", 'exec "$@" 2>&-', "_", cede_bin, "serve"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        wait_running(env)
+        assert svc.poll() is None
+        ok = subprocess.run(
+            [cede_bin, "run", "--service", "--need-mib", "1", "--", "echo", "SERVE_FD2"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert ok.returncode == 0, (ok.returncode, ok.stderr)
+        assert ok.stdout == b"SERVE_FD2\n", ok.stdout
+        owner_lock = pathlib.Path(tmp) / "cede" / "owner.lock"
+        assert owner_lock.stat().st_size == 0, owner_lock.read_bytes()
+        svc.send_signal(signal.SIGTERM)
+        assert svc.wait(timeout=5) == 0
+    finally:
+        if svc.poll() is None:
+            svc.kill()
+            svc.wait()
+PYEOF
+assert_no_frozen_scopes
+echo 'PASS: cede serve and service clients handle broken stderr pipe and closed fd 2'
+
 # Commands that fit the documented 64 KiB service request packet must start
 # regardless of byte values (lowercase ASCII, non-UTF-8 high bytes, or many
 # empty arguments), while 1 byte over 64 KiB is refused upfront before queueing.
@@ -3511,3 +3642,217 @@ wait_for no_live_workloads
 kill_owner
 assert_no_frozen_scopes
 echo 'PASS: 64 KiB service requests start regardless of byte values or empty argument count'
+
+# Store resilience: non-regular or damaged entries never block inspect, explain,
+# cancel, service threads, recovery, or new jobs; non-canonical UUID filenames
+# are ignored everywhere; and 2,500 old unresolved receipts keep status live
+# with real jobs and a plain shortened-list notice.
+rm -rf cede/*.json
+# A FIFO named <uuid>.json must fail startup recovery immediately without hanging.
+fifo_rec_id='22222222-2222-4222-8222-222222222200'
+mkfifo "cede/$fifo_rec_id.json"
+expect_serve_refused fifo-rec.err 1
+grep -F "$fifo_rec_id.json" fifo-rec.err >/dev/null
+test -p "cede/$fifo_rec_id.json"
+rm "cede/$fifo_rec_id.json"
+
+# A non-canonical UUID filename must also refuse startup recovery untouched.
+upper_rec_file="cede/BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBB00.json"
+printf '{}\n' >"$upper_rec_file"
+expect_serve_refused upper-rec.err 1
+grep -F "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBB00.json" upper-rec.err >/dev/null
+test -f "$upper_rec_file"
+rm "$upper_rec_file"
+
+start
+"$bin" run --service --need-mib 1 -- true 2>store-seed.err
+store_seed_id=$(awk '/^cede: receipt / {print $3}' store-seed.err)
+cp "cede/$store_seed_id.json" "$state/store-seed-template.json"
+
+# Wait for idle handler threads and record baseline thread and fd counts.
+wait_owner_threads() {
+  local want=$1
+  test "$(find "/proc/$owner/task" -mindepth 1 -maxdepth 1 | wc -l)" = "$want"
+}
+wait_for wait_owner_threads 4
+base_fds=$(find "/proc/$owner/fd" -mindepth 1 -maxdepth 1 | wc -l)
+
+fifo_id='22222222-2222-4222-8222-222222222201'
+sym_fifo_id='22222222-2222-4222-8222-222222222202'
+sym_valid_id='22222222-2222-4222-8222-222222222203'
+dir_id='22222222-2222-4222-8222-222222222204'
+corrupt_id='22222222-2222-4222-8222-222222222205'
+mkfifo "cede/$fifo_id.json"
+ln -s "$state/cede/$fifo_id.json" "cede/$sym_fifo_id.json"
+python3 - "$state/store-seed-template.json" "$state/outside-sym-target.json" "$sym_valid_id" <<'PYEOF'
+import json, pathlib, sys
+rec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+rec["id"] = sys.argv[3]
+pathlib.Path(sys.argv[2]).write_text(json.dumps(rec) + "\n", encoding="utf-8")
+PYEOF
+ln -s "$state/outside-sym-target.json" "cede/$sym_valid_id.json"
+mkdir "cede/$dir_id.json"
+printf '{not-json\n' >"cede/$corrupt_id.json"
+
+for bad_id in "$fifo_id" "$sym_fifo_id" "$sym_valid_id" "$dir_id"; do
+  for sub in inspect explain cancel; do
+    rc=0
+    timeout 3 "$bin" "$sub" "$bad_id" >store-bad.out 2>store-bad.err || rc=$?
+    test "$rc" = 1
+    test ! -s store-bad.out
+    grep -F 'Expected a regular receipt file' store-bad.err >/dev/null
+    grep -F "$bad_id.json" store-bad.err >/dev/null
+  done
+done
+wait_for wait_owner_threads 4
+test "$(find "/proc/$owner/fd" -mindepth 1 -maxdepth 1 | wc -l)" = "$base_fds"
+
+# Live status and doctor report the bad entries without hiding valid receipts,
+# and both service and direct runs still succeed.
+"$bin" status --recent 10 --json | jq -e --arg ok "$store_seed_id" --arg d "$dir_id" --arg f "$fifo_id" --arg s "$sym_valid_id" --arg c "$corrupt_id" '
+  .service_state == "running"
+  and .receipt_scan_ok == false
+  and (.receipt_scan_error | contains($d) and contains($f) and contains($s) and contains($c))
+  and any(.recent[]; .id == $ok)
+  and (all(.recent[]; .id != $s))
+' >/dev/null
+"$bin" run --service --need-mib 1 -- true 2>store-svc-ok.err
+"$bin" run --need-mib 1 -- true 2>store-dir-ok.err
+rm -rf "cede/$fifo_id.json" "cede/$sym_fifo_id.json" "cede/$sym_valid_id.json" "$state/outside-sym-target.json"
+
+# At the 256-entry store limit with one folder and one damaged receipt, pruning
+# removes an old completed receipt and starts the new job without touching the
+# bad entries.
+python3 - "$state/store-seed-template.json" cede <<'PYEOF'
+import json, pathlib, sys
+rec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+out_dir = pathlib.Path(sys.argv[2])
+rec["outcome"] = {"kind": "exited", "code": 0}
+for i in range(1, 255):
+    key = f"77000000-0000-4000-8000-{i:012d}"
+    rec["id"] = key
+    (out_dir / f"{key}.json").write_text(json.dumps(rec, separators=(",", ":")) + "\n", encoding="utf-8")
+PYEOF
+"$bin" run --service --need-mib 1 -- true 2>store-prune-ok.err
+test -d "cede/$dir_id.json"
+test -f "cede/$corrupt_id.json"
+rm -rf "cede/$dir_id.json" "cede/$corrupt_id.json" cede/77000000-0000-4000-8000-*.json
+
+# Uppercase non-canonical UUID filename is ignored consistently in live status.
+upper_id='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01'
+python3 - "$state/store-seed-template.json" "cede/BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBB01.json" "$upper_id" <<'PYEOF'
+import json, pathlib, sys
+rec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+rec["id"] = sys.argv[3]
+rec["outcome"] = {"kind": "uncollected"}
+pathlib.Path(sys.argv[2]).write_text(json.dumps(rec) + "\n", encoding="utf-8")
+PYEOF
+"$bin" status --json | jq -e --arg u "$upper_id" '
+  .service_state == "running"
+  and .receipt_scan_ok == true
+  and .receipt_scan_error == null
+  and (all(.workloads[]; .id != $u))
+' >/dev/null
+rc=0
+"$bin" inspect "$upper_id" 2>store-upper.err || rc=$?
+test "$rc" = 1
+rm -f "cede/BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBB01.json"
+
+# One damaged receipt whose serde error echoes ~1 MiB of escaped backslashes
+# must have its error capped so live status stays reachable.
+giant_err_id='22222222-2222-4222-8222-222222222209'
+python3 - "cede/$giant_err_id.json" <<'PYEOF'
+import pathlib, sys
+pathlib.Path(sys.argv[1]).write_text('{"uid":"' + '\\\\' * 524280 + '"}', encoding="utf-8")
+PYEOF
+"$bin" status --json | jq -e --arg g "$giant_err_id" '
+  .service_state == "running"
+  and .stale == false
+  and .receipt_scan_ok == false
+  and (.receipt_scan_error | contains($g))
+  and (.receipt_scan_error | length) <= 300
+' >/dev/null
+rm -f "cede/$giant_err_id.json"
+
+# Saving a final result must not replace a symlink, FIFO, or folder at that
+# receipt path.
+for kind in symlink fifo dir; do
+  rm -f store-final-ready store-final-rel store-final.err "$state/outside-final-target"
+  # shellcheck disable=SC2016
+  "$bin" run --service --need-mib 4 -- sh -c '
+    touch "$1/store-final-ready"
+    while ! test -f "$1/store-final-rel"; do sleep .01; done
+  ' _ "$state" 2>store-final.err &
+  client=$!
+  wait_for test -e store-final-ready
+  wait_for grep -q '^cede: receipt ' store-final.err
+  final_id=$(awk '/^cede: receipt / {print $3}' store-final.err)
+  rm -f "cede/$final_id.json"
+  case $kind in
+    symlink) ln -s "$state/outside-final-target" "cede/$final_id.json" ;;
+    fifo) mkfifo "cede/$final_id.json" ;;
+    dir) mkdir "cede/$final_id.json" ;;
+  esac
+  touch store-final-rel
+  rc=0
+  wait "$client" || rc=$?
+  client=''
+  test "$rc" = 1
+  grep -F 'The command ran. Cede could not save the result.' store-final.err >/dev/null
+  grep -F 'Expected a regular receipt file' store-final.err >/dev/null
+  case $kind in
+    symlink)
+      test -L "cede/$final_id.json"
+      test ! -e "$state/outside-final-target"
+      ;;
+    fifo) test -p "cede/$final_id.json" ;;
+    dir) test -d "cede/$final_id.json" ;;
+  esac
+  rm -rf "cede/$final_id.json"
+done
+"$bin" status --json | jq -e '.service_state == "running" and .total_reserved_bytes == 0' >/dev/null
+
+# 2,500 old unresolved receipts must not make live status report unreachable;
+# status reports running, real reserved memory, the live job, and omission count.
+rm -f store-hold-ready store-hold-rel store-hold.err
+# shellcheck disable=SC2016
+"$bin" run --service --need-mib 4 -- sh -c '
+  touch "$1/store-hold-ready"
+  while ! test -f "$1/store-hold-rel"; do sleep .01; done
+' _ "$state" 2>store-hold.err &
+client=$!
+wait_for test -e store-hold-ready
+wait_for grep -q '^cede: receipt ' store-hold.err
+hold_id=$(awk '/^cede: receipt / {print $3}' store-hold.err)
+python3 - "$state/store-seed-template.json" cede <<'PYEOF'
+import json, pathlib, sys
+rec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+out_dir = pathlib.Path(sys.argv[2])
+rec["outcome"] = {"kind": "uncollected"}
+base_ts = 1_700_000_000_000
+for i in range(1, 2501):
+    key = f"88000000-0000-4000-8000-{i:012d}"
+    rec["id"] = key
+    rec["sampled_at_unix_ms"] = base_ts + i * 10
+    rec["recorded_at_unix_ms"] = base_ts + i * 10 + 1
+    (out_dir / f"{key}.json").write_text(json.dumps(rec, separators=(",", ":")) + "\n", encoding="utf-8")
+PYEOF
+"$bin" status --json | jq -e --arg id "$hold_id" '
+  .service_state == "running"
+  and .stale == false
+  and .receipt_scan_ok == true
+  and .total_reserved_bytes == 4194304
+  and (.workloads | length) == 257
+  and .omitted_unresolved_receipts == 2244
+  and any(.workloads[]; .id == $id and .state == "running" and .pid != null)
+' >/dev/null
+"$bin" status >store-many.txt
+grep -F 'The service is running' store-many.txt >/dev/null
+grep -F 'Cede shortened the workload list and left out 2244 unresolved receipts.' store-many.txt >/dev/null
+grep -F "$hold_id" store-many.txt >/dev/null
+touch store-hold-rel
+wait "$client"
+client=''
+rm -f cede/88000000-0000-4000-8000-*.json
+kill_owner
+echo 'PASS: bad receipt entries, non-canonical names, and 2,500 unresolved receipts handled safely'

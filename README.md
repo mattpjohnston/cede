@@ -54,9 +54,14 @@ stops new launches while running and starting workloads carry on, and
 `explain`, `cancel`, and `doctor` report the host, actor user ID, observation
 time, staleness flag, enforced limits, and permitted actions. `inspect` includes
 the same live metadata under `view` for saved schema 3 receipts and active
-workloads. Cede supports only receipt schema 3. When Cede finds an older
-receipt, it reports the schema and file path without modifying or deleting the
-file, and `status` and `inspect` still show other valid receipts. `explain`
+workloads. Cede supports only receipt schema 3 and treats only canonical
+lowercase hyphenated `<uuid>.json` regular files as receipts. On Linux, Cede
+never follows symlinks or blocks on non-regular receipt entries. On macOS and
+Windows, offline reads check that the path is a regular file before opening,
+without `O_NOFOLLOW` or `O_NONBLOCK`. When Cede finds an older, damaged, or
+non-regular receipt entry, it reports the file without modifying or deleting
+it, `status` and `inspect` still show other valid receipts, and new runs still
+start while the store has room. `explain`
 also reports check-time `headroom_bytes`, `reserved_bytes`,
 `reserved_used_bytes` when running jobs already use part of that, and
 `sampled_at_unix_ms`, and labels historical check-time limits separately from
@@ -65,7 +70,11 @@ live enforced limits in text. Non-started workloads report state `deferred`,
 state `queued` with their wait reason, queue position, deadline, and cancel
 permissions while waiting.
 
-`status` lists active or unresolved workloads under `workloads`. Add
+`status` lists active or unresolved workloads under `workloads`. It always
+includes live service workloads and adds up to 256 newest unresolved saved
+receipts within the 2 MiB service reply limit. When Cede shortens the list,
+`status` says how many unresolved receipts it left out and sets
+`omitted_unresolved_receipts` in JSON. Add
 `--recent [N]` (default `10`) to include up to `N` recent saved deferred,
 failed, or completed receipts under `recent`. When `owner.sock` does not exist
 on Linux, `status` reports `service_state: "stopped"` and `stale: true`. When
