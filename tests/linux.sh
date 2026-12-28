@@ -1511,3 +1511,78 @@ exit_id=$(awk '/^cede: receipt / {print $3}' "$state/pipe-exit.err")
 "$bin" inspect "$exit_id" --json | jq -e '.outcome == {kind:"exited", code:42}' >/dev/null
 PIPESCRIPT
 echo 'PASS: direct cede run keeps child SIGPIPE handling and exit code on broken pipe'
+
+# Direct cede run with a closed stderr pipe or closed fd 2 (2>&-) must never
+# panic, stop a command from starting, change its exit code, or corrupt lock files.
+closed_err_state="$state/closed-stderr"
+mkdir -p "$closed_err_state"
+systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
+  --unit="$unit-direct-closed-stderr" -p RuntimeMaxSec=20s -- \
+  python3 - "$bin" "$closed_err_state" <<'PYEOF'
+import json, os, pathlib, subprocess, sys
+
+cede_bin, state_root = sys.argv[1], sys.argv[2]
+env = os.environ.copy()
+env["XDG_STATE_HOME"] = state_root
+
+def run_closed_pipe(args):
+    r, w = os.pipe()
+    os.close(r)
+    try:
+        return subprocess.run([cede_bin, *args], env=env, stdout=subprocess.PIPE, stderr=w)
+    finally:
+        os.close(w)
+
+# 1. Direct inherited run with broken stderr pipe runs and keeps child exit 42.
+p = run_closed_pipe(["run", "--need-mib", "1", "--", "sh", "-c", "printf 'INHERITED_OK\\n'; exit 42"])
+assert p.returncode == 42, p.returncode
+assert p.stdout == b"INHERITED_OK\n", p.stdout
+
+# 2. Direct scoped run with broken stderr pipe runs and keeps exit 0.
+p = run_closed_pipe(["run", "--need-mib", "1", "--limit-mib", "16", "--", "echo", "SCOPED_OK"])
+assert p.returncode == 0, p.returncode
+assert p.stdout == b"SCOPED_OK\n", p.stdout
+
+# 3. Direct deferred scoped run with broken stderr pipe exits 75 and never starts command.
+marker = pathlib.Path(state_root) / "should-not-exist"
+p = run_closed_pipe(["run", "--need-mib", "17", "--limit-mib", "16", "--", "touch", str(marker)])
+assert p.returncode == 75, p.returncode
+assert not marker.exists()
+
+# 4. Literally closed fd 2 (2>&-) runs both inherited and scoped commands without
+# corrupting foreground.lock.
+p = subprocess.run(
+    ["sh", "-c", 'exec "$@" 2>&-', "_", cede_bin, "run", "--need-mib", "1", "--", "sh", "-c", "printf 'FD2_INH\\n'; exit 7"],
+    env=env,
+    stdout=subprocess.PIPE,
+)
+assert p.returncode == 7, p.returncode
+assert p.stdout == b"FD2_INH\n", p.stdout
+
+p = subprocess.run(
+    ["sh", "-c", 'exec "$@" 2>&-', "_", cede_bin, "run", "--need-mib", "1", "--limit-mib", "16", "--", "echo", "FD2_SCOPED"],
+    env=env,
+    stdout=subprocess.PIPE,
+)
+assert p.returncode == 0, p.returncode
+assert p.stdout == b"FD2_SCOPED\n", p.stdout
+
+lock_file = pathlib.Path(state_root) / "cede" / "foreground.lock"
+assert lock_file.stat().st_size == 0, lock_file.read_bytes()
+
+# No uncollected receipts were left behind.
+status = subprocess.run(
+    [cede_bin, "status", "--recent", "10", "--json"],
+    env=env,
+    stdout=subprocess.PIPE,
+    check=True,
+)
+report = json.loads(status.stdout)
+assert report["workloads"] == [], report["workloads"]
+outcomes = [item["outcome"] for item in report["recent"]]
+assert {"kind": "exited", "code": 42} in outcomes, outcomes
+assert {"kind": "exited", "code": 0} in outcomes, outcomes
+assert {"kind": "deferred", "reason": "memory"} in outcomes, outcomes
+assert {"kind": "exited", "code": 7} in outcomes, outcomes
+PYEOF
+echo 'PASS: direct cede run handles broken stderr pipe and closed fd 2 without panicking'

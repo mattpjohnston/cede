@@ -595,12 +595,12 @@ pub fn run(
         stop_on_disconnect: false,
     };
     supervise_direct(state, requested_bytes, spec, |receipt| {
-        eprintln!("cede: receipt {}", receipt.id);
+        crate::stderr::write_line(format_args!("cede: receipt {}", receipt.id));
         if matches!(
             receipt.outcome,
             Outcome::Deferred { .. } | Outcome::Cancelled
         ) {
-            eprintln!("{receipt}");
+            crate::stderr::write_line(format_args!("{receipt}"));
         }
     })
 }
@@ -628,7 +628,7 @@ fn finish_receipt(
     save(state, receipt)
         .context("The command ran. Cede could not save the result. Check before you retry.")?;
     if let Some(notice) = receipt.format_termination_notice() {
-        eprintln!("{notice}");
+        crate::stderr::write_line(format_args!("{notice}"));
     }
     Ok(exit)
 }

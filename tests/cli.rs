@@ -3683,3 +3683,139 @@ fn stdout_write_error_reports_and_exits_one() {
         );
     }
 }
+
+fn run_with_closed_stderr(
+    state: Option<&Path>,
+    args: &[&str],
+    clear_home: bool,
+) -> std::process::Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut cmd = cede_cmd();
+    if let Some(state) = state {
+        cmd.env("XDG_STATE_HOME", state);
+    } else {
+        cmd.env_remove("XDG_STATE_HOME");
+    }
+    if clear_home {
+        cmd.env_remove("HOME");
+    }
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(writer)
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap()
+}
+
+#[test]
+fn closed_stderr_never_panics_or_changes_exit_code() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let missing_id = "99999999-9999-4999-8999-999999999999";
+    let cases: &[(&[&str], i32)] = &[
+        (&["inspect", missing_id], 1),
+        (&["explain", missing_id], 1),
+        (&["cancel", missing_id], 1),
+        (&["run", "--service", "--need-mib", "1", "--", "true"], 1),
+        (&["run", "--need-mib", "1", "--wait", "1s", "--", "true"], 2),
+        (
+            &[
+                "run",
+                "--need-mib",
+                "1",
+                "--stop-on-disconnect",
+                "--",
+                "true",
+            ],
+            2,
+        ),
+        (&["--not-a-flag"], 2),
+    ];
+    for &(args, expected) in cases {
+        let out = run_with_closed_stderr(Some(state.path()), args, false);
+        assert_eq!(out.status.code(), Some(expected), "args={args:?}");
+        assert_eq!(out.stdout, b"", "args={args:?}");
+    }
+
+    // serve without XDG_STATE_HOME or HOME must exit 78 even with closed stderr.
+    let no_home = run_with_closed_stderr(None, &["serve"], true);
+    assert_eq!(no_home.status.code(), Some(78));
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Permanent serve config error (bad state dir permissions) must still exit 78.
+        let bad_state = tempdir().unwrap();
+        let bad_dir = bad_state.path().join("cede");
+        std::fs::create_dir(&bad_dir).unwrap();
+        std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bad_serve = run_with_closed_stderr(Some(bad_state.path()), &["serve"], false);
+        assert_eq!(bad_serve.status.code(), Some(78));
+
+        // Failing stdout (/dev/full) combined with closed stderr must still exit 1.
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let both_fail = cede_cmd()
+            .env("XDG_STATE_HOME", state.path())
+            .args(["status"])
+            .stdout(full)
+            .stderr(writer)
+            .spawn()
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert_eq!(both_fail.status.code(), Some(1));
+
+        // /dev/full as stderr must never panic or alter exit codes.
+        for &(args, expected) in cases {
+            let full_err = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            let out = cede_cmd()
+                .env("XDG_STATE_HOME", state.path())
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(full_err)
+                .spawn()
+                .unwrap()
+                .wait_with_output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(expected), "dev/full args={args:?}");
+        }
+
+        // Literally closed fd 2 (2>&-) must preserve exit codes too.
+        for &(args, expected) in &[
+            (&["inspect", missing_id][..], 1),
+            (
+                &["run", "--need-mib", "1", "--wait", "1s", "--", "true"][..],
+                2,
+            ),
+        ] {
+            let out = Command::new("sh")
+                .env("XDG_STATE_HOME", state.path())
+                .args(["-c", "exec \"$@\" 2>&-", "_", BIN])
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(expected), "2>&- args={args:?}");
+            assert_eq!(out.stdout, b"", "2>&- args={args:?}");
+        }
+    }
+}

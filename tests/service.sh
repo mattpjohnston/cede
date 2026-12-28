@@ -3449,3 +3449,122 @@ wait_for adopted_released "$da_id"
 kill_owner
 assert_no_frozen_scopes
 echo 'PASS: self-exit and adopted restart behavior verified for --stop-on-disconnect'
+
+# cede serve and cede run --service must keep running and preserve exit codes
+# when stderr is a broken pipe or closed fd 2 (2>&-).
+python3 - "$bin" <<'PYEOF'
+import json, os, pathlib, signal, subprocess, sys, tempfile, time
+
+cede_bin = sys.argv[1]
+
+def wait_running(env):
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        st = subprocess.run(
+            [cede_bin, "status", "--json"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if st.returncode == 0:
+            data = json.loads(st.stdout)
+            if data.get("service_state") == "running" and not data.get("stale"):
+                return data
+        time.sleep(0.02)
+    raise AssertionError("service did not become ready")
+
+# 1. cede serve with a broken stderr pipe and an unreachable NOTIFY_SOCKET
+# stays up, serves normal/broken-stderr/closed-fd-2 clients, and exits 0 on SIGTERM.
+with tempfile.TemporaryDirectory() as tmp:
+    env = os.environ.copy()
+    env["XDG_STATE_HOME"] = tmp
+    env["NOTIFY_SOCKET"] = os.path.join(tmp, "missing-notify.sock")
+    r, w = os.pipe()
+    os.close(r)
+    svc = subprocess.Popen([cede_bin, "serve"], env=env, stdout=subprocess.DEVNULL, stderr=w)
+    os.close(w)
+    try:
+        wait_running(env)
+        assert svc.poll() is None
+
+        # Normal client against service with broken stderr pipe.
+        ok = subprocess.run(
+            [cede_bin, "run", "--service", "--need-mib", "1", "--", "echo", "SVC_UP"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert ok.returncode == 0, (ok.returncode, ok.stderr)
+        assert ok.stdout == b"SVC_UP\n", ok.stdout
+
+        # Client with broken stderr pipe (running and deferred).
+        cr, cw = os.pipe()
+        os.close(cr)
+        try:
+            c_ok = subprocess.run(
+                [cede_bin, "run", "--service", "--need-mib", "1", "--", "sh", "-c", "printf 'CLI_PIPE\\n'; exit 19"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=cw,
+            )
+            c_def = subprocess.run(
+                [cede_bin, "run", "--service", "--need-mib", "17", "--limit-mib", "16", "--", "true"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=cw,
+            )
+        finally:
+            os.close(cw)
+        assert c_ok.returncode == 19, c_ok.returncode
+        assert c_ok.stdout == b"CLI_PIPE\n", c_ok.stdout
+        assert c_def.returncode == 75, c_def.returncode
+
+        # Client with literally closed fd 2 (2>&-) must start and finish cleanly.
+        c_fd2 = subprocess.run(
+            ["sh", "-c", 'exec "$@" 2>&-', "_", cede_bin, "run", "--service", "--need-mib", "1", "--", "echo", "CLI_FD2"],
+            env=env,
+            stdout=subprocess.PIPE,
+        )
+        assert c_fd2.returncode == 0, c_fd2.returncode
+        assert c_fd2.stdout == b"CLI_FD2\n", c_fd2.stdout
+
+        assert svc.poll() is None
+        svc.send_signal(signal.SIGTERM)
+        assert svc.wait(timeout=5) == 0
+    finally:
+        if svc.poll() is None:
+            svc.kill()
+            svc.wait()
+
+# 2. cede serve started with literally closed fd 2 (2>&-) stays up, keeps
+# owner.lock clean, runs a job, and exits 0 on SIGTERM.
+with tempfile.TemporaryDirectory() as tmp:
+    env = os.environ.copy()
+    env["XDG_STATE_HOME"] = tmp
+    svc = subprocess.Popen(
+        ["sh", "-c", 'exec "$@" 2>&-', "_", cede_bin, "serve"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        wait_running(env)
+        assert svc.poll() is None
+        ok = subprocess.run(
+            [cede_bin, "run", "--service", "--need-mib", "1", "--", "echo", "SERVE_FD2"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert ok.returncode == 0, (ok.returncode, ok.stderr)
+        assert ok.stdout == b"SERVE_FD2\n", ok.stdout
+        owner_lock = pathlib.Path(tmp) / "cede" / "owner.lock"
+        assert owner_lock.stat().st_size == 0, owner_lock.read_bytes()
+        svc.send_signal(signal.SIGTERM)
+        assert svc.wait(timeout=5) == 0
+    finally:
+        if svc.poll() is None:
+            svc.kill()
+            svc.wait()
+PYEOF
+assert_no_frozen_scopes
+echo 'PASS: cede serve and service clients handle broken stderr pipe and closed fd 2'

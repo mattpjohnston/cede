@@ -1,3 +1,5 @@
+#![deny(clippy::print_stderr)]
+
 #[cfg(target_os = "linux")]
 mod linux;
 mod receipt;
@@ -48,6 +50,41 @@ mod stdout {
 
     pub(super) fn write_clap(error: &clap::Error) -> Result<()> {
         finish(error.print().and_then(|()| io::stdout().flush()))
+    }
+}
+
+pub(crate) mod stderr {
+    use std::{
+        fmt,
+        io::{self, Write},
+    };
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ensure_open() {
+        use rustix::{
+            fs::{Mode, OFlags, open},
+            io::{Errno, fcntl_getfd},
+            stdio::{dup2_stderr, stderr},
+        };
+        use std::os::fd::{AsRawFd, IntoRawFd};
+
+        // If fd 2 was closed by the caller, point it at /dev/null before opening
+        // files or sockets so later descriptors cannot take fd 2 and receive
+        // stderr writes or SCM_RIGHTS.
+        if matches!(fcntl_getfd(stderr()), Err(Errno::BADF))
+            && let Ok(null) = open("/dev/null", OFlags::RDWR, Mode::empty())
+        {
+            if null.as_raw_fd() == 2 {
+                let _ = null.into_raw_fd();
+            } else {
+                let _ = dup2_stderr(&null);
+            }
+        }
+    }
+
+    pub(crate) fn write_line(args: fmt::Arguments<'_>) {
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "{args}");
     }
 }
 
@@ -279,7 +316,7 @@ fn execute() -> Result<u8> {
     else {
         let message = "Cede cannot find the state directory. Set XDG_STATE_HOME.";
         if matches!(cli.action, Action::Serve { .. }) {
-            eprintln!("cede: {message}");
+            stderr::write_line(format_args!("cede: {message}"));
             return Ok(EXIT_CONFIG);
         }
         anyhow::bail!("{message}");
@@ -318,7 +355,7 @@ fn execute() -> Result<u8> {
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = max_running;
-                eprintln!("cede: The Cede service requires Linux.");
+                stderr::write_line(format_args!("cede: The Cede service requires Linux."));
                 Ok(EXIT_CONFIG)
             }
         }
@@ -362,11 +399,15 @@ fn execute_run(
     wait_ms: u64,
 ) -> Result<u8> {
     if wait_ms > 0 && !service {
-        eprintln!("cede: Waiting for capacity requires --service. Nothing started.");
+        stderr::write_line(format_args!(
+            "cede: Waiting for capacity requires --service. Nothing started."
+        ));
         return Ok(2);
     }
     if stop_on_disconnect && !service {
-        eprintln!("cede: Stopping on disconnect requires --service. Nothing started.");
+        stderr::write_line(format_args!(
+            "cede: Stopping on disconnect requires --service. Nothing started."
+        ));
         return Ok(2);
     }
     #[cfg(target_os = "linux")]
@@ -498,10 +539,12 @@ fn execute_status(state: &Path, json: bool, recent_limit: Option<usize>) -> Resu
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    stderr::ensure_open();
     match execute() {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("cede: {error:#}");
+            stderr::write_line(format_args!("cede: {error:#}"));
             ExitCode::FAILURE
         }
     }

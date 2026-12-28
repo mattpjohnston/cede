@@ -288,10 +288,14 @@ pub fn submit(
     // Release the client's stdin and stdout descriptors once the service owns
     // them so closing child pipes delivers EOF before the client exits.
     if let Err(error) = rustix::stdio::dup2_stdin(&null) {
-        eprintln!("cede: Cannot redirect client stdin to /dev/null: {error}");
+        crate::stderr::write_line(format_args!(
+            "cede: Cannot redirect client stdin to /dev/null: {error}"
+        ));
     }
     if let Err(error) = rustix::stdio::dup2_stdout(&null) {
-        eprintln!("cede: Cannot redirect client stdout to /dev/null: {error}");
+        crate::stderr::write_line(format_args!(
+            "cede: Cannot redirect client stdout to /dev/null: {error}"
+        ));
     }
     drop(null);
     drop(env);
@@ -1156,7 +1160,9 @@ fn notify_socket_to(raw: &OsStr, state: &str) {
     };
     let _ = set_socket_timeout(&sock, Timeout::Send, Some(Duration::from_millis(500)));
     if let Err(error) = net::sendto(&sock, state.as_bytes(), SendFlags::NOSIGNAL, &addr) {
-        eprintln!("cede: Cannot notify systemd with {state}: {error}");
+        crate::stderr::write_line(format_args!(
+            "cede: Cannot notify systemd with {state}: {error}"
+        ));
     }
 }
 
@@ -1322,7 +1328,7 @@ pub fn serve(state: &Path, max_running: usize) -> Result<u8> {
     match serve_inner(state, max_running) {
         Ok(code) => Ok(code),
         Err(ServeError::Permanent(error)) => {
-            eprintln!("cede: {error:#}");
+            crate::stderr::write_line(format_args!("cede: {error:#}"));
             Ok(EXIT_CONFIG)
         }
         Err(ServeError::Transient(error)) => Err(error),
@@ -1361,7 +1367,7 @@ fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, Serv
         return stop_service(listener, &sock_path, &service);
     }
     notify_systemd("READY=1");
-    eprintln!("cede: service ready");
+    crate::stderr::write_line(format_args!("cede: service ready"));
     loop {
         if term.triggered() {
             return stop_service(listener, &sock_path, &service);
@@ -1381,7 +1387,9 @@ fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, Serv
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => continue,
             Err(error) => {
-                eprintln!("cede: Cannot poll the service socket: {error}");
+                crate::stderr::write_line(format_args!(
+                    "cede: Cannot poll the service socket: {error}"
+                ));
                 thread::sleep(Duration::from_secs(1));
                 continue;
             }
@@ -1397,7 +1405,7 @@ fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, Serv
             Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => continue,
             Err(error) => {
                 // Admission failures must not take down the exit collector.
-                eprintln!("cede: Cannot accept a request: {error}");
+                crate::stderr::write_line(format_args!("cede: Cannot accept a request: {error}"));
                 thread::sleep(Duration::from_secs(1));
                 continue;
             }
@@ -1418,7 +1426,9 @@ fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, Serv
             drop(service);
             drop(handler_connection);
         }) {
-            eprintln!("cede: Cannot start a request handler: {error}");
+            crate::stderr::write_line(format_args!(
+                "cede: Cannot start a request handler: {error}"
+            ));
             reject(
                 &connection,
                 b"cede: The service cannot start a request handler. Nothing started.",
