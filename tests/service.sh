@@ -84,6 +84,18 @@ cleanup() {
   rm -rf "$state"
 }
 trap cleanup EXIT
+# Without this, a failed check ends the run with no sign of where it stopped.
+set -o errtrace
+report_failure() {
+  local rc=$1 line=$2 command=$3
+  # Some steps turn errexit off because they expect a failure.
+  if [[ $- != *e* ]]; then return 0; fi
+  trap - ERR
+  echo "Service check failed with exit $rc at line $line: ${command:0:300}" >&2
+  echo "Called from lines: ${BASH_LINENO[*]}" >&2
+  "$bin" status --json 2>/dev/null | jq -c '{service_state, hold, workloads: [.workloads[] | {id, state, paused, guard}]}' >&2 || true
+}
+trap 'report_failure "$?" "$LINENO" "$BASH_COMMAND"' ERR
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 143; fi' TERM
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 130; fi' INT
 cd "$state"
