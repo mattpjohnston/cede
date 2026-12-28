@@ -11,7 +11,6 @@ use receipt::Receipt;
 use std::{
     env,
     ffi::OsString,
-    io,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -192,14 +191,16 @@ enum Action {
 }
 
 fn read_receipt_if_present(state: &Path, id: Uuid) -> Result<Option<Receipt>> {
-    let path = state.join(format!("{id}.json"));
-    let data = match std::fs::read(&path) {
+    let path = receipt::receipt_path(state, id);
+    let Some(data) = (match receipt::read_regular_receipt_bytes(&path) {
         Ok(data) => data,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.is::<receipt::NonRegularReceipt>() => return Err(error),
         Err(error) => {
             return Err(error)
                 .context("Cede cannot read this receipt. Check the ID and state directory.");
         }
+    }) else {
+        return Ok(None);
     };
     Ok(Some(receipt::parse_receipt_file(&path, id, &data)?))
 }
