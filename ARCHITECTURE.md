@@ -251,7 +251,10 @@ signal protocol, or extra thread. If the socket closes while the job is queued,
 Cede removes it from the queue and writes a final `cancelled` receipt with
 `stopped_on_disconnect: true`. If the socket closes while the job is preparing
 or starting before launch, Cede aborts the scope without starting the command
-and records `launch_failed` with `stopped_on_disconnect: true`. If the socket
+and records `launch_failed` with `stopped_on_disconnect: true`. Once the
+service releases launch to the scope helper, a very short command can still run
+if its client dies during startup. The service then tears the scope down and
+records the actual exit or signal instead of claiming nothing started. If the socket
 closes while the job is running or paused by the memory guard, Cede thaws the
 scope if needed, rechecks whether the command already exited on its own, and
 otherwise runs the same single `SIGTERM` round, 2 second grace period, and
