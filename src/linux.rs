@@ -346,7 +346,7 @@ fn read_host_meminfo() -> Result<(u64, u64, u64)> {
     };
     let available_bytes = bytes("MemAvailable:")?;
     let total_memory_bytes = bytes("MemTotal:")?;
-    let reserve_bytes = total_memory_bytes / 100 * 15;
+    let reserve_bytes = cede::host_reserve_bytes(total_memory_bytes);
     Ok((available_bytes, total_memory_bytes, reserve_bytes))
 }
 

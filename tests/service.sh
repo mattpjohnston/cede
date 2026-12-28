@@ -26,7 +26,7 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" "$state/store-final-rel" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/guard-above-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" "$state/store-final-rel" 2>/dev/null || true
   if [[ -n ${to_gpid:-} ]]; then
     kill -CONT "$to_gpid" 2>/dev/null || true
   fi
@@ -2645,7 +2645,7 @@ r1=$!
 wait_ticks_started "$state/guard-pr.ticks"
 wait_for grep -q '^cede: receipt ' guard-pr.err
 pr_id=$(awk '/^cede: receipt / {print $3}' guard-pr.err)
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 pr_paused() {
   "$bin" status --json | jq -e --arg id "$pr_id" 'any(.workloads[]; .id == $id and .state == "running" and .paused == true) and any(.holds[]; .kind == "memory_guard")' >/dev/null
 }
@@ -2709,7 +2709,7 @@ wait_ticks_started "$state/guard-new.ticks"
 wait_for grep -q '^cede: receipt ' guard-new.err
 new_id=$(awk '/^cede: receipt / {print $3}' guard-new.err)
 
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_min_stop_bytes":2097152,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"guard_min_stop_bytes":2097152,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 rc=0
 wait "$r2" || rc=$?
 r2=''
@@ -2747,7 +2747,7 @@ r1=$!
 wait_for test -e "$state/guard-cancel-ready"
 wait_for grep -q '^cede: receipt ' guard-cancel.err
 gc_id=$(awk '/^cede: receipt / {print $3}' guard-cancel.err)
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_min_stop_bytes":1,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"guard_min_stop_bytes":1,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 gc_paused() {
   "$bin" status --json | jq -e --arg id "$gc_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
@@ -2774,7 +2774,7 @@ wait_ticks_started "$state/guard-kill-2.ticks"
 wait_for grep -q '^cede: receipt ' guard-kill-2.err
 gk2_id=$(awk '/^cede: receipt / {print $3}' guard-kill-2.err)
 
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 gk_paused() {
   "$bin" status --json | jq -e --arg a "$gk1_id" --arg b "$gk2_id" 'any(.workloads[]; .id == $a and .paused == true) and any(.workloads[]; .id == $b and .paused == true)' >/dev/null
 }
@@ -2818,7 +2818,7 @@ wait_for grep -q '^cede: receipt ' guard-km-new.err
 km_new_id=$(awk '/^cede: receipt / {print $3}' guard-km-new.err)
 km_gpid=$(guard_pid_of "$owner")
 
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_min_stop_bytes":2097152,"guard_kill_self_after_kill":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"guard_min_stop_bytes":2097152,"guard_kill_self_after_kill":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 rc=0
 wait "$r2" || rc=$?
 r2=''
@@ -2850,7 +2850,7 @@ wait_ticks_started "$state/guard-psi.ticks"
 wait_for grep -q '^cede: receipt ' guard-psi.err
 psi_id=$(awk '/^cede: receipt / {print $3}' guard-psi.err)
 
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 psi_paused() {
   "$bin" status --json | jq -e --arg id "$psi_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
@@ -2873,7 +2873,7 @@ psi_recovered() {
 }
 wait_for psi_recovered
 "$bin" doctor --json | jq -e '.guard.running == true and .guard.detail == null' >/dev/null
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 wait_for psi_paused
 assert_stopped_progress "$state/guard-psi.ticks"
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
@@ -2903,7 +2903,7 @@ wait_ticks_started "$state/guard-sk-2.ticks"
 wait_for grep -q '^cede: receipt ' guard-sk-2.err
 sk2_id=$(awk '/^cede: receipt / {print $3}' guard-sk-2.err)
 
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 sk_paused() {
   "$bin" status --json | jq -e --arg a "$sk1_id" --arg b "$sk2_id" 'any(.workloads[]; .id == $a and .paused == true) and any(.workloads[]; .id == $b and .paused == true)' >/dev/null
 }
@@ -2930,7 +2930,7 @@ wait_ticks_started "$state/guard-adopt.ticks"
 wait_for grep -q '^cede: receipt ' guard-adopt.err
 ad_id=$(awk '/^cede: receipt / {print $3}' guard-adopt.err)
 ad_cg=$("$bin" inspect "$ad_id" --json | jq -r '.boundary.cgroup')
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 ad_paused() {
   "$bin" status --json | jq -e --arg id "$ad_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
@@ -2948,7 +2948,7 @@ set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"stat
 start
 assert_advancing "$state/guard-adopt.ticks"
 # Adopted service job (unknown parent) may pause under pressure but must never be stopped.
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_min_stop_bytes":1048576,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"guard_min_stop_bytes":1048576,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 wait_for ad_paused
 assert_stopped_progress "$state/guard-adopt.ticks"
 sleep 3.4
@@ -2970,7 +2970,7 @@ addir_id=$(awk '/^cede: receipt / {print $3}' guard-addir.err)
 kill -KILL "$r1"
 wait "$r1" 2>/dev/null || true
 r1=''
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_min_stop_bytes":1,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"guard_min_stop_bytes":1,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 start
 "$bin" status --json | jq -e --arg id "$addir_id" 'any(.workloads[]; .id == $id and .state == "running")' >/dev/null
 sleep 0.5
@@ -3000,7 +3000,7 @@ r1=$!
 wait_ticks_started "$state/guard-int.ticks"
 wait_for grep -q '^cede: receipt ' guard-int.err
 int_id=$(awk '/^cede: receipt / {print $3}' guard-int.err)
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 int_paused() {
   "$bin" status --json | jq -e --arg id "$int_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
@@ -3027,7 +3027,7 @@ r1=$!
 wait_ticks_started "$state/guard-term.ticks"
 wait_for grep -q '^cede: receipt ' guard-term.err
 gt_id=$(awk '/^cede: receipt / {print $3}' guard-term.err)
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 gt_paused() {
   "$bin" status --json | jq -e --arg id "$gt_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
@@ -3051,7 +3051,7 @@ r1=$!
 wait_ticks_started "$state/guard-to.ticks"
 wait_for grep -q '^cede: receipt ' guard-to.err
 to_id=$(awk '/^cede: receipt / {print $3}' guard-to.err)
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 to_paused() {
   "$bin" status --json | jq -e --arg id "$to_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
@@ -3070,8 +3070,42 @@ test "$(grep -Fc "cede: The memory guard did not confirm removing job $to_id wit
 "$bin" inspect "$to_id" --json | jq -e '.outcome == {kind:"signaled", signal:15} and .termination == {cause:"owner_cancel"} and .guard == null' >/dev/null
 kill_owner
 assert_no_frozen_scopes
-export CEDE_TEST_HOST_READINGS="$quiet_host"
 echo 'PASS: removed timeout warned once on stderr, thawed job, and omitted unknown guard receipt field'
+
+# 10. Above the 15% host memory reserve, a 25% stall does not pause jobs while a
+# 40% stall pauses them and resumes cleanly once calm.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+start
+"$bin" run --service --need-mib 4 -- python3 "$state/guard-tick.py" 1 "$state/guard-above.ticks" "$state/guard-above-rel" "$state/guard-above-done" normal above-ok >guard-above.out 2>guard-above.err &
+r1=$!
+wait_ticks_started "$state/guard-above.ticks"
+wait_for grep -q '^cede: receipt ' guard-above.err
+above_id=$(awk '/^cede: receipt / {print $3}' guard-above.err)
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+sleep 0.5
+"$bin" status --json | jq -e --arg id "$above_id" 'any(.workloads[]; .id == $id and (.paused // false) == false)' >/dev/null
+assert_advancing "$state/guard-above.ticks"
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":40,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+above_paused() {
+  "$bin" status --json | jq -e --arg id "$above_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
+}
+wait_for above_paused
+assert_stopped_progress "$state/guard-above.ticks"
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+above_resumed() {
+  grep -Fx 'cede: Resumed.' guard-above.err >/dev/null
+}
+wait_for above_resumed
+assert_advancing "$state/guard-above.ticks"
+touch "$state/guard-above-rel"
+wait_for test -e "$state/guard-above-done"
+wait "$r1"
+r1=''
+"$bin" inspect "$above_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .guard.stopped == false and .guard.pause_count == 1' >/dev/null
+kill_owner
+assert_no_frozen_scopes
+export CEDE_TEST_HOST_READINGS="$quiet_host"
+echo 'PASS: guard ignores 25% stalls above the 15% reserve and pauses at 40%'
 
 # Service runs keep child SIGPIPE and exit code on a broken pipe; cancel exits
 # quietly on broken pipe and reports non-pipe stdout write errors with exit 1.
@@ -3321,7 +3355,7 @@ client=$!
 wait_ticks_started "$state/disc-guard.ticks"
 wait_for grep -q '^cede: receipt ' disc-guard.err
 dg_id=$(awk '/^cede: receipt / {print $3}' disc-guard.err)
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 dg_paused() {
   "$bin" status --json | jq -e --arg id "$dg_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
