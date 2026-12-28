@@ -1059,7 +1059,7 @@ impl RefModel {
         let mut w: Vec<JobId> = q.iter().map(|&(qid, _)| qid).collect();
         w.extend(pre.iter().filter_map(|(&pid, j)| match j.phase {
             JobPhase::Pending(s)
-                if (j.req.wait_ms > 0 || pid == id)
+                if (pid == id || (j.req.wait_ms > 0 && q.len() < self.max_waiting))
                     && static_ok(sm, j.req)
                     && (cur.is_none_or(|c| s >= c) || st_q.contains(&pid)) =>
             {
@@ -2962,6 +2962,23 @@ fn child_that_cannot_wait_does_not_let_another_child_pass() {
     }
     d.finish(2);
     assert!(prepared(&d.reply(s, 4_000), 3));
+}
+
+#[test]
+fn child_refused_by_full_queue_does_not_let_another_child_pass() {
+    let (mut d, s) = (driver_with(16, 1), pool(100 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, None, 20 * MIB, 11, &s, 1_500);
+    d.wait_as(3, 50, 60_000, &s, 2_000, WaitBlockReason::Memory);
+    burn_bypass(&mut d, 4, &s, 2_500);
+    d.submit(5, req(5, Some(1), 60 * MIB, 0));
+    d.submit(6, req(6, Some(2), 50 * MIB, 60_000));
+    let fx = d.reply(s, 3_000);
+    assert!(saved(&fx, 5, Outcome::Deferred(WaitBlockReason::Queue)));
+    assert!(fx.contains(&Effect::NotifyClient(
+        ConnId(6),
+        ClientNotice::Rejected(JobId(6), "queue full")
+    )));
 }
 
 #[test]

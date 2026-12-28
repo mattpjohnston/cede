@@ -1264,10 +1264,11 @@ impl SchedulerState {
         let mut ids = BTreeSet::new();
         for j in self.jobs.values() {
             let r = j.req;
-            // Without a wait, a request starts or is refused at once, so its
-            // parent is never left waiting on it.
+            // Only the current request and requests that can still join the wait
+            // queue can leave a parent waiting.
             let pend = matches!(j.phase, JobPhase::Pending(_))
-                && (r.wait_ms > 0 || Some(r.id) == cand)
+                && (Some(r.id) == cand
+                    || (r.wait_ms > 0 && self.queue.len() < self.config.max_waiting))
                 && self.ensure_parent_active(r.parent).is_none()
                 && static_limits(s, eff, r.limit_bytes).can_ever_fit(r.requested_bytes);
             if matches!(j.phase, JobPhase::Queued(_)) || pend {
