@@ -12,6 +12,7 @@ use rustix::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
+    fmt,
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -28,6 +29,55 @@ const RESTART_BACKOFF: Duration = Duration::from_millis(100);
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 const REMOVE_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+const STDERR_QUEUE_CAP: usize = 32;
+
+/// Bounded queue backed by one detached writer thread so the guard supervisor
+/// and timeout handlers never write to stderr directly or alter fd 2 flags.
+struct StderrQueue {
+    tx: mpsc::SyncSender<String>,
+}
+
+impl StderrQueue {
+    fn spawn(cap: usize, mut write_line: impl FnMut(String) + Send + 'static) -> Option<Self> {
+        let (tx, rx) = mpsc::sync_channel::<String>(cap);
+        thread::Builder::new()
+            .name("cede-guard-err".to_owned())
+            .spawn(move || {
+                while let Ok(line) = rx.recv() {
+                    write_line(line);
+                }
+            })
+            .ok()?;
+        Some(Self { tx })
+    }
+
+    fn push(&self, line: String) -> bool {
+        self.tx.try_send(line).is_ok()
+    }
+}
+
+fn push_stderr_slot(
+    slot: &Mutex<Option<StderrQueue>>,
+    line: String,
+    spawn: impl FnOnce() -> Option<StderrQueue>,
+) -> bool {
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_none() {
+        *guard = spawn();
+    }
+    guard.as_ref().is_some_and(|queue| queue.push(line))
+}
+
+fn write_stderr_nonblocking(args: fmt::Arguments<'_>) {
+    static QUEUE: Mutex<Option<StderrQueue>> = Mutex::new(None);
+    let _ = push_stderr_slot(&QUEUE, format!("{args}"), || {
+        StderrQueue::spawn(STDERR_QUEUE_CAP, |line| {
+            crate::stderr::write_line(format_args!("{line}"));
+        })
+    });
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RemoveWait {
@@ -79,7 +129,7 @@ impl GuardHandle {
         }
         seen.push_back(id);
         drop(seen);
-        crate::stderr::write_line(format_args!(
+        write_stderr_nonblocking(format_args!(
             "cede: The memory guard did not confirm removing job {uuid} within 1 s."
         ));
         true
@@ -346,19 +396,70 @@ fn handle_guard_line(
         .and_then(|s| Uuid::parse_str(s.trim()).ok())
     {
         let id = JobId(id.as_u128());
+        let _ = owner_tx.send(OwnerMessage::GuardRemoved { id, at_ms });
         if let Some(pending) = pending_removals.remove(&id) {
             for tx in pending.acks {
                 let _ = tx.send(RemoveWait::Confirmed);
             }
         }
     } else if let Some(msg) = line.strip_prefix("error ") {
-        crate::stderr::write_line(format_args!("cede: guard: {}", msg.trim()));
+        write_stderr_nonblocking(format_args!("cede: guard: {}", msg.trim()));
+    }
+}
+
+fn drain_child_stdout(
+    c: &mut GuardChild,
+    health: &mut GuardHealth,
+    tracked: &mut BTreeMap<JobId, TrackedJob>,
+    pending_removals: &mut BTreeMap<JobId, PendingRemoval>,
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    init_tx: &mut Option<mpsc::SyncSender<GuardHealth>>,
+    ready_deadline: &mut Option<Instant>,
+) -> bool {
+    let mut tmp = [0u8; 1024];
+    loop {
+        match read(&c.stdout, &mut tmp) {
+            Ok(0) => return true,
+            Ok(n) => {
+                c.read_buf.extend_from_slice(&tmp[..n]);
+                while let Some(pos) = c.read_buf.iter().position(|&b| b == b'\n') {
+                    let raw: Vec<u8> = c.read_buf.drain(..=pos).collect();
+                    if let Ok(line) = std::str::from_utf8(&raw) {
+                        handle_guard_line(
+                            line.trim_end_matches(['\r', '\n']),
+                            c,
+                            health,
+                            tracked,
+                            pending_removals,
+                            owner_tx,
+                        );
+                    }
+                }
+                if c.ready
+                    && let Some(tx) = init_tx.take()
+                {
+                    *ready_deadline = None;
+                    let _ = tx.send(health.clone());
+                }
+            }
+            Err(Errno::INTR) => {}
+            Err(Errno::AGAIN) => return false,
+            Err(_) => return true,
+        }
     }
 }
 
 pub(super) fn start_guard_supervisor(
     exe: PathBuf,
     owner_tx: mpsc::Sender<OwnerMessage>,
+) -> Result<(GuardHandle, GuardHealth, mpsc::Receiver<()>)> {
+    start_guard_supervisor_with_timeout(exe, owner_tx, READY_TIMEOUT)
+}
+
+fn start_guard_supervisor_with_timeout(
+    exe: PathBuf,
+    owner_tx: mpsc::Sender<OwnerMessage>,
+    ready_timeout: Duration,
 ) -> Result<(GuardHandle, GuardHealth, mpsc::Receiver<()>)> {
     let wake_fd = Arc::new(
         eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
@@ -371,7 +472,14 @@ pub(super) fn start_guard_supervisor(
     thread::Builder::new()
         .name("cede-guard".to_owned())
         .spawn(move || {
-            supervisor_loop(&exe, &cmd_rx, &worker_wake, &owner_tx, init_tx);
+            supervisor_loop(
+                &exe,
+                &cmd_rx,
+                &worker_wake,
+                &owner_tx,
+                init_tx,
+                ready_timeout,
+            );
             drop(done_tx);
         })
         .context("Cannot start the memory guard supervisor thread.")?;
@@ -399,6 +507,7 @@ fn supervisor_loop(
     wake_fd: &OwnedFd,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     init_tx: mpsc::SyncSender<GuardHealth>,
+    ready_timeout: Duration,
 ) {
     let (mut init_tx, mut tracked, mut pending_removals, mut limiter) = (
         Some(init_tx),
@@ -425,7 +534,7 @@ fn supervisor_loop(
             None
         }
     };
-    let mut ready_deadline = child.as_ref().map(|_| Instant::now() + READY_TIMEOUT);
+    let mut ready_deadline = child.as_ref().map(|_| Instant::now() + ready_timeout);
 
     loop {
         // Drain the event counter BEFORE reading the command queue so a command
@@ -508,7 +617,6 @@ fn supervisor_loop(
                         for job in active {
                             fresh.queue_add(job);
                         }
-                        ready_deadline = Some(Instant::now() + READY_TIMEOUT);
                         child = Some(fresh);
                     }
                     Err(err) => {
@@ -525,7 +633,7 @@ fn supervisor_loop(
             } else {
                 disabled = true;
                 let msg = "It stopped too many times, so the service is carrying on without it.";
-                crate::stderr::write_line(format_args!(
+                write_stderr_nonblocking(format_args!(
                     "cede: The memory guard is not running. {msg}"
                 ));
                 health = GuardHealth {
@@ -541,12 +649,25 @@ fn supervisor_loop(
         let mut child_dead = child
             .as_mut()
             .is_some_and(|c| !c.write_buf.is_empty() && !c.flush_stdin());
-        if let Some(dl) = ready_deadline
-            && Instant::now() >= dl
-            && let Some(tx) = init_tx.take()
+        if !child_dead && init_tx.is_some() && ready_deadline.is_some_and(|dl| Instant::now() >= dl)
         {
-            ready_deadline = None;
-            let _ = tx.send(health.clone());
+            if let Some(ref mut c) = child {
+                child_dead = drain_child_stdout(
+                    c,
+                    &mut health,
+                    &mut tracked,
+                    &mut pending_removals,
+                    owner_tx,
+                    &mut init_tx,
+                    &mut ready_deadline,
+                );
+            }
+            if !child_dead && let Some(tx) = init_tx.take() {
+                ready_deadline = None;
+                health.detail = Some("It is still starting.".to_owned());
+                let _ = owner_tx.send(OwnerMessage::GuardHealth(health.clone()));
+                let _ = tx.send(health.clone());
+            }
         }
 
         if !child_dead {
@@ -580,43 +701,15 @@ fn supervisor_loop(
                 child_dead = true;
             }
             if out_ready && let Some(ref mut c) = child {
-                let mut tmp = [0u8; 1024];
-                loop {
-                    match read(&c.stdout, &mut tmp) {
-                        Ok(0) => {
-                            child_dead = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            c.read_buf.extend_from_slice(&tmp[..n]);
-                            while let Some(pos) = c.read_buf.iter().position(|&b| b == b'\n') {
-                                let raw: Vec<u8> = c.read_buf.drain(..=pos).collect();
-                                if let Ok(line) = std::str::from_utf8(&raw) {
-                                    handle_guard_line(
-                                        line.trim_end_matches(['\r', '\n']),
-                                        c,
-                                        &mut health,
-                                        &mut tracked,
-                                        &mut pending_removals,
-                                        owner_tx,
-                                    );
-                                }
-                            }
-                            if c.ready
-                                && let Some(tx) = init_tx.take()
-                            {
-                                ready_deadline = None;
-                                let _ = tx.send(health.clone());
-                            }
-                        }
-                        Err(Errno::INTR) => {}
-                        Err(Errno::AGAIN) => break,
-                        Err(_) => {
-                            child_dead = true;
-                            break;
-                        }
-                    }
-                }
+                child_dead = drain_child_stdout(
+                    c,
+                    &mut health,
+                    &mut tracked,
+                    &mut pending_removals,
+                    owner_tx,
+                    &mut init_tx,
+                    &mut ready_deadline,
+                );
             }
         }
 
@@ -646,18 +739,29 @@ fn supervisor_loop(
 }
 
 #[cfg(test)]
+pub(super) fn fake_guard_script(dir: &Path, body: &str) -> PathBuf {
+    let path = dir.join(format!("fake-guard-{}.sh", Uuid::new_v4()));
+    // Write and chmod the script in a short child process so the multithreaded
+    // test process never holds an O_WRONLY descriptor that a sibling fork()
+    // could inherit and turn into ETXTBSY when GuardChild::spawn execs it.
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\\n%s\\n' \"$2\" >\"$1\" && chmod 700 \"$1\"",
+            "_",
+        ])
+        .arg(&path)
+        .arg(body)
+        .status()
+        .expect("create fake guard script");
+    assert!(status.success(), "create fake guard script: {status}");
+    path
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
-
-    fn fake_guard_script(dir: &Path, body: &str) -> PathBuf {
-        let path = dir.join("fake-guard.sh");
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let mut perms = fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o700);
-        fs::set_permissions(&path, perms).unwrap();
-        path
-    }
+    use std::fs;
 
     fn fake_cgroup(root: &Path, name: &str) -> Arc<JobCgroup> {
         let rel = format!("/fake/{name}");
@@ -693,7 +797,7 @@ done"#
         );
         let (owner_tx, owner_rx) = mpsc::channel();
         let (handle, health, done_rx) = start_guard_supervisor(script, owner_tx).unwrap();
-        assert!(health.running);
+        assert!(health.running, "guard health: {health:?}");
         handle.send(GuardCommand::Add {
             id,
             uuid,
@@ -748,7 +852,7 @@ done"#,
         );
         let (owner_tx, _owner_rx) = mpsc::channel();
         let (handle, health, done_rx) = start_guard_supervisor(script, owner_tx).unwrap();
-        assert!(health.running);
+        assert!(health.running, "guard health: {health:?}");
         handle.send(GuardCommand::Add {
             id,
             uuid,
@@ -877,7 +981,7 @@ done"#,
         );
         let (owner_tx, _owner_rx) = mpsc::channel();
         let (handle, health, done_rx) = start_guard_supervisor(script, owner_tx).unwrap();
-        assert!(health.running);
+        assert!(health.running, "guard health: {health:?}");
         handle.send(GuardCommand::Add {
             id,
             uuid,
@@ -903,5 +1007,154 @@ done"#,
             done_rx.recv_timeout(Duration::from_secs(3)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn guard_stderr_queue_drops_overflow_while_writer_blocks_on_full_pipe() {
+        let (rd, wr) = std::io::pipe().unwrap();
+        let orig = fcntl_getfl(&wr).unwrap();
+        assert!(!orig.contains(OFlags::NONBLOCK));
+        fcntl_setfl(&wr, orig | OFlags::NONBLOCK).unwrap();
+        let mut fill_bytes = 0usize;
+        while let Ok(n) = write(&wr, &[b'x'; 4096]) {
+            fill_bytes += n;
+        }
+        fcntl_setfl(&wr, orig).unwrap();
+        assert!(!fcntl_getfl(&wr).unwrap().contains(OFlags::NONBLOCK));
+
+        let wr_check = wr.try_clone().unwrap();
+        let (blocking_tx, blocking_rx) = mpsc::sync_channel::<()>(1);
+        let queue = StderrQueue::spawn(4, move |mut line| {
+            line.push('\n');
+            let _ = blocking_tx.try_send(());
+            let _ = write(&wr, line.as_bytes());
+        })
+        .unwrap();
+
+        assert!(queue.push("warn-0".to_owned()));
+        assert!(blocking_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        let mut accepted = 1usize;
+        for i in 1..32 {
+            if queue.push(format!("warn-{i}")) {
+                accepted += 1;
+            }
+        }
+        let mut pfd = [PollFd::new(&wr_check, PollFlags::OUT)];
+        assert_eq!(poll(&mut pfd, Some(&Timespec::default())), Ok(0));
+        assert!((4..=5).contains(&accepted), "accepted={accepted}");
+        assert!(!fcntl_getfl(&wr_check).unwrap().contains(OFlags::NONBLOCK));
+        drop(queue);
+        drop(wr_check);
+
+        // Drain the pre-filled bytes plus the accepted warnings within a deadline.
+        fcntl_setfl(&rd, fcntl_getfl(&rd).unwrap() | OFlags::NONBLOCK).unwrap();
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl {
+            match read(&rd, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(Errno::AGAIN | Errno::INTR) => thread::sleep(Duration::from_millis(5)),
+                Err(err) => panic!("read pipe: {err}"),
+            }
+        }
+        let tail = std::str::from_utf8(&received[fill_bytes..]).unwrap();
+        let expected: Vec<String> = (0..accepted).map(|i| format!("warn-{i}")).collect();
+        let got: Vec<String> = tail.lines().map(str::to_owned).collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn slow_starting_guard_reports_starting_detail_then_becomes_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let allow = dir.path().join("allow");
+        let script = fake_guard_script(
+            dir.path(),
+            &format!(
+                "n=0\nwhile [ ! -f '{}' ] && [ $n -lt 500 ]; do sleep 0.01; n=$((n+1)); done\n\
+                 printf 'ready locked=false psi=ok\\n'\nwhile IFS= read -r _; do :; done",
+                allow.display()
+            ),
+        );
+        let (owner_tx, owner_rx) = mpsc::channel();
+        let (handle, health, done_rx) =
+            start_guard_supervisor_with_timeout(script, owner_tx, Duration::from_millis(40))
+                .unwrap();
+        assert!(!health.running, "expected not ready yet: {health:?}");
+        assert_eq!(health.detail.as_deref(), Some("It is still starting."));
+        fs::write(&allow, "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_running = false;
+        while Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match owner_rx.recv_timeout(left) {
+                Ok(OwnerMessage::GuardHealth(h)) if h.running && h.detail.is_none() => {
+                    saw_running = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_running, "slow guard never transitioned to running");
+        handle.send(GuardCommand::Stop);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn shared_pipe_writer_does_not_block_guard_warning() {
+        let (rd, wr) = std::io::pipe().unwrap();
+        let wr_fill = wr.try_clone().unwrap();
+        let wr_check = wr.try_clone().unwrap();
+        let orig = fcntl_getfl(&wr).unwrap();
+        assert!(!orig.contains(OFlags::NONBLOCK));
+        fcntl_setfl(&wr, orig | OFlags::NONBLOCK).unwrap();
+        while write(&wr, &[b'x'; 4096]).is_ok() {}
+        fcntl_setfl(&wr, orig).unwrap();
+
+        let (writer_tx, writer_rx) = mpsc::sync_channel::<()>(1);
+        let queue = StderrQueue::spawn(4, move |mut line| {
+            line.push('\n');
+            let _ = writer_tx.try_send(());
+            let _ = write(&wr, line.as_bytes());
+        })
+        .unwrap();
+        let (fill_tx, fill_rx) = mpsc::sync_channel::<()>(0);
+        let filler = thread::spawn(move || {
+            let _ = write(&wr_fill, &[b'f'; 4096]);
+            drop(fill_tx);
+        });
+        assert!(queue.push("warn-0".to_owned()));
+        assert!(writer_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert!((1..32).any(|i| !queue.push(format!("warn-{i}"))));
+        let mut pfd = [PollFd::new(&wr_check, PollFlags::OUT)];
+        assert_eq!(poll(&mut pfd, Some(&Timespec::default())), Ok(0));
+        assert!(!fcntl_getfl(&wr_check).unwrap().contains(OFlags::NONBLOCK));
+        drop((rd, queue, wr_check));
+        let disc = Err(mpsc::RecvTimeoutError::Disconnected);
+        assert_eq!(fill_rx.recv_timeout(Duration::from_secs(2)), disc);
+        filler.join().unwrap();
+    }
+
+    #[test]
+    fn stderr_queue_retries_spawn_after_initial_failure() {
+        let slot = Mutex::new(None);
+        assert!(!push_stderr_slot(&slot, "first".to_owned(), || None));
+        let (tx, rx) = mpsc::channel();
+        let ok = push_stderr_slot(&slot, "second".to_owned(), move || {
+            StderrQueue::spawn(4, move |l| {
+                let _ = tx.send(l);
+            })
+        });
+        assert!(ok);
+        assert!(push_stderr_slot(&slot, "third".to_owned(), || panic!(
+            "must reuse started writer"
+        )));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "second");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "third");
     }
 }

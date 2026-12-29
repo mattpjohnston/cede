@@ -221,7 +221,7 @@ pub(super) enum OwnerMessage {
         control_tx: mpsc::Sender<ControlAction>,
     },
     CancelSignaled {
-        reply: ReplyId,
+        reply: Option<ReplyId>,
         id: JobId,
     },
     HostObserved(Box<HostObservation>),
@@ -245,6 +245,10 @@ pub(super) enum OwnerMessage {
         at_ms: u64,
     },
     GuardStopped {
+        id: JobId,
+        at_ms: u64,
+    },
+    GuardRemoved {
         id: JobId,
         at_ms: u64,
     },
@@ -641,7 +645,10 @@ impl Runtime {
                     let _ = guard::remove_and_wait_opt(self.guard.as_ref(), job_id, uuid, &cgroup);
                     cleanup::signal_scope_once(live.as_ref(), &cgroup, pidfd.as_deref());
                     self.owner_tx
-                        .send(OwnerMessage::CancelSignaled { reply, id: job_id })
+                        .send(OwnerMessage::CancelSignaled {
+                            reply: Some(reply),
+                            id: job_id,
+                        })
                         .map_err(|_| self.control_error().context(CANCEL_UNKNOWN))?;
                 }
                 ControlAction::CancelDone(result) => {

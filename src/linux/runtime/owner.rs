@@ -115,14 +115,17 @@ impl OwnerJob {
         })
     }
 
-    fn clear_guard_tracking(&mut self) {
+    fn clear_guard_tracking_at(&mut self, now_ms: u64) {
         self.guard_added = false;
         if let Some(since) = self.guard_paused_since_ms.take() {
-            let now_ms = boottime_nanos() / 1_000_000;
             self.guard_pause_total_ms = self
                 .guard_pause_total_ms
                 .saturating_add(now_ms.saturating_sub(since));
         }
+    }
+
+    fn clear_guard_tracking(&mut self) {
+        self.clear_guard_tracking_at(boottime_nanos() / 1_000_000);
     }
 }
 
@@ -295,6 +298,22 @@ impl Owner {
             can_stop,
             cgroup,
         });
+    }
+
+    fn request_guard_remove(&mut self, id: JobId) {
+        let Some(meta) = self.jobs.get_mut(&id) else {
+            return;
+        };
+        let was_added = meta.guard_added;
+        let uuid = meta.uuid;
+        meta.guard_added = false;
+        if was_added && let Some(ref guard) = self.guard {
+            guard.send(GuardCommand::Remove {
+                id,
+                uuid,
+                ack: None,
+            });
+        }
     }
 
     fn remove_from_guard(&mut self, id: JobId) {
@@ -525,9 +544,8 @@ impl Owner {
                     }
                 }
                 Effect::SignalScope(reply_id, id, live) => {
-                    if let Some(meta) = self.jobs.get_mut(&id) {
-                        meta.clear_guard_tracking();
-                    }
+                    self.request_guard_remove(id);
+                    let mut no_handle = false;
                     if let Some(waiter) = self.controls.get_mut(&reply_id)
                         && let Some(meta) = self.jobs.get(&id)
                     {
@@ -556,6 +574,7 @@ impl Owner {
                                 pidfd: meta.pidfd.clone(),
                             });
                         } else {
+                            no_handle = true;
                             let _ = waiter.control_tx.send(ControlAction::CancelDone(Err(
                                 anyhow::anyhow!(
                                     "Cede does not hold a live process handle for workload {}. Nothing cancelled.",
@@ -564,6 +583,9 @@ impl Owner {
                             )));
                             self.controls.remove(&reply_id);
                         }
+                    }
+                    if no_handle && let Some(meta) = self.jobs.get_mut(&id) {
+                        meta.clear_guard_tracking();
                     }
                 }
                 Effect::TeardownScope {
@@ -575,9 +597,7 @@ impl Owner {
                     let disconnect = self.state.jobs().get(&id).is_some_and(|job| {
                         job.cancel_source() == Some(CancelSource::ClientDisconnect)
                     });
-                    if let Some(meta) = self.jobs.get_mut(&id) {
-                        meta.clear_guard_tracking();
-                    }
+                    self.request_guard_remove(id);
                     match runner {
                         TeardownRunner::JobThread => {
                             if let Some(meta) = self.jobs.get(&id) {
@@ -1012,7 +1032,12 @@ impl Owner {
                 })
             }
             OwnerMessage::CancelSignaled { reply, id } => {
-                self.state.step(Event::CancelSignaled(reply, id))
+                if let Some(meta) = self.jobs.get_mut(&id) {
+                    meta.clear_guard_tracking();
+                }
+                reply.map_or_else(Vec::new, |reply| {
+                    self.state.step(Event::CancelSignaled(reply, id))
+                })
             }
             OwnerMessage::HostObserved(obs) => {
                 let (readings, observed_ns) = (obs.readings(), obs.observed_ns);
@@ -1120,6 +1145,13 @@ impl Owner {
                     }
                     meta.termination = None;
                     meta.stopped_on_disconnect = false;
+                    self.sync_guard_hold();
+                }
+                return;
+            }
+            OwnerMessage::GuardRemoved { id, at_ms } => {
+                if let Some(meta) = self.jobs.get_mut(&id) {
+                    meta.clear_guard_tracking_at(at_ms);
                     self.sync_guard_hold();
                 }
                 return;
