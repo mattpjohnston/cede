@@ -982,6 +982,37 @@ pub struct ProcessIdentity {
     pub start_time_ticks: u64,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeakUsage {
+    pub memory_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_bytes: Option<u64>,
+}
+
+impl PeakUsage {
+    #[cfg(target_os = "linux")]
+    pub fn merge(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        let (Some(x), Some(y)) = (a, b) else {
+            return a.or(b);
+        };
+        Some(Self {
+            memory_bytes: x.memory_bytes.max(y.memory_bytes),
+            swap_bytes: x.swap_bytes.into_iter().chain(y.swap_bytes).max(),
+        })
+    }
+
+    fn format_against_request(self, req: &str) -> String {
+        let swap = self
+            .swap_bytes
+            .filter(|&b| b > 0)
+            .map_or_default(|b| format!(" and up to {} of swap", format_bytes(b)));
+        format!(
+            "Asked for {req}, used up to {}{swap}.",
+            format_bytes(self.memory_bytes)
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Receipt {
     pub schema: u8,
@@ -1011,6 +1042,8 @@ pub struct Receipt {
     pub service: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcessIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak: Option<PeakUsage>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -1950,6 +1983,21 @@ impl Receipt {
         self.validate_termination()?;
         self.validate_guard()?;
         self.validate_stopped_on_disconnect()?;
+        if self.peak.is_some() {
+            let own_scope = self.service
+                || self
+                    .boundary
+                    .as_ref()
+                    .is_some_and(|b| b.kind == BoundaryKind::CreatedScope);
+            let outcome_ok = matches!(
+                self.outcome,
+                Outcome::Exited { .. } | Outcome::Signaled { .. } | Outcome::Uncollected
+            );
+            ensure!(
+                own_scope && outcome_ok,
+                "The peak memory record disagrees with the receipt."
+            );
+        }
         if let Some(process) = self.process {
             ensure!(
                 process.pid > 0
@@ -2459,11 +2507,15 @@ impl Receipt {
         )?;
         self.fmt_outcome(f)?;
         let now_ms = now_unix_ms().ok();
+        let req = format_bytes(self.requested_bytes.get());
+        let usage = self.peak.map_or_else(
+            || format!("You requested {req}."),
+            |peak| peak.format_against_request(&req),
+        );
         writeln!(
             f,
-            "Cede checked memory at {}. You requested {}. The budget had {} available.",
+            "Cede checked memory at {}. {usage} The budget had {} available.",
             format_timestamp(self.sampled_at_unix_ms, now_ms),
-            format_bytes(self.requested_bytes.get()),
             format_bytes(self.memory.headroom_bytes)
         )?;
         if let Some(binding) = &self.memory.binding_limit {

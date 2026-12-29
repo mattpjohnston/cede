@@ -200,6 +200,7 @@ pub(super) fn build_receipt(
                     pid: live.pid,
                     start_time_ticks: live.start_ticks,
                 }),
+                peak: None,
             };
             meta.reading = Some(reading);
             meta.uncollected_receipt = Some(receipt.clone());
@@ -215,6 +216,7 @@ pub(super) fn build_receipt(
                     base.outcome,
                     ReceiptOutcome::Exited { .. } | ReceiptOutcome::Signaled { .. }
                 ) {
+                    base.peak = meta.peak;
                     base.guard = meta.guard_record(boottime_nanos() / 1_000_000);
                     if base.guard.is_some_and(|g| g.stopped) {
                         base.termination = None;
@@ -357,6 +359,7 @@ pub(super) fn build_receipt(
                     stopped_on_disconnect,
                     service: true,
                     process: None,
+                    peak: None,
                 };
                 meta.finalizing_receipt = Some(receipt.clone());
                 receipt

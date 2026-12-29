@@ -1,6 +1,6 @@
 //! Cgroup teardown, detached cleanup on worker death, and single-round cancel signaling.
 use super::{
-    OwnerMessage, RuntimeHealth,
+    AdoptedJob, OwnerMessage, RuntimeHealth,
     guard::{GuardHandle, remove_and_wait_opt},
 };
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
         cgroup::{JobCgroup, TEARDOWN_GRACE, poll_timeout},
         process::{ProcStatProbe, is_gone_io_error, probe_process_start_ticks, process_identity},
     },
-    receipt::ProcessIdentity,
+    receipt::{PeakUsage, ProcessIdentity},
 };
 use anyhow::{Context, Result};
 use cede::{
@@ -21,12 +21,78 @@ use rustix::{
 };
 use std::{
     os::fd::OwnedFd,
-    path::Path,
-    sync::{Arc, mpsc},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+/// Saves the peak of an adopted job. Only call it after reporting the empty
+/// scope, because a slow disk must not hold the job's reservation.
+pub(super) struct AdoptedPeakSaver {
+    state_dir: PathBuf,
+    id: Uuid,
+    done: Mutex<bool>,
+}
+
+impl AdoptedPeakSaver {
+    pub(super) fn save_if_needed(&self, peak: Option<PeakUsage>) {
+        let mut done = self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (false, Some(peak)) = (*done, peak) else {
+            return;
+        };
+        match crate::linux::save_peak(&self.state_dir, self.id, peak) {
+            Ok(()) => *done = true,
+            Err(err) => crate::stderr::write_line(format_args!(
+                "cede: Could not save peak memory for adopted job {}: {err:#}",
+                self.id
+            )),
+        }
+    }
+
+    /// Save on another thread, so the watcher can go on to the other jobs.
+    fn save_in_background(self: &Arc<Self>, peak: Option<PeakUsage>) {
+        let saver = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("cede-peak".to_owned())
+            .spawn(move || saver.save_if_needed(peak));
+        if let Err(err) = spawned {
+            crate::stderr::write_line(format_args!(
+                "cede: Could not save peak memory for adopted job {}: {err}",
+                self.id
+            ));
+        }
+    }
+}
+
+pub(super) fn prepare_adopted(
+    state_dir: &Path,
+    adopted: Vec<AdoptedJob>,
+) -> (Vec<(AdoptedJob, Arc<AdoptedPeakSaver>)>, Vec<AdoptedWatch>) {
+    adopted
+        .into_iter()
+        .map(|job| {
+            let id = JobId(job.receipt.id.as_u128());
+            let (cg, proc) = (Arc::clone(&job.cgroup), job.receipt.process);
+            let saver = Arc::new(AdoptedPeakSaver {
+                state_dir: state_dir.to_owned(),
+                id: job.receipt.id,
+                done: Mutex::new(false),
+            });
+            let watch = AdoptedWatch {
+                id,
+                cgroup: cg,
+                main_process: proc,
+                peak_saver: Arc::clone(&saver),
+            };
+            ((job, saver), watch)
+        })
+        .unzip()
+}
 
 #[cfg(test)]
 pub(super) type CleanupHook =
@@ -86,6 +152,7 @@ pub(super) fn spawn_detached_cleanup(
     stop_fd: Option<Arc<OwnedFd>>,
     guard: Option<GuardHandle>,
     sigterm: bool,
+    peak_saver: Option<Arc<AdoptedPeakSaver>>,
     #[cfg(test)] test_config: &CleanupTestConfig,
 ) -> std::result::Result<(), String> {
     let cleanup_path = scope_path.to_owned();
@@ -122,6 +189,7 @@ pub(super) fn spawn_detached_cleanup(
                         cgroup.as_deref(),
                         guard.as_ref(),
                         sigterm,
+                        peak_saver.as_deref(),
                     );
                     drop(pidfd);
                     drop(stop_fd);
@@ -134,6 +202,7 @@ pub(super) fn spawn_detached_cleanup(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_detached_cleanup(
     owner_tx: &mpsc::Sender<OwnerMessage>,
     id: JobId,
@@ -142,6 +211,7 @@ fn run_detached_cleanup(
     cgroup: Option<&JobCgroup>,
     guard: Option<&GuardHandle>,
     sigterm: bool,
+    peak_saver: Option<&AdoptedPeakSaver>,
 ) {
     let opened;
     let target = if let Some(existing) = cgroup {
@@ -183,7 +253,11 @@ fn run_detached_cleanup(
     };
     match teardown_cgroup(target, sigterm, true, on_signaled, on_slow) {
         Ok(()) => {
+            let peak = target.read_peak();
             let _ = owner_tx.send(OwnerMessage::ScopeTornDown(id));
+            if let Some(saver) = peak_saver {
+                saver.save_if_needed(peak);
+            }
         }
         Err(error) => {
             crate::stderr::write_line(format_args!(
@@ -220,6 +294,7 @@ pub(super) struct AdoptedWatch {
     pub id: JobId,
     pub cgroup: Arc<JobCgroup>,
     pub main_process: Option<ProcessIdentity>,
+    pub peak_saver: Arc<AdoptedPeakSaver>,
 }
 
 enum AdoptedMainState {
@@ -331,12 +406,14 @@ pub(super) fn spawn_adopted_watcher(
                 for mut entry in entries.drain(..) {
                     match entry.watch.cgroup.is_empty() {
                         Ok(true) => {
+                            let peak = entry.watch.cgroup.read_peak();
                             if owner_tx
                                 .send(OwnerMessage::ScopeTornDown(entry.watch.id))
                                 .is_err()
                             {
                                 return;
                             }
+                            entry.watch.peak_saver.save_in_background(peak);
                             continue;
                         }
                         Ok(false) => {}
@@ -452,6 +529,7 @@ mod tests {
                 Some(&cgroup),
                 Some(&wg),
                 sigterm,
+                None,
             );
             drop(done_tx);
         });

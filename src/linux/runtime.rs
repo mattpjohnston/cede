@@ -20,7 +20,7 @@ use super::{
     workload::{InspectReply, QueueAnnouncement, live_limits, refresh_view_limits},
 };
 use crate::{
-    receipt::{Boundary, HoldRecord, Receipt, Reserved as ReceiptReserved, Termination},
+    receipt::{Boundary, HoldRecord, PeakUsage, Receipt, Reserved as ReceiptReserved, Termination},
     view::{CancelReport, GuardHealth, HostChecks, WorkloadView},
 };
 use anyhow::{Context, Result};
@@ -63,7 +63,7 @@ pub struct AdoptedJob {
 }
 
 struct StartupAdoption {
-    pub jobs: Vec<AdoptedJob>,
+    pub jobs: Vec<(AdoptedJob, Arc<cleanup::AdoptedPeakSaver>)>,
     pub guard: Option<guard::GuardHandle>,
     pub initial_guard_health: Option<GuardHealth>,
     pub shared_guard_health: Arc<Mutex<Option<GuardHealth>>>,
@@ -210,6 +210,7 @@ pub(super) enum OwnerMessage {
         guard_unknown: bool,
     },
     AdoptedMainExited(JobId),
+    PeakRecorded(JobId, PeakUsage),
     ScopeTornDown(JobId),
     CancelRequested {
         reply: ReplyId,
@@ -384,14 +385,7 @@ impl Runtime {
         let health = Arc::new(RuntimeHealth::new()?);
         let (owner_tx, owner_rx) = mpsc::channel();
         let (sampler_tx, sampler_rx) = mpsc::channel();
-        let watched: Vec<_> = adopted
-            .iter()
-            .map(|job| cleanup::AdoptedWatch {
-                id: JobId(job.receipt.id.as_u128()),
-                cgroup: Arc::clone(&job.cgroup),
-                main_process: job.receipt.process,
-            })
-            .collect();
+        let (adopted_with_savers, watched) = cleanup::prepare_adopted(&state_dir, adopted);
         if let Some(file) = slot {
             let _ = sampler_tx.send(SamplerMessage::AdoptSlot(file));
         }
@@ -430,7 +424,7 @@ impl Runtime {
         let owner_self_tx = owner_tx.clone();
         let (ready_tx, ready_rx) = mpsc::sync_channel(0);
         let startup = StartupAdoption {
-            jobs: adopted,
+            jobs: adopted_with_savers,
             guard: guard_handle.clone(),
             initial_guard_health,
             shared_guard_health: Arc::clone(&shared_guard_health),

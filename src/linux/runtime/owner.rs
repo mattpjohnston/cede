@@ -4,7 +4,7 @@ use super::cleanup::CleanupTestConfig;
 use super::{
     AdoptedJob, CancelIf, ControlAction, DiskTarget, JobCommand, OwnerMessage, RuntimeHealth,
     SamplerMessage, ScopeTarget, StartupAdoption, boottime_nanos,
-    cleanup::spawn_detached_cleanup,
+    cleanup::{AdoptedPeakSaver, spawn_detached_cleanup},
     guard::{GuardCommand, GuardHandle},
     present::{
         JobReading, admitted_scope_reading, build_receipt, sample_reading, send_control_reply,
@@ -17,8 +17,8 @@ use crate::{
         workload::QueueAnnouncement,
     },
     receipt::{
-        Boundary, GroupLimit, GuardRecord, HoldRecord, Receipt, Termination, TerminationCause,
-        WaitReason, WaitRecord, WaitResolution, now_unix_ms,
+        Boundary, GroupLimit, GuardRecord, HoldRecord, PeakUsage, Receipt, Termination,
+        TerminationCause, WaitReason, WaitRecord, WaitResolution, now_unix_ms,
     },
     view::GuardHealth,
 };
@@ -88,6 +88,8 @@ pub(super) struct OwnerJob {
     pub guard_pause_count: u32,
     pub guard_pause_total_ms: u64,
     pub guard_outcome: GuardOutcome,
+    pub peak: Option<PeakUsage>,
+    pub adopted_peak_saver: Option<Arc<AdoptedPeakSaver>>,
 }
 
 impl OwnerJob {
@@ -205,9 +207,9 @@ impl Drop for Owner {
 }
 
 impl Owner {
-    fn adopt_jobs(&mut self, adopted: Vec<AdoptedJob>) {
+    fn adopt_jobs(&mut self, adopted: Vec<(AdoptedJob, Arc<AdoptedPeakSaver>)>) {
         self.active_slot_hold = (!adopted.is_empty()).then_some(1);
-        for AdoptedJob { receipt, cgroup } in adopted {
+        for (AdoptedJob { receipt, cgroup }, peak_saver) in adopted {
             let Some(boundary) = receipt.boundary else {
                 continue;
             };
@@ -254,6 +256,8 @@ impl Owner {
                     guard_pause_count: 0,
                     guard_pause_total_ms: 0,
                     guard_outcome: GuardOutcome::Known,
+                    peak: None,
+                    adopted_peak_saver: Some(peak_saver),
                 },
             );
             // Only guard adopted jobs whose receipt shows cede serve started them.
@@ -611,17 +615,18 @@ impl Owner {
                             }
                         }
                         TeardownRunner::DetachedCleanup => {
-                            let (uuid, cgroup, pidfd, stop_fd) = self.jobs.get_mut(&id).map_or(
-                                (Uuid::from_u128(id.0), None, None, None),
-                                |meta| {
+                            let (uuid, cgroup, pidfd, stop_fd, peak_saver) = self
+                                .jobs
+                                .get_mut(&id)
+                                .map_or((Uuid::from_u128(id.0), None, None, None, None), |meta| {
                                     (
                                         meta.uuid,
                                         meta.cgroup.clone(),
                                         meta.pidfd.take(),
                                         meta.stop_fd.take(),
+                                        meta.adopted_peak_saver.clone(),
                                     )
-                                },
-                            );
+                                });
                             if let Err(message) = spawn_detached_cleanup(
                                 self.self_tx.clone(),
                                 id,
@@ -632,6 +637,7 @@ impl Owner {
                                 stop_fd,
                                 self.guard.clone(),
                                 sigterm,
+                                peak_saver,
                                 #[cfg(test)]
                                 &self.cleanup_test,
                             ) {
@@ -820,6 +826,8 @@ impl Owner {
                         guard_pause_count: 0,
                         guard_pause_total_ms: 0,
                         guard_outcome: GuardOutcome::Known,
+                        peak: None,
+                        adopted_peak_saver: None,
                     },
                 );
                 self.state.step(Event::RunSubmitted(
@@ -974,6 +982,12 @@ impl Owner {
                 self.state.step(Event::JobExited(id, outcome))
             }
             OwnerMessage::AdoptedMainExited(id) => self.state.step(Event::AdoptedMainExited(id)),
+            OwnerMessage::PeakRecorded(id, peak) => {
+                if let Some(meta) = self.jobs.get_mut(&id) {
+                    meta.peak = PeakUsage::merge(meta.peak, Some(peak));
+                }
+                return;
+            }
             OwnerMessage::ScopeTornDown(id) => {
                 self.remove_from_guard(id);
                 self.state.step(Event::ScopeTornDown(id))
