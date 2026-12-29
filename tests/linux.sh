@@ -690,9 +690,10 @@ test "$svc_max" = 33554432
 ' >/dev/null
 
 # A caller outside the pool gets a new scope inside it, with the caller's exact
-# environment. A caller with its own limit is refused, not moved out of it.
+# environment, here with its own TMPDIR. A caller with its own limit is refused,
+# not moved out of it.
 outside=(systemd-run --user --quiet --collect --scope --slice="$base_slice" -p RuntimeMaxSec=10s)
-caller_env=("XDG_STATE_HOME=$svc_state" "PATH=$PATH" "CALLER_ONLY=$$" $'MULTI=a\nb=c' EMPTY=)
+caller_env=("XDG_STATE_HOME=$svc_state" "PATH=$PATH" "CALLER_ONLY=$$" $'MULTI=a\nb=c' EMPTY= TMPDIR=/tmp)
 env -i "${caller_env[@]}" env -0 | sort -z >"$svc_state/env-expected"
 "${outside[@]}" -- env -i "${caller_env[@]}" "$bin" run --service --need-mib 1 --limit-mib 32 -- \
   env -0 2>"$svc_state/outside-env.err" | sort -z >"$svc_state/env-actual"
@@ -1845,6 +1846,22 @@ printf '%s\0' /usr/bin/qemu-system-x86_64 -name box >"$fake/proc/7701/cmdline"
 grep -F 'Cede could not count virtual machine box.' "$st/bad.err" >/dev/null
 VMSCRIPT
 echo 'PASS: direct cede run refuses when a VM holds back memory and warns on unreadable VMs'
+
+# Jobs keep temporary files on disk when /tmp is held in memory, unless their
+# caller set TMPDIR, even to nothing.
+want='unset'
+if [[ $(stat -f -c %T /tmp) == tmpfs && $(stat -f -c %T /var/tmp) != tmpfs && -w /var/tmp && -x /var/tmp ]]; then want=/var/tmp; fi
+for limit in "" "--limit-mib 16"; do
+  for chosen in -u\ TMPDIR TMPDIR=/tmp TMPDIR=; do
+    case $chosen in TMPDIR=*) expected=${chosen#TMPDIR=} ;; *) expected=$want ;; esac
+    # shellcheck disable=SC2086 # Options are split on purpose.
+    got=$(systemd-run --user --quiet --collect --scope --slice="$parent_slice" -p RuntimeMaxSec=20s -- \
+      env $chosen XDG_STATE_HOME="$state/temp-state" "$bin" run --need-mib 1 $limit -- \
+      sh -c 'printenv TMPDIR || echo unset' 2>"$state/temp.err")
+    test "$got" = "$expected"
+  done
+done
+echo 'PASS: direct jobs keep temporary files on disk when /tmp is in memory'
 
 # Direct runs raise oom_score_adj to 1000 in the job and its child without
 # leaving the caller or client changed, warn once on failure, and keep ENOEXEC.

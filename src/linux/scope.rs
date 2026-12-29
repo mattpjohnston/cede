@@ -1,8 +1,10 @@
 //! Create and verify a transient Linux systemd scope before executing a command.
 use super::{
-    LaunchSpec, PinnedDir, caller::CallerEnv, current_cgroup_path, ensure_limits_preserved,
-    format_recheck_refusal, is_peer_disconnected, memory_with_cgroup, parse_cgroup_limit_file,
-    read_cgroup_limits, read_limits_for_cgroup_path, work_group::WorkGroup,
+    LaunchSpec, PinnedDir,
+    caller::{CallerEnv, disk_temp_dir},
+    current_cgroup_path, ensure_limits_preserved, format_recheck_refusal, is_peer_disconnected,
+    memory_with_cgroup, parse_cgroup_limit_file, read_cgroup_limits, read_limits_for_cgroup_path,
+    work_group::WorkGroup,
 };
 use crate::receipt::{Boundary, GroupLimit, Memory, Reserved};
 use anyhow::{Context, Result, ensure};
@@ -1207,7 +1209,9 @@ fn exec_command(program: &OsStr, args: &[OsString], env: Option<&CallerEnv>) -> 
         Ok(Some(vars)) => {
             command.env_clear().envs(vars);
         }
-        Ok(None) => {}
+        Ok(None) => {
+            command.envs(disk_temp_dir());
+        }
         Err(error) => return error,
     }
     command.env_remove(SCOPE_SOCK_ENV).args(args).exec().into()

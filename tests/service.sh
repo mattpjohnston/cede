@@ -470,7 +470,7 @@ printf '#!/bin/sh\ncat\npwd\necho tool-error >&2\n' >caller-bin/cede-caller-tool
 chmod +x caller-bin/cede-caller-tool
 caller_env=(
   "XDG_STATE_HOME=$state" "PATH=$state/caller-bin:$PATH" "CEDE_CALLER_SECRET=$secret"
-  EMPTY= $'MULTI=line one\nline=two' $'RAW=\xff' "BIG=$(head -c 100000 /dev/zero | tr '\0' x)"
+  TMPDIR=/tmp EMPTY= $'MULTI=line one\nline=two' $'RAW=\xff' "BIG=$(head -c 100000 /dev/zero | tr '\0' x)"
 )
 env -i "${caller_env[@]}" env -0 | sort -z >env-expected
 caller_scope -- env -i "${caller_env[@]}" "$bin" run --service --need-mib 1 -- env -0 2>env-err | sort -z >env-actual
@@ -4680,6 +4680,20 @@ client=''
 rm -f cede/88000000-0000-4000-8000-*.json
 kill_owner
 echo 'PASS: bad receipt entries, non-canonical names, and 2,500 unresolved receipts handled safely'
+
+# Jobs keep temporary files on disk when /tmp is held in memory, unless their
+# caller set TMPDIR, even to nothing.
+want='unset'
+if [[ $(stat -f -c %T /tmp) == tmpfs && $(stat -f -c %T /var/tmp) != tmpfs && -w /var/tmp && -x /var/tmp ]]; then want=/var/tmp; fi
+start
+for chosen in -u\ TMPDIR TMPDIR=/tmp TMPDIR=; do
+  case $chosen in TMPDIR=*) expected=${chosen#TMPDIR=} ;; *) expected=$want ;; esac
+  # shellcheck disable=SC2086 # Options are split on purpose.
+  got=$(env $chosen "$bin" run --service --need-mib 1 -- sh -c 'printenv TMPDIR || echo unset' 2>temp.err)
+  test "$got" = "$expected"
+done
+kill_owner
+echo 'PASS: service jobs keep temporary files on disk when /tmp is in memory'
 
 # Service --wait queues a job that fits MemAvailable when a VM holds back memory,
 # explains why, and promotes it once the VM stops.

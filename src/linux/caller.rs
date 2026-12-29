@@ -5,7 +5,10 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use rustix::{
-    fs::{MemfdFlags, SealFlags, fcntl_add_seals, fcntl_get_seals, memfd_create},
+    fs::{
+        Access, FsWord, MemfdFlags, SealFlags, access, fcntl_add_seals, fcntl_get_seals,
+        memfd_create, statfs,
+    },
     process::getpid,
 };
 use std::{
@@ -89,6 +92,19 @@ fn has_exited(pid: i32) -> bool {
     })
 }
 
+/// Where a job keeps temporary files when `/tmp` is held in memory and its caller
+/// set no `TMPDIR`. Files left in such a `/tmp` use memory after the job has ended.
+pub fn disk_temp_dir() -> Option<(&'static str, &'static str)> {
+    const DISK: &str = "/var/tmp";
+    const TMPFS_MAGIC: FsWord = 0x0102_1994;
+    let in_memory = |path| statfs(path).map(|fs| fs.f_type == TMPFS_MAGIC);
+    let use_disk = std::env::var_os("TMPDIR").is_none()
+        && in_memory("/tmp") == Ok(true)
+        && in_memory(DISK) == Ok(false)
+        && access(DISK, Access::WRITE_OK | Access::EXEC_OK).is_ok();
+    use_disk.then_some(("TMPDIR", DISK))
+}
+
 const MAX_ENV: u64 = 4 * 1024 * 1024;
 
 /// The caller's environment in a sealed memory file. It never touches disk, and
@@ -98,7 +114,8 @@ pub struct CallerEnv(File);
 impl CallerEnv {
     pub fn capture() -> Result<Self> {
         let mut bytes = Vec::new();
-        for (key, value) in std::env::vars_os() {
+        let temp = disk_temp_dir().map(|(key, value)| (key.into(), value.into()));
+        for (key, value) in std::env::vars_os().chain(temp) {
             bytes.extend_from_slice(key.as_bytes());
             bytes.push(b'=');
             bytes.extend_from_slice(value.as_bytes());
