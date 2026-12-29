@@ -102,8 +102,11 @@ trap 'report_failure "$?" "$LINENO" "$BASH_COMMAND"' ERR
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 143; fi' TERM
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 130; fi' INT
 cd "$state"
+# This returns as soon as the state is reached. The limit only ends a hang, so
+# leave room for a slow disk.
 wait_for() {
-  for _ in {1..400}; do
+  local deadline=$((SECONDS + 30))
+  while ((SECONDS < deadline)); do
     if "$@"; then return; fi
     sleep .01
   done
@@ -582,7 +585,7 @@ wait_for grep -q '^cede: queued ' cq-gone.err
 caller_scope --unit="$tight_unit" -- "$bin" run --service --need-mib 80 --wait 10s -- touch unexpected 2>cq-tight.err &
 r2=$!
 wait_for grep -q '^cede: queued ' cq-tight.err
-caller_scope --slice="$gone_slice" -- sleep 20 &
+caller_scope --slice="$gone_slice" -- sleep 300 &
 bystander=$!
 caller_scope --slice="$gone_slice" --unit="$orphan_unit" -- "$bin" run --service --need-mib 80 --wait 10s -- touch unexpected 2>cq-orphan.err &
 r3=$!
@@ -681,7 +684,7 @@ kill -KILL "$client"
 wait "$client" 2>/dev/null || true
 client=
 
-sleep 30 &
+sleep 300 &
 bystander=$!
 
 systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.slice}" \
@@ -913,7 +916,7 @@ rm -f td-handler.done td-handler.broken
 # shellcheck disable=SC2016 # The job shell expands these.
 start_td td-handler.pid td-handler.err --need-mib 40 -- sh -c '
   trap "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep .01 || touch td-handler.broken; done; touch td-handler.done; exit 0" TERM
-  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do sleep 25 & done
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do sleep 300 & done
   echo "$$" >td-handler.pid
   wait'
 "$bin" cancel "$td_id" >/dev/null
@@ -930,7 +933,7 @@ rm -f td-repeat.* td-repeat-*
 start_td td-repeat.pid td-repeat.err --need-mib 40 -- sh -c '
   trap '\''echo term >>"$4"; trap - TERM; sh -c "set -e; touch \"\$1\"; while ! test -f \"\$2\"; do sleep .02; done; echo clean >\"\$3\"" _ "$1" "$2" "$3"; exit 0'\'' TERM
   echo "$$" >"$5"
-  while :; do sleep 25 & wait "$!" || true; done
+  while :; do sleep 300 & wait "$!" || true; done
 ' _ "$state/td-repeat.cleaning" "$state/td-repeat-release" "$state/td-repeat.out" "$state/td-repeat.terms" "$state/td-repeat.pid"
 td_repeat_pid=$("$bin" status --json | jq -r --arg id "$td_id" '.workloads[] | select(.id == $id) | .pid')
 td_repeat_start=$("$bin" status --json | jq -r --arg id "$td_id" '.workloads[] | select(.id == $id) | .start_time_ticks')
@@ -972,7 +975,7 @@ for mode in plain scoped; do
   if [[ $mode == scoped ]]; then extra=(--limit-mib 60); fi
   # shellcheck disable=SC2016 # The job shells expand these.
   start_td "td-child-$mode.pid" "td-child-$mode.err" --need-mib 40 "${extra[@]}" -- \
-    sh -c 'sleep 25 & echo "$!" >"$1"; wait' _ "$state/td-child-$mode.pid"
+    sh -c 'sleep 300 & echo "$!" >"$1"; wait' _ "$state/td-child-$mode.pid"
   "$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
   rc=0; wait "$client" || rc=$?; client=''
   test "$rc" = 143
@@ -987,7 +990,7 @@ echo 'PASS: cancel stopped the job and its background child'
 rm -f td-ign-comp.err
 # shellcheck disable=SC2016 # The job shells expand these.
 start_td td-ign.pid td-ign.err --need-mib 80 -- \
-  sh -c 'sh -c '\''trap "" TERM; echo "$$" >"$1"; exec sleep 25'\'' _ "$1" & wait' _ "$state/td-ign.pid"
+  sh -c 'sh -c '\''trap "" TERM; echo "$$" >"$1"; exec sleep 300'\'' _ "$1" & wait' _ "$state/td-ign.pid"
 "$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
 assert_held_while_alive "$td_pid" td-ign-comp.err
 rc=0; wait "$client" || rc=$?; client=''
@@ -1000,7 +1003,7 @@ echo 'PASS: SIGTERM-ignoring child held the reservation until cgroup.kill emptie
 # A setsid double-forked child stays in the job's cgroup and is stopped by cancel.
 # shellcheck disable=SC2016 # The job shells expand these.
 start_td td-setsid.pid td-setsid.err --need-mib 40 -- \
-  sh -c 'setsid sh -c '\''sleep 25 </dev/null >/dev/null 2>&1 & echo "$!" >"$1"'\'' _ "$1" </dev/null >/dev/null 2>&1; exec sleep 25' _ "$state/td-setsid.pid"
+  sh -c 'setsid sh -c '\''sleep 300 </dev/null >/dev/null 2>&1 & echo "$!" >"$1"'\'' _ "$1" </dev/null >/dev/null 2>&1; exec sleep 300' _ "$state/td-setsid.pid"
 "$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
 rc=0; wait "$client" || rc=$?; client=''
 test "$rc" = 143
@@ -1013,7 +1016,7 @@ echo 'PASS: cancel stopped a setsid double-forked child'
 rm -f td-left-comp.err
 # shellcheck disable=SC2016 # The job shells expand these.
 start_td td-left.pid td-left.err --need-mib 80 -- \
-  sh -c 'sh -c '\''trap "" TERM; echo "$$" >"$1"; exec sleep 25'\'' _ "$1" </dev/null >/dev/null 2>&1 & while ! test -s "$1"; do sleep .01; done; exit 7' _ "$state/td-left.pid"
+  sh -c 'sh -c '\''trap "" TERM; echo "$$" >"$1"; exec sleep 300'\'' _ "$1" </dev/null >/dev/null 2>&1 & while ! test -s "$1"; do sleep .01; done; exit 7' _ "$state/td-left.pid"
 td_left_draining() {
   "$bin" explain "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
 }
@@ -1037,7 +1040,7 @@ echo 'PASS: natural exit tore down leftover child, held reservation until empty,
 rm -f td-sub-child.err
 # shellcheck disable=SC2016 # The job shells expand these.
 start_td td-sub-child.pid td-sub-parent.err --need-mib 40 -- \
-  sh -c '"$1" run --service --need-mib 20 -- sh -c '\''echo "$$" >"$1"; exec sleep 25'\'' _ "$2" 2>"$3" & wait' _ "$bin" "$state/td-sub-child.pid" "$state/td-sub-child.err"
+  sh -c '"$1" run --service --need-mib 20 -- sh -c '\''echo "$$" >"$1"; exec sleep 300'\'' _ "$2" 2>"$3" & wait' _ "$bin" "$state/td-sub-child.pid" "$state/td-sub-child.err"
 wait_for grep -q '^cede: receipt ' td-sub-child.err
 td_sub_id=$(awk '/^cede: receipt / {print $3}' td-sub-child.err)
 "$bin" cancel "$td_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
@@ -1220,7 +1223,7 @@ kill "$owner"
 wait "$owner" 2>/dev/null || true
 owner=''
 start --max-running 1
-rm -f nc-parent-ready nc-step1 nc-step1-done nc-c1-done nc-c2-done nc-step2 nc-step2-done nc-step3 nc-step3-done nc-c33.rc nc-c33.err nc-c34.rc nc-c34.err nc-step4 nc-step4-done nc-c35.err nc-c35-done nc-release nc-wait.*.err nc-c.*.err nc-parent.err
+rm -f nc-parent-ready nc-step1 nc-step1-done nc-c1-done nc-c2-done nc-step2 nc-step2-b* nc-step2-done nc-step3 nc-step3-done nc-c33.rc nc-c33.err nc-c34.rc nc-c34.err nc-step4 nc-step4-done nc-c35.err nc-c35-done nc-release nc-wait.*.err nc-c.*.err nc-parent.err
 cat >nc-parent.sh <<'SH'
 #!/bin/sh
 set -eu
@@ -1241,15 +1244,10 @@ if test -f "$state/nc-step2"; then
     pids=""
     j=0
     while test "$j" -lt 8 && test "$i" -le 32; do
-      "$bin" run --service --need-mib 1 -- sleep 30 2>"$state/nc-c.$i.err" &
+      "$bin" run --service --need-mib 1 -- sleep 300 2>"$state/nc-c.$i.err" &
       pids="$pids $!"
       i=$((i + 1))
       j=$((j + 1))
-    done
-    for _ in $(seq 1 400); do
-      cur=$("$bin" status --json | jq '[.workloads[] | select(.state == "running")] | length')
-      if test "$cur" -ge "$i"; then break; fi
-      sleep .01
     done
     k=$start_i
     while test "$k" -lt "$i"; do
@@ -1259,12 +1257,18 @@ if test -f "$state/nc-step2"; then
       done
       k=$((k + 1))
     done
+    for _ in $(seq 1 400); do
+      cur=$("$bin" status --json | jq '[.workloads[] | select(.state == "running")] | length')
+      if test "$cur" -ge "$i"; then break; fi
+      sleep .01
+    done
     for p in $pids; do
       kill -KILL "$p" 2>/dev/null || true
     done
     for p in $pids; do
       wait "$p" 2>/dev/null || true
     done
+    touch "$state/nc-step2-b$((i - 1))"
   done
   touch "$state/nc-step2-done"
 fi
@@ -1297,6 +1301,7 @@ test -e nc-c1-done
 test -e nc-c2-done
 queue_detached nc-wait 2 64 1
 touch nc-step2
+for b in 8 16 24 32; do wait_for test -e "nc-step2-b$b"; done
 wait_for test -e nc-step2-done
 "$bin" status --json | jq -e '.service_state == "running" and ([.workloads[] | select(.state == "running")] | length) == 33 and ([.workloads[] | select(.state == "queued")] | length) == 64 and all(.workloads[] | select(.state == "queued"); .queue.reason == "busy")' >/dev/null
 touch nc-step3
@@ -1980,7 +1985,7 @@ trap 'touch "$state_dir/crash-caught"; wait' TERM
 sh -c '
   trap "" TERM
   echo "$$" >"$1/td-crash.pid"
-  exec sleep 30
+  exec sleep 300
 ' _ "$state_dir" &
 echo once >>"$state_dir/crash-starts"
 while ! test -f "$state_dir/release"; do
@@ -2149,7 +2154,7 @@ start
 # 1. Main process exits after restart and before restart with SIGTERM-ignoring children.
 # shellcheck disable=SC2016 # The job shell expands these.
 "$bin" run --service --need-mib 80 -- sh -c '
-  sh -c "trap \"\" TERM; echo \$\$ >\"$1/adopt-after.pid\"; exec sleep 30" _ "$1" &
+  sh -c "trap \"\" TERM; echo \$\$ >\"$1/adopt-after.pid\"; exec sleep 300" _ "$1" &
   while ! test -f "$1/adopt-after-release"; do sleep .01; done
   exit 0
 ' _ "$state" 2>adopt-after.err &
@@ -2177,7 +2182,7 @@ assert_dead "$(<adopt-after.pid)" "adopted leftover child after restart"
 
 # shellcheck disable=SC2016 # The job shell expands these.
 "$bin" run --service --need-mib 80 -- sh -c '
-  sh -c "trap \"\" TERM; echo \$\$ >\"$1/adopt-before.pid\"; exec sleep 30" _ "$1" &
+  sh -c "trap \"\" TERM; echo \$\$ >\"$1/adopt-before.pid\"; exec sleep 300" _ "$1" &
   while ! test -f "$1/adopt-before-release"; do sleep .01; done
   exit 0
 ' _ "$state" 2>adopt-before.err &
@@ -2235,7 +2240,7 @@ wait_for adopted_released "$na_id"
 "$bin" run --service --need-mib 8 -- python3 -c '
 import ctypes, os, subprocess, sys, threading, time
 child_pid_file, main_pid_file, rel_file, done_file = sys.argv[1:5]
-subprocess.Popen(["sh", "-c", "trap \"\" TERM; echo $$ >\"$1\"; exec sleep 30", "_", child_pid_file])
+subprocess.Popen(["sh", "-c", "trap \"\" TERM; echo $$ >\"$1\"; exec sleep 300", "_", child_pid_file])
 ready = threading.Event()
 def worker():
     with open(main_pid_file, "w", encoding="utf-8") as f:
@@ -2281,7 +2286,7 @@ assert_dead "$mt_child_pid" "adopted multithreaded leftover child"
 # 4. Reused PID (both an unrelated process and a non-leader worker thread TID
 # where pidfd_open returns ENOENT even with matching start ticks): service starts,
 # live unrelated processes survive, and the adopted leftover child is torn down.
-sleep 30 &
+sleep 300 &
 bystander=$!
 python3 -c '
 import os, sys, threading, time
@@ -2305,7 +2310,7 @@ read -r reuse_worker_tid reuse_worker_ticks <adopt-reused-tid.info
 for reuse_case in normal tid; do
   # shellcheck disable=SC2016 # The job shell expands these.
   "$bin" run --service --need-mib 8 -- sh -c '
-    sh -c "trap \"\" TERM; echo \$\$ >\"\$1\"; exec sleep 30" _ "$1" &
+    sh -c "trap \"\" TERM; echo \$\$ >\"\$1\"; exec sleep 300" _ "$1" &
     while ! test -f "$2"; do sleep .01; done
     exit 0
   ' _ "$state/adopt-reuse-$reuse_case-child.pid" "$state/adopt-reuse-$reuse_case-rel" 2>"adopt-reuse-$reuse_case.err" &
@@ -3302,7 +3307,7 @@ assert_no_frozen_scopes
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 # shellcheck disable=SC2016 # The job shell expands these.
 "$bin" run --service --need-mib 8 -- sh -c '
-  sh -c "trap \"\" TERM; echo \$\$ >\"$1/guard-adexit-child.pid\"; exec sleep 30" _ "$1" &
+  sh -c "trap \"\" TERM; echo \$\$ >\"$1/guard-adexit-child.pid\"; exec sleep 300" _ "$1" &
   echo "$$" >"$1/guard-adexit-main.pid"
   while ! test -f "$1/guard-adexit-rel"; do sleep .01; done
 ' _ "$state" 2>guard-adexit.err &
@@ -3534,7 +3539,7 @@ svc_exit_id=$(awk '/^cede: receipt / {print $3}' svc-pipe-exit.err)
 
 for mode in pipe-text pipe-json full-text full-json; do
   rm -f "cancel-$mode.started" "cancel-$mode.err"
-  "$bin" run --service --need-mib 1 -- sh -c "touch 'cancel-$mode.started'; sleep 20" 2>"cancel-$mode.err" &
+  "$bin" run --service --need-mib 1 -- sh -c "touch 'cancel-$mode.started'; sleep 300" 2>"cancel-$mode.err" &
   client=$!
   wait_for test -e "cancel-$mode.started"
   wait_for grep -q '^cede: receipt ' "cancel-$mode.err"
@@ -3917,7 +3922,7 @@ for i in range(20):
             "1",
             "--",
             "sleep",
-            "10",
+            "300",
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -4409,3 +4414,37 @@ test "$rc" = 75
 wait_for service_idle
 kill_owner
 echo 'PASS: service --wait queued behind a VM, cached its size by inode, retried failures, and started when it stopped'
+
+# Service jobs raise oom_score_adj to 1000 in the job and its child without
+# changing the service, guard, or caller, and log a write failure once.
+# Checks may run inside a Cede job, which already has the highest score.
+if test "$(</proc/self/oom_score_adj)" -ge 1000; then echo 500 >/proc/self/oom_score_adj; fi
+orig_oom=$(</proc/self/oom_score_adj)
+test "$orig_oom" -lt 1000
+oom_probe='import pathlib, subprocess; print(pathlib.Path("/proc/self/oom_score_adj").read_text().strip(), subprocess.check_output(["cat", "/proc/self/oom_score_adj"], text=True).strip())'
+(cd / && exec "$bin" serve) >owner.log 2>&1 &
+owner=$!
+wait_for grep -q 'ready' owner.log
+gpid=$(guard_pid_of "$owner")
+"$bin" run --service --need-mib 1 -- python3 -c "$oom_probe" >svc-oom.out 2>svc-oom.err
+test "$(<svc-oom.out)" = '1000 1000'
+"$bin" run --service --need-mib 1 --limit-mib 16 -- python3 -c "$oom_probe" >svc-oom-scoped.out 2>svc-oom-scoped.err
+test "$(<svc-oom-scoped.out)" = '1000 1000'
+test "$(<"/proc/$owner/oom_score_adj")" = "$orig_oom"
+test "$(<"/proc/$gpid/oom_score_adj")" = "$orig_oom"
+test "$(</proc/self/oom_score_adj)" = "$orig_oom"
+if grep -Fq 'oom_score_adj' owner.log; then exit 1; fi
+wait_for service_idle
+kill_owner
+(cd / && exec env CEDE_TEST_OOM_SCORE_ADJ_PATH="$state/missing/oom" "$bin" serve) >owner.log 2>&1 &
+owner=$!
+wait_for grep -q 'ready' owner.log
+for k in 1 2; do
+  "$bin" run --service --need-mib 1 -- echo "ok$k" >"svc-oom-fail$k.out" 2>"svc-oom-fail$k.err"
+  test "$(<"svc-oom-fail$k.out")" = "ok$k"
+done
+if grep -F 'oom_score_adj' svc-oom-fail1.err svc-oom-fail2.err; then exit 1; fi
+test "$(grep -Fc 'Could not raise oom_score_adj to 1000' owner.log)" = 1
+wait_for service_idle
+kill_owner
+echo 'PASS: service jobs raise oom_score_adj to 1000 and log write failure once'

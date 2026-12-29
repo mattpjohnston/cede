@@ -46,6 +46,13 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
   `memory.swap.max` when swap is present.
   Without `--limit-mib`, Cede requires a finite `memory.max` hard limit and does
   not check `memory.swap.max`. Cede never falls back to an unrestricted launch.
+- Kernel OOM kill order. Before starting a command, Cede raises
+  `/proc/self/oom_score_adj` to `1000` without lowering a score. Scope helpers
+  set their own before `exec`, so `cede serve` and `cede __guard` keep theirs.
+  Direct `cede run` without `--limit-mib` raises its score for `spawn` and
+  restores it straight after. A failure warns once and still starts the
+  command. `systemd-oomd` ignores `oom_score_adj`, so this steers only the
+  kernel OOM killer.
 - Supply chain and code safety. `Cargo.toml` forbids `unsafe` code, CI runs
   `gitleaks`, `cargo deny`, and `cargo machete`, and `scripts/check` runs copy
   checks and policy tests.

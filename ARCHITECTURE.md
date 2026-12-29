@@ -28,6 +28,17 @@ private Unix socket instead of the `systemd-run` command line so systemd does
 not expand variables in them. If any check fails, the helper exits without
 starting the command.
 
+Before starting a command, Cede raises `/proc/self/oom_score_adj` to `1000` so
+the command and its children inherit it, without lowering a higher score. Scope
+helpers raise their own score before `exec`, so `cede serve` and `cede __guard`
+never change theirs. Direct `cede run` without `--limit-mib` raises its score
+for `spawn` and restores it straight after. On failure, Cede starts the command
+anyway and warns once in the service log or on direct stderr. This affects only
+the Linux kernel OOM killer. `systemd-oomd` ignores `oom_score_adj` and kills
+eligible cgroups by swap usage above 5% or reclaim activity. It honours
+`ManagedOOMPreference` only for root-owned cgroups on swap, and also for
+same-owner cgroups under a monitored ancestor on memory pressure.
+
 The Linux reader checks each visible ancestor for both the `memory.max` hard
 limit and the `memory.high` throttle. Admission requires at least one finite
 `memory.max` hard limit in the visible tree, and creating a new scope preserves
