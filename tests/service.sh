@@ -5,7 +5,7 @@ bin=$(realpath "$1")
 state=$(mktemp -d)
 export XDG_STATE_HOME=$state
 quiet_host="$state/quiet-host.json"
-printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"host_memory":{"available_bytes":50000000000,"total_bytes":100000000000},"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 owner=''
 client=''
@@ -26,7 +26,7 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/adopt-after-release" "$state/adopt-before-release" "$state/adopt-nonascii-rel" "$state/adopt-mt-rel" "$state/adopt-reused-rel" "$state/adopt-reuse-normal-rel" "$state/adopt-reuse-tid-rel" "$state/adopt-cc-main-rel" "$state/adopt-cc-work-rel" "$state/guard-adexit-rel" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/guard-above-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" "$state/store-final-rel" "$state/peak-adopt-rel" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/adopt-after-release" "$state/adopt-before-release" "$state/adopt-nonascii-rel" "$state/adopt-mt-rel" "$state/adopt-reused-rel" "$state/adopt-reuse-normal-rel" "$state/adopt-reuse-tid-rel" "$state/adopt-cc-main-rel" "$state/adopt-cc-handler-rel" "$state/adopt-cc-work-rel" "$state/guard-adexit-rel" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/guard-above-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" "$state/store-final-rel" "$state/peak-adopt-rel" 2>/dev/null || true
   if [[ -n ${to_gpid:-} ]]; then
     kill -CONT "$to_gpid" 2>/dev/null || true
   fi
@@ -133,13 +133,30 @@ start() {
   wait_for grep -q 'ready' owner.log
 }
 expect_serve_refused() {
-  local log=$1 want=${2:-} rc=0
-  timeout 2 "$bin" serve 2>"$log" || rc=$?
-  test "$rc" != 0
-  test "$rc" != 124
-  if [[ -n $want ]]; then
-    test "$rc" = "$want"
-  fi
+  local log=$1 want=${2:-} pid rc=0 deadline=$((SECONDS + 30))
+  "$bin" serve 2>"$log" &
+  pid=$!
+  while ((SECONDS < deadline)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" || rc=$?
+      test "$rc" != 0
+      if [[ -n $want ]]; then
+        test "$rc" = "$want"
+      fi
+      return 0
+    fi
+    if grep -q 'service ready' "$log" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      echo "FAIL: serve started instead of refusing ($log)" >&2
+      exit 1
+    fi
+    sleep .01
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  echo "Timed out waiting for serve refusal ($log)" >&2
+  exit 1
 }
 run=("$bin" run --service --need-mib 1 --)
 rc=0
@@ -706,7 +723,7 @@ systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.sli
 bin=$1 state=$2 trap_id=$3 bystander=$4
 export XDG_STATE_HOME=$state
 quiet_host="$state/quiet-host.json"
-printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"host_memory":{"available_bytes":50000000000,"total_bytes":100000000000},"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 
 # 1. Doctor, status, inspect and explain from a reconnected sibling scope agree.
@@ -901,10 +918,17 @@ start_td() {
   rm -f "$pidfile" "$err"
   "$bin" run --service "$@" 2>"$err" &
   client=$!
-  wait_for test -s "$pidfile"
-  wait_for grep -q '^cede: receipt ' "$err"
+  wait_for --client-log "$err" test -s "$pidfile"
+  wait_for --client-log "$err" grep -q '^cede: receipt ' "$err"
   td_id=$(awk '/^cede: receipt / {print $3}' "$err")
   td_pid=$(<"$pidfile")
+}
+wait_proc_gone() {
+  local pid=$1
+  proc_gone_check() {
+    [[ ! -r /proc/$pid/stat || $(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null) == [ZX]* ]]
+  }
+  wait_for proc_gone_check
 }
 assert_dead() {
   # A dead process stays visible until its new parent collects it.
@@ -927,8 +951,15 @@ assert_held_while_alive() {
 # make the first round of signals slow enough to overlap the handler.
 rm -f td-handler.done td-handler.broken
 # shellcheck disable=SC2016 # The job shell expands these.
-start_td td-handler.pid td-handler.err --need-mib 40 -- sh -c '
-  trap "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep .01 || touch td-handler.broken; done; touch td-handler.done; exit 0" TERM
+start_td td-handler.pid td-handler.err --need-mib 40 -- bash -c '
+  # Run commands for 0.2 s by the clock, however slowly each one starts.
+  finish() {
+    local end=$((${EPOCHREALTIME/[.,]/} + 200000))
+    while ((${EPOCHREALTIME/[.,]/} < end)); do sleep .01 || touch td-handler.broken; done
+    touch td-handler.done
+    exit 0
+  }
+  trap finish TERM
   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do sleep 300 & done
   echo "$$" >td-handler.pid
   wait'
@@ -1355,13 +1386,17 @@ echo 'PASS: serve --max-running 2, nested +32 cap with 64 waiting, and running-p
 # idle must exit immediately without waiting for --wait, and must keep the
 # memory refusal reason even while a direct launch holds foreground.lock.
 rc=0
-timeout 2 "$bin" run --service --need-mib 129 --wait 10s -- touch unexpected 2>impossible.err || rc=$?
+"$bin" run --service --need-mib 129 --wait 10s -- touch unexpected 2>impossible.err || rc=$?
 test "$rc" = 75
 test ! -e unexpected
+if grep -Fq 'cede: queued ' impossible.err; then exit 1; fi
+grep -F 'Cede did not queue' impossible.err >/dev/null
 impossible_id=$(awk '/^cede: receipt / {print $3}' impossible.err)
 "$bin" inspect "$impossible_id" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"} and .wait == null and .view.state == "deferred"
 ' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
+wait_for service_idle
 
 rm -f direct-busy-ready direct-busy-release
 "$bin" run --need-mib 1 -- sh -c '
@@ -1371,13 +1406,16 @@ rm -f direct-busy-ready direct-busy-release
 r1=$!
 wait_for test -e direct-busy-ready
 rc=0
-timeout 2 "$bin" run --service --need-mib 129 --wait 10s -- touch unexpected 2>impossible-busy.err || rc=$?
+"$bin" run --service --need-mib 129 --wait 10s -- touch unexpected 2>impossible-busy.err || rc=$?
 test "$rc" = 75
 test ! -e unexpected
+if grep -Fq 'cede: queued ' impossible-busy.err; then exit 1; fi
+grep -F 'Cede did not queue' impossible-busy.err >/dev/null
 impossible_busy_id=$(awk '/^cede: receipt / {print $3}' impossible-busy.err)
 "$bin" inspect "$impossible_busy_id" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"} and .wait == null and .view.state == "deferred"
 ' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 if "$bin" explain "$impossible_busy_id" --json | jq -e 'any(.enforced_limits[]; .high_bytes != null and .high_bytes < 135266304)' >/dev/null; then
   "$bin" explain "$impossible_busy_id" | grep -F 'Lower --need-mib or raise memory.high' >/dev/null
 else
@@ -1425,7 +1463,7 @@ systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.sli
 bin=$1 state=$2 qb_id=$3
 export XDG_STATE_HOME=$state
 quiet_host="$state/quiet-host.json"
-printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"host_memory":{"available_bytes":50000000000,"total_bytes":100000000000},"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 
 # Status shows running + queued with only the running workload reserved (no double count).
@@ -1576,7 +1614,7 @@ systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.sli
 bin=$1 state=$2 qcb_id=$3
 export XDG_STATE_HOME=$state
 quiet_host="$state/quiet-host.json"
-printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"host_memory":{"available_bytes":50000000000,"total_bytes":100000000000},"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 "$bin" cancel "$qcb_id" --json | jq -e --arg id "$qcb_id" '
   .id == $id and .state == "cancelled" and .stale == false and .pid == null and .start_time_ticks == null
@@ -2207,7 +2245,7 @@ kill_owner
 wait "$client" 2>/dev/null || true
 client=''
 touch adopt-before-release
-sleep 0.2
+wait_proc_gone "$(jq -r '.process.pid' "cede/$adopt_before_id.json")"
 start
 wait_for adopted_released "$adopt_before_id"
 assert_dead "$(<adopt-before.pid)" "adopted leftover child before restart"
@@ -2335,7 +2373,7 @@ for reuse_case in normal tid; do
   wait "$client" 2>/dev/null || true
   client=''
   touch "adopt-reuse-$reuse_case-rel"
-  sleep 0.15
+  wait_proc_gone "$(jq -r '.process.pid' "cede/$reuse_id.json")"
   if [[ $reuse_case == normal ]]; then
     jq --argjson pid "$bystander" '.process.pid = $pid' "cede/$reuse_id.json" >"cede/$reuse_id.tmp"
   else
@@ -2380,7 +2418,7 @@ on_term() {
   if "$bin" run --service --need-mib 4 -- touch "$state/adopt-cc-escape" 2>"$state/adopt-cc-escape.err"; then
     touch "$state/adopt-cc-escape-admitted"
   fi
-  sleep 0.6 || touch "$state/adopt-cc-broken"
+  while ! test -f "$state/adopt-cc-handler-rel"; do sleep .01 || touch "$state/adopt-cc-broken"; done
   touch "$state/adopt-cc-cleanup-done"
   exit 0
 }
@@ -2404,10 +2442,12 @@ wait "$client" 2>/dev/null || true
 client=''
 wait "$r1" 2>/dev/null || true
 r1=''
+rm -f adopt-cc-handler-rel
 start
 touch adopt-cc-main-rel
 wait_for test -s adopt-cc-terms
 "$bin" cancel "$cc_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+touch adopt-cc-handler-rel
 cc_released() {
   "$bin" status --json | jq -e --arg id "$cc_id" '
     any(.workloads[]; .id == $id and .state == "unknown")
@@ -2483,12 +2523,30 @@ host_json="$state/host-readings.json"
 set_host() {
   # Without its own reading, a working directory gets a roomy one, never this PC's disk,
   # and the memory guard stays quiet so real host stalls do not alter hold tests.
-  jq -c '{guard_stall_pct: 0, working_dir_disk: {available_bytes: 50000000000, total_bytes: 100000000000}} + .' <<<"$1" >"$host_json.tmp"
+  jq -c '{guard_stall_pct: 0, host_memory: {available_bytes: 50000000000, total_bytes: 100000000000}, working_dir_disk: {available_bytes: 50000000000, total_bytes: 100000000000}} + .' <<<"$1" >"$host_json.tmp"
   mv "$host_json.tmp" "$host_json"
 }
 set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 export CEDE_TEST_HOST_READINGS="$host_json"
 start
+set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"host_memory":{"available_bytes":10000000000,"total_bytes":100000000000}}'
+rc=0
+"$bin" run --service --need-mib 4 -- touch "$state/unexpected" 2>hold-lowmem.err || rc=$?
+test "$rc" = 75
+test ! -e "$state/unexpected"
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' hold-lowmem.err)" --json | jq -e '
+  .outcome == {kind:"deferred", reason:"memory"}
+  and .memory.total_memory_bytes == 100000000000
+  and .memory.available_bytes == 10000000000
+  and .memory.binding_limit.kind == "host_memory"
+' >/dev/null
+set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+"$bin" run --service --need-mib 4 -- true 2>hold-okmem.err
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' hold-okmem.err)" --json | jq -e '
+  .outcome == {kind:"exited", code:0}
+  and .memory.total_memory_bytes == 100000000000
+  and .memory.available_bytes == 50000000000
+' >/dev/null
 set_host '{"memory_pressure":25.0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 "$bin" status >hold-idle.out
 grep -F 'New work is held. Running jobs carry on.' hold-idle.out >/dev/null
@@ -2697,12 +2755,9 @@ mkdir -p "$state/badmode/cede" "$state/nonsock/cede" "$state/lockdir/cede/owner.
 chmod 755 "$state/badmode/cede"
 chmod 700 "$state/nonsock/cede" "$state/lockdir/cede"
 : >"$state/nonsock/cede/owner.sock"
-rc=0; XDG_STATE_HOME="$state/badmode" timeout 2 "$bin" serve 2>badmode.err || rc=$?
-test "$rc" = 78
-rc=0; XDG_STATE_HOME="$state/nonsock" timeout 2 "$bin" serve 2>nonsock.err || rc=$?
-test "$rc" = 78
-rc=0; XDG_STATE_HOME="$state/lockdir" timeout 2 "$bin" serve 2>lockdir.err || rc=$?
-test "$rc" = 78
+XDG_STATE_HOME="$state/badmode" expect_serve_refused badmode.err 78
+XDG_STATE_HOME="$state/nonsock" expect_serve_refused nonsock.err 78
+XDG_STATE_HOME="$state/lockdir" expect_serve_refused lockdir.err 78
 grep -F 'owner.lock' lockdir.err >/dev/null
 
 python3 - "$bin" "$state" "$quiet_host" <<'PYEOF'
@@ -3882,19 +3937,27 @@ echo 'PASS: --stop-on-disconnect thawed and stopped a guard-paused job with trut
 # and parent with --stop-on-disconnect stops its child too.
 rm -f disc-nest-p-ready disc-nest-p-rel disc-nest-c.pid disc-nest-c.err disc-nest-p.err
 cat >disc-nest-parent.sh <<'SH'
-#!/bin/sh
+#!/usr/bin/env bash
 bin=$1 state=$2
 "$bin" run --service --stop-on-disconnect --need-mib 8 -- \
   sh -c 'echo "$$" >"$1"; sleep 300' _ "$state/disc-nest-c.pid" 2>"$state/disc-nest-c.err" &
 cpid=$!
-for _ in $(seq 1 400); do [ -s "$state/disc-nest-c.pid" ] && break; sleep 0.01; done
+deadline=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$deadline" ]; do
+  if [ -s "$state/disc-nest-c.pid" ] && grep -q '^cede: receipt ' "$state/disc-nest-c.err" 2>/dev/null; then break; fi
+  if ! kill -0 "$cpid" 2>/dev/null; then break; fi
+  sleep 0.01
+done
+if ! [ -s "$state/disc-nest-c.pid" ] || ! grep -q '^cede: receipt ' "$state/disc-nest-c.err" 2>/dev/null; then
+  exit 1
+fi
 kill -KILL "$cpid"
 wait "$cpid" 2>/dev/null || true
 touch "$state/disc-nest-p-ready"
 while [ ! -f "$state/disc-nest-p-rel" ]; do sleep 0.01; done
 exit 0
 SH
-"$bin" run --service --need-mib 16 -- sh "$state/disc-nest-parent.sh" "$bin" "$state" 2>disc-nest-p.err &
+"$bin" run --service --need-mib 16 -- bash "$state/disc-nest-parent.sh" "$bin" "$state" 2>disc-nest-p.err &
 r1=$!
 wait_for test -e disc-nest-p-ready
 wait_for grep -q '^cede: receipt ' disc-nest-c.err
@@ -4464,6 +4527,7 @@ vm_fake="$state/svc-vm-fake"
 vm_scope="$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-win.scope"
 mkdir -p "$vm_fake/proc/7702" "$vm_scope/libvirt/emulator"
 printf 'MemTotal: 204800 kB\nMemAvailable: 122880 kB\n' >"$vm_fake/proc/meminfo"
+printf '{"budget_ms":60000}\n' >"$vm_fake/test.json"
 printf 'anon %d\nshmem 0\n' "$((10 * 1024 * 1024))" >"$vm_scope/memory.stat"
 printf '7702\n' >"$vm_scope/libvirt/emulator/cgroup.procs"
 printf '%s\0' /usr/bin/qemu-system-x86_64 -m 64M >"$vm_fake/proc/7702/cmdline"
