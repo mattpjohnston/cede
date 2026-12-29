@@ -1720,6 +1720,23 @@ impl Receipt {
         Ok(())
     }
 
+    /// True when the PC had too little memory left for this request. False for a
+    /// request that could never fit, and when a cgroup limit was the tighter one.
+    #[cfg(target_os = "linux")]
+    pub fn lacked_host_memory(&self) -> bool {
+        matches!(
+            self.outcome,
+            Outcome::Deferred {
+                reason: Reason::Memory
+            }
+        ) && self.static_refusal().is_none()
+            && self
+                .memory
+                .binding_limit
+                .as_ref()
+                .is_some_and(|b| b.kind == LimitKind::HostMemory)
+    }
+
     pub fn static_refusal(&self) -> Option<BindingLimit> {
         let requested = self.requested_bytes.get();
         self.memory

@@ -548,6 +548,11 @@ impl WorkloadView {
 pub const HOST_MEMORY_GROUP_MIN_BYTES: u64 = 64 * 1024 * 1024;
 const HOST_MEMORY_TEXT_GROUPS: usize = 5;
 const HOST_MEMORY_TEXT_LEAVES: usize = 3;
+#[cfg(target_os = "linux")]
+const HOLDERS_SHOWN: usize = 4;
+/// Leave out a holder with less than this share of RAM (1/32, or 1 GiB of 32 GiB).
+#[cfg(target_os = "linux")]
+const HOLDER_MIN_SHARE: u64 = 32;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct HostMemoryLeaf {
@@ -778,6 +783,77 @@ fn clip_80(text: &str) -> String {
 }
 
 impl HostMemoryReport {
+    /// Name what holds the most memory, for work that has to wait or cannot start.
+    /// `None` when a reading is missing, because that could be the biggest holder,
+    /// and when nothing stands out.
+    #[cfg(target_os = "linux")]
+    pub fn holders_line(&self) -> Option<String> {
+        let files = &self.files_in_memory;
+        // systemd keeps small secrets on mounts that report no size.
+        let unknown_files = match files.unreadable_mounts.as_slice() {
+            [] => files.tmpfs_used_bytes.is_none(),
+            mounts => mounts
+                .iter()
+                .any(|m| !m.path.starts_with("/run/credentials/")),
+        };
+        if self.truncated
+            || self.error.is_some()
+            || !self.unreadable_groups.is_empty()
+            || unknown_files
+        {
+            return None;
+        }
+        let mut all = vec![(
+            self.cede_jobs.private_bytes?,
+            "Cede jobs".to_owned(),
+            "in RAM",
+        )];
+        // Only RAM counts for a group. Its swap can include files in `/tmp`.
+        // A virtual machine can claim its full size at any time. If the size is
+        // unknown, count all it uses. That includes shared memory, which can also be
+        // a file in `/dev/shm`, but often shows up nowhere else.
+        for vm in &self.vms {
+            let label = format!("virtual machine {}", vm.name);
+            all.push(match vm.size_bytes {
+                Some(size) => (size, label, "configured"),
+                None => (vm.used_bytes?, label, "in RAM"),
+            });
+        }
+        for group in &self.other_groups.groups {
+            if !self.vms.iter().any(|vm| vm.cgroup == group.entry.cgroup) {
+                // Under `/machine.slice`, the rest can be containers.
+                let kind = match group.kind.as_str() {
+                    "vm" => "machine",
+                    kind => kind,
+                };
+                let label = format!("{kind} {}", group.entry.name);
+                all.push((group.entry.private_bytes?, label, "in RAM"));
+            }
+        }
+        for mount in &files.mounts {
+            let label = format!("files in {}", mount.path);
+            all.push((mount.used_bytes, label, "in RAM or swap"));
+        }
+        let floor = self.total_bytes? / HOLDER_MIN_SHARE;
+        all.retain(|(bytes, ..)| *bytes >= floor);
+        all.sort_by_key(|(bytes, ..)| std::cmp::Reverse(*bytes));
+        all.truncate(HOLDERS_SHOWN);
+        let names: Vec<_> = all
+            .iter()
+            .map(|(bytes, label, how)| {
+                let label = crate::receipt::sanitize_terminal_text(label);
+                format!("{label} ({} {how})", compact_bytes(*bytes))
+            })
+            .collect();
+        let list = match names.split_last()? {
+            (last, []) => last.clone(),
+            (last, rest) => format!("{} and {last}", rest.join(", ")),
+        };
+        Some(format!(
+            "The biggest holders of memory are {list}. Run cede status to see the rest."
+        ))
+    }
+
     fn fmt_block(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (cb, cj, og) = (compact_bytes, &self.cede_jobs, &self.other_groups);
         if let Some(group) = &self.work_group {

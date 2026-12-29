@@ -28,6 +28,15 @@ pub struct QueueAnnouncement {
 }
 
 impl QueueAnnouncement {
+    pub fn waits_for_host_memory(&self) -> bool {
+        self.hold.is_none()
+            && self.reason == WaitReason::Memory
+            && self
+                .binding_limit
+                .as_ref()
+                .is_some_and(|b| b.kind == LimitKind::HostMemory)
+    }
+
     pub fn format_queued_line(&self) -> String {
         let mut line = if let Some(hold) = &self.hold {
             format!(
@@ -52,11 +61,7 @@ impl QueueAnnouncement {
             )
         };
         if let Some(vm) = self.vms.as_deref() {
-            let show_held = self.reason == WaitReason::Memory
-                && self
-                    .binding_limit
-                    .as_ref()
-                    .is_some_and(|b| b.kind == LimitKind::HostMemory);
+            let show_held = self.waits_for_host_memory();
             for msg in [
                 show_held.then(|| vm.held_sentence()).flatten(),
                 vm.uncounted_sentence(),

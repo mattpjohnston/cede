@@ -3376,9 +3376,15 @@ set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"gua
 ad_paused() {
   "$bin" status --json | jq -e --arg id "$ad_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
-wait_for ad_paused
 ad_gpid=$(guard_pid_of "$owner")
-kill -STOP "$owner"
+# On a busy PC the guard can resume the job for a moment, for example after a late
+# reading. Stop both processes while the job is really frozen.
+for _ in {1..50}; do
+  wait_for ad_paused
+  kill -STOP "$ad_gpid" "$owner"
+  if test "$(<"/sys/fs/cgroup$ad_cg/cgroup.freeze")" = 1; then break; fi
+  kill -CONT "$ad_gpid" "$owner"
+done
 kill -KILL "$ad_gpid"
 kill -KILL "$owner"
 wait "$owner" 2>/dev/null || true
@@ -4693,7 +4699,8 @@ echo 'PASS: service jobs keep temporary files on disk when /tmp is in memory'
 # explains why, and promotes it once the VM stops.
 vm_fake="$state/svc-vm-fake"
 vm_scope="$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-win.scope"
-mkdir -p "$vm_fake/proc/7702" "$vm_scope/libvirt/emulator"
+mkdir -p "$vm_fake/proc/self" "$vm_fake/proc/7702" "$vm_scope/libvirt/emulator"
+: >"$vm_fake/proc/self/mountinfo"
 printf 'MemTotal: 204800 kB\nMemAvailable: 122880 kB\n' >"$vm_fake/proc/meminfo"
 printf '{"budget_ms":60000}\n' >"$vm_fake/test.json"
 printf 'anon %d\nshmem 0\n' "$((10 * 1024 * 1024))" >"$vm_scope/memory.stat"
@@ -4707,6 +4714,7 @@ rm -f vm-wait.err vm-wait.ran
 client=$!
 wait_for grep -q '^cede: queued ' vm-wait.err
 grep -F 'A running virtual machine may still use 54 MiB' vm-wait.err >/dev/null
+wait_for grep -qxF 'cede: The biggest holders of memory are virtual machine win (64 MiB configured). Run cede status to see the rest.' vm-wait.err
 vm_qid=$(awk '/^cede: receipt / {print $3}' vm-wait.err)
 "$bin" explain "$vm_qid" | grep -F 'A running virtual machine may still use 54 MiB' >/dev/null
 test ! -e "$state/vm-wait.ran"

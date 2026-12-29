@@ -1791,7 +1791,15 @@ vm_fake="$state/vm-fake"
 vm_state="$state/vm-state"
 mkdir -p "$vm_fake/proc/self" "$vm_fake/proc/7701" "$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-box.scope/libvirt/emulator" "$vm_state"
 printf 'MemTotal: 204800 kB\nMemAvailable: 122880 kB\n' >"$vm_fake/proc/meminfo"
-printf '{"budget_ms":60000}\n' >"$vm_fake/test.json"
+printf '{"budget_ms":60000,"statvfs":{"/tmp":{"used_bytes":20971520,"total_bytes":104857600}}}\n' >"$vm_fake/test.json"
+printf '63 45 0:52 / /tmp rw - tmpfs tmpfs rw\n' >"$vm_fake/proc/self/mountinfo"
+# The first name holds a character that turns text around in a terminal.
+for group in "agent"$'\xe2\x80\xae'".service 40 30" "tiny.service 1 0"; do
+  read -r name ram swap <<<"$group"
+  mkdir -p "$vm_fake/sys/fs/cgroup/user.slice/$name"
+  printf 'anon %d\nshmem 0\n' "$((ram * 1024 * 1024))" >"$vm_fake/sys/fs/cgroup/user.slice/$name/memory.stat"
+  printf '%d\n' "$((swap * 1024 * 1024))" >"$vm_fake/sys/fs/cgroup/user.slice/$name/memory.swap.current"
+done
 printf 'anon %d\nshmem 0\n' "$((10 * 1024 * 1024))" >"$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-box.scope/memory.stat"
 printf '7701\n' >"$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-box.scope/libvirt/emulator/cgroup.procs"
 printf '%s\0' /usr/bin/qemu-system-x86_64 -m size=64M -object secret,data=VM_SECRET >"$vm_fake/proc/7701/cmdline"
@@ -1806,6 +1814,26 @@ test "$rc" = 75
 test ! -e "$st/must-not-run"
 grep -F 'A running virtual machine may still use 54 MiB' "$st/refuse.err" >/dev/null
 if grep -F 'VM_SECRET' "$st/refuse.err" >/dev/null; then exit 1; fi
+# The refusal names what holds the memory, biggest first, and leaves out small groups.
+test "$(grep -F 'cede: The biggest holders of memory are ' "$st/refuse.err")" = \
+  'cede: The biggest holders of memory are virtual machine box (64 MiB configured), service agent\u{202e}.service (40 MiB in RAM) and files in /tmp (20 MiB in RAM or swap). Run cede status to see the rest.'
+# A machine whose size is unknown counts with the memory it uses.
+cp "$fake/proc/7701/cmdline" "$fake/cmdline"
+printf '%s\0' /usr/bin/qemu-system-x86_64 -name box >"$fake/proc/7701/cmdline"
+"$bin" run --need-mib 100 -- true 2>"$st/unknown.err" || true
+grep -F 'virtual machine box (10 MiB in RAM)' "$st/unknown.err" >/dev/null
+mv "$fake/cmdline" "$fake/proc/7701/cmdline"
+# Without the list of mounts, the biggest holder could be missing. Say nothing.
+mv "$fake/proc/self/mountinfo" "$fake/mountinfo"
+"$bin" run --need-mib 50 -- true 2>"$st/mounts.err" || true
+grep -F 'The command did not start.' "$st/mounts.err" >/dev/null
+if grep -F 'biggest holders' "$st/mounts.err" >/dev/null; then exit 1; fi
+mv "$fake/mountinfo" "$fake/proc/self/mountinfo"
+# A request that can never fit is not about what is running now.
+rc=0
+"$bin" run --need-mib 500 -- true 2>"$st/never.err" || rc=$?
+test "$rc" = 75
+if grep -F 'biggest holders' "$st/never.err" >/dev/null; then exit 1; fi
 rid=$(awk '/^cede: receipt / {print $3}' "$st/refuse.err")
 "$bin" inspect "$rid" --json | jq -e '.memory.available_bytes == 125829120 and .memory.vms == {count:1, held_bytes:56623104}' >/dev/null
 "$bin" explain "$rid" | grep -F 'A running virtual machine may still use 54 MiB' >/dev/null

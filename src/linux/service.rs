@@ -1173,6 +1173,11 @@ fn handle_run(
             RunNotice::Queued(info) => {
                 let message = format!("cede: receipt {}\n{}", info.id, info.format_queued_line());
                 reply(connection, message.as_bytes());
+                if info.waits_for_host_memory()
+                    && let Some(line) = super::host_memory::holders_line()
+                {
+                    reply(connection, format!("cede: {line}").as_bytes());
+                }
             }
             RunNotice::Receipt {
                 receipt,
@@ -1191,6 +1196,11 @@ fn handle_run(
                         message.push('\n');
                     }
                     let _ = write!(message, "{receipt}");
+                    if receipt.lacked_host_memory()
+                        && let Some(line) = super::host_memory::holders_line()
+                    {
+                        let _ = write!(message, "\ncede: {line}");
+                    }
                 } else if !already_announced_id
                     && let Some(msg) = receipt
                         .memory
