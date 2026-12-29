@@ -79,7 +79,7 @@ impl MemoryWatch {
             peak: cgroup.base_events,
             emptied: false,
             usage: None,
-            usage_every: Duration::from_millis(50),
+            usage_every: Duration::from_millis(25),
         }
     }
 
@@ -109,12 +109,13 @@ impl MemoryWatch {
         // systemd removes a group as soon as it is empty, often before Cede can read
         // it. The peak only ever rises, so an earlier reading is still a true minimum.
         if !self.emptied {
-            let usage = cgroup.read_peak();
+            // Check first: only a reading taken after the last process left is exact.
             self.emptied = matches!(cgroup.is_empty(), Ok(true));
-            if let Some(usage) = usage {
-                let at_least = !self.emptied;
-                self.usage = Some(PeakUsage { at_least, ..usage });
-            }
+            let now = cgroup.read_peak().map(|usage| PeakUsage {
+                at_least: !self.emptied,
+                ..usage
+            });
+            self.usage = PeakUsage::merge(self.usage, now);
             self.usage_every = (self.usage_every * 2).min(Duration::from_secs(1));
         }
         for index in 0..2 {
@@ -1079,6 +1080,7 @@ mod tests {
         put("memory.peak", "52428800\n");
         watch.sample(&live);
         assert_eq!(known(&watch), Some((52_428_800, false)));
+        assert_eq!(pair(watch.usage()), Some((52_428_800, Some(0))));
         assert_eq!(watch.next_sample_in(), None);
         put("memory.peak", "bad\n");
         assert_eq!(live.read_peak(), None);

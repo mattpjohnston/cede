@@ -998,10 +998,14 @@ impl PeakUsage {
         let (Some(x), Some(y)) = (a, b) else {
             return a.or(b);
         };
+        let swap_bytes = x.swap_bytes.into_iter().chain(y.swap_bytes).max();
+        // systemd can remove the group between the two reads of the last sample. Its
+        // memory is then exact, but the swap comes from an earlier sample.
+        let exact = |p: Self| !p.at_least && p.swap_bytes.is_some() == swap_bytes.is_some();
         Some(Self {
             memory_bytes: x.memory_bytes.max(y.memory_bytes),
-            swap_bytes: x.swap_bytes.into_iter().chain(y.swap_bytes).max(),
-            at_least: x.at_least && y.at_least,
+            swap_bytes,
+            at_least: !(exact(x) || exact(y)),
         })
     }
 
