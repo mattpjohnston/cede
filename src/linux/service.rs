@@ -1488,7 +1488,7 @@ pub fn serve(state: &Path, max_running: usize) -> Result<u8> {
 
 fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, ServeError> {
     let term = SigTermGuard::install().map_err(ServeError::Transient)?;
-    prepare(state).map_err(classify_io_error)?;
+    let state_dev = prepare(state).map_err(classify_io_error)?;
     let (_owner, slot) = claim_locks(state)?;
     memory().map_err(ServeError::Transient)?;
     let (service_cgroup, service_limits) = read_cgroup_limits().map_err(ServeError::Transient)?;
@@ -1505,7 +1505,7 @@ fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, Serv
     let token = write_owner_token(state).map_err(ServeError::Transient)?;
     let sock_path = state.join(SOCKET);
     let listener = bind_service_socket(&sock_path, max_running)?;
-    let runtime = Runtime::start(state.to_owned(), adopted, initial_slot, max_running)
+    let runtime = Runtime::start(state, state_dev, adopted, initial_slot, max_running)
         .map_err(ServeError::Transient)?;
     let service = Arc::new(ServiceState {
         dir: state.to_owned(),

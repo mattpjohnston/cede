@@ -1057,16 +1057,25 @@ impl RefModel {
             _ => None,
         };
         let mut w: Vec<JobId> = q.iter().map(|&(qid, _)| qid).collect();
-        w.extend(pre.iter().filter_map(|(&pid, j)| match j.phase {
-            JobPhase::Pending(s)
-                if (pid == id || (j.req.wait_ms > 0 && q.len() < self.max_waiting))
-                    && static_ok(sm, j.req)
-                    && (cur.is_none_or(|c| s >= c) || st_q.contains(&pid)) =>
-            {
-                Some(pid)
-            }
-            _ => None,
-        }));
+        let mut pending: Vec<_> = pre
+            .iter()
+            .filter_map(|(&pid, j)| match j.phase {
+                JobPhase::Pending(seq)
+                    if j.req.wait_ms > 0
+                        && static_ok(sm, j.req)
+                        && (cur.is_none_or(|c| seq >= c) || st_q.contains(&pid)) =>
+                {
+                    Some((seq, pid))
+                }
+                _ => None,
+            })
+            .collect();
+        pending.sort_unstable();
+        let places = self.max_waiting.saturating_sub(q.len());
+        w.extend(pending.into_iter().take(places).map(|(_, pid)| pid));
+        if cur.is_some() && static_ok(sm, pj.req) {
+            w.push(id);
+        }
         let anc = self.anc_of(pre, &w);
         let (mut any_capped, mut mem_capped, mut blks) = (false, false, Vec::with_capacity(end));
         for &(eid, ebyp) in &q[..end] {
@@ -2979,6 +2988,22 @@ fn child_refused_by_full_queue_does_not_let_another_child_pass() {
         ConnId(6),
         ClientNotice::Rejected(JobId(6), "queue full")
     )));
+}
+
+#[test]
+fn pending_children_can_only_count_once_per_open_queue_place() {
+    let (mut d, s) = (driver_with(16, 2), pool(100 * MIB, 0));
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, None, 20 * MIB, 11, &s, 1_500);
+    d.wait_as(3, 50, 60_000, &s, 2_000, WaitBlockReason::Memory);
+    burn_bypass(&mut d, 4, &s, 2_500);
+    d.submit(5, req(5, Some(1), 60 * MIB, 0));
+    d.submit(7, req(7, Some(1), 90 * MIB, 60_000));
+    d.submit(6, req(6, Some(2), 90 * MIB, 60_000));
+    let fx = d.reply(s, 3_000);
+    assert!(saved(&fx, 5, Outcome::Deferred(WaitBlockReason::Queue)));
+    assert!(matches!(d.phase(7), JobPhase::Queued(_)));
+    assert!(rejected(&fx, 6, 6));
 }
 
 #[test]

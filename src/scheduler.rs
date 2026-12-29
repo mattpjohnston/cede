@@ -1261,27 +1261,38 @@ impl SchedulerState {
         eff: EffectiveLimits,
         cand: Option<JobId>,
     ) -> (BTreeSet<JobId>, (u128, u128), u64, u64) {
+        let eligible = |r: RunRequest| {
+            self.ensure_parent_active(r.parent).is_none()
+                && static_limits(s, eff, r.limit_bytes).can_ever_fit(r.requested_bytes)
+        };
+        // Give open queue places to feasible waiters in submission order.
+        // The current candidate can also start without a queue place.
+        let places = self.config.max_waiting.saturating_sub(self.queue.len());
+        let waiting = self
+            .pending_in_arrival_order()
+            .into_iter()
+            .filter_map(|(_, id)| {
+                let r = self.jobs[&id].req;
+                (r.wait_ms > 0 && eligible(r)).then_some(id)
+            });
+        let candidate = cand.filter(|id| eligible(self.jobs[id].req));
         let mut ids = BTreeSet::new();
-        for j in self.jobs.values() {
-            let r = j.req;
-            // Only the current request and requests that can still join the wait
-            // queue can leave a parent waiting.
-            let pend = matches!(j.phase, JobPhase::Pending(_))
-                && (Some(r.id) == cand
-                    || (r.wait_ms > 0 && self.queue.len() < self.config.max_waiting))
-                && self.ensure_parent_active(r.parent).is_none()
-                && static_limits(s, eff, r.limit_bytes).can_ever_fit(r.requested_bytes);
-            if matches!(j.phase, JobPhase::Queued(_)) || pend {
-                let mut cur = r.parent;
-                for _ in 0..=self.jobs.len() {
-                    let Some(p) = cur.and_then(|id| self.jobs.get(&id)) else {
-                        break;
-                    };
-                    if p.phase.holds_reservation() && !ids.insert(p.req.id) {
-                        break;
-                    }
-                    cur = p.req.parent;
+        for id in self
+            .queue
+            .iter()
+            .copied()
+            .chain(waiting.take(places))
+            .chain(candidate)
+        {
+            let mut cur = self.jobs[&id].req.parent;
+            for _ in 0..=self.jobs.len() {
+                let Some(p) = cur.and_then(|id| self.jobs.get(&id)) else {
+                    break;
+                };
+                if p.phase.holds_reservation() && !ids.insert(p.req.id) {
+                    break;
                 }
+                cur = p.req.parent;
             }
         }
         let mut other = 0u64;
@@ -1488,13 +1499,7 @@ impl SchedulerState {
         });
         self.queue.push_back(id);
     }
-    fn admit_new(
-        &mut self,
-        s: &Sample,
-        ef: EffectiveLimits,
-        t: u64,
-        fx: &mut Vec<Effect>,
-    ) -> (bool, bool) {
+    fn pending_in_arrival_order(&self) -> Vec<(u64, JobId)> {
         let mut pending: Vec<_> = self
             .jobs
             .values()
@@ -1504,8 +1509,17 @@ impl SchedulerState {
             })
             .collect();
         pending.sort_unstable();
+        pending
+    }
+    fn admit_new(
+        &mut self,
+        s: &Sample,
+        ef: EffectiveLimits,
+        t: u64,
+        fx: &mut Vec<Effect>,
+    ) -> (bool, bool) {
         let (mut admitted, mut resample) = (false, false);
-        for (_, id) in pending {
+        for (_, id) in self.pending_in_arrival_order() {
             let req = self.jobs[&id].req;
             if let Some(msg) = self.ensure_parent_active(req.parent) {
                 self.reject_pending(id, msg, fx);

@@ -106,8 +106,9 @@ not block one smaller job and a stream of smaller jobs cannot starve the large
 request. Zero-delta nested children covered by an active ancestor reservation
 can proceed without deadlocking behind unrelated queued requests. For children
 that need extra memory, Cede treats all reserving ancestors of waiting and
-arriving requests as one group. An arriving request without `--wait` or with
-no place in the wait queue counts only while Cede decides that request. An
+arriving requests as one group. When more requests can wait than the queue
+has room for, Cede counts only enough to fill the open places, in arrival
+order. Every request also counts while Cede decides that request. An
 earlier waiter holds back a child only if
 that waiter could start with nothing running in Cede except those ancestors.
 That check keeps current memory used outside Cede, any parent use above its
@@ -438,12 +439,17 @@ queue is empty, when only jobs held by their own working directory are left, or
 when another host hold begins. Requests that arrive during that two-second
 gap either queue or exit 75 with `outcome.reason` set to `busy` and `hold.kind`
 set to `pacing`. Host readings carry a monotonic timestamp taken before reading
-so an older sample never clears a hold set by a newer `status` reading. If a
-reading cannot be read, `status` and `doctor` say so and Cede carries on without
-that hold. Kernels without PSI still work. Filesystem probes run off the owner
-thread with a 500 ms timeout and a cap of 2 workers per prober. A probe keeps
-its place until the filesystem call returns. A second request for the same
-filesystem probe key returns an error while the probe is in progress.
+so an older sample never clears a hold set by a newer `status` reading. If Cede
+cannot read pressure, `status` and `doctor` report the error and Cede carries on
+without that pressure hold. Kernels without PSI still work.
+In the service, each filesystem has at most one probe worker. Cede takes the
+state directory's device number from the startup permission check and gets
+working directory device numbers when pinning those directories. Callers wait
+up to 500 ms for a shared result. A stuck call keeps its worker until it returns,
+and other filesystems can start their own probes, up to 256 workers in total.
+When a probe fails or times out, Cede uses the last successful reading for that
+filesystem if one exists, including any disk-space hold. `status` shows the
+state directory error alongside the last reading when it has both.
 `status` reports any active hold, its reading, and its level even when nothing
 is waiting.
 
