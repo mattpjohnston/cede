@@ -218,12 +218,12 @@ fn read_replies(
     client: &OwnedFd,
     pre_send: bool,
     stop: bool,
-    progress: &interrupt::Progress,
+    mut on_id: impl FnMut(Uuid),
     out: &mut impl Write,
 ) -> Result<u8> {
     let mut reply = vec![0; MAX_PACKET];
+    let mut receipt_id = None;
     loop {
-        let receipt_id = progress.id();
         let count = match rustix::io::read(client, &mut reply[..]) {
             Ok(count) => count,
             Err(rustix::io::Errno::INTR) => continue,
@@ -235,16 +235,17 @@ fn read_replies(
             [code] => return Ok(*code),
             message => {
                 let text = String::from_utf8_lossy(message);
-                if !pre_send && let Some(id) = parse_receipt_id(&text) {
-                    progress.set_id(id);
+                if !pre_send && receipt_id.is_none() {
+                    receipt_id = parse_receipt_id(&text);
+                    receipt_id.into_iter().for_each(&mut on_id);
                 }
-                if !progress.ctrl_c_speaks() {
-                    let _ = writeln!(out, "{text}");
-                }
+                let _ = writeln!(out, "{text}");
             }
         }
     }
 }
+
+const NOTHING_SENT: &str = "Stopped before sending the request. Nothing started.";
 
 pub fn submit(
     state: &Path,
@@ -255,13 +256,23 @@ pub fn submit(
     args: &[OsString],
 ) -> Result<u8> {
     let client = Arc::new(pre_delivery(socket())?);
-    let progress = Arc::new(interrupt::Progress::default());
-    let (stop, err) = (stop_on_disconnect, &mut io::stderr());
-    let ctrl_c = interrupt::watch(state.to_owned(), client.clone(), stop, progress.clone())
+    let ctrl_c = interrupt::watch(state.to_owned(), client.clone())
         .context("Cannot set up Ctrl-C handling. Nothing started.")?;
+    let pressed = Arc::clone(&ctrl_c.pressed);
+    let pressed = || pressed.load(Ordering::SeqCst);
     let addr = SocketAddrUnix::new(state.join(SOCKET))
         .context("Cannot reach the Cede service. Nothing started.")?;
-    net::connect(&client, &addr).context("Cannot reach the Cede service. Nothing started.")?;
+    // Connect in short steps, because Ctrl-C does not end a connect that waits.
+    let short = Some(Duration::from_millis(100));
+    pre_delivery(set_socket_timeout(&client, Timeout::Send, short))?;
+    while let Err(error) = net::connect(&client, &addr) {
+        if !matches!(error, rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) {
+            return Err(error).context("Cannot reach the Cede service. Nothing started.");
+        }
+        if pressed() {
+            return Ok(ctrl_c.leave(NOTHING_SENT));
+        }
+    }
     pre_delivery(peer_uid(&client))?;
     let (cgroup, start_ticks) = pre_delivery(Caller::current())?;
     let env = pre_delivery(CallerEnv::capture())?;
@@ -297,30 +308,27 @@ pub fn submit(
         control.push(SendAncillaryMessage::ScmRights(&fds)),
         "Cannot pass the command streams and environment to the Cede service. Nothing started."
     );
-    if progress.interrupted.load(Ordering::SeqCst) || progress.claimed.swap(true, Ordering::SeqCst)
-    {
-        // That thread ends this process once it has said that nothing started.
-        let _ = ctrl_c.map(thread::JoinHandle::join);
-        anyhow::bail!("Stopped before sending the request. Nothing started.");
+    // A signal after this check is no different from one just after the send.
+    if pressed() {
+        return Ok(ctrl_c.leave(NOTHING_SENT));
     }
     let packet = [IoSlice::new(&packet)];
     let sent = rustix::io::retry_on_intr(|| {
         net::sendmsg(&client, &packet, &mut control, SendFlags::NOSIGNAL)
     });
+    let (stop, err) = (stop_on_disconnect, &mut io::stderr());
     if let Err(error) = sent {
-        if !progress.finish() {
-            let _ = ctrl_c.map(thread::JoinHandle::join);
-        }
+        drop(ctrl_c.events);
         if matches!(
             error,
             rustix::io::Errno::PIPE | rustix::io::Errno::CONNRESET
         ) {
             // The service rejected or closed the socket before reading the request.
-            return read_replies(&client, true, stop, &progress, err);
+            return read_replies(&client, true, stop, |_| {}, err);
         }
         return Err(error).context("Cannot send the request to the Cede service. Nothing started.");
     }
-    progress.set_sent();
+    let _ = ctrl_c.events.send(interrupt::Event::Sent);
     // Release the client's stdin and stdout descriptors once the service owns
     // them so closing child pipes delivers EOF before the client exits.
     if let Err(error) = rustix::stdio::dup2_stdin(&null) {
@@ -337,10 +345,17 @@ pub fn submit(
     drop(env);
     // Diagnostics arrive before the one-byte exit status. Never resubmit if
     // the connection is lost after the request crossed the socket.
-    let result = read_replies(&client, false, stop, &progress, err);
-    if !progress.finish() {
-        // That thread ends this process once it has said what it knows.
-        let _ = ctrl_c.map(thread::JoinHandle::join);
+    let mut receipt_id = None;
+    let on_id = |id| {
+        receipt_id = Some(id);
+        let _ = ctrl_c.events.send(interrupt::Event::Id(id));
+    };
+    let result = read_replies(&client, false, stop, on_id, err);
+    if result.is_err() && pressed() {
+        return Ok(ctrl_c.leave(&receipt_id.map_or_else(
+            || "Disconnected before a job ID arrived, so the command may still run. Run cede status to check.".to_owned(),
+            |id| format!("Disconnected from job {id}. The service did not confirm that it was removed, so it may still run. Run cede inspect {id} to check, or cede cancel {id} to stop it."),
+        )));
     }
     result
 }
@@ -369,8 +384,7 @@ mod client_tests {
         }
         drop(server);
         let mut out = Vec::new();
-        let progress = interrupt::Progress::default();
-        let res = read_replies(&client, pre_send, false, &progress, &mut out);
+        let res = read_replies(&client, pre_send, false, |_| {}, &mut out);
         (res, String::from_utf8(out).unwrap())
     }
 

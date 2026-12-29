@@ -150,6 +150,10 @@ IDs.
   not open, another `cede serve` holding `owner.lock`, a service cgroup with its own memory limit instead of a
   bounded slice, a non-socket at `owner.sock`, and a socket path over the Linux
   Unix socket limit.
+- `130`: Ctrl-C ended `run --service` before the service gave a final answer.
+  The job may still run, unless Cede says that nothing started. If an answer
+  arrives first, its own code applies, such as `1` for a job that Ctrl-C removed
+  from the queue.
 - Child exit code (`0` to `255`) or `128 + signal`: The command started and
   finished with that status or signal. Retry with a higher `--limit-mib` only
   when `termination.cause` is `job_limit`.
@@ -291,10 +295,10 @@ never records a job that finishes on its own as stopped on disconnect. Without
 `--stop-on-disconnect`, a client disconnect leaves the job running.
 
 Ctrl-C while a job waits removes it from the queue, because it never started.
-Once the job starts, Ctrl-C disconnects the client and prints the job ID. If
-you press Ctrl-C before the job ID arrives, the client waits up to 3 seconds
-for it. If no ID arrives, the job may still run, and `cede status` shows it. A
-second Ctrl-C ends the client at once.
+A job that has started keeps running, and the client leaves without waiting for
+it. After Ctrl-C the client waits a few seconds for the service's answer. If
+none arrives, it says that the job may still run and how to check. A second
+Ctrl-C ends the client at once.
 
 The client and `cede serve` must be the same build for Ctrl-C to remove a
 waiting job, and for the last line that explains a command's own exit 75. After

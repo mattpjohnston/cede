@@ -3697,7 +3697,7 @@ for sig in TERM INT KILL; do
     ' >/dev/null
   }
   wait_for disc_done
-  test "$sig" != INT || grep -F 'Cede asked the service to stop it.' "disc-$sig.err" >/dev/null
+  test "$sig" != INT || grep -F "Disconnected from job $disc_id." "disc-$sig.err" >/dev/null
   "$bin" inspect "$disc_id" | grep -F 'Cede told this job to stop because its client disconnected.' >/dev/null
   if "$bin" inspect "$disc_id" | grep -F 'owner cancelled' >/dev/null; then exit 1; fi
   "$bin" explain "$disc_id" --json | jq -e '.stopped_on_disconnect == true and .termination == null' >/dev/null
@@ -3803,41 +3803,9 @@ kill -INT "$client"
 rc=0
 wait "$client" || rc=$?
 client=''
-test "$rc" = 130
-test "$(tail -n 1 int-wait.err)" = "cede: Removed job $int_id from the queue. It never started."
-"$bin" inspect "$int_id" --json | jq -e '.outcome == {kind:"cancelled"} and .stopped_on_disconnect == null' >/dev/null
-
-# Ctrl-C before the service answers still removes the job once its ID arrives.
-# A client that waited 3 seconds may give up, so a slow attempt runs again.
-int_sent() {
-  test "$(readlink "/proc/$client/fd/0")" = /dev/null
-}
-int_taken() {
-  local pending
-  pending=$(awk '/^ShdPnd:/ {print $2}' "/proc/$client/status")
-  ((!(16#$pending & 2)))
-}
-for attempt in 1 2 3 4 5; do
-  kill -STOP "$owner"
-  # The client swaps its input for /dev/null once it has sent the request.
-  start_client_with_int "$bin" run --service --need-mib 80 --wait 30s -- touch "$state/disc-q-unexpected" </dev/zero 2>int-late.err &
-  client=$!
-  wait_for int_sent
-  int_start=$SECONDS
-  kill -INT "$client"
-  wait_for int_taken
-  kill -CONT "$owner"
-  rc=0
-  wait "$client" || rc=$?
-  client=''
-  test "$rc" = 130
-  if grep -q 'It never started\.$' int-late.err; then break; fi
-  test $((SECONDS - int_start)) -ge 3
-  test "$attempt" -lt 5
-  "$bin" status --json | jq -r '.workloads[] | select(.state == "queued").id' | xargs -r -n 1 "$bin" cancel
-done
-int_id=$(awk '/^cede: receipt / {print $3}' int-late.err)
-test "$(tail -n 1 int-late.err)" = "cede: Removed job $int_id from the queue. It never started."
+test "$rc" = 1
+grep -Fx 'The command did not start. Cede cancelled the queued request before it started.' int-wait.err >/dev/null
+if grep -F 'may still run' int-wait.err; then exit 1; fi
 "$bin" inspect "$int_id" --json | jq -e '.outcome == {kind:"cancelled"} and .stopped_on_disconnect == null' >/dev/null
 touch disc-q-hold-rel
 wait "$r1"
@@ -3859,11 +3827,15 @@ for sig in TERM INT KILL; do
   nf_id=$(awk '/^cede: receipt / {print $3}' "disc-noflag-$sig.err")
   nf_pid=$(<"disc-noflag-$sig.pid")
   kill "-$sig" "$client"
-  wait "$client" 2>/dev/null || true
+  rc=0
+  wait "$client" 2>/dev/null || rc=$?
   client=''
   sleep 0.15
   kill -0 "$nf_pid"
-  test "$sig" != INT || grep -F "Disconnected from job $nf_id. It carries on in the service." "disc-noflag-$sig.err" >/dev/null
+  if test "$sig" = INT; then
+    test "$rc" = 130
+    grep -F "Disconnected from job $nf_id." "disc-noflag-$sig.err" >/dev/null
+  fi
   "$bin" inspect "$nf_id" --json | jq -e '.view.state == "running"' >/dev/null
   touch disc-noflag-rel
   nf_done() {

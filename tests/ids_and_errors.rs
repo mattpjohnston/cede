@@ -91,9 +91,9 @@ mod linux {
     use rustix::net::sockopt::{Timeout, set_socket_timeout};
     use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
     use std::{
-        io::{PipeReader, PipeWriter, Read, Write, pipe},
+        io::{PipeReader, Read, Write, pipe},
         os::{fd::OwnedFd, unix::process::ExitStatusExt},
-        process::{Child, Stdio},
+        process::{Child, ExitStatus, Stdio},
         thread::{self, sleep},
         time::{Duration, Instant},
     };
@@ -234,11 +234,15 @@ mod linux {
         assert!(text.contains("Add --service"), "{text}");
     }
 
-    fn client(state: &Path, sigint: &str, stderr: impl Into<Stdio>) -> Child {
+    /// The debug build takes the client's own time limit from here, so that no
+    /// test depends on how fast this machine is.
+    const NO_LIMIT: &str = "600000";
+
+    fn client(state: &Path, sigint: &str, limit_ms: &str, stderr: impl Into<Stdio>) -> Child {
         Command::new("env")
             .env("XDG_STATE_HOME", state)
+            .env("CEDE_TEST_CTRL_C_MS", limit_ms)
             .args([sigint, BIN, "run", "--service", "--need-mib", "1"])
-            .arg("--stop-on-disconnect")
             .args(["--", "true"])
             .stderr(stderr)
             .spawn()
@@ -250,22 +254,117 @@ mod linux {
         rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
     }
 
-    fn stderr_pipe(full: bool) -> (PipeReader, PipeWriter) {
-        let (reader, mut writer) = pipe().unwrap();
-        if full {
-            let flags = fcntl_getfl(&writer).unwrap();
-            fcntl_setfl(&writer, flags | OFlags::NONBLOCK).unwrap();
-            while writer.write(b"x").is_ok() {}
-            fcntl_setfl(&writer, flags).unwrap();
-        }
-        (reader, writer)
-    }
-
     /// Whether SIGINT is in this mask in the child's /proc status.
     fn has_sigint(child: &Child, mask: &str) -> bool {
         let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
         let bits = status.split_once(mask).unwrap().1[..17].trim().to_owned();
         u64::from_str_radix(&bits, 16).unwrap() & 2 != 0
+    }
+
+    /// How often the client's Ctrl-C thread has gone to sleep. None while it is
+    /// awake, and `u64::MAX` once it is gone.
+    fn sleeps(child: &Child) -> Option<u64> {
+        let main = child.id().to_string();
+        let mut tasks = std::fs::read_dir(format!("/proc/{main}/task")).unwrap();
+        let task = tasks.find_map(|task| task.ok().filter(|task| *task.file_name() != *main));
+        let status = task.and_then(|t| std::fs::read_to_string(t.path().join("status")).ok());
+        let Some(status) = status else {
+            return Some(u64::MAX);
+        };
+        let count = status.split_once("\nvoluntary_ctxt_switches:").unwrap().1;
+        let count = count.lines().next().unwrap().trim().parse().unwrap();
+        status.contains("State:\tS").then_some(count)
+    }
+
+    /// A client that has sent its request, and the fake service's end of it.
+    struct Waiting {
+        state: tempfile::TempDir,
+        listener: OwnedFd,
+        run: OwnedFd,
+        child: Child,
+        stderr: PipeReader,
+    }
+
+    impl Waiting {
+        fn start(limit_ms: &str, full_pipe: bool) -> Self {
+            let state = tempfile::tempdir().unwrap();
+            let listener = listen(state.path());
+            let (stderr, mut writer) = pipe().unwrap();
+            if full_pipe {
+                let flags = fcntl_getfl(&writer).unwrap();
+                fcntl_setfl(&writer, flags | OFlags::NONBLOCK).unwrap();
+                while writer.write(b"x").is_ok() {}
+                fcntl_setfl(&writer, flags).unwrap();
+            }
+            let child = client(state.path(), "--default-signal=INT", limit_ms, writer);
+            let (run, _) = take_request(&listener);
+            Self {
+                state,
+                listener,
+                run,
+                child,
+                stderr,
+            }
+        }
+
+        /// Press Ctrl-C once, and return when the client has acted on it and
+        /// waits again, or has ended.
+        fn press_ctrl_c(&self) {
+            let mut before = None;
+            wait_until(|| {
+                before = sleeps(&self.child);
+                before.is_some()
+            });
+            interrupt(&self.child);
+            wait_until(|| sleeps(&self.child) > before);
+        }
+
+        fn send(&self, reply: &[u8]) {
+            // This fails if a wrong client has already gone.
+            let _ = net::send(&self.run, reply, net::SendFlags::NOSIGNAL);
+        }
+
+        /// The client asks the service to take the job out of the queue.
+        fn answer_removal(&self, reply: &str) {
+            let (conn, request) = take_request(&self.listener);
+            assert!(request.contains("CancelWaiting") && request.contains(LOST));
+            net::send(&conn, reply.as_bytes(), net::SendFlags::NOSIGNAL).unwrap();
+        }
+
+        fn end(mut self) -> (ExitStatus, String) {
+            wait_until(|| self.child.try_wait().unwrap().is_some());
+            let text = read_up_to(&mut self.stderr, usize::MAX);
+            drop(self.state);
+            (self.child.wait().unwrap(), text)
+        }
+    }
+
+    #[test]
+    fn ctrl_c_before_the_request_is_sent_starts_nothing() {
+        let state = tempfile::tempdir().unwrap();
+        let listener = listen(state.path());
+        let address = SocketAddrUnix::new(state.path().join("cede/owner.sock")).unwrap();
+        // Fill the queue of connections, so the client waits to connect.
+        let mut queued = Vec::new();
+        loop {
+            let (unix, packets) = (AddressFamily::UNIX, SocketType::SEQPACKET);
+            let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+            let socket = net::socket_with(unix, packets, flags, None).unwrap();
+            if net::connect(&socket, &address).is_err() {
+                break;
+            }
+            queued.push(socket);
+        }
+        let (mut stderr, writer) = pipe().unwrap();
+        let mut child = client(state.path(), "--default-signal=INT", NO_LIMIT, writer);
+        wait_until(|| has_sigint(&child, "SigCgt:"));
+        interrupt(&child);
+        let text = read_up_to(&mut stderr, usize::MAX);
+        assert_eq!(text.matches("Nothing started.").count(), 1, "{text}");
+        wait_until(|| child.try_wait().unwrap().is_some());
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+        drop(queued);
+        assert_no_request(&listener);
     }
 
     /// Call this once every client has ended.
@@ -279,147 +378,74 @@ mod linux {
     }
 
     #[test]
-    fn ctrl_c_before_the_request_is_sent_starts_nothing() {
-        // With a full pipe, the Ctrl-C message holds the client open for a while,
-        // and the request must not go out in that time.
-        for full in [false, true] {
-            let state = tempfile::tempdir().unwrap();
-            let listener = listen(state.path());
-            let address = SocketAddrUnix::new(state.path().join("cede/owner.sock")).unwrap();
-            // Fill the queue of connections, so the client waits to connect.
-            let mut queued = Vec::new();
-            loop {
-                let (unix, packets) = (AddressFamily::UNIX, SocketType::SEQPACKET);
-                let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
-                let socket = net::socket_with(unix, packets, flags, None).unwrap();
-                if net::connect(&socket, &address).is_err() {
-                    break;
-                }
-                queued.push(socket);
-            }
-            let (mut reader, writer) = stderr_pipe(full);
-            let mut child = client(state.path(), "--default-signal=INT", writer);
-            wait_until(|| has_sigint(&child, "SigCgt:"));
-            interrupt(&child);
-            if full {
-                wait_until(|| !has_sigint(&child, "ShdPnd:"));
-                // Let the client connect and carry on.
-                queued.push(net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap());
-            } else {
-                let text = read_up_to(&mut reader, usize::MAX);
-                assert!(text.contains("Nothing started."), "{text}");
-            }
-            wait_until(|| child.try_wait().unwrap().is_some());
-            assert_eq!(child.wait().unwrap().signal(), Some(2));
-            drop(queued);
-            assert_no_request(&listener);
-        }
-    }
-
-    /// Press Ctrl-C while the service holds a job. The client must end by itself.
-    fn press_ctrl_c(full_pipe: bool, reply: Option<&str>) -> String {
-        let state = tempfile::tempdir().unwrap();
-        let listener = listen(state.path());
-        let (mut reader, writer) = stderr_pipe(full_pipe);
-        let mut child = client(state.path(), "--default-signal=INT", writer);
+    fn ctrl_c_removes_a_job_whose_id_arrives_late() {
+        let client = Waiting::start(NO_LIMIT, false);
+        client.press_ctrl_c();
         let id_line = format!("cede: receipt {LOST}");
-        let run = answer(&listener, &id_line);
-        if full_pipe {
-            wait_until(|| has_sigint(&child, "SigCgt:"));
-        } else {
-            // The client prints its job ID only after it handles Ctrl-C.
-            read_up_to(&mut reader, id_line.len() + 1);
-        }
-        interrupt(&child);
-        // The client reads a reply until the service closes the connection.
-        if let Some(reply) = reply {
-            drop(answer(&listener, reply));
-        }
-        wait_until(|| child.try_wait().unwrap().is_some());
-        assert_eq!(child.wait().unwrap().signal(), Some(2));
-        drop(run);
-        read_up_to(&mut reader, usize::MAX)
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Then {
-        SendTheId,
-        PressAgain,
-        SayNothing,
-    }
-
-    /// Press Ctrl-C while the service holds back its answer. Returns what the
-    /// client printed, and whether it asked to remove the job.
-    fn press_ctrl_c_before_the_id(then: Then) -> (String, bool) {
-        // The client may give up after this long. If this machine was that slow,
-        // the attempt proves nothing, so try again.
-        const CLIENT_LIMIT: Duration = Duration::from_secs(3);
-        for _ in 0..5 {
-            let state = tempfile::tempdir().unwrap();
-            let listener = listen(state.path());
-            let (mut reader, writer) = stderr_pipe(false);
-            let mut child = client(state.path(), "--default-signal=INT", writer);
-            let (run, _) = take_request(&listener);
-            let pressed = Instant::now();
-            interrupt(&child);
-            wait_until(|| !has_sigint(&child, "ShdPnd:"));
-            if then == Then::SendTheId {
-                let id_line = format!("cede: receipt {LOST}");
-                // This fails if the client has already gone.
-                let _ = net::send(&run, id_line.as_bytes(), net::SendFlags::NOSIGNAL);
-            }
-            let mut asked = false;
-            wait_until(|| {
-                if then == Then::PressAgain {
-                    interrupt(&child);
-                }
-                let mut ready = [PollFd::new(&listener, PollFlags::IN)];
-                if !asked && poll(&mut ready, Some(&Timespec::default())) == Ok(1) {
-                    let (conn, request) = take_request(&listener);
-                    asked = request.contains("CancelWaiting") && request.contains(LOST);
-                    let removed = live_view(&json!({"state": "cancelled"}));
-                    net::send(&conn, removed.as_bytes(), net::SendFlags::NOSIGNAL).unwrap();
-                }
-                child.try_wait().unwrap().is_some()
-            });
-            let slow = pressed.elapsed() >= CLIENT_LIMIT;
-            assert_eq!(child.wait().unwrap().signal(), Some(2));
-            if then == Then::SayNothing || !slow {
-                return (read_up_to(&mut reader, usize::MAX), asked);
-            }
-        }
-        panic!("this machine was too slow in every attempt");
+        client.send(id_line.as_bytes());
+        client.answer_removal(r#"{"Inspect":null}"#);
+        client.send(b"The command did not start.");
+        client.send(&[1]);
+        let (status, text) = client.end();
+        assert_eq!(text, format!("{id_line}\nThe command did not start.\n"));
+        assert_eq!(status.code(), Some(1));
     }
 
     #[test]
-    fn ctrl_c_waits_for_a_late_job_id_and_removes_the_job() {
-        let (text, asked) = press_ctrl_c_before_the_id(Then::SendTheId);
-        assert!(asked, "{text}");
-        let removed = format!("Removed job {LOST} from the queue. It never started.");
-        assert!(text.contains(&removed), "{text}");
+    fn a_refusal_after_ctrl_c_is_the_only_closing_message() {
+        let client = Waiting::start(NO_LIMIT, false);
+        client.press_ctrl_c();
+        let refusal = format!("cede: receipt {LOST}\nThe command did not start.");
+        client.send(refusal.as_bytes());
+        // The job is already gone, so the service cannot remove it.
+        client.answer_removal(r#"{"Error":"Job is not active in this service."}"#);
+        client.send(&[75]);
+        let (status, text) = client.end();
+        assert_eq!(text, format!("{refusal}\n"));
+        assert_eq!(status.code(), Some(75));
+    }
+
+    #[test]
+    fn ctrl_c_leaves_a_started_job_without_waiting() {
+        let client = Waiting::start(NO_LIMIT, false);
+        client.send(format!("cede: receipt {LOST}").as_bytes());
+        client.press_ctrl_c();
+        client.answer_removal(&live_view(&json!({"state": "running"})));
+        let (status, text) = client.end();
+        assert_eq!(text.matches("may still run").count(), 1, "{text}");
+        assert!(text.contains(&format!("cede inspect {LOST}")), "{text}");
+        assert_eq!(status.code(), Some(130));
     }
 
     #[test]
     fn ctrl_c_says_how_to_check_when_no_job_id_arrives() {
-        let (text, _) = press_ctrl_c_before_the_id(Then::SayNothing);
-        assert!(text.contains("may still run"), "{text}");
+        let client = Waiting::start("0", false);
+        client.press_ctrl_c();
+        let (status, text) = client.end();
+        assert_eq!(text.matches("may still run").count(), 1, "{text}");
         assert!(text.contains("cede status"), "{text}");
+        assert_eq!(status.code(), Some(130));
     }
 
     #[test]
-    fn a_second_ctrl_c_does_not_wait_for_the_job_id() {
-        let (text, _) = press_ctrl_c_before_the_id(Then::PressAgain);
-        assert_eq!(text, "");
+    fn a_second_ctrl_c_ends_the_client_with_no_message() {
+        let mut client = Waiting::start(NO_LIMIT, false);
+        client.press_ctrl_c();
+        assert_eq!(client.child.try_wait().unwrap(), None);
+        interrupt(&client.child);
+        let (status, text) = client.end();
+        assert_eq!((status.signal(), text.as_str()), (Some(2), ""));
     }
 
     #[test]
-    fn ctrl_c_claims_no_stop_after_the_service_restarted() {
-        // The new service adopted the job, and never had this client's connection.
-        let running = live_view(&json!({"state": "running", "adopted": true}));
-        let text = press_ctrl_c(false, Some(&running));
-        assert!(text.contains("may still be running"), "{text}");
-        assert!(text.contains(&format!("cede inspect {LOST}")), "{text}");
-        assert!(!text.contains("asked the service"), "{text}");
+    fn ctrl_c_ends_the_client_while_nothing_reads_the_terminal() {
+        let mut client = Waiting::start(NO_LIMIT, true);
+        // The client is stuck as soon as it prints this.
+        client.send(format!("cede: receipt {LOST}").as_bytes());
+        interrupt(&client.child);
+        client.answer_removal(&live_view(&json!({"state": "running"})));
+        wait_until(|| client.child.try_wait().unwrap().is_some());
+        assert_eq!(client.child.wait().unwrap().code(), Some(130));
     }
 
     #[test]
@@ -442,25 +468,13 @@ mod linux {
     }
 
     #[test]
-    fn ctrl_c_claims_nothing_an_older_service_did_not_confirm() {
-        let text = press_ctrl_c(false, Some(r#"{"Error":"Invalid control request."}"#));
-        assert!(text.contains(LOST), "{text}");
-        assert!(text.contains("could not confirm"), "{text}");
-    }
-
-    #[test]
-    fn ctrl_c_exits_while_nothing_reads_the_terminal_or_answers() {
-        press_ctrl_c(true, None);
-    }
-
-    #[test]
     fn a_background_client_that_ignores_sigint_keeps_waiting() {
         let state = tempfile::tempdir().unwrap();
         let listener = listen(state.path());
-        let mut child = client(state.path(), "--ignore-signal=INT", Stdio::null());
+        let mut child = client(state.path(), "--ignore-signal=INT", "0", Stdio::null());
         let run = answer(&listener, &format!("cede: receipt {LOST}"));
+        assert!(has_sigint(&child, "SigIgn:"));
         interrupt(&child);
-        sleep(Duration::from_millis(100));
         net::send(&run, &[0], net::SendFlags::NOSIGNAL).unwrap();
         wait_until(|| child.try_wait().unwrap().is_some());
         assert_eq!(child.wait().unwrap().code(), Some(0));
