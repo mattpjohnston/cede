@@ -40,6 +40,12 @@ fn test_root() -> (PathBuf, Option<Value>) {
     (PathBuf::from("/"), None)
 }
 
+/// How long one reading may take. A test on a busy PC can allow more.
+fn budget(cfg: Option<&Value>) -> Duration {
+    let ms = cfg.and_then(|v| v.get("budget_ms")?.as_u64());
+    Duration::from_millis(ms.unwrap_or(200))
+}
+
 pub fn read_host_memory(workloads: &[WorkloadView]) -> HostMemoryReport {
     let scopes: HashSet<String> = workloads
         .iter()
@@ -55,20 +61,11 @@ pub fn read_host_memory(workloads: &[WorkloadView]) -> HostMemoryReport {
         .and_then(|v| v.get("root")?.as_str())
         .map_or(root, PathBuf::from);
     let ms = |k| cfg.as_ref().and_then(|v| v.get(k)?.as_u64());
-    let timeout_mode = cfg
-        .as_ref()
-        .and_then(|v| v.get("timeout")?.as_str())
-        .map(str::to_owned);
-    let budget = Duration::from_millis(ms("budget_ms").unwrap_or(200));
+    let budget = budget(cfg.as_ref());
     let delay = ms("delay_ms").unwrap_or(0);
     let (tx, rx) = mpsc::channel();
-    let mode = timeout_mode.clone();
     let ok = thread::Builder::new().spawn(move || {
-        let deadline = match mode.as_deref() {
-            Some("none") => None,
-            Some("inner") => Some(Instant::now()),
-            _ => Some(Instant::now() + budget * 4 / 5),
-        };
+        let deadline = Some(Instant::now() + budget * 4 / 5);
         if delay > 0 {
             thread::sleep(Duration::from_millis(delay));
         }
@@ -84,13 +81,7 @@ pub fn read_host_memory(workloads: &[WorkloadView]) -> HostMemoryReport {
         };
         let _ = tx.send(sc.collect());
     });
-    let received = match timeout_mode.as_deref() {
-        Some("none" | "inner") => {
-            ok.map(|_| rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected))
-        }
-        _ => ok.map(|_| rx.recv_timeout(budget)),
-    };
-    match received {
+    match ok.map(|_| rx.recv_timeout(budget)) {
         Ok(Ok(report)) => report,
         Ok(Err(mpsc::RecvTimeoutError::Timeout)) => HostMemoryReport {
             truncated: true,
@@ -314,10 +305,7 @@ fn scan_vms(
 
 pub(crate) fn read_vm_memory(cache: Option<&mut VmSizeCache>) -> Option<Box<VmMemory>> {
     let (root, cfg) = test_root();
-    let deadline = match cfg.as_ref().and_then(|v| v.get("timeout")?.as_str()) {
-        Some("none") => None,
-        _ => Some(Instant::now() + Duration::from_millis(100)),
-    };
+    let deadline = Some(Instant::now() + budget(cfg.as_ref()) / 2);
     let (vms, held_bytes, _) = scan_vms(&root, deadline, cache);
     let uncounted: Vec<_> = vms
         .iter()

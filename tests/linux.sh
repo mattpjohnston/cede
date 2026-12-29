@@ -496,7 +496,7 @@ imp_id=$(awk '/^cede: receipt / {print $3}' "$hsvc/imp.err")
   and .wait == null
   and .memory.binding_limit.kind == "memory_high"
 ' >/dev/null
-"$bin" status --json | jq -e 'all(.workloads[]; .state != "queued")' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 
 # Touch 36 MiB in the same scope: ~92 MiB remains below memory.max (128 MiB),
 # but only ~28 MiB remains below memory.high (64 MiB). A 40 MiB request must
@@ -788,7 +788,7 @@ grep -F 'Cede did not queue' "$svc_state/scoped-imp1.err" >/dev/null
 "$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-imp1.err")" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"} and .wait == null
 ' >/dev/null
-"$bin" status --json | jq -e 'all(.workloads[]; .state != "queued")' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 rc=0
 "$bin" run --service --need-mib 40 --limit-mib 32 --wait 10s -- touch "$state/unexpected" 2>"$svc_state/scoped-imp2.err" || rc=$?
 test "$rc" = 75
@@ -798,7 +798,7 @@ grep -F 'Cede did not queue' "$svc_state/scoped-imp2.err" >/dev/null
 "$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-imp2.err")" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"} and .wait == null
 ' >/dev/null
-"$bin" status --json | jq -e 'all(.workloads[]; .state != "queued")' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 
 # An impossible scoped request (--need-mib 40 --limit-mib 32) submitted while a
 # 40 MiB reservation also exhausts parent headroom must preserve the requested
@@ -820,7 +820,7 @@ scoped_imp_res_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-imp-re
   and .boundary.requested_limit_bytes == 33554432
   and .wait == null
 ' >/dev/null
-"$bin" status --json | jq -e 'all(.workloads[]; .state != "queued")' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 "$bin" explain "$scoped_imp_res_id" --json | jq -e '
   .next_step | contains("Lower --need-mib or raise the memory limit")
 ' >/dev/null
@@ -847,14 +847,14 @@ scoped_imp_busy_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-imp-b
 "$bin" inspect "$scoped_imp_busy_id" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"} and .boundary.kind == "created_scope" and .wait == null
 ' >/dev/null
-"$bin" status --json | jq -e 'all(.workloads[]; .state != "queued")' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 rc=0
 "$bin" run --service --need-mib 1 --limit-mib 32 --wait 10s -- echo "$over_64k" 2>"$svc_state/scoped-oversize.err" || rc=$?
 test "$rc" = 1
 if grep -Fq 'cede: queued ' "$svc_state/scoped-oversize.err"; then exit 1; fi
 grep -F 'exceeds 64 KiB' "$svc_state/scoped-oversize.err" >/dev/null
 if grep '^cede: receipt ' "$svc_state/scoped-oversize.err"; then exit 1; fi
-"$bin" status --json | jq -e 'all(.workloads[]; .state != "queued")' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 rc=0
 "$bin" run --service --need-mib 40 --limit-mib 32 -- true 2>"$svc_state/scoped-nowait-busy.err" || rc=$?
 test "$rc" = 75
@@ -1159,7 +1159,7 @@ test "$rc" = 1
 if grep -Fq 'cede: queued ' "$esc_state/escape.err"; then exit 1; fi
 grep -F 'without leaving the bounded cgroup' "$esc_state/escape.err" >/dev/null
 test ! -e "$state/unexpected"
-"$bin" status --json | jq -e 'all(.workloads[]; .state != "queued")' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 ESCAPESVC
 echo 'PASS: refused to escape a bounded caller scope into a sibling scope'
 
@@ -1275,6 +1275,7 @@ exit 1
 SH
 chmod +x "$state/fake-fail/systemd-run"
 rc=0
+fake_fail_start=$SECONDS
 systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
   --unit="$unit-fake-fail" -p RuntimeMaxSec=20s -- \
   env PATH="$state/fake-fail:$PATH" XDG_STATE_HOME="$state" \
@@ -1283,6 +1284,8 @@ test "$rc" != 0
 test -e "$state/fake-fail-ran"
 grep -F 'Cede could not create a verified Linux memory scope. Nothing started.' "$state/fake-fail.err" >/dev/null
 if grep -F 'in time.' "$state/fake-fail.err"; then exit 1; fi
+# Cede waits 10 s for a helper, so a whole wait takes at least 9 on this clock.
+((SECONDS - fake_fail_start < 9))
 test ! -e "$state/unexpected"
 
 # If a service job cannot create its scope, Cede refuses to start it.
@@ -1810,7 +1813,7 @@ vm_fake="$state/vm-fake"
 vm_state="$state/vm-state"
 mkdir -p "$vm_fake/proc/self" "$vm_fake/proc/7701" "$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-box.scope/libvirt/emulator" "$vm_state"
 printf 'MemTotal: 204800 kB\nMemAvailable: 122880 kB\n' >"$vm_fake/proc/meminfo"
-printf '{"timeout":"none"}\n' >"$vm_fake/test.json"
+printf '{"budget_ms":60000}\n' >"$vm_fake/test.json"
 printf 'anon %d\nshmem 0\n' "$((10 * 1024 * 1024))" >"$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-box.scope/memory.stat"
 printf '7701\n' >"$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-box.scope/libvirt/emulator/cgroup.procs"
 printf '%s\0' /usr/bin/qemu-system-x86_64 -m size=64M -object secret,data=VM_SECRET >"$vm_fake/proc/7701/cmdline"

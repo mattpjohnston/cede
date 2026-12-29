@@ -951,8 +951,15 @@ assert_held_while_alive() {
 # make the first round of signals slow enough to overlap the handler.
 rm -f td-handler.done td-handler.broken
 # shellcheck disable=SC2016 # The job shell expands these.
-start_td td-handler.pid td-handler.err --need-mib 40 -- sh -c '
-  trap "for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0 || touch td-handler.broken; done; touch td-handler.done; exit 0" TERM
+start_td td-handler.pid td-handler.err --need-mib 40 -- bash -c '
+  # Run commands for 0.2 s by the clock, however slowly each one starts.
+  finish() {
+    local end=$((${EPOCHREALTIME/[.,]/} + 200000))
+    while ((${EPOCHREALTIME/[.,]/} < end)); do sleep .01 || touch td-handler.broken; done
+    touch td-handler.done
+    exit 0
+  }
+  trap finish TERM
   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do sleep 300 & done
   echo "$$" >td-handler.pid
   wait'
@@ -1388,7 +1395,7 @@ impossible_id=$(awk '/^cede: receipt / {print $3}' impossible.err)
 "$bin" inspect "$impossible_id" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"} and .wait == null and .view.state == "deferred"
 ' >/dev/null
-"$bin" status --json | jq -e 'all(.workloads[]; .state != "queued")' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 wait_for service_idle
 
 rm -f direct-busy-ready direct-busy-release
@@ -1408,7 +1415,7 @@ impossible_busy_id=$(awk '/^cede: receipt / {print $3}' impossible-busy.err)
 "$bin" inspect "$impossible_busy_id" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"} and .wait == null and .view.state == "deferred"
 ' >/dev/null
-"$bin" status --json | jq -e 'all(.workloads[]; .state != "queued")' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 if "$bin" explain "$impossible_busy_id" --json | jq -e 'any(.enforced_limits[]; .high_bytes != null and .high_bytes < 135266304)' >/dev/null; then
   "$bin" explain "$impossible_busy_id" | grep -F 'Lower --need-mib or raise memory.high' >/dev/null
 else
@@ -4520,7 +4527,7 @@ vm_fake="$state/svc-vm-fake"
 vm_scope="$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-win.scope"
 mkdir -p "$vm_fake/proc/7702" "$vm_scope/libvirt/emulator"
 printf 'MemTotal: 204800 kB\nMemAvailable: 122880 kB\n' >"$vm_fake/proc/meminfo"
-printf '{"timeout":"none"}\n' >"$vm_fake/test.json"
+printf '{"budget_ms":60000}\n' >"$vm_fake/test.json"
 printf 'anon %d\nshmem 0\n' "$((10 * 1024 * 1024))" >"$vm_scope/memory.stat"
 printf '7702\n' >"$vm_scope/libvirt/emulator/cgroup.procs"
 printf '%s\0' /usr/bin/qemu-system-x86_64 -m 64M >"$vm_fake/proc/7702/cmdline"
