@@ -445,6 +445,24 @@ fn run_cede(state: &std::path::Path, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn missing_receipt_explains_what_can_happen_to_a_waiting_job() {
+    let state = tempdir().unwrap();
+    let out = run_cede_with_timeout(
+        state.path(),
+        &["inspect", ID, "--json"],
+        Duration::from_secs(5),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    let error = report["error"].as_str().unwrap();
+    assert!(
+        error.contains("may never have started") && error.contains("cede status"),
+        "{error}"
+    );
+}
+
+#[test]
 fn inspect_and_explain_distinguish_deferred_and_launch_failed_states() {
     let state = tempdir().unwrap();
     let dir = state.path().join("cede");
@@ -4099,6 +4117,44 @@ fn damaged_receipt_errors_escape_terminal_controls_on_stderr() {
         assert!(!stderr.contains(['\x1b', '\r', '\u{202e}']), "{stderr:?}");
         assert!(stderr.contains(r"\u{1b}[31m\r\u{202e}café"), "{stderr:?}");
     }
+}
+
+#[test]
+fn status_limits_receipts_by_bytes_before_rendering() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    for number in (1..=5).rev() {
+        let id = format!("70000000-0000-4000-8000-{number:012}");
+        write_offline_receipt(
+            &dir,
+            &id,
+            1_700_000_000_000 + number,
+            16 << 20,
+            &serde_json::json!({"kind": "uncollected"}),
+        );
+        let path = dir.join(format!("{id}.json"));
+        let mut receipt = std::fs::read(&path).unwrap();
+        receipt.resize(900 << 10, b' ');
+        std::fs::write(path, receipt).unwrap();
+    }
+    let out = run_cede_with_timeout(state.path(), &["status", "--json"], Duration::from_secs(10));
+    assert!(out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: Vec<_> = report["workloads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(report["omitted_unresolved_receipts"], 1);
+    assert_eq!(
+        ids,
+        (2..=5)
+            .rev()
+            .map(|n| format!("70000000-0000-4000-8000-{n:012}"))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

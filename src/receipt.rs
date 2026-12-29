@@ -19,6 +19,7 @@ use uuid::Uuid;
 pub const MAX_RECEIPTS: usize = 256;
 pub const MAX_STATUS_UNRESOLVED: usize = MAX_RECEIPTS;
 pub const MAX_RECEIPT_BYTES: u64 = 1024 * 1024;
+const MAX_SCAN_RECEIPT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SCAN_ERRORS: usize = 10;
 const MAX_SCAN_ERROR_CHARS: usize = 300;
 const SCAN_ERROR_HEAD_CHARS: usize = 120;
@@ -228,10 +229,14 @@ pub fn read_regular_receipt_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 pub fn read_receipt_file_if_present(path: &Path, id: Uuid) -> Result<Option<Receipt>> {
+    Ok(read_sized_receipt(path, id)?.map(|(receipt, _)| receipt))
+}
+
+fn read_sized_receipt(path: &Path, id: Uuid) -> Result<Option<(Receipt, usize)>> {
     let Some(bytes) = read_regular_receipt_bytes(path)? else {
         return Ok(None);
     };
-    Ok(Some(parse_receipt_file(path, id, &bytes)?))
+    Ok(Some((parse_receipt_file(path, id, &bytes)?, bytes.len())))
 }
 
 const MIB: u64 = 1024 * 1024;
@@ -424,19 +429,36 @@ fn newest_first(receipt: &Receipt) -> ReceiptOrder {
     )
 }
 
-fn keep_latest(
-    receipts: &mut BTreeMap<ReceiptOrder, Receipt>,
-    limit: usize,
-    saved: Receipt,
-) -> Option<Uuid> {
-    if limit == 0 {
-        return Some(saved.id);
+#[derive(Default)]
+struct LatestReceipts {
+    receipts: BTreeMap<ReceiptOrder, (Receipt, usize)>,
+    bytes: usize,
+    cutoff: Option<ReceiptOrder>,
+}
+
+impl LatestReceipts {
+    fn keep(&mut self, saved: Receipt, bytes: usize, limit: usize, mut omit: impl FnMut(Uuid)) {
+        let order = newest_first(&saved);
+        if limit == 0 || self.cutoff.is_some_and(|cutoff| order >= cutoff) {
+            omit(saved.id);
+            return;
+        }
+        self.receipts.insert(order, (saved, bytes));
+        self.bytes += bytes;
+        while self.receipts.len() > limit || self.bytes > MAX_SCAN_RECEIPT_BYTES {
+            let (order, (receipt, bytes)) = self.receipts.pop_last().expect("over budget");
+            // Keep the newest prefix even when files are read out of order.
+            self.cutoff = Some(order);
+            self.bytes -= bytes;
+            omit(receipt.id);
+        }
     }
-    receipts.insert(newest_first(&saved), saved);
-    if receipts.len() > limit {
-        receipts.pop_last().map(|(_, receipt)| receipt.id)
-    } else {
-        None
+
+    fn into_receipts(self) -> Vec<Receipt> {
+        self.receipts
+            .into_values()
+            .map(|(receipt, _)| receipt)
+            .collect()
     }
 }
 
@@ -446,21 +468,23 @@ pub fn scan_status_receipts(
     recent_limit: usize,
     exclude: impl Fn(&Uuid) -> bool,
 ) -> ReceiptScan {
-    let (mut unresolved, mut resolved) = (BTreeMap::new(), BTreeMap::new());
+    let (mut unresolved, mut resolved) = (LatestReceipts::default(), LatestReceipts::default());
     let mut omitted_unresolved = Vec::new();
-    let error = scan_receipts(state, |saved| {
+    let error = scan_receipts(state, |saved, bytes| {
         if !exclude(&saved.id) {
             if matches!(saved.outcome, Outcome::Uncollected) {
-                omitted_unresolved.extend(keep_latest(&mut unresolved, unresolved_limit, saved));
+                unresolved.keep(saved, bytes, unresolved_limit, |id| {
+                    omitted_unresolved.push(id);
+                });
             } else {
-                let _ = keep_latest(&mut resolved, recent_limit, saved);
+                resolved.keep(saved, bytes, recent_limit, |_| {});
             }
         }
     });
     ReceiptScan {
         omitted_unresolved,
-        unresolved: unresolved.into_values().collect(),
-        resolved: resolved.into_values().collect(),
+        unresolved: unresolved.into_receipts(),
+        resolved: resolved.into_receipts(),
         ok: error.is_none(),
         error,
     }
@@ -468,7 +492,7 @@ pub fn scan_status_receipts(
 
 pub fn scan_unresolved_ids(state: &Path) -> (Vec<Uuid>, Option<String>) {
     let mut keys = Vec::new();
-    let error = scan_receipts(state, |saved| {
+    let error = scan_receipts(state, |saved, _| {
         if matches!(saved.outcome, Outcome::Uncollected) {
             keys.push(newest_first(&saved));
         }
@@ -477,7 +501,7 @@ pub fn scan_unresolved_ids(state: &Path) -> (Vec<Uuid>, Option<String>) {
     (keys.into_iter().map(|(_, _, id)| id).collect(), error)
 }
 
-fn scan_receipts(state: &Path, mut visit: impl FnMut(Receipt)) -> Option<String> {
+fn scan_receipts(state: &Path, mut visit: impl FnMut(Receipt, usize)) -> Option<String> {
     match state.symlink_metadata() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(error) => return Some(format!("{error}")),
@@ -507,8 +531,8 @@ fn scan_receipts(state: &Path, mut visit: impl FnMut(Receipt)) -> Option<String>
         }
     }
     for (_, path, id) in listing.files {
-        match read_receipt_file_if_present(&path, id) {
-            Ok(Some(saved)) => visit(saved),
+        match read_sized_receipt(&path, id) {
+            Ok(Some((saved, bytes))) => visit(saved, bytes),
             Ok(None) => {}
             Err(error) => {
                 if error.is::<UnsupportedSchema>() || error.is::<NonRegularReceipt>() {

@@ -8,12 +8,13 @@ use super::{
     sampler::to_scheduler_sample,
 };
 use crate::{
-    linux::{MemorySample, cgroup::JobCgroup, current_cgroup_path},
+    linux::{MemorySample, cgroup::JobCgroup, current_cgroup_path, host::DiskProber},
     receipt::{
-        Boundary, GroupLimit, Memory, Outcome as ReceiptOutcome, Reason, Reserved, WaitReason,
-        WaitResolution,
+        Boundary, GroupLimit, HoldRecord, Memory, Outcome as ReceiptOutcome, Reason, Reserved,
+        WaitReason, WaitResolution,
     },
 };
+use cede::DiskSpace;
 use cede::scheduler::{
     ClientNotice, ConnId, DEFAULT_MAX_RUNNING, JobId, QueryKind, ReplyId, SavePhase, ScopeInfo,
 };
@@ -26,6 +27,7 @@ use std::{
     fs,
     num::NonZeroU64,
     os::fd::OwnedFd,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -80,7 +82,7 @@ pub(super) fn start_mock_runtime() -> MockRuntime {
         state_dir: PathBuf::from("/tmp"),
         owner_tx,
         sampler_tx,
-        disk_prober: Arc::new(crate::linux::host::DiskProber::new()),
+        disk_prober: Arc::new(DiskProber::new(None)),
         health,
         vm_cache: Arc::new(Mutex::new(crate::linux::host_memory::VmSizeCache::new())),
         guard: None,
@@ -94,6 +96,95 @@ pub(super) fn start_mock_runtime() -> MockRuntime {
         sampler_rx,
         owner_thread_id,
         cleanup_test,
+    }
+}
+
+#[test]
+fn overlapping_status_calls_share_a_healthy_disk_reading() {
+    status_during_disk_check(false);
+}
+
+#[test]
+fn overlapping_status_calls_keep_a_disk_hold_when_the_check_times_out() {
+    status_during_disk_check(true);
+}
+
+fn status_during_disk_check(low: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mock = start_mock_runtime();
+    mock.runtime.state_dir = dir.path().to_owned();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let first = AtomicBool::new(true);
+    let disk = DiskSpace {
+        available_bytes: if low { 1 } else { 50 * 1024 * MIB },
+        total_bytes: 100 * 1024 * MIB,
+    };
+    mock.runtime.disk_prober = Arc::new(DiskProber::with_reader(
+        Some(dir.path().metadata().unwrap().dev()),
+        Arc::new(move |_| {
+            if !first.swap(false, std::sync::atomic::Ordering::Relaxed) || !low {
+                let _ = started_tx.send(());
+                let _ = release_rx.lock().unwrap().recv_timeout(TIMEOUT);
+            }
+            Ok(disk)
+        }),
+        Duration::from_millis(750),
+    ));
+    let snapshot = || mock.runtime.snapshot("test-host", 1000, 1_000).unwrap();
+    let disk_hold = |status: super::RuntimeStatus| {
+        status.holds.into_iter().find(|hold| {
+            matches!(
+                hold,
+                HoldRecord::DiskSpace {
+                    target: crate::receipt::DiskTarget::StateDir,
+                    ..
+                }
+            )
+        })
+    };
+    let initial_hold = if low { disk_hold(snapshot()) } else { None };
+    let statuses = thread::scope(|scope| {
+        let a = scope.spawn(snapshot);
+        started_rx.recv_timeout(TIMEOUT).unwrap();
+        let (enter_tx, enter_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        scope.spawn(move || {
+            enter_tx.send(()).unwrap();
+            done_tx.send(snapshot()).unwrap();
+        });
+        enter_rx.recv_timeout(TIMEOUT).unwrap();
+        let b = if low {
+            done_rx.recv_timeout(TIMEOUT).unwrap()
+        } else {
+            let early = done_rx.recv_timeout(Duration::from_millis(100)).ok();
+            let duplicate = started_rx.try_recv().is_ok();
+            drop(release_tx);
+            assert!(!duplicate, "duplicate filesystem worker");
+            early.unwrap_or_else(|| done_rx.recv_timeout(TIMEOUT).unwrap())
+        };
+        [a.join().unwrap(), b]
+    });
+    mock.runtime.request_stop();
+    assert_eq!(initial_hold.is_some(), low);
+    for status in statuses {
+        let checks = status.host_checks.as_ref().unwrap();
+        assert_eq!(
+            checks.state_disk_available_bytes,
+            Some(disk.available_bytes)
+        );
+        assert_eq!(
+            checks.state_disk_error.as_deref(),
+            low.then_some("Filesystem check timed out.")
+        );
+        assert_eq!(disk_hold(status), initial_hold);
+    }
+    if low {
+        assert!(
+            started_rx.try_recv().is_err(),
+            "duplicate filesystem worker"
+        );
     }
 }
 
@@ -698,7 +789,8 @@ fn views_stay_stale_on_owner_and_refresh_on_caller_thread() {
 #[test]
 fn owner_thread_death_wakes_shutdown_fd_fails_clients_and_refuses_new_work() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let runtime = Runtime::start(dir.path().to_path_buf(), Vec::new(), None, 16).expect("runtime");
+    let dev = dir.path().metadata().unwrap().dev();
+    let runtime = Runtime::start(dir.path(), dev, Vec::new(), None, 16).expect("runtime");
     let uuid = Uuid::new_v4();
     let (_, job_rx) = submit_job(&runtime.owner_tx, 1, uuid, 16, 0, "/user.slice/test.slice");
 
@@ -734,7 +826,8 @@ fn owner_thread_death_wakes_shutdown_fd_fails_clients_and_refuses_new_work() {
 #[test]
 fn sampler_thread_death_wakes_shutdown_fd_stops_owner_and_refuses_new_work() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let runtime = Runtime::start(dir.path().to_path_buf(), Vec::new(), None, 16).expect("runtime");
+    let dev = dir.path().metadata().unwrap().dev();
+    let runtime = Runtime::start(dir.path(), dev, Vec::new(), None, 16).expect("runtime");
     let uuid = Uuid::new_v4();
     let (_, job_rx) = submit_job(&runtime.owner_tx, 1, uuid, 16, 0, "/user.slice/test.slice");
 
@@ -1772,6 +1865,13 @@ fn disconnect_on_last_paused_job_releases_guard_hold_once_signaled() {
     let disc = Err(mpsc::RecvTimeoutError::Disconnected);
     assert_eq!(cleanup.watch_done.recv_timeout(TIMEOUT), disc);
     cleanup.watch_thread.take().unwrap().join().unwrap();
+    // The owner may have seen the job end before the stop. It then waits for
+    // the final receipt, which no worker saves in this test.
+    let _ = cleanup.owner_tx.send(OwnerMessage::ReceiptSaved {
+        id,
+        phase: SavePhase::Final,
+        result: Ok(()),
+    });
     assert_eq!(cleanup.owner_done.recv_timeout(TIMEOUT), disc);
     cleanup.owner_thread.take().unwrap().join().unwrap();
     assert_eq!(cleanup.guard_done.recv_timeout(TIMEOUT), disc);
