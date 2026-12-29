@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     fs,
     num::NonZeroU64,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::{Mutex, PoisonError},
 };
@@ -14,6 +14,7 @@ pub(super) struct WorkGroup {
     cgroup: String,
     owner_max: Option<NonZeroU64>,
     configured: Mutex<(u64, u64)>,
+    setting_up: Mutex<()>,
 }
 
 /// Limits that cgroupfs confirmed. `groups` starts with the work group itself.
@@ -52,8 +53,10 @@ impl WorkGroup {
             slice,
             owner_max,
             configured: Mutex::default(),
+            setting_up: Mutex::default(),
         };
-        group.apply(group.desired_limits()?)?;
+        let wanted = group.desired_limits()?;
+        group.apply(wanted, wanted)?;
         Ok(group)
     }
 
@@ -92,28 +95,29 @@ impl WorkGroup {
         Ok(())
     }
 
-    fn apply(&self, wanted: (u64, u64)) -> Result<VerifiedLimits> {
+    /// Set these limits, and remember the ceiling that they must stay under.
+    fn apply(&self, limits: (u64, u64), ceiling: (u64, u64)) -> Result<VerifiedLimits> {
         // Publish the new ceiling only after systemd and cgroupfs agree.
         self.systemctl(
             "set-property",
             &["--runtime"],
             &[
-                &format!("MemoryMax={}", wanted.0),
-                &format!("MemorySwapMax={}", wanted.1),
+                &format!("MemoryMax={}", limits.0),
+                &format!("MemorySwapMax={}", limits.1),
             ],
         )?;
         self.systemctl("start", &[], &[])?;
-        let limits = self.read_limits(wanted)?;
+        let verified = self.read_limits(ceiling)?;
         ensure!(
-            (limits.memory_max_bytes, limits.swap_max_bytes) == wanted,
+            (verified.memory_max_bytes, verified.swap_max_bytes) == limits,
             "Systemd did not apply the requested limits to {}.",
             self.slice
         );
         *self
             .configured
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = wanted;
-        Ok(limits)
+            .unwrap_or_else(PoisonError::into_inner) = ceiling;
+        Ok(verified)
     }
 
     fn configured(&self) -> (u64, u64) {
@@ -133,8 +137,36 @@ impl WorkGroup {
         {
             return Ok(limits);
         }
-        self.apply(wanted)
+        // One at a time, so that an older reading cannot replace a newer limit.
+        let _one = self
+            .setting_up
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.desired_limits()
+            .and_then(|wanted| self.apply(self.keep_tighter(wanted)?, wanted))
             .map_err(|error| anyhow!("{error:#} Nothing started."))
+    }
+
+    /// Keep a limit that the owner made tighter than Cede last set it.
+    fn keep_tighter(&self, wanted: (u64, u64)) -> Result<(u64, u64)> {
+        let directory = self.directory();
+        if !directory.is_dir() {
+            return Ok(wanted);
+        }
+        let configured = self.configured();
+        let keep = |file, configured, wanted: u64| {
+            let current = parse_cgroup_limit_file(&directory.join(file))?;
+            let owners = current.filter(|&current| current < configured);
+            anyhow::Ok(owners.map_or(wanted, |current| current.min(wanted)))
+        };
+        Ok((
+            keep("memory.max", configured.0, wanted.0)?,
+            keep("memory.swap.max", configured.1, wanted.1)?,
+        ))
+    }
+
+    fn directory(&self) -> PathBuf {
+        Path::new("/sys/fs/cgroup").join(self.cgroup.trim_start_matches('/'))
     }
 
     /// Read the limits without changing anything.
@@ -166,7 +198,7 @@ impl WorkGroup {
     }
 
     fn read_limits(&self, configured: (u64, u64)) -> Result<VerifiedLimits> {
-        let directory = Path::new("/sys/fs/cgroup").join(self.cgroup.trim_start_matches('/'));
+        let directory = self.directory();
         ensure!(
             directory.is_dir(),
             "The work group {} is stopped.",

@@ -90,13 +90,9 @@ test "$(pgrep -P "$owner" -f 'cede __guard$')" = "$guard"
 echo 'PASS: the work group stopped a job at its memory limit while the service and guard carried on'
 
 # Status and doctor say so when someone loosens or stops the group. The next job
-# gets the limits back before it starts.
-for change in 'set-property --runtime' stop; do
-  # shellcheck disable=SC2086 # The verb and its option are two words.
-  case $change in
-    stop) systemctl --user stop "${group##*/}"; want='is stopped' ;;
-    *) systemctl --user $change "${group##*/}" MemoryMax=infinity MemorySwapMax=infinity; want='has no memory limit' ;;
-  esac
+# gets the limits back before it starts. Swap is still off, as the owner set it.
+expect_repair() {
+  local want=$1 swap_ok=$2
   "$bin" status --json | jq -e --arg want "$want" '
     .service_state == "running" and .stale == false
     and (.work_group.error | contains($want)) and .work_group.memory_max_bytes == null
@@ -106,7 +102,13 @@ for change in 'set-property --runtime' stop; do
   # shellcheck disable=SC2016 # The job shell expands this.
   "$bin" run --service --need-mib 4 -- sh -c 'cat "/sys/fs/cgroup$1/memory.max" "/sys/fs/cgroup$1/memory.swap.max"' _ "$group" >"$state/restored"
   test "$(head -n 1 "$state/restored")" = 33554432
-  test "$(tail -n 1 "$state/restored")" != max
+  test "$(tail -n 1 "$state/restored")" = "$swap_ok"
   "$bin" status --json | jq -e '.work_group.memory_max_bytes == 33554432 and (.work_group | has("error") | not)' >/dev/null
-done
+}
+systemctl --user set-property --runtime "${group##*/}" MemoryMax=infinity
+expect_repair 'has no memory limit' 0
+systemctl --user set-property --runtime "${group##*/}" MemorySwapMax=infinity
+expect_repair 'has no memory limit or no swap limit' "$swap"
+systemctl --user stop "${group##*/}"
+expect_repair 'is stopped' "$swap"
 echo 'PASS: status reported a stopped or loosened work group and the next job got its limits back'
