@@ -4685,7 +4685,8 @@ echo 'PASS: bad receipt entries, non-canonical names, and 2,500 unresolved recei
 # explains why, and promotes it once the VM stops.
 vm_fake="$state/svc-vm-fake"
 vm_scope="$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-win.scope"
-mkdir -p "$vm_fake/proc/7702" "$vm_scope/libvirt/emulator"
+mkdir -p "$vm_fake/proc/self" "$vm_fake/proc/7702" "$vm_scope/libvirt/emulator"
+: >"$vm_fake/proc/self/mountinfo"
 printf 'MemTotal: 204800 kB\nMemAvailable: 122880 kB\n' >"$vm_fake/proc/meminfo"
 printf '{"budget_ms":60000}\n' >"$vm_fake/test.json"
 printf 'anon %d\nshmem 0\n' "$((10 * 1024 * 1024))" >"$vm_scope/memory.stat"
@@ -4699,7 +4700,7 @@ rm -f vm-wait.err vm-wait.ran
 client=$!
 wait_for grep -q '^cede: queued ' vm-wait.err
 grep -F 'A running virtual machine may still use 54 MiB' vm-wait.err >/dev/null
-wait_for grep -qxF 'cede: The biggest holders of memory are virtual machine win (64 MiB at most). Run cede status to see the rest.' vm-wait.err
+wait_for grep -qxF 'cede: The biggest holders of memory are virtual machine win (64 MiB configured). Run cede status to see the rest.' vm-wait.err
 vm_qid=$(awk '/^cede: receipt / {print $3}' vm-wait.err)
 "$bin" explain "$vm_qid" | grep -F 'A running virtual machine may still use 54 MiB' >/dev/null
 test ! -e "$state/vm-wait.ran"

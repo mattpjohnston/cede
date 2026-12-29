@@ -789,10 +789,17 @@ impl HostMemoryReport {
     #[cfg(target_os = "linux")]
     pub fn holders_line(&self) -> Option<String> {
         let files = &self.files_in_memory;
+        // systemd keeps small secrets on mounts that report no size.
+        let unknown_files = match files.unreadable_mounts.as_slice() {
+            [] => files.tmpfs_used_bytes.is_none(),
+            mounts => mounts
+                .iter()
+                .any(|m| !m.path.starts_with("/run/credentials/")),
+        };
         if self.truncated
             || self.error.is_some()
             || !self.unreadable_groups.is_empty()
-            || !files.unreadable_mounts.is_empty()
+            || unknown_files
         {
             return None;
         }
@@ -802,17 +809,25 @@ impl HostMemoryReport {
             "in RAM",
         )];
         // Only RAM counts for a group. Its swap can include files in `/tmp`.
-        for group in self.other_groups.groups.iter().filter(|g| g.kind != "vm") {
-            let label = format!("{} {}", group.kind, group.entry.name);
-            all.push((group.entry.private_bytes?, label, "in RAM"));
-        }
-        // A virtual machine can claim its full size at any time.
+        // A virtual machine can claim its full size at any time, so that counts
+        // instead of its group when it is known.
+        let mut sized = Vec::new();
         for vm in &self.vms {
-            let label = format!("virtual machine {}", vm.name);
-            all.push(match vm.size_bytes {
-                Some(size) => (size, label, "at most"),
-                None => (vm.used_bytes?, label, "in RAM"),
-            });
+            if let Some(size) = vm.size_bytes {
+                sized.push(&vm.cgroup);
+                let label = format!("virtual machine {}", vm.name);
+                all.push((size, label, "configured"));
+            }
+        }
+        for group in &self.other_groups.groups {
+            if !sized.contains(&&group.entry.cgroup) {
+                let kind = match group.kind.as_str() {
+                    "vm" => "virtual machine",
+                    kind => kind,
+                };
+                let label = format!("{kind} {}", group.entry.name);
+                all.push((group.entry.private_bytes?, label, "in RAM"));
+            }
         }
         for mount in &files.mounts {
             let label = format!("files in {}", mount.path);
