@@ -17,8 +17,9 @@ pages. `cede serve --max-memory-mib N` can lower the RAM cap. On the next
 admission sample after a change in total RAM or swap, Cede updates the caps.
 It verifies the settings in cgroupfs and refuses to launch if it cannot verify
 them. If someone stops the group or loosens its limits, `status` and `doctor` say
-so, and Cede sets the group up again before the next job starts. A limit that the
-owner made tighter stays. The hard caps are a backstop. Admission still checks free memory and all
+so, and Cede sets the group up again before the next job starts. A limit that
+someone made tighter by hand lasts until the group or the service stops. For a
+lasting one, use `--max-memory-mib` or limit a parent slice. The hard caps are a backstop. Admission still checks free memory and all
 bounded ancestors. With `--limit-mib`, the job scope also sets its own
 `MemoryMax` and `MemorySwapMax=0`. Otherwise it inherits the work group's
 limits. A caller's memory limits must remain in force in either case.
