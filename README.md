@@ -194,9 +194,10 @@ For a finished job in its own scope, the receipt also records optional `peak`
 `memory.peak` and `memory.swap.peak`. `memory.peak` counts the highest memory
 charged to that group, including private memory, file cache, shared memory, and
 kernel memory. `cede inspect` shows peak memory next to what was asked for.
-Direct runs in an inherited cgroup leave `peak` out, and Cede omits any value
-whose kernel file is missing, unreadable, or gone before Cede can read it. A
-direct run also leaves it out when a background child outlives the command.
+Cede reads it about once a second while the job runs, and once at the end. If it
+misses the last reading, or a background child outlives a direct run, it saves
+`at_least: true`, and the real peak can be higher. Direct runs in an inherited
+cgroup leave `peak` out, and Cede omits any value it could never read.
 
 Repeat the launch with `--need-mib 129 --limit-mib 128`. The scope cannot
 accommodate the request. Cede returns 75 without starting the command. Compare

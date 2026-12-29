@@ -8,7 +8,7 @@ use crate::{
     linux::{
         LaunchSpec, RunNotice,
         caller::Caller,
-        cgroup::{JobCgroup, MemoryWatch, TEARDOWN_GRACE, poll_timeout},
+        cgroup::{JobCgroup, MemoryWatch, TEARDOWN_GRACE},
         is_peer_disconnected,
         process::{ancestor_identities, process_identity},
         save, scope,
@@ -931,8 +931,9 @@ pub(super) fn watch_running_job(
                   disconnect_stopped: bool,
                   watch: &mut MemoryWatch,
                   remove_wait: &mut Option<RemoveWait>| {
+        watch.sample(cgroup);
         if status.is_some()
-            && let Some(peak) = cgroup.read_peak_if_empty()
+            && let Some(peak) = watch.usage()
         {
             let _ = owner_tx.send(OwnerMessage::PeakRecorded(job_id, peak));
         }
@@ -1081,7 +1082,8 @@ pub(super) fn watch_running_job(
                 false
             };
             if empty {
-                if let Some(peak) = cgroup.read_peak() {
+                memory_watch.sample(cgroup);
+                if let Some(peak) = memory_watch.usage() {
                     let _ = owner_tx.send(OwnerMessage::PeakRecorded(job_id, peak));
                 }
                 torn_down_sent = true;
@@ -1105,13 +1107,18 @@ pub(super) fn watch_running_job(
         if exit_sent && torn_down_sent {
             return Ok(());
         }
-        let timeout =
-            teardown_deadline.map(|d| poll_timeout(d.saturating_duration_since(Instant::now())));
+        let timeout = teardown_deadline
+            .map(|d| d.saturating_duration_since(Instant::now()))
+            .map(|left| left.min(Duration::from_millis(50)))
+            .into_iter()
+            .chain(memory_watch.next_sample_in())
+            .min()
+            .and_then(|wait| rustix::time::Timespec::try_from(wait).ok());
         let mut poll_fds = Vec::with_capacity(6);
         if !exit_sent {
             poll_fds.push(PollFd::new(child_pidfd, PollFlags::IN));
-            memory_watch.push_poll_fds(cgroup, &mut poll_fds);
         }
+        memory_watch.push_poll_fds(cgroup, &mut poll_fds);
         poll_fds.push(PollFd::new(stop_fd, PollFlags::IN));
         if !exit_sent
             && teardown_deadline.is_none()
@@ -1130,9 +1137,7 @@ pub(super) fn watch_running_job(
         {
             thread::sleep(Duration::from_millis(10));
         }
-        if !exit_sent {
-            memory_watch.sample(cgroup);
-        }
+        memory_watch.sample(cgroup);
         let _ = rustix::io::read(stop_fd, &mut [0u8; 8]);
     }
 }

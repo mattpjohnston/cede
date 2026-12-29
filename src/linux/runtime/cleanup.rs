@@ -404,9 +404,10 @@ pub(super) fn spawn_adopted_watcher(
             while !entries.is_empty() && !health.is_exiting() {
                 let mut remaining = Vec::with_capacity(entries.len());
                 for mut entry in entries.drain(..) {
+                    // Read before the check: systemd removes an empty group at once.
+                    let peak = entry.watch.cgroup.read_peak();
                     match entry.watch.cgroup.is_empty() {
                         Ok(true) => {
-                            let peak = entry.watch.cgroup.read_peak();
                             if owner_tx
                                 .send(OwnerMessage::ScopeTornDown(entry.watch.id))
                                 .is_err()

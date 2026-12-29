@@ -67,6 +67,9 @@ struct AncestorLimit {
 pub struct MemoryWatch {
     alive: [bool; 2],
     peak: [MemoryEventCounts; 2],
+    emptied: bool,
+    usage: Option<PeakUsage>,
+    usage_every: Duration,
 }
 
 impl MemoryWatch {
@@ -74,10 +77,27 @@ impl MemoryWatch {
         Self {
             alive: cgroup.memory_events.each_ref().map(Option::is_some),
             peak: cgroup.base_events,
+            emptied: false,
+            usage: None,
+            usage_every: Duration::from_millis(50),
         }
     }
 
+    /// Peak use so far. It is exact once Cede read it after the last process left.
+    pub const fn usage(&self) -> Option<PeakUsage> {
+        self.usage
+    }
+
+    /// How long to wait before the next sample. Short at first, so that a short
+    /// job gets a useful reading too.
+    pub fn next_sample_in(&self) -> Option<Duration> {
+        (!self.emptied && self.usage.is_some()).then_some(self.usage_every)
+    }
+
     pub fn push_poll_fds<'a>(&self, cgroup: &'a JobCgroup, poll_fds: &mut Vec<PollFd<'a>>) {
+        if !self.emptied {
+            poll_fds.push(PollFd::new(&cgroup.events, PollFlags::PRI | PollFlags::ERR));
+        }
         for (alive, fd) in self.alive.iter().zip(&cgroup.memory_events) {
             if *alive && let Some(fd) = fd {
                 poll_fds.push(PollFd::new(fd, PollFlags::PRI | PollFlags::ERR));
@@ -86,6 +106,17 @@ impl MemoryWatch {
     }
 
     pub fn sample(&mut self, cgroup: &JobCgroup) {
+        // systemd removes a group as soon as it is empty, often before Cede can read
+        // it. The peak only ever rises, so an earlier reading is still a true minimum.
+        if !self.emptied {
+            let usage = cgroup.read_peak();
+            self.emptied = matches!(cgroup.is_empty(), Ok(true));
+            if let Some(usage) = usage {
+                let at_least = !self.emptied;
+                self.usage = Some(PeakUsage { at_least, ..usage });
+            }
+            self.usage_every = (self.usage_every * 2).min(Duration::from_secs(1));
+        }
         for index in 0..2 {
             if self.alive[index]
                 && let Some(fd) = &cgroup.memory_events[index]
@@ -244,12 +275,8 @@ impl JobCgroup {
         Some(PeakUsage {
             memory_bytes: read_u64_fd(self.peak_fds[0].as_ref()?)?,
             swap_bytes: self.peak_fds[1].as_ref().and_then(read_u64_fd),
+            at_least: false,
         })
-    }
-
-    /// Read peak usage only after confirming no process remains in this cgroup.
-    pub fn read_peak_if_empty(&self) -> Option<PeakUsage> {
-        matches!(self.is_empty(), Ok(true)).then(|| self.read_peak())?
     }
 
     /// Best-effort thaw of this job's cgroup so SIGTERM or normal execution can proceed.
@@ -1032,15 +1059,27 @@ mod tests {
         put("cgroup.procs", "");
         let open = || JobCgroup::open_at(root.path(), "/job.scope").unwrap();
         let pair = |p: Option<PeakUsage>| p.map(|x| (x.memory_bytes, x.swap_bytes));
+        let known = |w: &MemoryWatch| w.usage().map(|x| (x.memory_bytes, x.at_least));
         assert_eq!(open().read_peak(), None);
         put("memory.peak", "41943040\n");
         assert_eq!(pair(open().read_peak()), Some((41_943_040, None)));
         put("memory.swap.peak", "0\n");
         put("cgroup.events", "populated 1\n");
         let live = open();
-        assert_eq!(live.read_peak_if_empty(), None);
+        let mut watch = MemoryWatch::new(&live);
+        watch.sample(&live);
+        assert_eq!(known(&watch), Some((41_943_040, true)));
+        // systemd removed the group before the last reading.
+        let mut missed = MemoryWatch::new(&live);
+        missed.sample(&live);
+        put("memory.peak", "");
         put("cgroup.events", "populated 0\n");
-        assert_eq!(pair(live.read_peak_if_empty()), Some((41_943_040, Some(0))));
+        missed.sample(&live);
+        assert_eq!(known(&missed), Some((41_943_040, true)));
+        put("memory.peak", "52428800\n");
+        watch.sample(&live);
+        assert_eq!(known(&watch), Some((52_428_800, false)));
+        assert_eq!(watch.next_sample_in(), None);
         put("memory.peak", "bad\n");
         assert_eq!(live.read_peak(), None);
     }

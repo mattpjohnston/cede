@@ -5045,18 +5045,25 @@ fn inspect_displays_and_validates_peak_memory_offline() {
     extra["future_field"] = json!({"a": 1});
     assert!(check(&base).0 && check(&base).1.get("peak").is_none());
     assert!(check(&extra).0 && check(&extra).1.get("peak").is_none());
-    let want = "Asked for 64 MiB (67108864 bytes), used up to 1.2 GiB (1288490189 bytes)";
-    let swap_txt = "and up to 64 MiB (67108864 bytes) of swap";
+    let used = "1.2 GiB (1288490189 bytes)";
+    let swap_txt = "and 64 MiB (67108864 bytes) of swap";
     for (peak, swap) in [
         (json!({"memory_bytes": big}), false),
         (json!({"memory_bytes": big, "swap_bytes": 0}), false),
         (json!({"memory_bytes": big, "swap_bytes": 64 * mib}), true),
+        (json!({"memory_bytes": big, "at_least": true}), false),
     ] {
         let mut rec = base.clone();
         rec["peak"] = peak.clone();
         let (ok, val) = check(&rec);
         let txt = String::from_utf8(run_cede(state.path(), &["inspect", ID]).stdout).unwrap();
-        assert!(ok && val["peak"] == peak && txt.contains(want) && txt.contains(swap_txt) == swap);
+        let how = if peak["at_least"] == true {
+            "at least"
+        } else {
+            "up to"
+        };
+        let want = format!("Asked for 64 MiB (67108864 bytes), used {how} {used}");
+        assert!(ok && val["peak"] == peak && txt.contains(&want) && txt.contains(swap_txt) == swap);
     }
     let mut adopted = base.clone();
     (adopted["service"], adopted["outcome"]) = (json!(true), json!({"kind": "uncollected"}));
