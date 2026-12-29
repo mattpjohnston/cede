@@ -4184,6 +4184,7 @@ echo 'PASS: a job stopped with its parent when the client died as the parent end
 # 11. The service stops while a cancelled job uses its grace time. The job ignores
 # SIGTERM, so it must be killed and get its final receipt before the service ends.
 rm -f stop-grace.pid
+# shellcheck disable=SC2016 # The job shell expands these.
 "$bin" run --service --need-mib 8 -- \
   sh -c 'trap "" TERM; echo "$$" >"$1"; while :; do sleep .05; done' _ "$state/stop-grace.pid" 2>stop-grace.err &
 client=$!
