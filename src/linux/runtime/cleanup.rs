@@ -173,7 +173,8 @@ fn run_detached_cleanup(
     };
     let _ = remove_and_wait_opt(guard, id, uuid, target);
     let on_signaled = || {
-        if guard.is_some() {
+        // With an explicit cancel, another thread sends SIGTERM and confirms it.
+        if sigterm && guard.is_some() {
             let _ = owner_tx.send(OwnerMessage::CancelSignaled { reply: None, id });
         }
     };
@@ -410,7 +411,13 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     #[test]
-    fn detached_cleanup_releases_guard_hold_before_cgroup_empties() {
+    fn detached_cleanup_releases_guard_hold_only_when_it_sends_the_signal() {
+        for sigterm in [true, false] {
+            check_guard_hold_release(sigterm);
+        }
+    }
+
+    fn check_guard_hold_release(sigterm: bool) {
         const T: Duration = Duration::from_secs(2);
         struct Unblock(PathBuf, GuardHandle, mpsc::Receiver<()>);
         impl Drop for Unblock {
@@ -437,7 +444,15 @@ mod tests {
         let (uuid, (done_tx, done_rx)) = (Uuid::new_v4(), mpsc::sync_channel::<()>(0));
         let (id, wg) = (JobId(uuid.as_u128()), guard.clone());
         let worker = thread::spawn(move || {
-            run_detached_cleanup(&tx, id, uuid, "/fake/adopt", Some(&cgroup), Some(&wg), true);
+            run_detached_cleanup(
+                &tx,
+                id,
+                uuid,
+                "/fake/adopt",
+                Some(&cgroup),
+                Some(&wg),
+                sigterm,
+            );
             drop(done_tx);
         });
         let unblock = Unblock(events, guard, done_rx);
@@ -449,7 +464,8 @@ mod tests {
                 break;
             }
         }
-        assert!(saw, "expected CancelSignaled before cgroup became empty");
+        // An explicit cancel signals from its own thread and confirms it there.
+        assert_eq!(saw, sigterm, "sigterm={sigterm}");
         drop(unblock);
         worker.join().unwrap();
         let disc = Err(mpsc::RecvTimeoutError::Disconnected);
