@@ -160,6 +160,8 @@ struct JobHandles {
 struct GuardHandles {
     jobs: Vec<JobHandles>,
     #[cfg(debug_assertions)]
+    stop_marker: Option<std::path::PathBuf>,
+    #[cfg(debug_assertions)]
     kill_self_after_kill: bool,
 }
 
@@ -167,6 +169,8 @@ impl GuardHandles {
     fn new() -> Self {
         Self {
             jobs: Vec::with_capacity(MAX_GUARD_JOBS),
+            #[cfg(debug_assertions)]
+            stop_marker: None,
             #[cfg(debug_assertions)]
             kill_self_after_kill: false,
         }
@@ -269,6 +273,11 @@ impl GuardOps for GuardHandles {
             return false;
         }
         #[cfg(debug_assertions)]
+        if let Some(marker) = &self.stop_marker {
+            // End the synthetic stall before the guard can die or sample again.
+            let _ = std::fs::write(marker, Uuid::from_u128(id.0).to_string());
+        }
+        #[cfg(debug_assertions)]
         if self.kill_self_after_kill {
             let _ = rustix::process::kill_process(
                 rustix::process::getpid(),
@@ -311,19 +320,25 @@ mod test_override {
         mem_low: Option<bool>,
         #[serde(rename = "guard_min_stop_bytes")]
         min_stop_bytes: Option<u64>,
+        #[serde(rename = "guard_stop_marker")]
+        stop_marker: Option<PathBuf>,
         #[serde(default, rename = "guard_kill_self_after_kill")]
         kill_self_after_kill: bool,
     }
+    #[derive(Default)]
     pub enum StallOverride {
+        #[default]
         None,
         Pct(u8),
         Unavailable(String),
     }
+    #[derive(Default)]
     pub struct GuardOverride {
         pub stall: StallOverride,
         pub stall_5s_pct: Option<u8>,
         pub mem_low: Option<bool>,
         pub min_stop_bytes: Option<u64>,
+        pub stop_marker: Option<PathBuf>,
         pub kill_self_after_kill: bool,
     }
     pub struct OverrideState(Option<PathBuf>);
@@ -338,14 +353,14 @@ mod test_override {
                 .and_then(|p| fs::read_to_string(p).ok())
                 .and_then(|s| serde_json::from_str::<FileOverrides>(&s).ok())
             else {
-                return GuardOverride {
-                    stall: StallOverride::None,
-                    stall_5s_pct: None,
-                    mem_low: None,
-                    min_stop_bytes: None,
-                    kill_self_after_kill: false,
-                };
+                return GuardOverride::default();
             };
+            if parsed.stop_marker.as_ref().is_some_and(|p| p.is_file()) {
+                return GuardOverride {
+                    stall: StallOverride::Pct(0),
+                    ..GuardOverride::default()
+                };
+            }
             let parse_pct = |v: f64| -> Option<u8> {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 (v.is_finite() && (0.0..=100.0).contains(&v)).then(|| v.round() as u8)
@@ -363,6 +378,7 @@ mod test_override {
                 stall_5s_pct: parsed.stall_5s_pct.and_then(parse_pct),
                 mem_low: parsed.mem_low,
                 min_stop_bytes: parsed.min_stop_bytes,
+                stop_marker: parsed.stop_marker,
                 kill_self_after_kill: parsed.kill_self_after_kill,
             }
         }
@@ -447,6 +463,7 @@ impl PsiSource {
         let mem_override = {
             let ov = self.overrides.read();
             state.set_min_stop_bytes(ov.min_stop_bytes.unwrap_or(MIN_STOP_BYTES));
+            handles.stop_marker = ov.stop_marker;
             handles.kill_self_after_kill = ov.kill_self_after_kill;
             let mem = ov.mem_low.map(|low| {
                 if low {
