@@ -406,6 +406,16 @@ pub(super) fn drive_job_commands(
     let mut pending_teardown: Option<(bool, bool)> = None;
     let mut pending_commands: VecDeque<JobCommand> = VecDeque::new();
     let mut disconnect_sent = false;
+    // Once the command may have started, a missing scheduler means that the result
+    // is unknown, never that nothing started.
+    let mut started = false;
+    let scheduler_gone = |started: bool| {
+        if started {
+            Ok(None)
+        } else {
+            Err(health.stopped_error())
+        }
+    };
 
     loop {
         let command = if let Some(command) = pending_commands.pop_front() {
@@ -421,13 +431,10 @@ pub(super) fn drive_job_commands(
             command
         } else {
             drop_guard.armed = false;
-            if driver.running_child.is_some() {
-                return Ok(None);
-            }
             if let Some(prep) = driver.prepared.take() {
                 prep.abort();
             }
-            return Err(health.stopped_error());
+            return scheduler_gone(started);
         };
         match command {
             JobCommand::Queued(info) => {
@@ -555,14 +562,18 @@ pub(super) fn drive_job_commands(
                 }
                 // Look once more before the job closes. After that, nothing links
                 // the jobs it started to this client.
-                if phase == SavePhase::Final && client_conn.is_some_and(is_peer_disconnected) {
-                    send_client_disconnected(
+                if phase == SavePhase::Final
+                    && client_conn.is_some_and(is_peer_disconnected)
+                    && send_client_disconnected(
                         owner_tx,
                         health,
                         drop_guard,
                         connection_id,
                         &mut disconnect_sent,
-                    )?;
+                    )
+                    .is_err()
+                {
+                    return scheduler_gone(started);
                 }
                 if owner_tx
                     .send(OwnerMessage::ReceiptSaved {
@@ -573,7 +584,7 @@ pub(super) fn drive_job_commands(
                     .is_err()
                 {
                     drop_guard.armed = false;
-                    return Err(health.stopped_error());
+                    return scheduler_gone(started);
                 }
             }
             JobCommand::ReleaseGo => {
@@ -671,6 +682,7 @@ pub(super) fn drive_job_commands(
                 });
                 match prep.launch(stop.as_mut()) {
                     Ok(scope::ScopeOutcome::Running(child)) => {
+                        started = true;
                         driver.running_child = Some(child);
                         if owner_tx.send(OwnerMessage::LaunchStarted(job_id)).is_err() {
                             drop_guard.armed = false;
@@ -766,7 +778,7 @@ pub(super) fn drive_job_commands(
                 }
                 if owner_tx.send(OwnerMessage::ScopeTornDown(job_id)).is_err() {
                     drop_guard.armed = false;
-                    return Err(health.stopped_error());
+                    return scheduler_gone(started);
                 }
             }
             JobCommand::Diagnostic(message) => {
