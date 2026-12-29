@@ -1089,19 +1089,14 @@ struct GuardedOwner {
 }
 
 fn spawn_guarded_owner(fake_root: &Path, guard_body: &str) -> GuardedOwner {
-    use std::os::unix::fs::PermissionsExt;
-
-    let script = fake_root.join(format!("guard-{}.sh", Uuid::new_v4()));
-    fs::write(&script, format!("#!/bin/sh\n{guard_body}\n")).unwrap();
-    let mut perms = fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o700);
-    fs::set_permissions(&script, perms).unwrap();
+    let script = super::guard::fake_guard_script(fake_root, guard_body);
 
     let health = Arc::new(RuntimeHealth::new().expect("health"));
     let (owner_tx, owner_rx) = mpsc::channel();
     let (sampler_tx, sampler_rx) = mpsc::channel();
     let (guard_handle, initial_health, guard_done) =
         super::guard::start_guard_supervisor(script, owner_tx.clone()).unwrap();
+    assert!(initial_health.running, "guard health: {initial_health:?}");
     let shared_guard_health = Arc::new(Mutex::new(Some(initial_health.clone())));
     let (ready_tx, ready_rx) = mpsc::sync_channel(0);
     let (owner_done_tx, owner_done) = mpsc::sync_channel::<()>(0);

@@ -398,9 +398,59 @@ fn handle_guard_line(
     }
 }
 
+fn drain_child_stdout(
+    c: &mut GuardChild,
+    health: &mut GuardHealth,
+    tracked: &mut BTreeMap<JobId, TrackedJob>,
+    pending_removals: &mut BTreeMap<JobId, PendingRemoval>,
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    init_tx: &mut Option<mpsc::SyncSender<GuardHealth>>,
+    ready_deadline: &mut Option<Instant>,
+) -> bool {
+    let mut tmp = [0u8; 1024];
+    loop {
+        match read(&c.stdout, &mut tmp) {
+            Ok(0) => return true,
+            Ok(n) => {
+                c.read_buf.extend_from_slice(&tmp[..n]);
+                while let Some(pos) = c.read_buf.iter().position(|&b| b == b'\n') {
+                    let raw: Vec<u8> = c.read_buf.drain(..=pos).collect();
+                    if let Ok(line) = std::str::from_utf8(&raw) {
+                        handle_guard_line(
+                            line.trim_end_matches(['\r', '\n']),
+                            c,
+                            health,
+                            tracked,
+                            pending_removals,
+                            owner_tx,
+                        );
+                    }
+                }
+                if c.ready
+                    && let Some(tx) = init_tx.take()
+                {
+                    *ready_deadline = None;
+                    let _ = tx.send(health.clone());
+                }
+            }
+            Err(Errno::INTR) => {}
+            Err(Errno::AGAIN) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
 pub(super) fn start_guard_supervisor(
     exe: PathBuf,
     owner_tx: mpsc::Sender<OwnerMessage>,
+) -> Result<(GuardHandle, GuardHealth, mpsc::Receiver<()>)> {
+    start_guard_supervisor_with_timeout(exe, owner_tx, READY_TIMEOUT)
+}
+
+fn start_guard_supervisor_with_timeout(
+    exe: PathBuf,
+    owner_tx: mpsc::Sender<OwnerMessage>,
+    ready_timeout: Duration,
 ) -> Result<(GuardHandle, GuardHealth, mpsc::Receiver<()>)> {
     let wake_fd = Arc::new(
         eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
@@ -413,7 +463,14 @@ pub(super) fn start_guard_supervisor(
     thread::Builder::new()
         .name("cede-guard".to_owned())
         .spawn(move || {
-            supervisor_loop(&exe, &cmd_rx, &worker_wake, &owner_tx, init_tx);
+            supervisor_loop(
+                &exe,
+                &cmd_rx,
+                &worker_wake,
+                &owner_tx,
+                init_tx,
+                ready_timeout,
+            );
             drop(done_tx);
         })
         .context("Cannot start the memory guard supervisor thread.")?;
@@ -441,6 +498,7 @@ fn supervisor_loop(
     wake_fd: &OwnedFd,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     init_tx: mpsc::SyncSender<GuardHealth>,
+    ready_timeout: Duration,
 ) {
     let (mut init_tx, mut tracked, mut pending_removals, mut limiter) = (
         Some(init_tx),
@@ -467,7 +525,7 @@ fn supervisor_loop(
             None
         }
     };
-    let mut ready_deadline = child.as_ref().map(|_| Instant::now() + READY_TIMEOUT);
+    let mut ready_deadline = child.as_ref().map(|_| Instant::now() + ready_timeout);
 
     loop {
         // Drain the event counter BEFORE reading the command queue so a command
@@ -550,7 +608,6 @@ fn supervisor_loop(
                         for job in active {
                             fresh.queue_add(job);
                         }
-                        ready_deadline = Some(Instant::now() + READY_TIMEOUT);
                         child = Some(fresh);
                     }
                     Err(err) => {
@@ -583,12 +640,25 @@ fn supervisor_loop(
         let mut child_dead = child
             .as_mut()
             .is_some_and(|c| !c.write_buf.is_empty() && !c.flush_stdin());
-        if let Some(dl) = ready_deadline
-            && Instant::now() >= dl
-            && let Some(tx) = init_tx.take()
+        if !child_dead && init_tx.is_some() && ready_deadline.is_some_and(|dl| Instant::now() >= dl)
         {
-            ready_deadline = None;
-            let _ = tx.send(health.clone());
+            if let Some(ref mut c) = child {
+                child_dead = drain_child_stdout(
+                    c,
+                    &mut health,
+                    &mut tracked,
+                    &mut pending_removals,
+                    owner_tx,
+                    &mut init_tx,
+                    &mut ready_deadline,
+                );
+            }
+            if !child_dead && let Some(tx) = init_tx.take() {
+                ready_deadline = None;
+                health.detail = Some("It is still starting.".to_owned());
+                let _ = owner_tx.send(OwnerMessage::GuardHealth(health.clone()));
+                let _ = tx.send(health.clone());
+            }
         }
 
         if !child_dead {
@@ -622,43 +692,15 @@ fn supervisor_loop(
                 child_dead = true;
             }
             if out_ready && let Some(ref mut c) = child {
-                let mut tmp = [0u8; 1024];
-                loop {
-                    match read(&c.stdout, &mut tmp) {
-                        Ok(0) => {
-                            child_dead = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            c.read_buf.extend_from_slice(&tmp[..n]);
-                            while let Some(pos) = c.read_buf.iter().position(|&b| b == b'\n') {
-                                let raw: Vec<u8> = c.read_buf.drain(..=pos).collect();
-                                if let Ok(line) = std::str::from_utf8(&raw) {
-                                    handle_guard_line(
-                                        line.trim_end_matches(['\r', '\n']),
-                                        c,
-                                        &mut health,
-                                        &mut tracked,
-                                        &mut pending_removals,
-                                        owner_tx,
-                                    );
-                                }
-                            }
-                            if c.ready
-                                && let Some(tx) = init_tx.take()
-                            {
-                                ready_deadline = None;
-                                let _ = tx.send(health.clone());
-                            }
-                        }
-                        Err(Errno::INTR) => {}
-                        Err(Errno::AGAIN) => break,
-                        Err(_) => {
-                            child_dead = true;
-                            break;
-                        }
-                    }
-                }
+                child_dead = drain_child_stdout(
+                    c,
+                    &mut health,
+                    &mut tracked,
+                    &mut pending_removals,
+                    owner_tx,
+                    &mut init_tx,
+                    &mut ready_deadline,
+                );
             }
         }
 
@@ -688,18 +730,29 @@ fn supervisor_loop(
 }
 
 #[cfg(test)]
+pub(super) fn fake_guard_script(dir: &Path, body: &str) -> PathBuf {
+    let path = dir.join(format!("fake-guard-{}.sh", Uuid::new_v4()));
+    // Write and chmod the script in a short child process so the multithreaded
+    // test process never holds an O_WRONLY descriptor that a sibling fork()
+    // could inherit and turn into ETXTBSY when GuardChild::spawn execs it.
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\\n%s\\n' \"$2\" >\"$1\" && chmod 700 \"$1\"",
+            "_",
+        ])
+        .arg(&path)
+        .arg(body)
+        .status()
+        .expect("create fake guard script");
+    assert!(status.success(), "create fake guard script: {status}");
+    path
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
-
-    fn fake_guard_script(dir: &Path, body: &str) -> PathBuf {
-        let path = dir.join("fake-guard.sh");
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let mut perms = fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o700);
-        fs::set_permissions(&path, perms).unwrap();
-        path
-    }
+    use std::fs;
 
     fn fake_cgroup(root: &Path, name: &str) -> Arc<JobCgroup> {
         let rel = format!("/fake/{name}");
@@ -735,7 +788,7 @@ done"#
         );
         let (owner_tx, owner_rx) = mpsc::channel();
         let (handle, health, done_rx) = start_guard_supervisor(script, owner_tx).unwrap();
-        assert!(health.running);
+        assert!(health.running, "guard health: {health:?}");
         handle.send(GuardCommand::Add {
             id,
             uuid,
@@ -790,7 +843,7 @@ done"#,
         );
         let (owner_tx, _owner_rx) = mpsc::channel();
         let (handle, health, done_rx) = start_guard_supervisor(script, owner_tx).unwrap();
-        assert!(health.running);
+        assert!(health.running, "guard health: {health:?}");
         handle.send(GuardCommand::Add {
             id,
             uuid,
@@ -919,7 +972,7 @@ done"#,
         );
         let (owner_tx, _owner_rx) = mpsc::channel();
         let (handle, health, done_rx) = start_guard_supervisor(script, owner_tx).unwrap();
-        assert!(health.running);
+        assert!(health.running, "guard health: {health:?}");
         handle.send(GuardCommand::Add {
             id,
             uuid,
@@ -963,5 +1016,39 @@ done"#,
         let started = Instant::now();
         write_fd_nonblocking(wr.as_fd(), format_args!("must not block"));
         assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn slow_starting_guard_reports_starting_detail_then_becomes_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_guard_script(
+            dir.path(),
+            "sleep 0.15\nprintf 'ready locked=false psi=ok\\n'\nwhile IFS= read -r _; do :; done",
+        );
+        let (owner_tx, owner_rx) = mpsc::channel();
+        let (handle, health, done_rx) =
+            start_guard_supervisor_with_timeout(script, owner_tx, Duration::from_millis(40))
+                .unwrap();
+        assert!(!health.running, "expected not ready yet: {health:?}");
+        assert_eq!(health.detail.as_deref(), Some("It is still starting."));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_running = false;
+        while Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match owner_rx.recv_timeout(left) {
+                Ok(OwnerMessage::GuardHealth(h)) if h.running && h.detail.is_none() => {
+                    saw_running = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_running, "slow guard never transitioned to running");
+        handle.send(GuardCommand::Stop);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 }

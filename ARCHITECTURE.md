@@ -456,6 +456,8 @@ guard uses one thread, no async runtime, bounded buffers allocated at start,
 and no disk access after startup. Before reporting `ready`, it calls
 `mlockall(CURRENT | FUTURE | ONFAULT)`. If memory locking fails, the guard
 keeps running and `status` and `doctor` report that its memory is not locked.
+If the guard has not reported `ready` within 5 s of service start, `status`
+and `doctor` report that it is still starting until `ready` arrives.
 
 The service and guard speak a non-blocking line protocol over stdin and stdout.
 The guard writes a single ordered FIFO output queue so pipe order matches the
