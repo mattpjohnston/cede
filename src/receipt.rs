@@ -420,6 +420,23 @@ pub struct ReceiptScan {
     pub error: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
+impl ReceiptScan {
+    /// Move the unresolved receipts that `settle` finishes to the resolved ones.
+    pub fn settle(&mut self, recent_limit: usize, mut settle: impl FnMut(&mut Receipt)) {
+        for mut receipt in std::mem::take(&mut self.unresolved) {
+            settle(&mut receipt);
+            if matches!(receipt.outcome, Outcome::Uncollected) {
+                self.unresolved.push(receipt);
+            } else {
+                self.resolved.push(receipt);
+            }
+        }
+        self.resolved.sort_by_key(newest_first);
+        self.resolved.truncate(recent_limit);
+    }
+}
+
 type ReceiptOrder = (Reverse<u64>, Reverse<u64>, Uuid);
 
 fn newest_first(receipt: &Receipt) -> ReceiptOrder {

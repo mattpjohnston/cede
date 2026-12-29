@@ -71,8 +71,10 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
 
 ## Recovery
 
-If Cede stops before it collects an exit status, check whether the command is
-still running. If unresolved attempts fill the store, stop new launches.
+If the service stops while a job runs, `cede inspect <id>` shows how the job ended,
+or says that the result was lost. A lost result means you must check the command's
+work yourself. The job's own process records its exit in the state directory, so a
+command that runs as you can change that record, as it can change a receipt. If unresolved attempts fill the store, stop new launches.
 Investigate each attempt before moving its receipt out of the state directory.
 
 Close `cede serve` only after checking for unfinished work. If the service

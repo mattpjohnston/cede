@@ -9,7 +9,7 @@ use crate::{
         LaunchSpec, RunNotice,
         caller::Caller,
         cgroup::{JobCgroup, MemoryWatch, TEARDOWN_GRACE},
-        is_peer_disconnected,
+        is_peer_disconnected, job_exit,
         process::{ancestor_identities, process_identity},
         save, scope,
         work_group::WorkGroup,
@@ -84,6 +84,16 @@ impl Drop for PreparingScopeGuard {
         if let Some(on_drop) = self.on_drop.take() {
             on_drop();
         }
+    }
+}
+
+/// How the command ended, from the exit of its parent. A teardown can kill the
+/// parent after the command ended by itself. Then `ended` is true instead.
+fn command_outcome(status: ExitStatus, ended: Option<&ReceiptOutcome>) -> ExitOutcome {
+    match ended {
+        Some(ReceiptOutcome::Exited { code }) => ExitOutcome::Exited(*code),
+        Some(ReceiptOutcome::Signaled { signal }) => ExitOutcome::Signaled(*signal),
+        _ => exit_outcome_from_status(status),
     }
 }
 
@@ -180,7 +190,7 @@ fn prepare_scope_for_job(
         #[cfg(test)]
         on_drop: None,
     };
-    let launch_spec =
+    let mut launch_spec =
         spec.ok_or_else(|| PrepareFailure::Launch("Missing launch spec.".to_owned()))?;
     let admitted_cgroup = parent_cgroup.ok_or_else(|| {
         PrepareFailure::Launch(
@@ -192,6 +202,12 @@ fn prepare_scope_for_job(
         .transpose()
         .map_err(|error| PrepareFailure::Launch(format!("{error:#}")))?
         .map(|limits| limits.swap_max_bytes);
+    launch_spec.exit_file = Some(job_exit::exit_path(
+        &std::path::absolute(state_dir).map_err(|error| {
+            PrepareFailure::Launch(format!("Cannot resolve the state directory. {error}"))
+        })?,
+        uuid,
+    ));
     let prep = scope::prepare(
         state_dir,
         uuid,
@@ -907,7 +923,7 @@ pub(super) enum WatchError {
 #[allow(clippy::too_many_arguments)]
 fn report_child_exit(
     job_id: JobId,
-    status: Option<ExitStatus>,
+    outcome: Option<ExitOutcome>,
     owner_cancelled_at_reap: bool,
     disconnect_stopped_at_reap: bool,
     guard_unknown: bool,
@@ -915,8 +931,7 @@ fn report_child_exit(
     memory_watch: &mut MemoryWatch,
     owner_tx: &mpsc::Sender<OwnerMessage>,
 ) -> std::result::Result<(), WatchError> {
-    if let Some(status) = status {
-        let outcome = exit_outcome_from_status(status);
+    if let Some(outcome) = outcome {
         let receipt_outcome = match outcome {
             ExitOutcome::Exited(code) => Some(ReceiptOutcome::Exited { code }),
             ExitOutcome::Signaled(signal) => Some(ReceiptOutcome::Signaled { signal }),
@@ -977,7 +992,10 @@ pub(super) fn watch_running_job(
     let mut teardown_deadline: Option<Instant> = None;
     let mut torn_down_sent = false;
 
+    let mut ended: Option<ReceiptOutcome> = None;
+
     let report = |status: Option<ExitStatus>,
+                  ended: Option<&ReceiptOutcome>,
                   owner_cancelled: bool,
                   disconnect_stopped: bool,
                   watch: &mut MemoryWatch,
@@ -993,7 +1011,7 @@ pub(super) fn watch_running_job(
         let guard_unknown = matches!(wait, RemoveWait::TimedOut | RemoveWait::GuardDead);
         report_child_exit(
             job_id,
-            status,
+            status.map(|status| command_outcome(status, ended)),
             owner_cancelled,
             disconnect_stopped,
             guard_unknown,
@@ -1030,6 +1048,7 @@ pub(super) fn watch_running_job(
                     let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                     report(
                         Some(status),
+                        ended.as_ref(),
                         owner_cancelled,
                         disconnect_signaled,
                         &mut memory_watch,
@@ -1042,6 +1061,7 @@ pub(super) fn watch_running_job(
                     let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                     return report(
                         None,
+                        ended.as_ref(),
                         owner_cancelled,
                         disconnect_signaled,
                         &mut memory_watch,
@@ -1067,6 +1087,7 @@ pub(super) fn watch_running_job(
                         let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                         report(
                             Some(status),
+                            ended.as_ref(),
                             owner_cancelled,
                             disconnect_signaled,
                             &mut memory_watch,
@@ -1079,6 +1100,7 @@ pub(super) fn watch_running_job(
                         let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                         return report(
                             None,
+                            ended.as_ref(),
                             owner_cancelled,
                             disconnect_signaled,
                             &mut memory_watch,
@@ -1088,7 +1110,10 @@ pub(super) fn watch_running_job(
                 }
             }
             if sigterm && !cgroup.is_empty().unwrap_or(false) {
-                if disconnect && !exit_sent {
+                if !exit_sent {
+                    ended = job_exit::exit_from_name(child.id());
+                }
+                if disconnect && !exit_sent && ended.is_none() {
                     disconnect_signaled = true;
                 }
                 cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
@@ -1139,10 +1164,13 @@ pub(super) fn watch_running_job(
                     .send(OwnerMessage::ScopeTornDown(job_id))
                     .map_err(|_| WatchError::SchedulerStopped)?;
                 if !exit_sent {
+                    // A killed parent keeps its name until this collects it.
+                    ended = ended.or_else(|| job_exit::exit_from_name(child.id()));
                     let status = child.wait().ok();
                     let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                     report(
                         status,
+                        ended.as_ref(),
                         owner_cancelled,
                         disconnect_signaled,
                         &mut memory_watch,

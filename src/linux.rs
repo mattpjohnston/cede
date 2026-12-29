@@ -3,6 +3,7 @@ pub mod cgroup;
 pub mod guard_proc;
 pub mod host;
 mod host_memory;
+mod job_exit;
 mod process;
 mod runtime;
 pub mod scope;
@@ -92,6 +93,8 @@ pub struct LaunchSpec {
     pub args: Vec<OsString>,
     // Without a value the command inherits this process's environment.
     pub env: Option<CallerEnv>,
+    // Where a parent process records how the command ended.
+    pub exit_file: Option<PathBuf>,
     pub stdio: Option<(OwnedFd, OwnedFd, OwnedFd)>,
     pub limit_bytes: Option<NonZeroU64>,
     pub wait_ms: u64,
@@ -480,16 +483,58 @@ pub(super) fn try_acquire_shared_slot(state: &Path) -> Result<Option<File>> {
     }
 }
 
-/// Add the peak to a saved receipt. Everything else stays as the last writer
-/// left it. A receipt that is gone stays gone.
-fn save_peak(state: &Path, id: Uuid, peak: PeakUsage) -> Result<()> {
+/// Finish the receipt of a job that outlived its service, once its scope is empty.
+/// Everything else stays as the last writer left it. A receipt that is gone stays
+/// gone.
+fn settle_adopted(state: &Path, id: Uuid, peak: Option<PeakUsage>) -> Result<()> {
     let directory = File::open(state)?;
     directory.lock()?;
     let Some(mut receipt) = read_receipt_file_if_present(&receipt_path(state, id), id)? else {
         return Ok(());
     };
-    receipt.peak = Some(peak);
+    let settled = settle_from_recorded_exit(state, &mut receipt);
+    if peak.is_none() && !settled {
+        return Ok(());
+    }
+    receipt.peak = peak.or(receipt.peak);
     save_locked(&directory, state, &receipt)
+}
+
+/// Fill in the exit that the job's parent recorded. Only call this once the job's
+/// scope is empty. Without a record the result stays lost.
+fn settle_from_recorded_exit(state: &Path, receipt: &mut Receipt) -> bool {
+    if !receipt.service || !matches!(receipt.outcome, Outcome::Uncollected) {
+        return false;
+    }
+    let Some((outcome, ended_at_unix_ms)) = job_exit::read_exit(state, receipt.id) else {
+        return false;
+    };
+    receipt.outcome = outcome;
+    receipt.process = None;
+    receipt.recorded_at_unix_ms = ended_at_unix_ms.max(receipt.sampled_at_unix_ms);
+    true
+}
+
+/// Bring an uncollected receipt up to date if its job has ended. Changes nothing on
+/// disk. True means that the result is lost.
+pub fn settle_if_ended(state: &Path, receipt: &mut Receipt) -> bool {
+    let ended = receipt.service
+        && matches!(receipt.outcome, Outcome::Uncollected)
+        && is_scope_empty_for(
+            receipt.id,
+            &receipt.host,
+            receipt.uid,
+            receipt.boundary.as_ref(),
+        );
+    if !ended || settle_from_recorded_exit(state, receipt) {
+        return false;
+    }
+    // A service that saves the final receipt then removes the recorded exit.
+    let path = receipt_path(state, receipt.id);
+    if let Ok(Some(fresh)) = read_receipt_file_if_present(&path, receipt.id) {
+        *receipt = fresh;
+    }
+    matches!(receipt.outcome, Outcome::Uncollected)
 }
 
 pub(super) fn save(state: &Path, receipt: &Receipt) -> Result<()> {
@@ -581,6 +626,10 @@ fn save_locked(directory: &File, state: &Path, receipt: &Receipt) -> Result<()> 
     tmp.as_file().sync_all()?;
     tmp.persist(target)?;
     directory.sync_all()?;
+    if receipt.service && !matches!(receipt.outcome, Outcome::Uncollected) {
+        // The receipt has the result now.
+        let _ = fs::remove_file(job_exit::exit_path(state, receipt.id));
+    }
     Ok(())
 }
 
@@ -693,6 +742,7 @@ pub fn run(
         program: program.clone(),
         args: rest.to_vec(),
         env: None,
+        exit_file: None,
         stdio: None,
         limit_bytes,
         wait_ms: 0,
@@ -1108,12 +1158,15 @@ fn status_without_host_memory(state: &Path, recent_limit: Option<usize>) -> Resu
     let uid = getuid().as_raw();
     let host = hostname()?;
     let observed_at_unix_ms = now_unix_ms()?;
-    let scan = scan_status_receipts(
+    let mut scan = scan_status_receipts(
         state,
         MAX_STATUS_UNRESOLVED,
         recent_limit.unwrap_or(0),
         |_| false,
     );
+    scan.settle(recent_limit.unwrap_or(0), |receipt| {
+        settle_if_ended(state, receipt);
+    });
     Ok(StatusReport::offline(
         host,
         Some(uid),
@@ -1233,17 +1286,17 @@ mod tests {
             at_least: false,
         };
         // Only a job in its own scope can have a peak.
-        assert!(save_peak(state.path(), id, peak).is_err());
+        assert!(settle_adopted(state.path(), id, Some(peak)).is_err());
         receipt.service = true;
         save(state.path(), &receipt).unwrap();
-        save_peak(state.path(), id, peak).unwrap();
+        settle_adopted(state.path(), id, Some(peak)).unwrap();
         let saved = read_receipt_file_if_present(&receipt_path(state.path(), id), id);
         let saved = saved.unwrap().unwrap();
         assert_eq!(saved.outcome, Outcome::Exited { code: 3 });
         assert_eq!(saved.peak.unwrap().memory_bytes, 7);
         // A receipt that is gone stays gone.
         let gone = Uuid::new_v4();
-        save_peak(state.path(), gone, peak).unwrap();
+        settle_adopted(state.path(), gone, Some(peak)).unwrap();
         assert!(!receipt_path(state.path(), gone).exists());
     }
 

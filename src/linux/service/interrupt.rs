@@ -2,7 +2,10 @@
 use super::{
     CTRL_C_TIMEOUT, ControlReply, ControlRequest, read_owner_token, send_control_optional,
 };
-use crate::view::WorkloadState::{Running, Starting};
+use crate::{
+    linux::process::signal_ignored,
+    view::WorkloadState::{Running, Starting},
+};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     net::{Shutdown, shutdown},
@@ -67,7 +70,7 @@ pub fn watch(state: PathBuf, client: Arc<OwnedFd>) -> io::Result<CtrlC> {
         events: sender,
     };
     // A script's background client starts with Ctrl-C ignored. Keep it so.
-    if sigint_ignored()? {
+    if signal_ignored(SIGINT)? {
         return Ok(ctrl_c);
     }
     let (mut wake, signal) = UnixStream::pair()?;
@@ -83,14 +86,6 @@ pub fn watch(state: PathBuf, client: Arc<OwnedFd>) -> io::Result<CtrlC> {
     flag::register(SIGINT, pressed)?;
     pipe::register(SIGINT, signal)?;
     Ok(ctrl_c)
-}
-
-fn sigint_ignored() -> io::Result<bool> {
-    let status = std::fs::read_to_string("/proc/self/status")?;
-    let mask = status.lines().find_map(|l| l.strip_prefix("SigIgn:"));
-    Ok(mask
-        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
-        .is_some_and(|mask| mask & (1 << (SIGINT - 1)) != 0))
 }
 
 fn disconnect(state: &Path, client: &OwnedFd, events: &Receiver<Event>) {

@@ -3,7 +3,8 @@ use super::{
     LaunchSpec, PinnedDir,
     caller::{CallerEnv, disk_temp_dir},
     current_cgroup_path, ensure_limits_preserved, format_recheck_refusal, is_peer_disconnected,
-    memory_with_cgroup, parse_cgroup_limit_file, read_cgroup_limits, read_limits_for_cgroup_path,
+    job_exit, memory_with_cgroup, parse_cgroup_limit_file, read_cgroup_limits,
+    read_limits_for_cgroup_path,
     work_group::WorkGroup,
 };
 use crate::receipt::{Boundary, GroupLimit, Memory, Reserved};
@@ -74,6 +75,9 @@ struct ScopeRequestHeader {
     has_dir: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dir_identity: Option<(u64, u64)>,
+    /// Where to record how the command ended. The helper then stays as its parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_file: Option<Vec<u8>>,
 }
 
 struct ScopeRequest {
@@ -84,6 +88,7 @@ struct ScopeRequest {
     caller_limits: Vec<CallerLimit>,
     dir: Option<Vec<u8>>,
     dir_identity: Option<(u64, u64)>,
+    exit_file: Option<Vec<u8>>,
     program: Vec<u8>,
     args: Vec<Vec<u8>>,
 }
@@ -110,6 +115,8 @@ fn encode_scope_request(
         has_dir: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         dir_identity: Option<(u64, u64)>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_file: Option<&'a [u8]>,
     }
 
     // Encode small metadata as JSON, then raw NUL-delimited Unix byte fields
@@ -123,6 +130,7 @@ fn encode_scope_request(
         caller_limits,
         has_dir: spec.dir.is_some(),
         dir_identity: spec.dir_pin.as_ref().map(|p| (p.dev, p.ino)),
+        exit_file: spec.exit_file.as_ref().map(|p| p.as_os_str().as_bytes()),
     };
     let mut packet = serde_json::to_vec(&header)?;
     ensure!(
@@ -193,6 +201,7 @@ fn decode_scope_request(packet: &[u8]) -> Result<ScopeRequest> {
         caller_limits: header.caller_limits,
         dir,
         dir_identity: header.dir_identity,
+        exit_file: header.exit_file,
         program,
         args,
     })
@@ -601,6 +610,7 @@ pub fn verify_refused_scope(
         program: OsString::new(),
         args: Vec::new(),
         env: None,
+        exit_file: None,
         stdio: None,
         limit_bytes: Some(limit_bytes),
         wait_ms: 0,
@@ -1200,21 +1210,35 @@ fn recheck_before_exec(req: &ScopeRequest) -> std::result::Result<(), Vec<u8>> {
     Ok(())
 }
 
-/// Replace this process with the command. Returns only if that fails.
-fn exec_command(program: &OsStr, args: &[OsString], env: Option<&CallerEnv>) -> anyhow::Error {
+fn build_command(program: &OsStr, args: &[OsString], env: Option<&CallerEnv>) -> Result<Command> {
     let mut command = Command::new(program);
     // Unpack the environment only now, so the copy does not count against the
     // memory check before it.
-    match env.map(CallerEnv::vars).transpose() {
-        Ok(Some(vars)) => {
-            command.env_clear().envs(vars);
-        }
-        Ok(None) => {
-            command.envs(disk_temp_dir());
-        }
-        Err(error) => return error,
+    match env.map(CallerEnv::vars).transpose()? {
+        Some(vars) => command.env_clear().envs(vars),
+        None => command.envs(disk_temp_dir()),
+    };
+    command.env_remove(SCOPE_SOCK_ENV).args(args);
+    Ok(command)
+}
+
+/// Become the command, or stay as its parent if its exit must be recorded.
+/// Dropping `sock` tells the service that the command has started.
+fn run_command(
+    mut command: Command,
+    sock: &mut Option<OwnedFd>,
+    exit_file: Option<&[u8]>,
+    oom_score_before: Option<i32>,
+) -> std::io::Result<u8> {
+    match exit_file {
+        Some(path) => job_exit::run_as_parent(
+            command,
+            Path::new(OsStr::from_bytes(path)),
+            oom_score_before,
+            || drop(sock.take()),
+        ),
+        None => Err(command.exec()),
     }
-    command.env_remove(SCOPE_SOCK_ENV).args(args).exec().into()
 }
 
 fn oom_score_adj_path() -> PathBuf {
@@ -1229,6 +1253,10 @@ fn write_oom_score_adj_at(path: &Path, value: i32) -> Result<()> {
     let mut file = fs::File::options().write(true).truncate(true).open(path)?;
     file.write_all(format!("{value}\n").as_bytes())?;
     Ok(())
+}
+
+pub(super) fn write_oom_score_adj(value: i32) -> Result<()> {
+    write_oom_score_adj_at(&oom_score_adj_path(), value)
 }
 
 fn raise_oom_score_adj_at(path: &Path) -> Result<Option<i32>> {
@@ -1330,10 +1358,15 @@ pub fn enter_scope() -> Result<u8> {
         }
     };
 
+    start_command(sock, &req, env)
+}
+
+/// Check once more, then become the command or its parent.
+fn start_command(sock: OwnedFd, req: &ScopeRequest, env: Option<CallerEnv>) -> Result<u8> {
     // Reverify the boundary right before exec so a moved cgroup or loosened
     // limit cannot slip past enforcement. Direct runs also recheck free memory;
     // service jobs already hold a scheduler reservation and check only fixed limits.
-    if let Err(payload) = recheck_before_exec(&req) {
+    if let Err(payload) = recheck_before_exec(req) {
         let _ = net::send(&sock, &payload, SendFlags::NOSIGNAL);
         return Ok(1);
     }
@@ -1355,7 +1388,8 @@ pub fn enter_scope() -> Result<u8> {
         .iter()
         .map(|a| OsString::from(OsStr::from_bytes(a)))
         .collect();
-    if let Err(error) = raise_oom_score_adj_at(&oom_score_adj_path())
+    let raised = raise_oom_score_adj_at(&oom_score_adj_path());
+    if let Err(error) = &raised
         && let Ok(payload) =
             serde_json::to_vec(&ScopeLaunchError::OomScoreWarning(format!("{error:#}")))
         && payload.len() <= MAX_SCOPE_PACKET
@@ -1369,9 +1403,23 @@ pub fn enter_scope() -> Result<u8> {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    let error = exec_command(&program, &args, env.as_ref());
-    let _ = net::send(&sock, format!("{error:#}").as_bytes(), SendFlags::NOSIGNAL);
-    Ok(1)
+    let mut sock = Some(sock);
+    let run = build_command(&program, &args, env.as_ref()).and_then(|command| {
+        drop(env);
+        run_command(
+            command,
+            &mut sock,
+            req.exit_file.as_deref(),
+            raised.ok().flatten(),
+        )
+        .map_err(Into::into)
+    });
+    run.or_else(|error| {
+        // Without the socket the command has started, so this is no launch failure.
+        let Some(sock) = sock else { return Err(error) };
+        let _ = net::send(&sock, format!("{error:#}").as_bytes(), SendFlags::NOSIGNAL);
+        Ok(1)
+    })
 }
 
 #[cfg(test)]
@@ -1442,6 +1490,7 @@ mod tests {
                 .map(|a| OsStr::from_bytes(a).to_os_string())
                 .collect(),
             env: None,
+            exit_file: None,
             stdio: None,
             limit_bytes: NonZeroU64::new(32 * 1024 * 1024),
             wait_ms: 0,
@@ -1504,6 +1553,7 @@ mod tests {
             program: OsString::from("true"),
             args: empty_args,
             env: None,
+            exit_file: None,
             stdio: None,
             limit_bytes: None,
             wait_ms: 0,
@@ -1550,6 +1600,7 @@ mod tests {
             caller_limits: Vec::new(),
             has_dir: true,
             dir_identity: None,
+            exit_file: None,
         })
         .unwrap();
         let mut only_dir = missing_cmd;

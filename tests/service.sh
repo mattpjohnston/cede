@@ -2028,7 +2028,7 @@ kill_owner() {
 adopted_released() {
   "$bin" status --json | jq -e --arg id "$1" '
     .total_reserved_bytes == 0
-    and any(.workloads[]; .id == $id and .state == "unknown")
+    and all(.workloads[]; .id != $id or .state == "unknown")
   ' >/dev/null
 }
 rm -f release crash-starts crash-caught td-crash.pid alone-starts alone-release alone-done
@@ -2096,7 +2096,7 @@ start
 "$bin" inspect "$id" --json | jq -e '.view.adopted == true' >/dev/null
 "$bin" explain "$id" --json | jq -e '.adopted == true' >/dev/null
 "$bin" inspect "$id" | grep -F 'Something from this job is still running' >/dev/null
-"$bin" inspect "$id" | grep -F 'cannot collect its exit status when it finishes' >/dev/null
+"$bin" inspect "$id" | grep -F 'will record its exit status if it can' >/dev/null
 "$bin" explain "$id" | grep -F 'Something from this job is still running after a service restart' >/dev/null
 rc=0
 "$bin" run --service --need-mib 80 -- touch unexpected 2>adopt-comp.err || rc=$?
@@ -2189,16 +2189,102 @@ start
 "$bin" status --json | jq -e --arg id "$alone_id" '
   .service_state == "running"
   and .total_reserved_bytes == 0
-  and any(.workloads[]; .id == $id and .state == "unknown")
+  and all(.workloads[]; .id != $id)
 ' >/dev/null
 "$bin" inspect "$alone_id" --json | jq -e '
-  .outcome.kind == "uncollected"
-  and .view.state == "unknown"
+  .outcome == {kind:"exited", code:0}
+  and .view.state == "completed"
 ' >/dev/null
 "$bin" run --service --need-mib 80 -- true 2>after-alone.err
 printf 'alone\n' | cmp - alone-starts
 kill_owner
 echo 'PASS: adopted watcher released finished scope and restart after job finished alone held nothing'
+
+# The job's parent process records how the command ended, so a service that was
+# killed loses no result. Killing the whole job at once does lose it.
+start
+exit_clients=()
+exit_job() { # NAME SCRIPT
+  "$bin" run --service --need-mib 1 -- sh -c "$2" _ "$state" 2>"exit-$1.err" &
+  exit_clients+=("$!")
+  wait_for grep -q '^cede: receipt ' "exit-$1.err"
+  exit_id=$(awk '/^cede: receipt / {print $3}' "exit-$1.err")
+}
+outcome_of() { "$bin" inspect "$1" --json | jq -c .outcome; }
+has_outcome() { test "$(outcome_of "$1")" = "$2"; }
+# shellcheck disable=SC2016 # The job shells expand these.
+{
+  exit_job down 'while ! test -e "$1/exit-down-go"; do sleep .01; done; exit 42'
+  down_id=$exit_id
+  exit_job later 'while ! test -e "$1/exit-later-go"; do sleep .01; done; exit 7'
+  later_id=$exit_id
+  exit_job signal 'while ! test -e "$1/exit-later-go"; do sleep .01; done; kill -KILL $$'
+  signal_id=$exit_id
+  exit_job cancel 'trap "exit 3" TERM; touch "$1/exit-cancel-on"; while :; do sleep .01; done'
+  cancel_id=$exit_id
+  exit_job killed 'while :; do sleep 1; done'
+  killed_id=$exit_id
+}
+wait_for test -e exit-cancel-on
+kill_owner
+# A Ctrl-C or a hangup for the service must not end the parent before the command.
+for signal in INT HUP QUIT TERM; do kill -"$signal" "$(jq -r .process.pid "cede/$later_id.json")"; done
+touch exit-down-go
+wait_proc_gone "$(jq -r '.process.pid' "cede/$down_id.json")"
+# No service runs, so reading changes no file.
+has_outcome "$down_id" '{"kind":"exited","code":42}'
+jq -e '.outcome.kind == "uncollected"' "cede/$down_id.json" >/dev/null
+test "$(stat -c %a "cede/$down_id.exit")" = 600
+"$bin" status --recent 5 --json | jq -e --arg id "$down_id" '
+  all(.workloads[]; .id != $id) and any(.recent[]; .id == $id)' >/dev/null
+echo 1 >"/sys/fs/cgroup$(jq -r .boundary.cgroup "cede/$killed_id.json")/cgroup.kill"
+wait_proc_gone "$(jq -r '.process.pid' "cede/$killed_id.json")"
+# A bad receipt stops the start before any recorded result is saved.
+exit_bad="$state/cede/ffffffff-ffff-4fff-8fff-ffffffffffff.json"
+printf '{not-json\n' >"$exit_bad"
+expect_serve_refused exit-bad.err 1
+rm "$exit_bad"
+jq -e '.outcome.kind == "uncollected"' "cede/$down_id.json" >/dev/null
+test -e "cede/$down_id.exit"
+start
+jq -e '.outcome == {kind:"exited", code:42}' "cede/$down_id.json" >/dev/null
+has_outcome "$killed_id" '{"kind":"uncollected"}'
+touch exit-later-go
+wait_for has_outcome "$later_id" '{"kind":"exited","code":7}'
+wait_for has_outcome "$signal_id" '{"kind":"signaled","signal":9}'
+"$bin" cancel "$cancel_id" >/dev/null
+wait_for has_outcome "$cancel_id" '{"kind":"exited","code":3}'
+no_exit_files() { ! compgen -G 'cede/*.exit' >/dev/null; }
+wait_for no_exit_files
+wait "${exit_clients[@]}" || true
+# Linux ends a command on SIGIO, which few programs know.
+rc=0
+"$bin" run --service --need-mib 1 -- sh -c 'kill -IO $$' 2>exit-io.err || rc=$?
+test "$rc" = 157
+has_outcome "$(awk '/^cede: receipt / {print $3}' exit-io.err)" '{"kind":"signaled","signal":29}'
+kill_owner
+echo 'PASS: a job that outlives its service keeps its exit code or signal'
+
+# The command ends by itself, but a slow disk holds up its parent. The client goes
+# away in between, and the teardown then kills the parent before it has recorded
+# anything. The command's own exit counts.
+touch exit-hold
+CEDE_TEST_EXIT_HOLD="$state/exit-hold" start
+"$bin" run --service --stop-on-disconnect --need-mib 1 -- sh -c 'exit 5' 2>exit-slow.err &
+client=$!
+wait_for grep -q '^cede: receipt ' exit-slow.err
+slow_id=$(awk '/^cede: receipt / {print $3}' exit-slow.err)
+slow_ended() { test "$(cat "/proc/$(jq -r .process.pid "cede/$slow_id.json")/comm")" = cede-exit-5; }
+wait_for slow_ended
+kill -KILL "$client"
+wait "$client" 2>/dev/null || true
+client=''
+slow_saved() { jq -e '.outcome.kind != "uncollected"' "cede/$slow_id.json" >/dev/null; }
+wait_for slow_saved
+jq -e '.outcome == {kind:"exited", code:5} and (.stopped_on_disconnect // false) == false' "cede/$slow_id.json" >/dev/null
+rm exit-hold
+kill_owner
+echo 'PASS: a command that ended by itself is not blamed on its client or the teardown'
 
 # Leftover child processes of an adopted job must be torn down automatically once
 # its first process is confirmed gone, while working jobs (non-ASCII names,
@@ -2228,7 +2314,7 @@ touch adopt-after-release
 wait_for adopted_released "$adopt_after_id"
 assert_dead "$(<adopt-after.pid)" "adopted leftover child after restart"
 "$bin" inspect "$adopt_after_id" --json | jq -e '
-  .outcome == {kind:"uncollected"}
+  .outcome == {kind:"exited", code:0}
   and .termination == null
   and (.stopped_on_disconnect // false) == false
 ' >/dev/null
@@ -2253,7 +2339,7 @@ start
 wait_for adopted_released "$adopt_before_id"
 assert_dead "$(<adopt-before.pid)" "adopted leftover child before restart"
 "$bin" inspect "$adopt_before_id" --json | jq -e '
-  .outcome == {kind:"uncollected"}
+  .outcome == {kind:"exited", code:0}
   and .termination == null
   and (.stopped_on_disconnect // false) == false
 ' >/dev/null
@@ -2453,7 +2539,7 @@ wait_for test -s adopt-cc-terms
 touch adopt-cc-handler-rel
 cc_released() {
   "$bin" status --json | jq -e --arg id "$cc_id" '
-    any(.workloads[]; .id == $id and .state == "unknown")
+    all(.workloads[]; .id != $id or .state == "unknown")
   ' >/dev/null
 }
 wait_for cc_released
@@ -2464,7 +2550,7 @@ test ! -e adopt-cc-escape
 test ! -e adopt-cc-escape-admitted
 kill -0 "$cc_work_pid"
 "$bin" inspect "$cc_id" --json | jq -e '
-  .outcome == {kind:"uncollected"}
+  .outcome == {kind:"exited", code:0}
   and .termination == null
   and (.stopped_on_disconnect // false) == false
 ' >/dev/null
@@ -3422,7 +3508,9 @@ wait_for test -s guard-adexit-main.pid
 wait_for test -s guard-adexit-child.pid
 wait_for grep -q '^cede: receipt ' guard-adexit.err
 adexit_id=$(awk '/^cede: receipt / {print $3}' guard-adexit.err)
-adexit_main=$(<guard-adexit-main.pid)
+# The parent of the command is paused with it, so the job counts as ended only
+# when that parent is gone.
+adexit_main=$(jq -r .process.pid "cede/$adexit_id.json")
 adexit_child=$(<guard-adexit-child.pid)
 kill_owner
 wait "$r1" 2>/dev/null || true
@@ -4173,7 +4261,7 @@ flock "$receipts_lock"
 touch disc-race-go
 parent_ended() {
   "$bin" status --json | jq -e --arg id "$race_p_id" '
-    any(.workloads[]; .id == $id and .state == "unknown")' >/dev/null
+    all(.workloads[]; .id != $id or .state == "unknown")' >/dev/null
 }
 wait_for parent_ended
 kill -0 "$race_c_pid"
@@ -4813,7 +4901,7 @@ for _ in {1..5}; do
   exec {receipts_lock}<&-
   for _ in {1..100}; do if has_peak "$pa_id"; then break 2; fi; sleep .02; done
 done
-pa_b=$("$bin" inspect "$pa_id" --json | jq -er 'select(.outcome == {kind:"uncollected"} and .view.confirmed_not_running == true) | .peak.memory_bytes')
+pa_b=$("$bin" inspect "$pa_id" --json | jq -er 'select(.outcome == {kind:"exited", code:0}) | .peak.memory_bytes')
 test "$pa_b" -ge 41943040 -a "$pa_b" -le 73400320
 "$bin" inspect "$pa_id" | grep -F 'Asked for 16 MiB (16777216 bytes), used up to ' >/dev/null
 kill_owner

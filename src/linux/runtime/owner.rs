@@ -4,7 +4,7 @@ use super::cleanup::CleanupTestConfig;
 use super::{
     AdoptedJob, CancelIf, ControlAction, DiskTarget, JobCommand, OwnerMessage, RuntimeHealth,
     SamplerMessage, ScopeTarget, StartupAdoption, boottime_nanos,
-    cleanup::{AdoptedPeakSaver, spawn_detached_cleanup},
+    cleanup::{AdoptedSaver, spawn_detached_cleanup},
     guard::{GuardCommand, GuardHandle},
     present::{
         JobReading, admitted_scope_reading, build_receipt, sample_reading, send_control_reply,
@@ -92,7 +92,7 @@ pub(super) struct OwnerJob {
     pub guard_pause_total_ms: u64,
     pub guard_outcome: GuardOutcome,
     pub peak: Option<PeakUsage>,
-    pub adopted_peak_saver: Option<Arc<AdoptedPeakSaver>>,
+    pub adopted_saver: Option<Arc<AdoptedSaver>>,
 }
 
 impl OwnerJob {
@@ -211,9 +211,9 @@ impl Drop for Owner {
 }
 
 impl Owner {
-    fn adopt_jobs(&mut self, adopted: Vec<(AdoptedJob, Arc<AdoptedPeakSaver>)>) {
+    fn adopt_jobs(&mut self, adopted: Vec<(AdoptedJob, Arc<AdoptedSaver>)>) {
         self.active_slot_hold = (!adopted.is_empty()).then_some(1);
-        for (AdoptedJob { receipt, cgroup }, peak_saver) in adopted {
+        for (AdoptedJob { receipt, cgroup }, saver) in adopted {
             let Some(boundary) = receipt.boundary else {
                 continue;
             };
@@ -261,7 +261,7 @@ impl Owner {
                     guard_pause_total_ms: 0,
                     guard_outcome: GuardOutcome::Known,
                     peak: None,
-                    adopted_peak_saver: Some(peak_saver),
+                    adopted_saver: Some(saver),
                 },
             );
             // Only guard adopted jobs whose receipt shows cede serve started them.
@@ -624,7 +624,7 @@ impl Owner {
                             }
                         }
                         TeardownRunner::DetachedCleanup => {
-                            let (uuid, cgroup, pidfd, stop_fd, peak_saver) = self
+                            let (uuid, cgroup, pidfd, stop_fd, saver) = self
                                 .jobs
                                 .get_mut(&id)
                                 .map_or((Uuid::from_u128(id.0), None, None, None, None), |meta| {
@@ -633,7 +633,7 @@ impl Owner {
                                         meta.cgroup.clone(),
                                         meta.pidfd.take(),
                                         meta.stop_fd.take(),
-                                        meta.adopted_peak_saver.clone(),
+                                        meta.adopted_saver.clone(),
                                     )
                                 });
                             if let Err(message) = spawn_detached_cleanup(
@@ -646,7 +646,7 @@ impl Owner {
                                 stop_fd,
                                 self.guard.clone(),
                                 sigterm,
-                                peak_saver,
+                                saver,
                                 #[cfg(test)]
                                 &self.cleanup_test,
                             ) {
@@ -836,7 +836,7 @@ impl Owner {
                         guard_pause_total_ms: 0,
                         guard_outcome: GuardOutcome::Known,
                         peak: None,
-                        adopted_peak_saver: None,
+                        adopted_saver: None,
                     },
                 );
                 self.state.step(Event::RunSubmitted(

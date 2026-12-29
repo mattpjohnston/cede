@@ -63,7 +63,7 @@ pub struct AdoptedJob {
 }
 
 struct StartupAdoption {
-    pub jobs: Vec<(AdoptedJob, Arc<cleanup::AdoptedPeakSaver>)>,
+    pub jobs: Vec<(AdoptedJob, Arc<cleanup::AdoptedSaver>)>,
     pub guard: Option<guard::GuardHandle>,
     pub initial_guard_health: Option<GuardHealth>,
     pub shared_guard_health: Arc<Mutex<Option<GuardHealth>>>,

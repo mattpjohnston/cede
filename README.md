@@ -336,9 +336,14 @@ When `cede serve` restarts on the same host and user, it adopts surviving
 left frozen, holds their full requested memory and run slots until each scope
 empties, and accepts unfiltered `cede cancel <id>`. Adopted jobs keep running
 even if they were started with `--stop-on-disconnect`, because the restart
-already lost their client connection. If a job's scope is already
-empty or gone, `cede serve` holds nothing and starts. Those receipts stay
-uncollected because the exit status is lost. If `cede serve` cannot verify an
+already lost their client connection.
+
+Each service job has a small Cede process that records how the command ended. If the
+service was gone at that moment, `cede inspect <id>` still shows the exit code or
+signal. If that process was killed too, for example with the whole job or by a power
+cut, Cede says that the result is lost. It never guesses.
+
+If a job's scope is already empty or gone, `cede serve` holds nothing for it and starts. If `cede serve` cannot verify an
 uncollected or unreadable receipt, it exits `1` without changing any receipt.
 
 `cede serve` also runs an emergency memory guard child process that watches
