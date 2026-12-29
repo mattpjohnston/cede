@@ -4565,9 +4565,14 @@ for _ in {1..5}; do
   wait_for test -e peak-adopt-ready
   wait_for grep -q '^cede: receipt ' peak-adopt.err
   pa_id=$(awk '/^cede: receipt / {print $3}' peak-adopt.err)
-  kill_owner; wait "$client" 2>/dev/null || true; client=''; start; touch peak-adopt-rel
+  kill_owner; wait "$client" 2>/dev/null || true; client=''; start
+  # No receipt can be saved while this lock is held. The memory must not wait.
+  exec {receipts_lock}<"$state/cede"
+  flock "$receipts_lock"
+  touch peak-adopt-rel
   wait_for adopted_released "$pa_id"
-  # Cede saves the peak just after it releases the memory.
+  if has_peak "$pa_id"; then exit 1; fi
+  exec {receipts_lock}<&-
   for _ in {1..100}; do if has_peak "$pa_id"; then break 2; fi; sleep .02; done
 done
 pa_b=$("$bin" inspect "$pa_id" --json | jq -er 'select(.outcome == {kind:"uncollected"} and .view.confirmed_not_running == true) | .peak.memory_bytes')
