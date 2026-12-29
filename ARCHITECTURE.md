@@ -636,7 +636,12 @@ workloads and adds raw byte counts under `host_memory` in `status --json`. The
 CLI collects this view itself under a 200 ms cap so it works whether `cede serve`
 is running, stopped, or unreachable. Collecting on the client leaves the Unix
 socket protocol and 2 MiB reply cap unchanged and stops a slow read from
-blocking `status`. Offline `status` on macOS and Windows omits `host_memory`.
+blocking `status`. The same reading names the biggest holders of memory when a
+request waits, or is refused, because the host has too little memory. The job's
+own connection thread takes it after it has reported the wait, so no other job is
+held up. Cede prints the names and does not save them in the receipt. It prints
+nothing when the reading is incomplete, because a missing part could be the
+biggest holder. Offline `status` on macOS and Windows omits `host_memory`.
 
 The collector reads `/proc/meminfo`, `/proc/swaps`, active `/dev/zram*`
 `mm_stat`, `/proc/self/mountinfo` with deduplicated `statvfs` on `tmpfs`, and

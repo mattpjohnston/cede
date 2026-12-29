@@ -705,6 +705,11 @@ pub fn run(
             Outcome::Deferred { .. } | Outcome::Cancelled
         ) {
             crate::stderr::write_line(format_args!("{receipt}"));
+            if receipt.lacked_host_memory()
+                && let Some(line) = host_memory::holders_line()
+            {
+                crate::stderr::write_line(format_args!("cede: {line}"));
+            }
         } else if let Some(msg) = receipt
             .memory
             .vms

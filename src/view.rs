@@ -548,6 +548,11 @@ impl WorkloadView {
 pub const HOST_MEMORY_GROUP_MIN_BYTES: u64 = 64 * 1024 * 1024;
 const HOST_MEMORY_TEXT_GROUPS: usize = 5;
 const HOST_MEMORY_TEXT_LEAVES: usize = 3;
+#[cfg(target_os = "linux")]
+const HOLDERS_SHOWN: usize = 4;
+/// Leave out a holder with less than this share of RAM (1/32, or 1 GiB of 32 GiB).
+#[cfg(target_os = "linux")]
+const HOLDER_MIN_SHARE: u64 = 32;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct HostMemoryLeaf {
@@ -778,6 +783,63 @@ fn clip_80(text: &str) -> String {
 }
 
 impl HostMemoryReport {
+    /// Name what holds the most memory, for work that has to wait or cannot start.
+    /// `None` when the scan is incomplete, because a missing part could be the
+    /// biggest holder, and when nothing stands out.
+    #[cfg(target_os = "linux")]
+    pub fn holders_line(&self) -> Option<String> {
+        if self.truncated || self.error.is_some() || !self.unreadable_groups.is_empty() {
+            return None;
+        }
+        let with_swap = |label: String, ram: Option<u64>, swap: Option<u64>| {
+            let (ram, swap) = (ram.unwrap_or(0), swap.unwrap_or(0));
+            let mut size = format!("{} in RAM", compact_bytes(ram));
+            if swap > 0 {
+                size = format!("{size} and {} in swap", compact_bytes(swap));
+            }
+            (ram.saturating_add(swap), format!("{label} ({size})"))
+        };
+        // A VM can claim all its memory at any time, so its full size counts.
+        let vms = self.vms.iter().filter_map(|vm| {
+            let size = vm.size_bytes?;
+            let text = format!("virtual machine {} ({})", vm.name, compact_bytes(size));
+            Some((size, text))
+        });
+        let groups = self.other_groups.groups.iter().filter(|g| g.kind != "vm");
+        let groups = groups.map(|g| {
+            with_swap(
+                format!("{} {}", g.kind, g.entry.name),
+                g.entry.private_bytes,
+                g.entry.swap_including_files_bytes,
+            )
+        });
+        let files = self.files_in_memory.mounts.iter().map(|m| {
+            let text = format!("files in {} ({})", m.path, compact_bytes(m.used_bytes));
+            (m.used_bytes, text)
+        });
+        let jobs = with_swap(
+            "Cede jobs".to_owned(),
+            self.cede_jobs.private_bytes,
+            self.cede_jobs.swap_including_files_bytes,
+        );
+        let mut all: Vec<_> = vms.chain(groups).chain(files).chain([jobs]).collect();
+        let floor = self.total_bytes? / HOLDER_MIN_SHARE;
+        all.retain(|(bytes, _)| *bytes >= floor);
+        all.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+        let names: Vec<_> = all
+            .into_iter()
+            .take(HOLDERS_SHOWN)
+            .map(|(_, t)| t)
+            .collect();
+        let list = match names.split_last()? {
+            (last, []) => last.clone(),
+            (last, rest) => format!("{} and {last}", rest.join(", ")),
+        };
+        Some(format!(
+            "The biggest holders of memory are {list}. Run cede status to see the rest."
+        ))
+    }
+
     fn fmt_block(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (cb, cj, og) = (compact_bytes, &self.cede_jobs, &self.other_groups);
         if let Some(group) = &self.work_group {
