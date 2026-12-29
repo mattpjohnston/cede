@@ -2933,7 +2933,7 @@ for p in pathlib.Path("/proc").iterdir():
     if not p.name.isdigit():
         continue
     try:
-        stat = (p / "stat").read_text()
+        stat = (p / "stat").read_text(errors="replace")
         after = stat[stat.rfind(")") + 2:].split()
         if after[1] == ppid and b"__guard" in (p / "cmdline").read_bytes():
             print(p.name)
@@ -3592,7 +3592,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for p in pathlib.Path("/proc").iterdir():
             if p.name.isdigit():
                 try:
-                    s = (p / "stat").read_text()
+                    s = (p / "stat").read_text(errors="replace")
                     if s[s.rfind(")") + 2:].split()[1] == str(svc.pid) and b"__guard" in (p / "cmdline").read_bytes():
                         gpid = int(p.name); break
                 except OSError: pass
@@ -4212,7 +4212,8 @@ CEDE_TEST_LAUNCH_HOLD=$launch_hold start
 is_starting() {
   "$bin" status --json | jq -e 'any(.workloads[]; .state == "starting")' >/dev/null
 }
-for how in cancel client; do
+no_job_starting() { ! is_starting; }
+for how in cancel client client-then-stop; do
   touch "$launch_hold"
   rm -f hung.err
   "$bin" run --service --stop-on-disconnect --need-mib 8 -- touch hung-ran 2>hung.err &
@@ -4227,12 +4228,21 @@ for how in cancel client; do
   fi
   wait "$client" 2>/dev/null || true
   client=''
-  wait_for no_live_workloads
+  if [[ $how == client-then-stop ]]; then
+    # The service knows of the lost client at once, so it must not leave the job.
+    wait_for no_job_starting
+    kill -TERM "$owner"
+    wait "$owner"
+    owner=''
+  else
+    wait_for no_live_workloads
+  fi
   "$bin" inspect "$hung_id" --json | jq -e --arg how "$how" '
     .outcome.kind == "signaled"
     and (if $how == "cancel" then .termination.cause == "owner_cancel"
          else .stopped_on_disconnect == true end)' >/dev/null
 done
+CEDE_TEST_LAUNCH_HOLD=$launch_hold start
 "$bin" run --service --need-mib 8 -- touch hung-ran 2>hung.err &
 client=$!
 wait_for grep -q '^cede: receipt ' hung.err

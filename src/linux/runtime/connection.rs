@@ -648,16 +648,26 @@ pub(super) fn drive_job_commands(
                         let _ = rustix::io::read(fd, &mut [0u8; 8]);
                     }
                     let mut stop = false;
-                    for command in job_rx.try_iter() {
-                        stop |= matches!(command, JobCommand::InterruptLaunch);
-                        pending_commands.push_back(command);
+                    loop {
+                        match job_rx.try_recv() {
+                            Ok(JobCommand::InterruptLaunch) => stop = true,
+                            Ok(command) => pending_commands.push_back(command),
+                            Err(TryRecvError::Empty) => return stop,
+                            Err(TryRecvError::Disconnected) => return true,
+                        }
                     }
-                    stop
+                };
+                // The scheduler answers a lost client with InterruptLaunch.
+                let mut client_lost = || {
+                    disconnect_sent = true;
+                    let _ = owner_tx.send(OwnerMessage::ClientDisconnected(connection_id));
                 };
                 let mut stop = driver.stop_fd.as_deref().map(|wake| scope::LaunchStop {
                     wake,
                     client: client_conn,
+                    client_lost: &mut client_lost,
                     requested: &mut requested,
+                    give_up: None,
                 });
                 match prep.launch(stop.as_mut()) {
                     Ok(scope::ScopeOutcome::Running(child)) => {

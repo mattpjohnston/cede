@@ -319,8 +319,9 @@ recovery finishes and `owner.sock` accepts requests, and sends `STOPPING=1`
 when stopping. On `SIGTERM`, `cede serve` stops taking requests, removes
 `owner.sock`, refuses waiting requests with a plain reason and a final
 `aborted` receipt, leaves running jobs alive in their own scopes, and exits
-`0`. If a job is being stopped at that moment, the service finishes that first. It
-waits at most 10 seconds, and the next service adopts whatever is left. `SIGINT` keeps the default Linux signal termination. If a running job
+`0`. If a job is being stopped at that moment, the service finishes that first. After
+10 seconds it leaves a job that is still running to the next service. It always
+finishes saving the result of a job that has ended. `SIGINT` keeps the default Linux signal termination. If a running job
 outlives the service, its client exits `1`, reports that the outcome is
 unknown, names `cede inspect <id>`, and warns not to retry automatically.
 

@@ -3247,8 +3247,11 @@ fn stopping_service_waits_for_a_job_that_is_being_stopped() {
     d.cancel(1, 1, 1_200);
     let fx = d.step(Event::ServiceStopRequested);
     assert!(!fx.contains(&Effect::ExitService) && no_teardown(&fx, 2));
+    // Only the live scope may be left after a long wait, never a result to save.
+    assert!(d.st.can_leave_jobs());
     d.exited(1);
     d.torn_down(1);
+    assert!(!d.st.can_leave_jobs());
     let fx = d.save_ok(1, SavePhase::Final);
     assert!(fx.contains(&Effect::ExitService));
 }
@@ -3273,6 +3276,14 @@ fn a_hung_launch_can_be_cancelled_or_left_behind_by_a_stopping_service() {
         teardown(&fx, 1) && sig_n(&fx, 1) == 0,
         "second SIGTERM: {fx:?}"
     );
+
+    // A cancel comes before the service stop, so the service waits for the job.
+    let mut d = starting();
+    d.cancel(1, 1, 1_100);
+    let fx = d.step(Event::ServiceStopRequested);
+    assert!(!fx.contains(&Effect::ExitService));
+    let fx = d.step(Event::LaunchStarted(JobId(1)));
+    assert!(teardown(&fx, 1) && !fx.contains(&Effect::ExitService));
 
     let mut d = starting();
     let fx = d.step(Event::ServiceStopRequested);

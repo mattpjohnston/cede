@@ -802,8 +802,12 @@ fn prepare_with_request(
 /// What can end the wait for a helper that hangs while it starts the command.
 pub struct LaunchStop<'a> {
     pub wake: &'a OwnedFd,
+    /// Watched until it is lost, which calls `client_lost` once.
     pub client: Option<&'a OwnedFd>,
+    pub client_lost: &'a mut dyn FnMut(),
     pub requested: &'a mut dyn FnMut() -> bool,
+    /// Set once by the first request and kept across helper messages.
+    pub give_up: Option<Instant>,
 }
 
 /// Wait until the helper answers. False means that someone asked to stop the job
@@ -812,25 +816,28 @@ fn wait_for_launch(sock: &OwnedFd, stop: Option<&mut LaunchStop<'_>>) -> Result<
     let Some(stop) = stop else {
         return Ok(true);
     };
-    let mut give_up: Option<Instant> = None;
     loop {
-        if give_up.is_none()
-            && ((stop.requested)() || stop.client.is_some_and(is_peer_disconnected))
-        {
-            give_up = Some(Instant::now() + LAUNCH_STOP_GRACE);
+        if stop.client.is_some_and(is_peer_disconnected) {
+            stop.client = None;
+            (stop.client_lost)();
         }
-        let left = give_up.map(|at| at.saturating_duration_since(Instant::now()));
+        if stop.give_up.is_none() && (stop.requested)() {
+            stop.give_up = Some(Instant::now() + LAUNCH_STOP_GRACE);
+        }
+        let left = stop
+            .give_up
+            .map(|at| at.saturating_duration_since(Instant::now()));
         let timeout = left.map(|d| Timespec {
             tv_sec: i64::try_from(d.as_secs()).unwrap_or(1),
             tv_nsec: i64::from(d.subsec_nanos()),
         });
         let mut fds = Vec::with_capacity(3);
         fds.push(PollFd::new(sock, PollFlags::IN));
-        if give_up.is_none() {
+        if stop.give_up.is_none() {
             fds.push(PollFd::new(stop.wake, PollFlags::IN));
-            if let Some(client) = stop.client {
-                fds.push(PollFd::new(client, PollFlags::empty()));
-            }
+        }
+        if let Some(client) = stop.client {
+            fds.push(PollFd::new(client, PollFlags::empty()));
         }
         match poll(&mut fds, timeout.as_ref()) {
             Ok(_) if !fds[0].revents().is_empty() => return Ok(true),

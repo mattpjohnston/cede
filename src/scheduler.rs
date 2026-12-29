@@ -428,6 +428,18 @@ impl SchedulerState {
     pub const fn is_stopping(&self) -> bool {
         self.stopping
     }
+    /// True when only jobs with a live scope are left. A service that waited long
+    /// enough may then leave them to the next one. A receipt that is being saved
+    /// must not be left, because its result would be lost.
+    #[must_use]
+    pub fn can_leave_jobs(&self) -> bool {
+        self.jobs.values().all(|j| {
+            matches!(
+                j.phase,
+                JobPhase::Running { .. } | JobPhase::Adopted { .. } | JobPhase::Uncollected(_)
+            )
+        })
+    }
     #[must_use]
     pub fn running_count(&self) -> usize {
         self.jobs

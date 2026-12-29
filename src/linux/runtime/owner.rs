@@ -1276,10 +1276,16 @@ pub(super) fn owner_loop(
             None if let Some(deadline) = owner.stop_deadline => {
                 match owner_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(message) => Some(message),
+                    Err(RecvTimeoutError::Timeout) if !owner.state.can_leave_jobs() => {
+                        owner_rx.recv().ok()
+                    }
                     Err(RecvTimeoutError::Timeout) => {
-                        crate::stderr::write_line(format_args!(
-                            "cede: A job did not stop in time. The service is stopping without it. The next service keeps track of it."
-                        ));
+                        // On its own thread, so a full stderr pipe cannot hold up the stop.
+                        let _ = std::thread::Builder::new().spawn(|| {
+                            crate::stderr::write_line(format_args!(
+                                "cede: A job did not stop in time. The service is stopping without it. The next service keeps track of it."
+                            ));
+                        });
                         None
                     }
                     Err(RecvTimeoutError::Disconnected) => None,
