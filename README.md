@@ -150,8 +150,9 @@ IDs.
   state directory ownership or mode other than `0700`, a lock file that Cede may
   not open, another `cede serve` holding `owner.lock`, a non-socket at
   `owner.sock`, and a socket path over the Linux Unix socket limit.
-- `124`: The `--timeout` of `cede wait` ran out. The job had not ended, and Cede
-  left it alone.
+- `124`: The `--timeout` of `cede wait` ran out before Cede saw the job end. Cede
+  left the job alone. A command can also exit 124 itself, and stderr tells which
+  happened.
 - `130`: Ctrl-C ended `run --service` before the service gave a final answer.
   The job may still run, unless Cede says that nothing started. If an answer
   arrives first, its own code applies, such as `1` for a job that Ctrl-C removed

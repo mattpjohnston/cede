@@ -22,7 +22,8 @@ use view::{ExplainReport, InspectOutput};
 const EXIT_CONFIG: u8 = 78;
 /// As `timeout` does. 75 would say that nothing started.
 #[cfg(target_os = "linux")]
-const EXIT_STILL_ACTIVE: u8 = 124;
+const EXIT_WAIT_TIMED_OUT: u8 = 124;
+const NO_RECEIPT: &str = "Cede found no receipt for this ID. Check the ID and state directory. A job that was waiting when the service stopped may never have started. Run cede status to check for live jobs, and check what the command could have changed before you retry.";
 
 mod stdout {
     use anyhow::Result;
@@ -312,46 +313,45 @@ fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
     if let Some(receipt) = read_receipt_if_present(state, id)? {
         return Ok(InspectOutput::from_receipt(receipt, None));
     }
-    anyhow::bail!(
-        "Cede found no receipt for this ID. Check the ID and state directory. A job that was waiting when the service stopped may never have started. Run cede status to check for live jobs, and check what the command could have changed before you retry."
-    );
+    anyhow::bail!(NO_RECEIPT);
 }
 
 fn execute_wait(state: &Path, id: &JobId, timeout_ms: Option<u64>, json: bool) -> Result<u8> {
     #[cfg(target_os = "linux")]
     {
-        let id = id.resolve(state)?;
+        use linux::wait::{End, TimeLimit, until_over};
+        let limit = TimeLimit::start(timeout_ms);
+        let id = id.resolve_within(state, limit.for_first_question())?;
         let say = |message: &str| {
             if !json {
                 stderr::write_line(format_args!("cede: {message}"));
             }
         };
-        let ended = linux::wait::until_ended(state, id, timeout_ms, || {
+        let end = until_over(state, id, &limit, || {
             say(&format!(
                 "Waiting for job {id} to end. Ctrl-C ends only the waiting."
             ));
         })?;
-        let still_active = ended.is_none();
-        let output = match ended {
-            Some(receipt) => with_scope_check(state, receipt, None),
-            None => load_inspect(state, id)?,
+        let (output, code) = match end {
+            End::Over(output) => {
+                say(&output.end_notice());
+                let code = output.receipt.outcome.exit_code();
+                (Some(output), code)
+            }
+            End::TimedOut(known) => {
+                say(&format!(
+                    "The time ran out, and Cede had not seen job {id} end. Cede left it alone. Run cede wait {id} to wait again."
+                ));
+                (known, EXIT_WAIT_TIMED_OUT)
+            }
+            End::NoReceipt => anyhow::bail!(NO_RECEIPT),
         };
-        let outcome = &output.receipt.outcome;
-        let code = if still_active
-            && matches!(
-                outcome,
-                receipt::Outcome::Uncollected | receipt::Outcome::Queued { .. }
-            ) {
-            say(&format!(
-                "Job {id} had not ended when the time ran out. Cede left it alone. Run cede wait {id} to wait again."
-            ));
-            EXIT_STILL_ACTIVE
-        } else {
-            say(&output.end_notice());
-            outcome.exit_code()
-        };
-        if json {
-            stdout::write_report(&output, true)?;
+        match output {
+            Some(output) if json => stdout::write_report(&output, true)?,
+            None if json => stdout::write_json_error(&format!(
+                "The time ran out before the Cede service said anything about job {id}."
+            )),
+            _ => {}
         }
         Ok(code)
     }

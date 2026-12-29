@@ -87,7 +87,7 @@ fn a_saved_pause_does_not_tell_you_to_lift_a_newer_one() {
 mod linux {
     use super::*;
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use rustix::fs::{Mode, OFlags, fcntl_getfl, fcntl_setfl};
+    use rustix::fs::{FlockOperation, Mode, OFlags, fcntl_getfl, fcntl_lock, fcntl_setfl};
     use rustix::net::sockopt::{Timeout, set_socket_timeout};
     use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
     use std::{
@@ -260,7 +260,9 @@ mod linux {
             assert_eq!((got, stdout.as_str()), (Some(code), ""), "{stderr}");
             assert!(stderr.contains(want), "{stderr}");
             assert_eq!(stderr.matches("cede: ").count(), 1, "{stderr}");
-            let (got, stdout, stderr) = wait(state.path(), &[LOST, "--json"]);
+            // A result that is already there counts even when no time is left.
+            let args = [LOST, "--json", "--timeout", "0"];
+            let (got, stdout, stderr) = wait(state.path(), &args);
             assert_eq!((got, stderr.as_str()), (Some(code), ""));
             assert_eq!(cede(state.path(), &["inspect", LOST, "--json"]).1, stdout);
         }
@@ -299,13 +301,85 @@ mod linux {
         command.env("XDG_STATE_HOME", state.path());
         let mut child = command.args(["wait", NEVER_SEEN]).spawn().unwrap();
         // The job waits in the queue, so only the service knows it.
-        drop(answer(&listener, r#"{"Error":"busy"}"#));
-        drop(answer(&listener, &live_view(&json!({"state": "queued"}))));
-        net::shutdown(&listener, net::Shutdown::Both).unwrap();
+        drop(take_request(&listener));
+        let full = "cede: The service cannot accept another request. Nothing started.";
+        drop(answer(&listener, full));
+        let queued = live_view(&json!({"state": "queued"}));
+        let view = &serde_json::from_str::<Value>(&queued).unwrap()["Inspect"];
+        let held = json!({"InspectLive": {"view": view}}).to_string();
+        drop(answer(&listener, &held));
+        let stopping = "The service is stopping. Jobs that are already running carry on.";
+        let (conn, _) = take_request(&listener);
         let refused = json!({"kind": "deferred", "reason": "busy"});
         save(state.path(), NEVER_SEEN, &refused, &Value::Null);
+        let stopping = json!({"Error": stopping}).to_string();
+        net::send(&conn, stopping.as_bytes(), net::SendFlags::NOSIGNAL).unwrap();
+        drop(conn);
         wait_until(|| child.try_wait().unwrap().is_some());
         assert_eq!(child.wait().unwrap().code(), Some(75));
+    }
+
+    #[test]
+    fn wait_does_not_retry_an_error_that_would_only_repeat() {
+        let state = tempfile::tempdir().unwrap();
+        let listener = listen(state.path());
+        let mut command = Command::new(BIN);
+        command.env("XDG_STATE_HOME", state.path()).arg("wait");
+        command.arg(NEVER_SEEN).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        drop(answer(&listener, r#"{"Error":"Cannot read the clock."}"#));
+        wait_until(|| child.try_wait().unwrap().is_some());
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text.contains("Cannot read the clock."), "{text}");
+
+        let socket = state.path().join("cede/owner.sock");
+        rustix::fs::chmod(socket, Mode::empty()).unwrap();
+        let mut child = command.spawn().unwrap();
+        wait_until(|| child.try_wait().unwrap().is_some());
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text.contains("Permission denied"), "{text}");
+    }
+
+    #[test]
+    fn a_silent_service_does_not_hold_up_the_end_of_a_wait() {
+        let state = seeded();
+        // Connections queue here, and nothing ever answers them.
+        let listener = listen(state.path());
+        for (id, known) in [(NEVER_SEEN, false), (LOST, true)] {
+            let start = Instant::now();
+            let args = [id, "--json", "--timeout", "300ms"];
+            let (code, stdout, stderr) = wait(state.path(), &args);
+            // One unanswered question can take 5 seconds without a limit.
+            assert!(start.elapsed() < Duration::from_secs(4));
+            assert_eq!((code, stderr.as_str()), (Some(124), ""));
+            let report: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(report["id"] == id, known, "{stdout}");
+            assert_eq!(report["ok"] == false, !known, "{stdout}");
+        }
+        let flags = fcntl_getfl(&listener).unwrap();
+        fcntl_setfl(&listener, flags | OFlags::NONBLOCK).unwrap();
+        let questions = std::iter::from_fn(|| net::accept(&listener).ok()).count();
+        assert_eq!(questions, 2, "a wait asked again after its time ran out");
+    }
+
+    #[test]
+    fn a_result_is_not_lost_while_a_service_process_remains() {
+        let state = seeded();
+        // A service that starts or stops has this lock but no socket.
+        let lock = std::fs::File::create(state.path().join("cede/owner.lock")).unwrap();
+        fcntl_lock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let args = [LOST, "--timeout", "300ms"];
+        let (code, _, stderr) = wait(state.path(), &args);
+        assert_eq!(code, Some(124), "{stderr}");
+        assert!(stderr.contains("had not seen job"), "{stderr}");
+        drop(lock);
+        let (code, _, stderr) = wait(state.path(), &[LOST]);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stderr.contains("no final result"), "{stderr}");
     }
 
     /// The debug build takes the client's own time limit from here, so that no

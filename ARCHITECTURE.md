@@ -415,12 +415,21 @@ the receipt and removes the file. The file matters only if the service has gone.
 receipt ends the wait. While the job's scope has a live process, the job is
 running, and the wait does not need the service. Otherwise it asks the service,
 which alone knows a waiting job and may still be saving the last receipt. If no
-service holds the job, the exit recorded by the job's parent counts. A service
-that does not answer may be busy, so the wait goes on. A service that is stopping
-takes no requests while it saves its last results. The wait therefore calls a
-result lost only after it has found neither a result nor the job for 5 seconds.
-This can make a `--timeout` up to 5 seconds late. The timeout exits `124`, because
-`75` says that nothing started and could lead a caller to run the job twice.
+service holds the job, the exit recorded by the job's parent counts.
+
+- A service that is busy, stopping or just gone may still have the result, so the
+  wait goes on. Any other error ends it at once.
+- A service that is stopping takes no requests while it saves its last results. To
+  see that it still runs, `cede wait` looks for a lock without taking it. `cede serve`
+  therefore holds a second lock on `owner.lock`, a POSIX record lock, which another
+  process can query with `F_GETLK`. The query cannot make a starting service refuse.
+  Linux drops the lock when the process ends. Only then, with no result, is the
+  result lost.
+- The time left limits each pause and each question to the service. The last look
+  only reads files. Even `--timeout 0` asks once, for up to 250 ms, because only the
+  service knows a waiting job.
+- The timeout exits `124`, because `75` says that nothing started and could lead a
+  caller to run the job twice.
 
 When `NOTIFY_SOCKET` is set, `cede serve` sends `READY=1` over a Unix datagram
 socket only after recovery completes and `owner.sock` is listening, and sends

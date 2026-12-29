@@ -2301,7 +2301,7 @@ rc=0
 "$bin" wait "$w42_id" --timeout 300ms >wait-time.out 2>wait-time.err || rc=$?
 test "$rc" = 124
 test ! -s wait-time.out
-grep -F 'had not ended when the time ran out' wait-time.err >/dev/null
+grep -F 'had not seen job' wait-time.err >/dev/null
 rc=0
 "$bin" wait "$w42_id" --timeout 0 --json >wait-time.json 2>wait-time.err || rc=$?
 test "$rc" = 124
@@ -2384,6 +2384,34 @@ rc=0
 "$bin" wait "$wlost_id" --json >wait-lost.json || rc=$?
 test "$rc" = 1
 jq -e '.outcome.kind == "uncollected" and .view.confirmed_not_running == true' wait-lost.json >/dev/null
+wait "${exit_clients[@]}" || true
+# A cancel kills the whole job, so only the service knows how it ended. It then
+# stops, and a slow disk holds up its last save.
+start
+# shellcheck disable=SC2016 # The job shell expands this.
+exit_job wslow 'trap "" TERM; touch "$1/wait-slow-on"; while :; do sleep .01; done'
+wslow_id=$exit_id
+wait_for test -e wait-slow-on
+wait_job wslow "$wslow_id"; wslow_pid=$wait_pid
+wait_for is_waiting wslow
+exec {receipts_lock}<"$state/cede"
+flock "$receipts_lock"
+"$bin" cancel "$wslow_id" >/dev/null
+kill -TERM "$owner"
+wslow_scope="/sys/fs/cgroup$(jq -r .boundary.cgroup "cede/$wslow_id.json")"
+wslow_empty() { ! grep -q 'populated 1' "$wslow_scope/cgroup.events" 2>/dev/null; }
+wait_for wslow_empty
+test ! -e cede/owner.sock
+rc=0
+"$bin" wait "$wslow_id" --timeout 300ms --json >wait-slow.json || rc=$?
+test "$rc" = 124
+jq -e '.outcome.kind == "uncollected"' wait-slow.json >/dev/null
+kill -0 "$wslow_pid"
+kill -0 "$owner"
+exec {receipts_lock}<&-
+waited "$wslow_pid" 137
+wait "$owner"
+owner=''
 wait "${exit_clients[@]}" || true
 echo 'PASS: cede wait returned the exit code through a timeout, Ctrl-C, the queue, and a service restart or stop'
 

@@ -30,13 +30,14 @@ use cede::{
 };
 use rustix::{
     event::{PollFd, PollFlags, poll},
+    fs::{FlockOperation, fcntl_lock},
     net::{
         self, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
         SendAncillaryBuffer, SendAncillaryMessage, SendFlags, Shutdown, SocketAddrUnix,
         SocketFlags, SocketType,
         sockopt::{Timeout, set_socket_timeout, socket_peercred},
     },
-    process::{Uid, getuid},
+    process::{Flock, FlockType, Uid, fcntl_getlk, getuid},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -67,6 +68,7 @@ mod interrupt;
 
 const SOCKET: &str = "owner.sock";
 const TOKEN_FILE: &str = "owner.token";
+const OWNER_LOCK: &str = "owner.lock";
 const MAX_PACKET: usize = 64 * 1024;
 const RUN_FDS: usize = 4;
 const VERSION_CONTROL: u8 = 6;
@@ -93,6 +95,18 @@ impl std::fmt::Display for ProtocolVersionMismatch {
 }
 
 impl std::error::Error for ProtocolVersionMismatch {}
+
+/// The service gave no full answer in time. It may still hold the job.
+#[derive(Debug)]
+struct Unanswered(String);
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unanswered {}
 
 pub fn is_protocol_version_mismatch(error: &anyhow::Error) -> bool {
     error.is::<ProtocolVersionMismatch>()
@@ -446,7 +460,7 @@ const CANCEL_TIMEOUT: Duration = Duration::from_secs(30);
 // request it has received.
 const CTRL_C_TIMEOUT: Duration = Duration::from_secs(3);
 
-fn connect_control(state: &Path) -> Result<Option<OwnedFd>> {
+fn connect_control(state: &Path, limit: Duration) -> Result<Option<OwnedFd>> {
     let sock_path = state.join(SOCKET);
     let addr = match SocketAddrUnix::new(&sock_path) {
         Ok(addr) => addr,
@@ -466,8 +480,7 @@ fn connect_control(state: &Path) -> Result<Option<OwnedFd>> {
     let client = socket()?;
     // Bound both connect() on a full listener backlog (SO_SNDTIMEO) and
     // subsequent send/recv calls so an unresponsive service cannot hang status.
-    set_socket_timeout(&client, Timeout::Send, Some(CONNECT_TIMEOUT))?;
-    set_socket_timeout(&client, Timeout::Recv, Some(CONTROL_TIMEOUT))?;
+    set_socket_timeout(&client, Timeout::Send, Some(CONNECT_TIMEOUT.min(limit)))?;
     match net::connect(&client, &addr) {
         Ok(()) => Ok(Some(client)),
         Err(rustix::io::Errno::NOENT) => Ok(None),
@@ -478,13 +491,23 @@ fn connect_control(state: &Path) -> Result<Option<OwnedFd>> {
 const MAX_CONTROL_REPLY: usize = 2 * 1024 * 1024;
 
 fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Option<ControlReply>> {
-    let Some(client) = connect_control(state)? else {
-        return Ok(None);
-    };
-    let limit = match request {
+    send_control_within(state, request, Duration::MAX)
+}
+
+/// The usual limit for this request applies too.
+fn send_control_within(
+    state: &Path,
+    request: &ControlRequest,
+    limit: Duration,
+) -> Result<Option<ControlReply>> {
+    let limit = limit.min(match request {
         ControlRequest::Cancel { .. } => CANCEL_TIMEOUT,
         ControlRequest::CancelWaiting { .. } => CTRL_C_TIMEOUT,
         _ => CONTROL_TIMEOUT,
+    });
+    let deadline = Instant::now() + limit;
+    let Some(client) = connect_control(state, limit)? else {
+        return Ok(None);
     };
     let no_answer = || match request {
         ControlRequest::Cancel { id, .. } => format!(
@@ -496,7 +519,6 @@ fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Optio
             limit.as_secs()
         ),
     };
-    let deadline = Instant::now() + limit;
     let _ = peer_uid(&client)?;
     let mut packet = vec![VERSION_CONTROL];
     packet.extend_from_slice(&serde_json::to_vec(request)?);
@@ -510,11 +532,11 @@ fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Optio
     let mut chunk = vec![0u8; MAX_PACKET];
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        ensure!(!remaining.is_zero(), no_answer());
+        ensure!(!remaining.is_zero(), Unanswered(no_answer()));
         set_socket_timeout(&client, Timeout::Recv, Some(remaining))?;
         let count = match rustix::io::read(&client, &mut chunk[..]) {
             Ok(count) => count,
-            Err(rustix::io::Errno::AGAIN) => anyhow::bail!(no_answer()),
+            Err(rustix::io::Errno::AGAIN) => anyhow::bail!(Unanswered(no_answer())),
             Err(error) => return Err(error).context("Cede lost contact with the service."),
         };
         if count == 0 {
@@ -528,7 +550,7 @@ fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Optio
     }
     ensure!(
         !response.is_empty(),
-        "The service disconnected before replying."
+        Unanswered("The service disconnected before replying.".to_owned())
     );
     if response.starts_with(b"cede:") {
         let raw = response.strip_suffix(&[1]).unwrap_or(&response);
@@ -561,7 +583,7 @@ fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Optio
 }
 
 /// A crashed service leaves its socket file behind, and connecting is refused.
-pub fn nobody_listens(error: &anyhow::Error) -> bool {
+fn nobody_listens(error: &anyhow::Error) -> bool {
     error.root_cause().downcast_ref() == Some(&rustix::io::Errno::CONNREFUSED)
 }
 
@@ -575,8 +597,8 @@ pub fn is_listening(state: &Path) -> bool {
 }
 
 /// Every job the service holds, including waiting jobs that have no receipt yet.
-pub fn live_ids(state: &Path) -> Result<Vec<Uuid>> {
-    match send_control_optional(state, &ControlRequest::Status { token: None }) {
+pub fn live_ids(state: &Path, limit: Duration) -> Result<Vec<Uuid>> {
+    match send_control_within(state, &ControlRequest::Status { token: None }, limit) {
         Ok(Some(ControlReply::Status(report))) => {
             Ok(report.workloads.iter().map(|job| job.id).collect())
         }
@@ -686,6 +708,67 @@ pub fn query_inspect_live(state: &Path, id: Uuid) -> Result<Option<InspectReply>
         ControlReply::Error(message) => anyhow::bail!("{message}"),
         _ => anyhow::bail!("The service returned an unexpected inspect reply."),
     }
+}
+
+/// What a service says about one job.
+pub enum JobAnswer {
+    Holds(Box<InspectReply>),
+    NotHeld,
+    NoService,
+    /// Too busy, stopping or just gone. It may still hold the job.
+    Unclear,
+}
+
+/// Ask about a job, for no longer than `limit`, which must not be zero.
+pub fn ask_about_job(state: &Path, id: Uuid, limit: Duration) -> Result<JobAnswer> {
+    let token = read_owner_token(state).ok();
+    match send_control_within(state, &ControlRequest::InspectLive { id, token }, limit) {
+        Ok(None) => Ok(JobAnswer::NoService),
+        Ok(Some(ControlReply::InspectLive(Some(reply)))) => Ok(JobAnswer::Holds(reply)),
+        Ok(Some(ControlReply::InspectLive(None))) => Ok(JobAnswer::NotHeld),
+        Ok(Some(ControlReply::Error(message))) if is_busy_or_stopping(&message) => {
+            Ok(JobAnswer::Unclear)
+        }
+        Ok(Some(ControlReply::Error(message))) => anyhow::bail!("{message}"),
+        Ok(Some(_)) => anyhow::bail!("The service returned an unexpected inspect reply."),
+        Err(error) if nobody_listens(&error) => Ok(JobAnswer::NoService),
+        Err(error) if may_answer_later(&error) => Ok(JobAnswer::Unclear),
+        Err(error) => Err(error),
+    }
+}
+
+const CANNOT_ACCEPT: &str = "The service cannot accept another request.";
+const CANNOT_HANDLE: &str = "The service cannot start a request handler.";
+
+fn is_busy_or_stopping(message: &str) -> bool {
+    [CANNOT_ACCEPT, CANNOT_HANDLE, super::runtime::STOPPING]
+        .iter()
+        .any(|start| message.starts_with(start))
+}
+
+/// Whether a busy or dying service explains this. Anything else, such as a refused
+/// permission, would only repeat.
+fn may_answer_later(error: &anyhow::Error) -> bool {
+    use rustix::io::Errno;
+    error.is::<Unanswered>()
+        || matches!(
+            error.root_cause().downcast_ref(),
+            Some(&(Errno::AGAIN | Errno::CONNRESET | Errno::PIPE))
+        )
+        || is_busy_or_stopping(&error.to_string())
+}
+
+/// Whether a service process has this state directory, even one that is starting or
+/// stopping. This only looks at its lock, so it cannot get in the way of a start.
+pub fn is_running(state: &Path) -> Result<bool> {
+    let file = match File::open(state.join(OWNER_LOCK)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("Cannot check for a running Cede service."),
+    };
+    let holder = fcntl_getlk(&file, &Flock::from(FlockType::WriteLock))
+        .context("Cannot check for a running Cede service.")?;
+    Ok(holder.is_some())
 }
 
 pub fn request_cancel(
@@ -1581,7 +1664,7 @@ fn claim_locks(state: &Path) -> std::result::Result<(File, File), ServeError> {
     let owner = File::options()
         .create(true)
         .append(true)
-        .open(state.join("owner.lock"))
+        .open(state.join(OWNER_LOCK))
         .context("Cannot open lock file owner.lock in the state directory. Check its permissions and remove any non-file entry there.")
         .map_err(classify_io_error)?;
     match owner.try_lock() {
@@ -1597,6 +1680,10 @@ fn claim_locks(state: &Path) -> std::result::Result<(File, File), ServeError> {
             )));
         }
     }
+    // Others can look for this second kind of lock without taking it. It lasts until
+    // this process ends, or closes any handle of this file. Some network file
+    // systems count both kinds as one, and then the first lock already shows.
+    let _ = fcntl_lock(&owner, FlockOperation::NonBlockingLockExclusive);
     let slot = File::options()
         .create(true)
         .append(true)
@@ -1761,7 +1848,7 @@ fn serve_inner(
         if Arc::strong_count(&service) > max_handlers(max_running) {
             reject(
                 &connection,
-                b"cede: The service cannot accept another request. Nothing started.",
+                format!("cede: {CANNOT_ACCEPT} Nothing started.").as_bytes(),
             );
             continue;
         }
@@ -1778,7 +1865,7 @@ fn serve_inner(
             ));
             reject(
                 &connection,
-                b"cede: The service cannot start a request handler. Nothing started.",
+                format!("cede: {CANNOT_HANDLE} Nothing started.").as_bytes(),
             );
         }
     }
