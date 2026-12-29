@@ -127,6 +127,9 @@ enum Action {
             value_parser = clap::value_parser!(u64).range(1..=64)
         )]
         max_running: u64,
+        /// Use a smaller RAM cap for the work group, in MiB.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        max_memory_mib: Option<u64>,
     },
     /// Check host cgroup controllers, state directory and service health.
     Doctor {
@@ -398,19 +401,10 @@ fn execute(json_out: &mut bool) -> Result<u8> {
             expect_pid,
             expect_start_ticks,
         } => execute_cancel(&state, id, json, expect_pid, expect_start_ticks),
-        Action::Serve { max_running } => {
-            #[cfg(target_os = "linux")]
-            {
-                let max_running = usize::try_from(max_running)?;
-                linux::service::serve(&state, max_running)
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = max_running;
-                stderr::write_line(format_args!("cede: The Cede service requires Linux."));
-                Ok(EXIT_CONFIG)
-            }
-        }
+        Action::Serve {
+            max_running,
+            max_memory_mib,
+        } => execute_serve(&state, max_running, max_memory_mib),
         Action::Run {
             need_mib,
             limit_mib,
@@ -525,6 +519,27 @@ fn execute_pause(state: &Path, pause: bool, json: bool) -> Result<u8> {
     }
 }
 
+fn execute_serve(state: &Path, max_running: u64, max_memory_mib: Option<u64>) -> Result<u8> {
+    #[cfg(target_os = "linux")]
+    {
+        let max_running = usize::try_from(max_running)?;
+        let max_memory = max_memory_mib
+            .map(|mib| {
+                mib.checked_mul(1024 * 1024)
+                    .and_then(std::num::NonZeroU64::new)
+                    .context("The work group memory limit exceeds the supported range.")
+            })
+            .transpose()?;
+        linux::service::serve(state, max_running, max_memory)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, max_running, max_memory_mib);
+        stderr::write_line(format_args!("cede: The Cede service requires Linux."));
+        Ok(EXIT_CONFIG)
+    }
+}
+
 fn execute_doctor(state: &Path, json: bool) -> Result<u8> {
     #[cfg(target_os = "linux")]
     let (report, exit) = {
@@ -550,6 +565,7 @@ fn execute_doctor(state: &Path, json: bool) -> Result<u8> {
             systemd_user_ok: false,
             service_state: view::ServiceHealth::Unsupported,
             guard: None,
+            work_group: None,
             enforced_limits: Vec::new(),
             pause: receipt::pause_hold_record(&receipt::read_pause_file(state)),
             host_checks: None,

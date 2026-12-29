@@ -4,15 +4,22 @@
 
 For a direct `cede run` without `--limit-mib`, Cede runs the command in its
 current Linux cgroup and refuses to start if it cannot verify a finite limit in
-the visible cgroup v2 tree. Through `cede serve`, every job runs in its own
-transient systemd scope under the service's nearest slice. The memory limit
-belongs on that slice, not on the service's own scope, and `cede serve` checks
-this at startup and refuses to start if sibling job scopes would leave a
-bounded service cgroup behind. With `--limit-mib`,
-the scope sets `MemoryMax` and `MemorySwapMax=0`. Without `--limit-mib`, the
-scope sets no memory limit of its own and inherits the slice's limits. If Cede
-cannot create the scope or open its cgroup control files, it refuses to start
-the job.
+the visible cgroup v2 tree. Through `cede serve`, each job runs in a transient systemd
+scope under a work group. The work group is a child of the service's user slice.
+For a service in `app.slice`, it is `app-cedejobs.slice`. Cede also uses that
+group when the service has no usable user slice. The service and guard run
+outside the work group. A limit on the service's own scope bounds those
+processes. Limits on the work group's ancestors also bound the jobs.
+
+Cede sets runtime `MemoryMax` to total RAM minus the host reserve and
+`MemorySwapMax` to half of total swap. Linux limits are rounded down to whole
+pages. `cede serve --max-memory-mib N` can lower the RAM cap. On the next
+admission sample after a change in total RAM or swap, Cede updates the caps.
+It verifies the settings in cgroupfs and refuses to launch if it cannot verify
+them. The hard caps are a backstop. Admission still checks free memory and all
+bounded ancestors. With `--limit-mib`, the job scope also sets its own
+`MemoryMax` and `MemorySwapMax=0`. Otherwise it inherits the work group's
+limits. A caller's memory limits must remain in force in either case.
 
 With `--limit-mib`, Cede asks the systemd user manager for a transient scope
 under the caller's nearest user slice, with `MemoryMax` set to the requested
@@ -87,7 +94,8 @@ seconds while leaving the receipt unresolved and holding the reservation.
 A running job's memory has already lowered the free memory, so the service
 holds back only the part of each reservation that the job has not used. It adds
 up the private memory of the job's processes from `/proc` before it reads free
-memory. It counts only processes inside the service's innermost limit. Use
+memory. It credits only memory used inside the work group. Adopted jobs keep their full
+reservation, including jobs that still run in the old parent slice. Use
 above the reservation adds nothing. A parent's use never counts against the
 share its children reserved. Shared memory, swap, pages the job marked as free,
 detached processes and anything Cede cannot read do not count as used, so their

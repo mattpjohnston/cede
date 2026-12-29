@@ -32,6 +32,6 @@ Preconditions:
 ## Gotchas
 
 - Direct `cede run` holds an exclusive lock on `foreground.lock`. Run this feature while the launched service is idle so direct commands do not collide with active `--service` workloads.
-- Unbounded-cgroup refusal without `--limit-mib` depends on whether the caller's parent user slice has a finite `memory.max`. When invoked inside `compute.slice` via `bg-compute`, the slice itself supplies a finite ceiling. This recipe tests sibling-scope escape instead because it fails closed under every parent slice.
+- Unbounded-cgroup refusal without `--limit-mib` depends on whether the caller's parent user slice has a finite `memory.max`. A bounded parent slice supplies a finite ceiling even when the caller scope has no limit of its own. This recipe tests sibling-scope escape instead because it fails closed under every parent slice.
 - Real memory allocation benchmarks via `scripts/measure-responsiveness` allocate live working sets and probe SSH and desktop pressure. Those responsiveness measurements are not covered here.
 - Memory enforcement on macOS and Windows is not supported by Cede and is not covered here.

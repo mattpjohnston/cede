@@ -26,6 +26,12 @@ cleanup() {
   fi
   systemctl --user kill --signal=SIGKILL "$unit-service.scope" 2>/dev/null || true
   systemctl --user stop "$unit-service.scope" 2>/dev/null || true
+  local slice jobs_slice
+  for slice in "$parent_slice" "$service_slice" "$high_slice" "$high_svc_slice" "$high_only_child_slice" "$term_slice"; do
+    jobs_slice="${slice%.slice}-cedejobs.slice"
+    systemctl --user stop "$jobs_slice" 2>/dev/null || true
+    systemctl --user revert "$jobs_slice" 2>/dev/null || true
+  done
   systemctl --user stop "$parent_slice" 2>/dev/null || true
   systemctl --user revert "$parent_slice" 2>/dev/null || true
   systemctl --user stop "$service_slice" 2>/dev/null || true
@@ -248,13 +254,7 @@ if [[ $base_has_hard_limit == 0 ]]; then
   grep -F 'memory.high without a finite memory.max hard limit' "$state/high-only.err" >/dev/null
   if grep -F -- '--limit-mib' "$state/high-only.err"; then exit 1; fi
   test ! -e "$state/unexpected"
-  rc=0
-  systemd-run --user --scope --quiet --collect --slice="$base_slice" \
-      --unit="$unit-high-only-serve" -p MemoryHigh=64M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- \
-      "$bin" serve 2>"$state/high-only-serve.err" || rc=$?
-  test "$rc" = 1
-  grep -F 'memory.high without a finite memory.max hard limit' "$state/high-only-serve.err" >/dev/null
-  if grep -F -- '--limit-mib' "$state/high-only-serve.err"; then exit 1; fi
+
 else
   systemd-run --user --scope --quiet --collect --slice="$base_slice" \
     --unit="$unit-high-only" -p MemoryHigh=64M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- \
@@ -363,8 +363,8 @@ systemctl --user set-property --runtime "$high_only_slice" MemoryHigh=48M Memory
 systemctl --user set-property --runtime "$high_only_child_slice" MemoryMax=128M MemorySwapMax=0
 systemd-run --user --quiet --collect --scope --slice="$high_only_child_slice" \
   --unit="$unit-high-only-parent" -p RuntimeMaxSec=20s -- \
-  bash -euo pipefail -s -- "$bin" "$state" "$high_only_slice" "$high_only_child_slice" "$base_has_hard_limit" <<'HIGHONLY'
-bin=$1 state=$2 high_only_slice=$3 scope_unit=$4 base_has_hard_limit=$5
+  bash -euo pipefail -s -- "$bin" "$state" "$high_only_slice" "$high_only_child_slice" <<'HIGHONLY'
+bin=$1 state=$2 high_only_slice=$3 scope_unit=$4
 export XDG_STATE_HOME=$state
 
 # Start a service in the MemoryMax=128M scope under the MemoryHigh=48M-only slice.
@@ -402,26 +402,13 @@ err = reply.get("Error", "")
 assert "version is unsupported" in err and "version 5" in err and "control version 6" in err, reply
 PYEOF
 
-# Removing the scope's last finite memory.max while retaining only the parent
-# slice throttle keeps status reachable and refuses both inherited and scoped
-# service runs without recommending --limit-mib.
-if [[ $base_has_hard_limit == 0 ]]; then
-  systemctl --user set-property --runtime "$scope_unit" MemoryMax=infinity
-  XDG_STATE_HOME="$hosvc" "$bin" status --json | jq -e '
-    .service_state == "running" and .binding_limit.kind == "memory_high"
-  ' >/dev/null
-  rc=0
-  XDG_STATE_HOME="$hosvc" "$bin" run --service --need-mib 1 -- touch "$state/unexpected" 2>"$hosvc/lost-max-inh.err" || rc=$?
-  test "$rc" = 1
-  grep -F 'memory.high without a finite memory.max hard limit' "$hosvc/lost-max-inh.err" >/dev/null
-  if grep -F -- '--limit-mib' "$hosvc/lost-max-inh.err"; then exit 1; fi
-  rc=0
-  XDG_STATE_HOME="$hosvc" "$bin" run --service --need-mib 1 --limit-mib 16 -- touch "$state/unexpected" 2>"$hosvc/lost-max-scoped.err" || rc=$?
-  test "$rc" = 1
-  grep -F 'memory.high without a finite memory.max hard limit' "$hosvc/lost-max-scoped.err" >/dev/null
-  if grep -F -- '--limit-mib' "$hosvc/lost-max-scoped.err"; then exit 1; fi
-  test ! -e "$state/unexpected"
-fi
+# The work group remains bounded when its parent has only a memory.high throttle.
+systemctl --user set-property --runtime "$scope_unit" MemoryMax=infinity
+XDG_STATE_HOME="$hosvc" "$bin" status --json | jq -e '
+  .service_state == "running" and .binding_limit.kind == "memory_high"
+' >/dev/null
+XDG_STATE_HOME="$hosvc" "$bin" run --service --need-mib 1 -- true
+
 HIGHONLY
 
 systemd-run --user --quiet --collect --scope --slice="$high_only_slice" \
@@ -474,13 +461,12 @@ cleanup_hsvc() {
 trap cleanup_hsvc EXIT
 for _ in {1..400}; do grep -q ready "$hsvc/owner.log" && break; sleep .01; done
 
-"$bin" status --json | jq -e '
+"$bin" status --json | jq -e --arg slice "/$scope_unit" '
   .service_state == "running"
   and .binding_limit.kind == "memory_high"
-  and .enforced_limits[0].max_bytes == 134217728
-  and .enforced_limits[0].high_bytes == 67108864
+  and any(.enforced_limits[]; (.path | endswith($slice)) and .max_bytes == 134217728 and .high_bytes == 67108864)
 ' >/dev/null
-"$bin" status | grep -F 'The binding service limit is memory.high on ' >/dev/null
+"$bin" status | grep -F 'The binding limit for service jobs is memory.high on ' >/dev/null
 "$bin" doctor --json | jq -e '.enforced_limits[0].high_bytes == 67108864' >/dev/null
 
 # Exceeding memory.high (80 MiB > 64 MiB) refuses upfront even with --wait.
@@ -707,7 +693,7 @@ cmp "$svc_state/env-expected" "$svc_state/env-actual"
 "${outside[@]}" -- "$bin" run --service --need-mib 1 --limit-mib 32 -- \
   sed -n 's/^0:://p' /proc/self/cgroup >"$svc_state/outside.out" 2>"$svc_state/outside.err"
 outside_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/outside.err")
-grep -E "/$parent_slice/cede-$outside_id\.scope\$" "$svc_state/outside.out" >/dev/null
+grep -E "/$parent_slice/${parent_slice%.slice}-cedejobs.slice/cede-$outside_id\.scope\$" "$svc_state/outside.out" >/dev/null
 rc=0
 "${outside[@]}" -p MemoryMax=48M -p MemorySwapMax=0 -- \
   "$bin" run --service --need-mib 1 --limit-mib 32 -- touch "$state/unexpected" 2>"$svc_state/outside-bounded.err" || rc=$?
@@ -1024,26 +1010,13 @@ test "$scoped_exec_pwd" = "$svc_state/exec-only"
 SCRIPT
 echo 'PASS: verified scope obeyed tighter parent slice, covered ordinary children and excluded siblings'
 
-# A service started inside a scope with its own memory limit must refuse at
-# startup and instruct the user to place the limit on a slice instead.
-bounded_svc="$state/bounded-svc"
-mkdir -p "$bounded_svc"
-rc=0
-XDG_STATE_HOME="$bounded_svc" "${scope[@]}" --unit="$unit-bounded-serve" -- \
-    "$bin" serve 2>"$state/bounded-serve.err" || rc=$?
-test "$rc" = 78
-grep -F 'has its own memory limit' "$state/bounded-serve.err" >/dev/null
-grep -F 'Try the Linux service' "$state/bounded-serve.err" >/dev/null
-if grep -F 'systemctl --user set-property' "$state/bounded-serve.err"; then exit 1; fi
-test ! -e "$bounded_svc/cede/owner.sock"
-echo 'PASS: cede serve refused to start inside a scope with its own memory limit'
+bash "$(dirname "$0")/work-group.sh" "$bin"
 
-# A limit that appears on the service's own scope after admission must refuse
-# launch before exec so a sibling job scope cannot escape it.
+# A limit that changes on the parent after admission must refuse launch before exec.
 systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
   --unit="$unit-svc-own-limit" -p RuntimeMaxSec=20s -- \
-  bash -euo pipefail -s -- "$bin" "$state" "$base_slice" "$unit-svc-own-limit.scope" <<'OWNLIMIT'
-bin=$1 state=$2 base_slice=$3 svc_unit=$4
+  bash -euo pipefail -s -- "$bin" "$state" "$base_slice" "$parent_slice" <<'OWNLIMIT'
+bin=$1 state=$2 base_slice=$3 pool_slice=$4
 own_state="$state/svc-own-limit"
 mkdir -p "$own_state"
 export XDG_STATE_HOME=$own_state
@@ -1051,7 +1024,7 @@ export XDG_STATE_HOME=$own_state
 svc_pid=$!
 locker_pid=''
 cleanup_own() {
-  systemctl --user set-property --runtime "$svc_unit" MemoryMax=infinity 2>/dev/null || true
+  systemctl --user set-property --runtime "$pool_slice" MemoryHigh=infinity 2>/dev/null || true
   if [[ -n $locker_pid ]]; then
     kill "$locker_pid" 2>/dev/null || true
     wait "$locker_pid" 2>/dev/null || true
@@ -1092,7 +1065,7 @@ for _ in {1..400}; do
 done
 test "$saw_starting" = 1
 
-systemctl --user set-property --runtime "$svc_unit" MemoryMax=24M
+systemctl --user set-property --runtime "$pool_slice" MemoryHigh=24M
 touch "$own_state/lock-release"
 wait "$locker_pid"
 locker_pid=''
@@ -1103,7 +1076,7 @@ job_id=$(awk '/^cede: receipt / {print $3}' "$own_state/job.err")
 "$bin" inspect "$job_id" --json | jq -e '.outcome == {kind:"launch_failed"}' >/dev/null
 "$bin" status --json | jq -e '.total_reserved_bytes == 0' >/dev/null
 OWNLIMIT
-echo 'PASS: limit added to service scope after admission refused launch'
+echo 'PASS: limit added to the parent slice after admission refused launch'
 
 # Creating a new scope from inside a bounded caller scope would make it a
 # sibling and drop the caller limit. Cede must refuse before launching or queueing.

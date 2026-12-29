@@ -1,6 +1,6 @@
 # Service admission and disconnect handling
 
-Service mode submits commands to `cede serve` over a private Linux Unix socket inside a bounded systemd user scope. The service preserves the caller's working directory, environment, and streams without writing secrets to disk, reserves requested memory atomically across competing requests, releases reservations after failed launches, refuses callers that would escape their own bounded cgroup, keeps running jobs alive after client disconnect by default, and stops running or queued jobs when the caller sets `--stop-on-disconnect`.
+Service mode submits commands to `cede serve` over a private Linux Unix socket and starts each job in a scope under the Cede work group. The service preserves the caller's working directory, environment, and streams without writing secrets to disk, reserves requested memory atomically across competing requests, releases reservations after failed launches, refuses callers that would escape their own bounded cgroup, keeps running jobs alive after client disconnect by default, and stops running or queued jobs when the caller sets `--stop-on-disconnect`.
 
 ## Sub-features
 
@@ -14,7 +14,7 @@ Service mode submits commands to `cede serve` over a private Linux Unix socket i
 
 ## How to get to it (user POV)
 
-- Start `cede serve` inside a bounded systemd scope with `XDG_STATE_HOME` set to a private state directory.
+- Use the verification launch command to start `cede serve` with a private state directory and a 128 MiB work group.
 - Submit work with `cede run --service --need-mib <MiB> -- <command>`, adding `--stop-on-disconnect` when the job should stop if the client disconnects.
 - Query live or saved state from any terminal with `cede status`, `cede inspect <id>`, and `cede explain <id>`.
 

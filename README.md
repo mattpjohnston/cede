@@ -228,17 +228,16 @@ See [Security and recovery](docs/SECURITY.md).
 
 ## Try the Linux service
 
-By default, the client waits for the command and records its exit. With
-`--service`, a separate process does that work. Put the memory limit on a
-disposable systemd user slice rather than on the service scope itself, because
-every service job runs in a sibling scope under that slice. Use a fresh slice
-and choose a limit that fits your jobs. This example uses 128 MiB for a
-disposable job. Keep this shell open while trying the service.
+Start `cede serve` in a user session. It creates a work group for jobs inside
+its parent slice. The service and guard run outside the work group. Cede sets a
+hard limit of total RAM minus its host reserve and lets jobs use at most half
+the machine's swap. Free memory and any tighter parent limit still govern
+admission. Use `cede serve --max-memory-mib N` to lower the RAM cap.
+
+To try a second service with its own state and work group, use a disposable slice.
 
 ```sh
-slice_id=$(tr -d '-' </proc/sys/kernel/random/uuid) &&
-slice="app-cede-try_$slice_id.slice" &&
-systemctl --user set-property --runtime "$slice" MemoryMax=128M MemorySwapMax=0 &&
+slice="app-cede-try_$(tr -d '-' </proc/sys/kernel/random/uuid).slice"
 systemd-run --user --scope --collect --slice="$slice" -- bash
 export XDG_STATE_HOME="$(mktemp -d)"
 ./target/debug/cede serve &
@@ -265,13 +264,15 @@ exit
 Back in your original shell, remove the disposable slice:
 
 ```sh
-systemctl --user stop "$slice"
-systemctl --user revert "$slice"
+jobs_slice="${slice%.slice}-cedejobs.slice"
+systemctl --user stop "$jobs_slice" "$slice"
+systemctl --user revert "$jobs_slice"
 ```
 
 You can submit from any of your terminals or background jobs. Set the same
 `XDG_STATE_HOME` there first. Each job runs with the client's environment,
-working directory, and streams inside its own scope under the service's slice.
+working directory, and streams inside its own scope under the work group.
+`cede status` and `cede doctor` show its RAM and swap limits.
 With `--limit-mib`, that job scope also sets its own `MemoryMax` and
 `MemorySwapMax=0`. If the client's own cgroup has a memory limit that would no
 longer apply, Cede refuses the request.
