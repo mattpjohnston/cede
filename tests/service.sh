@@ -103,12 +103,25 @@ trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 143; fi' TERM
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 130; fi' INT
 cd "$state"
 wait_for() {
+  local client_log='' rc=0
+  if [[ $1 == --client-log ]]; then
+    client_log=$2
+    shift 2
+  fi
+  local failure="Timed out waiting for $*"
   for _ in {1..400}; do
     if "$@"; then return; fi
+    if [[ -n $client_log ]] && ! kill -0 "$client" 2>/dev/null; then
+      wait "$client" || rc=$?
+      if "$@"; then return; fi
+      client=''
+      failure="Client exited $rc while waiting for $*"
+      break
+    fi
     sleep .01
   done
-  printf 'Timed out waiting for %s\n' "$*" >&2
-  head -10 owner.log err >&2
+  printf '%s\n' "$failure" >&2
+  head -10 owner.log "${client_log:-err}" >&2
   exit 1
 }
 start() {
@@ -2183,7 +2196,7 @@ assert_dead "$(<adopt-after.pid)" "adopted leftover child after restart"
   exit 0
 ' _ "$state" 2>adopt-before.err &
 client=$!
-wait_for test -s adopt-before.pid
+wait_for --client-log adopt-before.err test -s adopt-before.pid
 wait_for grep -q '^cede: receipt ' adopt-before.err
 adopt_before_id=$(awk '/^cede: receipt / {print $3}' adopt-before.err)
 kill_owner
