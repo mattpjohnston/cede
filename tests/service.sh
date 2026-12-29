@@ -77,6 +77,8 @@ cleanup() {
     systemctl --user reset-failed "$notify_unit" 2>/dev/null || true
   fi
   if [[ -n $notify_slice ]]; then
+    systemctl --user stop "${notify_slice%.slice}-cedejobs.slice" 2>/dev/null || true
+    systemctl --user revert "${notify_slice%.slice}-cedejobs.slice" 2>/dev/null || true
     systemctl --user stop "$notify_slice" 2>/dev/null || true
     systemctl --user revert "$notify_slice" 2>/dev/null || true
   fi
@@ -366,11 +368,11 @@ rc=0
 "${run[@]}" sh -c 'exit 75' 2>err || rc=$?
 test "$rc" = 75
 "$bin" inspect "$(awk '/^cede: receipt / {print $3}' err)" | grep -F 'exited 75'
+test "$(tail -n 1 err)" = 'cede: The command ran and exited 75 itself.'
 printf 'ran\n' | cmp - starts
 echo 'PASS: the service collected the exit after disconnect and did not replay the command'
 
-# Rex panes and background jobs each run in their own cgroup. Callers in
-# unbounded sibling scopes share this service and its memory budget.
+# Callers in unbounded sibling scopes share this service and its memory budget.
 caller_scope() {
   systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.slice}" \
     -p RuntimeMaxSec=20s "$@"
@@ -387,14 +389,14 @@ for i in 1 2; do
 done
 wait_for test -e sib-ready.1
 wait_for test -e sib-ready.2
-service_slice_cg="${service_cg%/*}"
+work_group_cg=$("$bin" status --json | jq -er '.work_group.cgroup')
 if cmp -s sib-caller.1 sib-caller.2; then exit 1; fi
 test "$(<sib-caller.1)" != "$service_cg"
 test "$(<sib-command.1)" != "$service_cg"
 test "$(<sib-command.2)" != "$service_cg"
 test "$(<sib-command.1)" != "$(<sib-command.2)"
-case $(<sib-command.1) in "$service_slice_cg"/cede-*.scope) ;; *) exit 1 ;; esac
-case $(<sib-command.2) in "$service_slice_cg"/cede-*.scope) ;; *) exit 1 ;; esac
+case $(<sib-command.1) in "$work_group_cg"/cede-*.scope) ;; *) exit 1 ;; esac
+case $(<sib-command.2) in "$work_group_cg"/cede-*.scope) ;; *) exit 1 ;; esac
 "$bin" status --json | jq -e '
   .total_reserved_bytes == 83886080 and (.workloads | length) == 2
 ' >/dev/null
@@ -2644,7 +2646,7 @@ set_host '{"memory_pressure":0,"disk_pressure":65.0,"state_disk":{"available_byt
 "$bin" run --service --need-mib 80 --wait 20s -- touch "$state/unexpected" 2>hold-tight.err &
 r2=$!
 wait_for grep -q '^cede: queued ' hold-tight.err
-own_unit=$(basename "$(sed -n 's/^0:://p' /proc/self/cgroup)")
+own_unit=${work_group_cg##*/}
 systemctl --user set-property --runtime "$own_unit" MemoryHigh=64M
 rc=0
 wait "$r2" || rc=$?
@@ -2717,6 +2719,7 @@ r3=$!
 wait_for grep -q '^cede: queued ' pause-w1.err
 wait_for grep -q '^cede: queued ' pause-w2.err
 grep -F 'cede resume' pause-w1.err >/dev/null
+"$bin" explain "$(awk '/^cede: receipt / {print $3}' pause-w1.err)" --json | jq -e '.next_step | startswith("Run cede resume to allow new jobs.")' >/dev/null
 test ! -e "$state/pause-w1-ran"
 test ! -e "$state/pause-w2-ran"
 "$bin" resume >/dev/null
@@ -2911,6 +2914,8 @@ caller_scope -- env "XDG_STATE_HOME=$notify_state" "CEDE_TEST_HOST_READINGS=$qui
   "$bin" run --service --need-mib 80 -- true 2>notify-after.err
 systemctl --user stop "$notify_unit"
 notify_unit=''
+systemctl --user stop "${notify_slice%.slice}-cedejobs.slice" 2>/dev/null || true
+systemctl --user revert "${notify_slice%.slice}-cedejobs.slice" 2>/dev/null || true
 systemctl --user stop "$notify_slice"
 systemctl --user revert "$notify_slice"
 notify_slice=''
@@ -3770,6 +3775,7 @@ for sig in TERM INT KILL; do
     ' >/dev/null
   }
   wait_for disc_done
+  test "$sig" != INT || grep -F "Disconnected from job $disc_id." "disc-$sig.err" >/dev/null
   "$bin" inspect "$disc_id" | grep -F 'Cede told this job to stop because its client disconnected.' >/dev/null
   if "$bin" inspect "$disc_id" | grep -F 'owner cancelled' >/dev/null; then exit 1; fi
   "$bin" explain "$disc_id" --json | jq -e '.stopped_on_disconnect == true and .termination == null' >/dev/null
@@ -3857,6 +3863,28 @@ dq_done() {
 wait_for dq_done
 "$bin" inspect "$dq_id" | grep -F 'Cede removed the queued request because its client disconnected.' >/dev/null
 "$bin" explain "$dq_id" | grep -F 'Cede removed the queued request because its client disconnected.' >/dev/null
+
+# Ctrl-C removes a waiting job even without the flag, and a short ID that also
+# fits a saved receipt cancels nothing.
+start_client_with_int "$bin" run --service --need-mib 80 --wait 30s -- touch "$state/disc-q-unexpected" 2>int-wait.err &
+client=$!
+wait_for grep -q '^cede: queued ' int-wait.err
+int_id=$(awk '/^cede: receipt / {print $3}' int-wait.err)
+"$bin" explain "${int_id:0:8}" | grep -F 'If Cede says that it never started, you can send it again with a smaller --need-mib' >/dev/null
+int_twin="${int_id:0:8}-0000-4000-8000-000000000000"
+cp "$state/cede/$dq_id.json" "$state/cede/$int_twin.json"
+if "$bin" cancel "${int_id:0:8}" 2>int-cancel.err; then exit 1; fi
+grep -F 'Nothing cancelled.' int-cancel.err >/dev/null
+grep -F "$int_id" int-cancel.err | grep -F "$int_twin" >/dev/null
+rm "$state/cede/$int_twin.json"
+kill -INT "$client"
+rc=0
+wait "$client" || rc=$?
+client=''
+test "$rc" = 1
+grep -Fx 'The command did not start. Cede cancelled the queued request before it started.' int-wait.err >/dev/null
+if grep -F 'may still run' int-wait.err; then exit 1; fi
+"$bin" inspect "$int_id" --json | jq -e '.outcome == {kind:"cancelled"} and .stopped_on_disconnect == null' >/dev/null
 touch disc-q-hold-rel
 wait "$r1"
 r1=''
@@ -3877,10 +3905,15 @@ for sig in TERM INT KILL; do
   nf_id=$(awk '/^cede: receipt / {print $3}' "disc-noflag-$sig.err")
   nf_pid=$(<"disc-noflag-$sig.pid")
   kill "-$sig" "$client"
-  wait "$client" 2>/dev/null || true
+  rc=0
+  wait "$client" 2>/dev/null || rc=$?
   client=''
   sleep 0.15
   kill -0 "$nf_pid"
+  if test "$sig" = INT; then
+    test "$rc" = 130
+    grep -F "Disconnected from job $nf_id." "disc-noflag-$sig.err" >/dev/null
+  fi
   "$bin" inspect "$nf_id" --json | jq -e '.view.state == "running"' >/dev/null
   touch disc-noflag-rel
   nf_done() {
@@ -4044,7 +4077,7 @@ touch disc-adopt-rel
 wait_for adopted_released "$da_id"
 
 # 9. Rapid client kills during scope startup must not leave empty active scopes behind.
-python3 - "$bin" "$service_slice_cg" <<'PYEOF'
+python3 - "$bin" "$work_group_cg" <<'PYEOF'
 import os, re, signal, subprocess, sys, time
 
 cede_bin, slice_cg = sys.argv[1], sys.argv[2]

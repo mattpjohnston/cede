@@ -8,6 +8,7 @@ use crate::{
         process::process_identity,
         read_cgroup_limits, try_acquire_shared_slot,
         usage::job_bytes,
+        work_group::WorkGroup,
     },
     receipt::now_unix_ms,
 };
@@ -22,21 +23,28 @@ use std::{
     sync::{Arc, mpsc},
 };
 
-pub(super) fn measure_targets(targets: &[ScopeTarget]) -> BTreeMap<JobId, u64> {
+fn measure_targets(
+    targets: &[ScopeTarget],
+    work_group: Option<&WorkGroup>,
+) -> BTreeMap<JobId, u64> {
     if targets.is_empty() {
         return BTreeMap::new();
     }
-    let Some(limit) = read_cgroup_limits()
+    let limit = if let Some(group) = work_group {
+        group.cgroup().to_owned()
+    } else if let Some(limit) = read_cgroup_limits()
         .ok()
         .and_then(|(_, limits)| limits.into_iter().next())
-    else {
+    {
+        limit.path
+    } else {
         return BTreeMap::new();
     };
     let mut seen = HashSet::new();
     targets
         .iter()
         .filter(|target| process_identity(target.pid) == Some((target.pid, target.start_ticks)))
-        .map(|target| (target.id, job_bytes(target.pid, &limit.path, &mut seen)))
+        .map(|target| (target.id, job_bytes(target.pid, &limit, &mut seen)))
         .collect()
 }
 
@@ -93,14 +101,16 @@ pub(super) fn sampler_loop(
     health: Arc<RuntimeHealth>,
     disk_prober: &DiskProber,
     vm_cache: &std::sync::Mutex<crate::linux::host_memory::VmSizeCache>,
+    work_group: Option<&WorkGroup>,
 ) {
     sampler_loop_inner(
         state_dir,
         sampler_rx,
         owner_tx,
         health,
-        || memory_with_cgroup_for_service(vm_cache),
+        || memory_with_cgroup_for_service(work_group, vm_cache),
         Some(disk_prober),
+        work_group,
     );
 }
 
@@ -112,7 +122,15 @@ pub(super) fn sampler_loop_with(
     health: Arc<RuntimeHealth>,
     sample_memory: impl FnMut() -> anyhow::Result<MemorySample>,
 ) {
-    sampler_loop_inner(state_dir, sampler_rx, owner_tx, health, sample_memory, None);
+    sampler_loop_inner(
+        state_dir,
+        sampler_rx,
+        owner_tx,
+        health,
+        sample_memory,
+        None,
+        None,
+    );
 }
 
 fn sample_host_and_disks(
@@ -143,6 +161,7 @@ fn sampler_loop_inner(
     health: Arc<RuntimeHealth>,
     mut sample_memory: impl FnMut() -> anyhow::Result<MemorySample>,
     disk_prober: Option<&DiskProber>,
+    work_group: Option<&WorkGroup>,
 ) {
     let mut death_guard = SamplerDeathGuard {
         owner_tx: owner_tx.clone(),
@@ -190,7 +209,7 @@ fn sampler_loop_inner(
         };
         // Measure running jobs before reading free memory so memory allocated
         // between the two readings cannot count as free twice.
-        let scope_usage = measure_targets(&targets);
+        let scope_usage = measure_targets(&targets, work_group);
         let (host_obs, job_disks) = sample_host_and_disks(state_dir, &disk_targets, disk_prober);
         let readings = host_obs
             .as_deref()

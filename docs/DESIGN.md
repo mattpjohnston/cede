@@ -4,6 +4,10 @@ Answer that question first. A memory refusal means the command never started.
 An exit code means it ran. If Cede lost the result, say what remains unknown.
 Check the workload before you repeat anything that may have changed files.
 
+Claim only what Cede has seen. A closed connection does not mean that the job
+stopped. Match a short ID against live jobs and saved receipts, and list every
+match. Ctrl-C must end the client even if nothing reads its terminal.
+
 Keep the command's output on stdout. Write Cede's receipt ID and diagnostics
 to stderr. Show the same evidence in text and JSON. Include the host, owner,
 time, request, headroom, and limit. Keep non-started workloads distinct as

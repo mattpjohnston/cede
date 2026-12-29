@@ -44,8 +44,9 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
   covers the finite memory limits on the client's own cgroups, not its CPU, I/O,
   process count or swap limits. With `--limit-mib`, Cede also verifies zero
   `memory.swap.max` when swap is present.
-  Without `--limit-mib`, Cede requires a finite `memory.max` hard limit and does
-  not check `memory.swap.max`. Cede never falls back to an unrestricted launch.
+  Service jobs also require verified RAM and swap limits on the work group.
+  A direct run without `--limit-mib` requires a finite `memory.max` hard limit.
+  Cede never falls back to an unrestricted launch.
 - Kernel OOM kill order. Before starting a command, Cede raises
   `/proc/self/oom_score_adj` to `1000` without lowering a score. Scope helpers
   set their own before `exec`, so `cede serve` and `cede __guard` keep theirs.

@@ -5,7 +5,7 @@ use super::{
     connection::{JobDriverState, WorkerDropGuard, drive_job_commands},
     sampler::sampler_loop_with,
     tests::{
-        MIB, TIMEOUT, drive_job_to_running, make_fake_empty_cgroup, make_memory_sample,
+        ANY_JOB, MIB, TIMEOUT, drive_job_to_running, make_fake_empty_cgroup, make_memory_sample,
         recv_sample_gen, send_sample, send_sample_with_hold, start_mock_runtime, submit_job,
         wait_for_fd_readable,
     },
@@ -148,6 +148,7 @@ fn connection_handles_teardown_before_watch_pidfd_without_deadlock() {
         };
         drive_job_commands(
             &state_dir,
+            None,
             &owner_tx,
             &health,
             None,
@@ -500,8 +501,7 @@ fn parent_cancel_during_persisting_produces_valid_launch_failed_receipt() {
         .send(OwnerMessage::CancelRequested {
             reply: ReplyId(50),
             id: parent_id,
-            pid: None,
-            start_ticks: None,
+            when: ANY_JOB,
             boot_ns: boottime_nanos(),
             host: "test-host".to_owned(),
             actor: 1000,
@@ -602,6 +602,7 @@ fn buffered_release_go_after_owner_death_aborts_without_launching() {
     };
     let err = drive_job_commands(
         dir.path(),
+        None,
         &owner_tx,
         &health,
         None,

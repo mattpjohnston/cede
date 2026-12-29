@@ -2,7 +2,7 @@
 use super::{
     LaunchSpec, PinnedDir, caller::CallerEnv, current_cgroup_path, ensure_limits_preserved,
     format_recheck_refusal, is_peer_disconnected, memory_with_cgroup, parse_cgroup_limit_file,
-    read_cgroup_limits,
+    read_cgroup_limits, read_limits_for_cgroup_path, work_group::WorkGroup,
 };
 use crate::receipt::{Boundary, GroupLimit, Memory, Reserved};
 use anyhow::{Context, Result, ensure};
@@ -51,6 +51,8 @@ struct CallerLimit {
     max_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     high_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    swap_max_bytes: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -509,14 +511,17 @@ fn accept_helper(
 fn verify_caller_limits(
     expected_cgroup: &str,
     caller_limits: Vec<crate::receipt::GroupLimit>,
+    work_group_swap: Option<u64>,
 ) -> Result<Vec<CallerLimit>> {
     ensure_limits_preserved(expected_cgroup, &caller_limits)?;
     Ok(caller_limits
         .into_iter()
-        .map(|g| CallerLimit {
+        .enumerate()
+        .map(|(index, g)| CallerLimit {
             path: g.path,
             max_bytes: g.max_bytes,
             high_bytes: g.high_bytes,
+            swap_max_bytes: if index == 0 { work_group_swap } else { None },
         })
         .collect())
 }
@@ -532,24 +537,36 @@ pub fn can_preserve_limits_for_new_scope(
     preserves_all_limits(&expected_cgroup, &limit_paths)
 }
 
-pub fn expected_scope_cgroup(id: Uuid) -> Result<String> {
+pub(super) fn expected_scope_cgroup(id: Uuid, work_group: Option<&WorkGroup>) -> Result<String> {
     let uid = getuid().as_raw();
-    let (caller_cgroup, _) = read_cgroup_limits()?;
+    let caller_cgroup =
+        work_group.map_or_else(current_cgroup_path, |g| Ok(g.cgroup().to_owned()))?;
     let unit = format!("cede-{id}.scope");
     let (_, expected_cgroup) = target_slice_and_expected_cgroup(&caller_cgroup, uid, &unit);
     Ok(expected_cgroup)
 }
 
-pub fn check_can_create_scope(
+pub(super) fn check_can_create_scope(
     requested_bytes: NonZeroU64,
     limit_bytes: Option<NonZeroU64>,
     spec: &LaunchSpec,
+    work_group: Option<&WorkGroup>,
 ) -> Result<String> {
     let uid = getuid().as_raw();
-    let (caller_cgroup, caller_limits) = read_cgroup_limits()?;
+    let (caller_cgroup, caller_limits, swap_max) = if let Some(group) = work_group {
+        let limits = group.ensure_limits()?;
+        (
+            group.cgroup().to_owned(),
+            limits.groups,
+            Some(limits.swap_max_bytes),
+        )
+    } else {
+        let (cgroup, limits) = read_cgroup_limits()?;
+        (cgroup, limits, None)
+    };
     let unit = format!("cede-{}.scope", Uuid::nil());
     let (_, expected_cgroup) = target_slice_and_expected_cgroup(&caller_cgroup, uid, &unit);
-    let caller_limit_entries = verify_caller_limits(&expected_cgroup, caller_limits)?;
+    let caller_limit_entries = verify_caller_limits(&expected_cgroup, caller_limits, swap_max)?;
     // Reject feasible scoped requests whose encoded handshake exceeds 128 KiB
     // upfront before queueing, while letting impossible requests (> limit_bytes)
     // proceed to verify_refused_scope without encoding user command arguments.
@@ -600,7 +617,7 @@ pub fn prepare(
     limit_bytes: Option<NonZeroU64>,
     spec: LaunchSpec,
     cancel_conn: Option<&OwnedFd>,
-    admitted_boundary: Option<(&str, &[GroupLimit])>,
+    admitted_boundary: Option<(&str, &[GroupLimit], Option<u64>)>,
     recheck_headroom: bool,
 ) -> Result<PreparedScope> {
     prepare_with_request(
@@ -675,35 +692,37 @@ fn prepare_with_request(
     limit_bytes: Option<NonZeroU64>,
     spec: LaunchSpec,
     cancel_conn: Option<&OwnedFd>,
-    admitted_boundary: Option<(&str, &[GroupLimit])>,
+    admitted_boundary: Option<(&str, &[GroupLimit], Option<u64>)>,
     recheck_headroom: bool,
 ) -> Result<PreparedScope> {
     let uid = getuid().as_raw();
-    let (caller_cgroup, caller_limits, launch_boundary) =
-        if let Some((expected_cgroup, limits)) = admitted_boundary {
+    let (caller_cgroup, caller_limits, swap_max, launch_boundary) =
+        if let Some((expected_cgroup, limits, swap_max)) = admitted_boundary {
             let admitted: Vec<CallerLimit> = limits
                 .iter()
                 .map(|g| CallerLimit {
                     path: g.path.clone(),
                     max_bytes: g.max_bytes,
                     high_bytes: g.high_bytes,
+                    swap_max_bytes: None,
                 })
                 .collect();
             verify_admitted_boundary(expected_cgroup, &admitted)?;
             (
                 expected_cgroup.to_owned(),
                 limits.to_vec(),
+                swap_max,
                 Some((expected_cgroup.to_owned(), admitted)),
             )
         } else {
             let (cgroup, limits) = read_cgroup_limits()?;
-            (cgroup, limits, None)
+            (cgroup, limits, None, None)
         };
     let unit = format!("cede-{id}.scope");
     let (slice_name, expected_cgroup) =
         target_slice_and_expected_cgroup(&caller_cgroup, uid, &unit);
 
-    let caller_limit_entries = verify_caller_limits(&expected_cgroup, caller_limits)?;
+    let caller_limit_entries = verify_caller_limits(&expected_cgroup, caller_limits, swap_max)?;
 
     if let (Some(dir), Some(pin)) = (&spec.dir, &spec.dir_pin) {
         pin.verify_path(dir)?;
@@ -938,26 +957,17 @@ fn check_fixed_limits_match(admitted: &[CallerLimit], current: &[GroupLimit]) ->
     Ok(())
 }
 
-fn check_admitted_boundary(
-    expected_cgroup: &str,
-    admitted: &[CallerLimit],
-    current_cgroup: &str,
-    current_limits: &[GroupLimit],
-) -> Result<()> {
+fn check_admitted_boundary(admitted: &[CallerLimit], current_limits: &[GroupLimit]) -> Result<()> {
     ensure!(
         admitted.iter().any(|g| g.max_bytes.is_some()),
         "Cede could not verify a finite memory limit before launch. Nothing started."
-    );
-    ensure!(
-        current_cgroup == expected_cgroup,
-        "Cede left cgroup {expected_cgroup} before launch. Nothing started."
     );
     check_fixed_limits_match(admitted, current_limits)
 }
 
 fn verify_admitted_boundary(expected_cgroup: &str, admitted: &[CallerLimit]) -> Result<()> {
-    let (current_cgroup, current_limits) = read_cgroup_limits()?;
-    check_admitted_boundary(expected_cgroup, admitted, &current_cgroup, &current_limits)
+    let current_limits = read_limits_for_cgroup_path(expected_cgroup)?;
+    check_admitted_boundary(admitted, &current_limits)
 }
 
 fn verify_scope_limits(req: &ScopeRequest, memory: &Memory, leaf: &str) -> Result<()> {
@@ -996,7 +1006,19 @@ fn verify_scope_limits(req: &ScopeRequest, memory: &Memory, leaf: &str) -> Resul
         preserves_all_limits(leaf, &caller_refs),
         "The new scope {leaf} left a bounded ancestor cgroup. Nothing started."
     );
-    check_fixed_limits_match(&req.caller_limits, ancestors)
+    check_fixed_limits_match(&req.caller_limits, ancestors)?;
+    for limit in &req.caller_limits {
+        if let Some(max) = limit.swap_max_bytes {
+            let path = Path::new("/sys/fs/cgroup").join(limit.path.trim_start_matches('/'));
+            ensure!(
+                parse_cgroup_limit_file(&path.join("memory.swap.max"))?
+                    .is_some_and(|value| value <= max),
+                "The work group swap limit changed on {}. Nothing started.",
+                limit.path
+            );
+        }
+    }
+    Ok(())
 }
 
 fn verify_in_scope(req: &ScopeRequest) -> Result<(Memory, String)> {
@@ -1364,6 +1386,7 @@ mod tests {
             path: "/user.slice/user-1000.slice/user@1000.service/app.slice".to_owned(),
             max_bytes: Some(128 * 1024 * 1024),
             high_bytes: Some(64 * 1024 * 1024),
+            swap_max_bytes: None,
         }];
 
         // Dummy refusal request: no dir, empty program, no args.
@@ -1479,7 +1502,7 @@ mod tests {
             reclaimable_bytes: Some(0),
         };
         let admitted_limits = vec![gl(slice, Some(128 * MIB), None, 8 * MIB)];
-        let caller_entries = verify_caller_limits(leaf, admitted_limits).unwrap();
+        let caller_entries = verify_caller_limits(leaf, admitted_limits, None).unwrap();
         let spec = test_spec(None, b"true", &[]);
         let encoded = encode_scope_request(
             leaf,
@@ -1507,13 +1530,12 @@ mod tests {
             limits,
         };
 
-        // A limit that appears on the service's own scope after admission must refuse launch.
+        // A limit that appears on the admission cgroup after admission must refuse launch.
         let own_scope_limit = vec![
             gl(svc_scope, Some(24 * MIB), None, 4 * MIB),
             gl(slice, Some(128 * MIB), None, 8 * MIB),
         ];
-        let err = check_admitted_boundary(svc_scope, &caller_entries, svc_scope, &own_scope_limit)
-            .unwrap_err();
+        let err = check_admitted_boundary(&caller_entries, &own_scope_limit).unwrap_err();
         assert!(err.to_string().contains(svc_scope), "{err}");
 
         // Missing, tighter, new-high, and loosened ancestor limits must all refuse.
@@ -1523,7 +1545,7 @@ mod tests {
             vec![gl(slice, Some(128 * MIB), Some(64 * MIB), 8 * MIB)],
             vec![gl(slice, Some(256 * MIB), None, 8 * MIB)],
         ] {
-            assert!(check_admitted_boundary(svc_scope, &caller_entries, svc_scope, &bad).is_err());
+            assert!(check_admitted_boundary(&caller_entries, &bad).is_err());
             let mut scope_limits = vec![scope_leaf.clone()];
             scope_limits.extend(bad);
             let mem = make_mem(scope_limits, 128 * MIB, 64 * MIB);
@@ -1532,7 +1554,7 @@ mod tests {
 
         // Unchanged fixed limits pass even when free memory drops below the 32 MiB request.
         let short_slice = vec![gl(slice, Some(128 * MIB), None, 118 * MIB)];
-        check_admitted_boundary(svc_scope, &caller_entries, svc_scope, &short_slice).unwrap();
+        check_admitted_boundary(&caller_entries, &short_slice).unwrap();
         let short_mem = make_mem(
             vec![scope_leaf, short_slice[0].clone()],
             128 * MIB,
