@@ -5,11 +5,10 @@ use super::{
     runtime::boottime_nanos,
     service::{self, JobAnswer},
     settle_if_ended,
-    workload::InspectReply,
 };
 use crate::{
-    receipt::{Outcome, Receipt, now_unix_ms, read_receipt_file_if_present, receipt_path},
-    view::{InspectOutput, WorkloadState},
+    receipt::{Outcome, Receipt, read_receipt_file_if_present, receipt_path},
+    view::InspectOutput,
 };
 use anyhow::{Result, ensure};
 use std::{path::Path, thread, time::Duration};
@@ -45,30 +44,28 @@ impl TimeLimit {
 pub enum End {
     /// The job is over. Its receipt stays uncollected if the result is lost.
     Over(Box<InspectOutput>),
-    /// What Cede last knew of the job, if anything.
-    TimedOut(Option<Box<InspectOutput>>),
+    TimedOut,
     NoReceipt,
 }
 
 enum Look {
     Over(Box<InspectOutput>),
-    MaybeActive(Option<Box<InspectOutput>>),
+    MaybeActive,
     NoReceipt,
 }
 
 pub fn until_over(state: &Path, id: Uuid, limit: &TimeLimit, on_wait: impl Fn()) -> Result<End> {
-    let mut known = None;
     let mut ask_for = limit.for_first_question();
     let mut announced = false;
     loop {
         match look(state, id, ask_for)? {
             Look::Over(output) => return Ok(End::Over(output)),
             Look::NoReceipt => return Ok(End::NoReceipt),
-            Look::MaybeActive(output) => known = output.or(known),
+            Look::MaybeActive => {}
         }
         let left = limit.left();
         if left.is_zero() {
-            return Ok(End::TimedOut(known));
+            return Ok(End::TimedOut);
         }
         if !announced {
             on_wait();
@@ -101,11 +98,7 @@ fn look(state: &Path, id: Uuid, ask_for: Duration) -> Result<Look> {
         // Files alone show this, so it works with any service, or none.
         if job_scope_empty(id, &receipt.host, receipt.uid, receipt.boundary.as_ref()) == Some(false)
         {
-            let mut output = InspectOutput::from_receipt(receipt, None);
-            output.view.state = WorkloadState::Running;
-            output.view.stale = false;
-            output.view.observed_at_unix_ms = now_unix_ms()?;
-            return Ok(Look::MaybeActive(Some(Box::new(output))));
+            return Ok(Look::MaybeActive);
         }
     }
     // Look for a service before reading the receipt again. One that is gone by now
@@ -118,25 +111,17 @@ fn look(state: &Path, id: Uuid, ask_for: Duration) -> Result<Look> {
     };
     let Some(mut receipt) = read()? else {
         return Ok(match answer? {
-            JobAnswer::Holds(reply) => {
-                let InspectReply { view, snapshot } = *reply;
-                Look::MaybeActive(
-                    snapshot
-                        .map(|receipt| Box::new(InspectOutput::from_live_snapshot(receipt, view))),
-                )
-            }
-            JobAnswer::Unclear => Look::MaybeActive(None),
-            JobAnswer::NoService if service_runs => Look::MaybeActive(None),
+            JobAnswer::Holds | JobAnswer::Unclear => Look::MaybeActive,
+            JobAnswer::NoService if service_runs => Look::MaybeActive,
             JobAnswer::NoService | JobAnswer::NotHeld => Look::NoReceipt,
         });
     };
     if is_final(&receipt) {
         return over(receipt);
     }
-    if let Ok(JobAnswer::Holds(reply)) = answer {
+    if matches!(answer, Ok(JobAnswer::Holds)) {
         // The service still has to save the last receipt, which says more.
-        let output = InspectOutput::from_receipt(receipt, Some(reply.view));
-        return Ok(Look::MaybeActive(Some(Box::new(output))));
+        return Ok(Look::MaybeActive);
     }
     let lost = settle_if_ended(state, &mut receipt);
     if is_final(&receipt) {
@@ -145,14 +130,13 @@ fn look(state: &Path, id: Uuid, ask_for: Duration) -> Result<Look> {
     let service_may_know = match answer? {
         JobAnswer::NotHeld => false,
         JobAnswer::NoService => service_runs,
-        JobAnswer::Unclear | JobAnswer::Holds(_) => true,
+        JobAnswer::Unclear | JobAnswer::Holds => true,
     };
-    let output =
-        Box::new(InspectOutput::from_receipt(receipt, None).with_confirmed_not_running(lost));
     // A receipt that has only just appeared belongs to a job that has just started.
     Ok(if service_may_know || !had_receipt {
-        Look::MaybeActive(Some(output))
+        Look::MaybeActive
     } else {
-        Look::Over(output)
+        let output = InspectOutput::from_receipt(receipt, None).with_confirmed_not_running(lost);
+        Look::Over(Box::new(output))
     })
 }

@@ -2306,7 +2306,7 @@ rc=0
 "$bin" wait "$w42_id" --timeout 0 --json >wait-time.json 2>wait-time.err || rc=$?
 test "$rc" = 124
 test ! -s wait-time.err
-jq -e --arg id "$w42_id" '.id == $id and .view.state == "running"' wait-time.json >/dev/null
+jq -e --arg id "$w42_id" '.ok == false and (.error | contains($id))' wait-time.json >/dev/null
 wait_job ctrlc "$w42_id"
 wait_for is_waiting ctrlc
 kill -INT "$wait_pid"
@@ -2340,7 +2340,7 @@ done
 rc=0
 "$bin" wait "$(awk '/^cede: receipt / {print $3}' exit-wqueue.err)" --timeout 0 --json >wait-queued.json || rc=$?
 test "$rc" = 124
-jq -e '.view.state == "queued"' wait-queued.json >/dev/null
+jq -e '.ok == false' wait-queued.json >/dev/null
 "$bin" cancel "$(awk '/^cede: receipt / {print $3}' exit-wcancel.err)" >/dev/null
 waited "${wait_pids[1]}" 1
 grep -F 'did not start' wait-wcancel.err >/dev/null

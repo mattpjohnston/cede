@@ -712,7 +712,7 @@ pub fn query_inspect_live(state: &Path, id: Uuid) -> Result<Option<InspectReply>
 
 /// What a service says about one job.
 pub enum JobAnswer {
-    Holds(Box<InspectReply>),
+    Holds,
     NotHeld,
     NoService,
     /// Too busy, stopping or just gone. It may still hold the job.
@@ -724,7 +724,7 @@ pub fn ask_about_job(state: &Path, id: Uuid, limit: Duration) -> Result<JobAnswe
     let token = read_owner_token(state).ok();
     match send_control_within(state, &ControlRequest::InspectLive { id, token }, limit) {
         Ok(None) => Ok(JobAnswer::NoService),
-        Ok(Some(ControlReply::InspectLive(Some(reply)))) => Ok(JobAnswer::Holds(reply)),
+        Ok(Some(ControlReply::InspectLive(Some(_)))) => Ok(JobAnswer::Holds),
         Ok(Some(ControlReply::InspectLive(None))) => Ok(JobAnswer::NotHeld),
         Ok(Some(ControlReply::Error(message))) if is_busy_or_stopping(&message) => {
             Ok(JobAnswer::Unclear)
@@ -1681,9 +1681,11 @@ fn claim_locks(state: &Path) -> std::result::Result<(File, File), ServeError> {
         }
     }
     // Others can look for this second kind of lock without taking it. It lasts until
-    // this process ends, or closes any handle of this file. Some network file
-    // systems count both kinds as one, and then the first lock already shows.
-    let _ = fcntl_lock(&owner, FlockOperation::NonBlockingLockExclusive);
+    // this process ends, or closes any handle of this file.
+    fcntl_lock(&owner, FlockOperation::NonBlockingLockExclusive)
+        .map_err(io::Error::from)
+        .context("Cannot lock owner.lock in the state directory. Another process may hold it.")
+        .map_err(classify_io_error)?;
     let slot = File::options()
         .create(true)
         .append(true)

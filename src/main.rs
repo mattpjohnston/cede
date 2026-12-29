@@ -332,28 +332,26 @@ fn execute_wait(state: &Path, id: &JobId, timeout_ms: Option<u64>, json: bool) -
                 "Waiting for job {id} to end. Ctrl-C ends only the waiting."
             ));
         })?;
-        let (output, code) = match end {
+        match end {
             End::Over(output) => {
                 say(&output.end_notice());
-                let code = output.receipt.outcome.exit_code();
-                (Some(output), code)
+                if json {
+                    stdout::write_report(&output, true)?;
+                }
+                Ok(output.receipt.outcome.exit_code())
             }
-            End::TimedOut(known) => {
-                say(&format!(
+            End::TimedOut => {
+                let text = format!(
                     "The time ran out, and Cede had not seen job {id} end. Cede left it alone. Run cede wait {id} to wait again."
-                ));
-                (known, EXIT_WAIT_TIMED_OUT)
+                );
+                say(&text);
+                if json {
+                    stdout::write_json_error(&text);
+                }
+                Ok(EXIT_WAIT_TIMED_OUT)
             }
             End::NoReceipt => anyhow::bail!(NO_RECEIPT),
-        };
-        match output {
-            Some(output) if json => stdout::write_report(&output, true)?,
-            None if json => stdout::write_json_error(&format!(
-                "The time ran out before the Cede service said anything about job {id}."
-            )),
-            _ => {}
         }
-        Ok(code)
     }
     #[cfg(not(target_os = "linux"))]
     {

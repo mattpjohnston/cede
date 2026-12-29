@@ -323,11 +323,11 @@ Ctrl-C ends the client at once.
 that `cede run` uses for it. Use it from any terminal after a client has gone, or
 for a job that has already ended. It follows a waiting job through the queue, and
 carries on when the service stops or restarts. Ctrl-C ends only the waiting, and
-so does `--timeout 10m`, which exits `124`. The job carries on in both cases. A
-line on stderr says how the job ended, which tells a job's own exit 1, 75 or 124
-from Cede's. With `--json`, stdout has the same report as `cede inspect --json`
-instead. If the result is lost, `cede wait` says so and exits `1`. It cannot wait
-for a direct run.
+so does `--timeout 10m`, which exits `124`. Neither touches the job. A line on
+stderr says how the job ended, which tells a job's own exit 1, 75 or 124 from
+Cede's. With `--json`, stdout has the same report as `cede inspect --json`
+instead, or `"ok": false` with an error if the time ran out. If the result is
+lost, `cede wait` says so and exits `1`. It cannot wait for a direct run.
 
 The client and `cede serve` must be the same build for Ctrl-C to remove a
 waiting job, and for the last line that explains a command's own exit 75. After
