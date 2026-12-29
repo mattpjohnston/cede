@@ -168,9 +168,12 @@ Memory guard stops record `guard.stopped: true`, and disconnect stops record
 older builds still read the receipt.
 
 For a job in its own scope, Cede reads cgroup v2 `memory.peak` and, when
-present, `memory.swap.peak` through file descriptors pinned before launch. Cede
-reads them after no process remains in the group, before systemd removes the
-scope, and without delaying the exit code. `memory.peak` is the highest memory
+present, `memory.swap.peak` through file descriptors pinned before launch. The
+exact value is the one read after no process remains in the group. systemd
+removes an empty scope at once and often wins that race, so Cede also reads the
+files while the job runs: after 50 ms, then less often, up to once a second. If
+it misses the last reading, it saves the one before with `at_least: true`.
+Adopted jobs get only the last reading. None of this delays the exit code. `memory.peak` is the highest memory
 charged to that group, including private memory, file cache, shared memory, and
 kernel memory. Cede saves those byte counts in the optional `peak` field of
 schema 3 receipts so older builds ignore the unknown field and earlier schema 3
