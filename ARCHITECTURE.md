@@ -314,7 +314,15 @@ seconds, and leaves the receipt unresolved until empty so a restart adopts the
 populated scope instead of dropping its reservation. For queued workloads,
 cancellation removes the waiting entry immediately before launch, rejects any
 `--expect-pid` or `--expect-start-ticks` filter, writes a final `cancelled`
-receipt, and reports state `cancelled`.
+receipt, and reports state `cancelled`. On Ctrl-C, the client sends a separate
+`CancelWaiting` request, which the owner thread honours only while the job is
+queued. An older service refuses it instead of stopping a running job. Only the
+client's main thread says how the run ended and picks the exit code. When Ctrl-C
+ended the wait, the client ends from SIGINT itself, so a shell loop stops too.
+The Ctrl-C thread prints nothing. It waits for the send to finish, sends `CancelWaiting`
+once the job ID is known, and closes the connection if the job has started or no
+final answer comes in a few seconds. If nothing reads stderr, the main thread
+can be stuck, so the Ctrl-C thread ends the client.
 
 The service accepts only run protocol version 9 and control protocol version 6.
 Run version 9 carries a 1 byte flags field after the version byte. Bit 0

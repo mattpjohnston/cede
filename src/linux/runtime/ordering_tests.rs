@@ -5,7 +5,7 @@ use super::{
     connection::{JobDriverState, WorkerDropGuard, drive_job_commands},
     sampler::sampler_loop_with,
     tests::{
-        MIB, TIMEOUT, drive_job_to_running, make_fake_empty_cgroup, make_memory_sample,
+        ANY_JOB, MIB, TIMEOUT, drive_job_to_running, make_fake_empty_cgroup, make_memory_sample,
         recv_sample_gen, send_sample, send_sample_with_hold, start_mock_runtime, submit_job,
         wait_for_fd_readable,
     },
@@ -501,8 +501,7 @@ fn parent_cancel_during_persisting_produces_valid_launch_failed_receipt() {
         .send(OwnerMessage::CancelRequested {
             reply: ReplyId(50),
             id: parent_id,
-            pid: None,
-            start_ticks: None,
+            when: ANY_JOB,
             boot_ns: boottime_nanos(),
             host: "test-host".to_owned(),
             actor: 1000,

@@ -1,7 +1,7 @@
 //! Unit tests for the owner-thread runtime, worker death guards, views, and fatal exits.
 use super::{
-    ControlAction, JobCommand, OwnerMessage, PreparedScopePayload, Runtime, RuntimeHealth,
-    SamplerMessage, boottime_nanos,
+    CancelIf, ControlAction, JobCommand, OwnerMessage, PreparedScopePayload, Runtime,
+    RuntimeHealth, SamplerMessage, boottime_nanos,
     cleanup::CleanupTestConfig,
     connection::{PreparingScopeGuard, WorkerDropGuard, watch_running_job},
     owner::owner_loop,
@@ -40,6 +40,10 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(super) const ANY_JOB: CancelIf = CancelIf::Identity {
+    pid: None,
+    start_ticks: None,
+};
 pub(super) const MIB: u64 = 1024 * 1024;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -819,7 +823,7 @@ fn owner_thread_death_wakes_shutdown_fd_fails_clients_and_refuses_new_work() {
     assert!(runtime.find_active(uuid, "test-host", 1000, 1_000).is_err());
     assert!(
         runtime
-            .cancel(uuid, None, None, "test-host", 1000, 1_000)
+            .cancel(uuid, ANY_JOB, "test-host", 1000, 1_000)
             .is_err()
     );
 }
@@ -887,7 +891,7 @@ fn sampler_thread_death_wakes_shutdown_fd_stops_owner_and_refuses_new_work() {
     assert!(runtime.find_active(uuid, "test-host", 1000, 1_000).is_err());
     assert!(
         runtime
-            .cancel(uuid, None, None, "test-host", 1000, 1_000)
+            .cancel(uuid, ANY_JOB, "test-host", 1000, 1_000)
             .is_err()
     );
 }
@@ -1167,8 +1171,7 @@ fn memory_termination_wins_over_accepted_cancel_before_exit() {
         .send(OwnerMessage::CancelRequested {
             reply: ReplyId(7),
             id,
-            pid: None,
-            start_ticks: None,
+            when: ANY_JOB,
             boot_ns: boottime_nanos(),
             host: "test-host".to_owned(),
             actor: 1000,
@@ -1447,8 +1450,7 @@ fn cancel_during_removed_wait_does_not_mark_exited_job_owner_cancel() {
         let _ = cancel_owner.send(OwnerMessage::CancelRequested {
             reply: ReplyId(99),
             id: cancel_id,
-            pid: None,
-            start_ticks: None,
+            when: ANY_JOB,
             boot_ns: boottime_nanos(),
             host: "test-host".to_owned(),
             actor: 1000,
@@ -1477,8 +1479,7 @@ fn cancel_during_removed_wait_does_not_mark_exited_job_owner_cancel() {
         .send(OwnerMessage::CancelRequested {
             reply: ReplyId(100),
             id: job2.id,
-            pid: None,
-            start_ticks: None,
+            when: ANY_JOB,
             boot_ns: boottime_nanos(),
             host: "test-host".to_owned(),
             actor: 1000,
@@ -1544,8 +1545,7 @@ fn cancelling_last_paused_job_notifies_guard_immediately_and_holds_queue_until_r
         .send(OwnerMessage::CancelRequested {
             reply: ReplyId(77),
             id: job.id,
-            pid: None,
-            start_ticks: None,
+            when: ANY_JOB,
             boot_ns: boottime_nanos(),
             host: "test-host".to_owned(),
             actor: 1000,
@@ -1890,8 +1890,7 @@ fn cancel_queued_job(
         .send(OwnerMessage::CancelRequested {
             reply: ReplyId(reply_id),
             id,
-            pid: None,
-            start_ticks: None,
+            when: ANY_JOB,
             boot_ns: boottime_nanos(),
             host: "test-host".to_owned(),
             actor: 1000,
@@ -2101,7 +2100,7 @@ fn service_stop_aborts_waiter_leaves_running_job_and_exits_cleanly() {
     assert!(mock.runtime.is_exiting() && mock.runtime.fatal_error().is_none());
     let id = uuid::Uuid::from_u128(1);
     for error in [
-        mock.runtime.cancel(id, None, None, "host", 0, 0).err(),
+        mock.runtime.cancel(id, ANY_JOB, "host", 0, 0).err(),
         mock.runtime.find_active(id, "host", 0, 0).err(),
         mock.runtime.snapshot("host", 0, 0).err(),
     ] {

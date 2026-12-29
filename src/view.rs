@@ -1702,14 +1702,30 @@ fn explain_queued(
             }
         )
     };
+    let reason = queue.map(|q| q.reason);
+    let hold = queue.and_then(|q| q.hold.as_ref());
+    let wait = match (hold, reason) {
+        (Some(HoldRecord::Paused { .. }), _) => "Run cede resume to allow new jobs".to_owned(),
+        (Some(hold), _) => format!("Wait for {}", hold.phrase()),
+        (None, reason) => format!(
+            "Wait for {}",
+            reason.map_or("capacity to return", WaitReason::phrase)
+        ),
+    };
+    // The job can start at any time, so a second copy is safe only after a cancel.
+    let again = if hold.is_none() && reason == Some(WaitReason::Memory) {
+        " If Cede says that it never started, you can send it again with a smaller --need-mib or a longer --wait."
+    } else {
+        ""
+    };
     let next_step = if can_cancel {
         format!(
-            "Wait for capacity to return or run cede cancel {} to remove it from the queue before it starts. User ID {} with the service authorization token can cancel it.",
+            "{wait}. Run cede cancel {} to remove it from the queue before it starts.{again} User ID {} with the service authorization token can cancel it.",
             receipt.id, receipt.uid
         )
     } else {
         format!(
-            "Wait for capacity to return and run cede inspect {} to read the result. User ID {} with the service authorization token can cancel it.",
+            "{wait}. Run cede inspect {} to read the result. User ID {} with the service authorization token can cancel it.",
             receipt.id, receipt.uid
         )
     };

@@ -722,7 +722,7 @@ fn finish_receipt(
     receipt.recorded_at_unix_ms = now_unix_ms()?;
     save(state, receipt)
         .context("The command ran. Cede could not save the result. Check before you retry.")?;
-    if let Some(notice) = receipt.format_termination_notice() {
+    if let Some(notice) = receipt.format_end_notice() {
         crate::stderr::write_line(format_args!("{notice}"));
     }
     Ok(exit)

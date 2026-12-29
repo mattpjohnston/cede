@@ -1,5 +1,6 @@
 #![deny(clippy::print_stderr)]
 
+mod ids;
 #[cfg(target_os = "linux")]
 mod linux;
 mod receipt;
@@ -7,6 +8,7 @@ mod view;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use ids::JobId;
 use receipt::Receipt;
 use std::{
     env,
@@ -119,7 +121,7 @@ struct Cli {
 enum Action {
     /// Run commands for clients in any of your sessions, inside this service's memory budget.
     Serve {
-        /// Maximum number of running workloads holding reservations, from 1 to 64 (default 16).
+        /// Maximum number of running jobs holding reservations, from 1 to 64 (default 16).
         #[arg(
             long,
             default_value_t = 16,
@@ -136,7 +138,7 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Show live service status, enforced limits and active workloads.
+    /// Show live service status, enforced limits and active jobs.
     Status {
         #[arg(long)]
         json: bool,
@@ -159,6 +161,7 @@ enum Action {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         limit_mib: Option<u64>,
         /// Let a running Cede service collect the exit even if this client disconnects.
+        /// Ctrl-C removes a waiting job. Once the job starts, Ctrl-C only disconnects.
         #[arg(long)]
         service: bool,
         /// Stop the job or remove it from the queue if this client disconnects. Requires --service.
@@ -172,29 +175,32 @@ enum Action {
     },
     /// Inspect a saved receipt and live status if the service is reachable.
     Inspect {
-        id: Uuid,
+        /// Job ID, or at least its first 8 characters.
+        id: JobId,
         #[arg(long)]
         json: bool,
     },
-    /// Explain a workload decision, limits, staleness and permitted next steps.
+    /// Explain a decision about a job, its limits, staleness and permitted next steps.
     Explain {
-        id: Uuid,
+        /// Job ID, or at least its first 8 characters.
+        id: JobId,
         #[arg(long)]
         json: bool,
     },
-    /// Request authorised cancellation of an active workload in the live service.
+    /// Ask the live service to stop a running job or remove a waiting one.
     Cancel {
-        id: Uuid,
+        /// Job ID, or at least its first 8 characters.
+        id: JobId,
         #[arg(long)]
         json: bool,
-        /// Require the live workload to match this process ID before signalling.
+        /// Require the live job to match this process ID before signalling.
         #[arg(long)]
         expect_pid: Option<u32>,
-        /// Require the live workload to match this /proc/<pid>/stat start time in ticks.
+        /// Require the live job to match this /proc/<pid>/stat start time in ticks.
         #[arg(long)]
         expect_start_ticks: Option<u64>,
     },
-    /// Pause new launches while letting running and starting workloads carry on.
+    /// Pause new launches while letting running and starting jobs carry on.
     Pause {
         #[arg(long)]
         json: bool,
@@ -317,13 +323,16 @@ fn execute_guard() -> Result<u8> {
 
 fn execute_cancel(
     state: &Path,
-    id: Uuid,
+    id: &JobId,
     json: bool,
     expect_pid: Option<u32>,
     expect_start_ticks: Option<u64>,
 ) -> Result<u8> {
     #[cfg(target_os = "linux")]
     {
+        let id = id
+            .resolve(state)
+            .map_err(|error| anyhow::anyhow!("Nothing cancelled. {error:#}"))?;
         let report = linux::service::request_cancel(state, id, expect_pid, expect_start_ticks)?;
         stdout::write_report(&report, json)?;
         Ok(0)
@@ -331,7 +340,7 @@ fn execute_cancel(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (state, id, json, expect_pid, expect_start_ticks);
-        anyhow::bail!("Cancelling a workload requires the Linux Cede service.")
+        anyhow::bail!("Cancelling a job requires the Linux Cede service.")
     }
 }
 
@@ -385,12 +394,12 @@ fn execute(json_out: &mut bool) -> Result<u8> {
             execute_status(&state, json, recent_limit)
         }
         Action::Inspect { id, json } => {
-            let output = load_inspect(&state, id)?;
+            let output = load_inspect(&state, id.resolve(&state)?)?;
             stdout::write_report(&output, json)?;
             Ok(0)
         }
         Action::Explain { id, json } => {
-            let output = load_inspect(&state, id)?;
+            let output = load_inspect(&state, id.resolve(&state)?)?;
             let report = ExplainReport::from_inspect(&output);
             stdout::write_report(&report, json)?;
             Ok(0)
@@ -400,7 +409,7 @@ fn execute(json_out: &mut bool) -> Result<u8> {
             json,
             expect_pid,
             expect_start_ticks,
-        } => execute_cancel(&state, id, json, expect_pid, expect_start_ticks),
+        } => execute_cancel(&state, &id, json, expect_pid, expect_start_ticks),
         Action::Serve {
             max_running,
             max_memory_mib,
@@ -480,6 +489,11 @@ fn execute_run(
                 command,
             )
         } else {
+            if linux::service::is_listening(state) {
+                stderr::write_line(format_args!(
+                    "cede: A Cede service is running, but this command does not use it. Add --service to run it there."
+                ));
+            }
             linux::run(state, bytes, limit_bytes, command)
         }
     }

@@ -368,6 +368,7 @@ rc=0
 "${run[@]}" sh -c 'exit 75' 2>err || rc=$?
 test "$rc" = 75
 "$bin" inspect "$(awk '/^cede: receipt / {print $3}' err)" | grep -F 'exited 75'
+test "$(tail -n 1 err)" = 'cede: The command ran and exited 75 itself.'
 printf 'ran\n' | cmp - starts
 echo 'PASS: the service collected the exit after disconnect and did not replay the command'
 
@@ -2718,6 +2719,7 @@ r3=$!
 wait_for grep -q '^cede: queued ' pause-w1.err
 wait_for grep -q '^cede: queued ' pause-w2.err
 grep -F 'cede resume' pause-w1.err >/dev/null
+"$bin" explain "$(awk '/^cede: receipt / {print $3}' pause-w1.err)" --json | jq -e '.next_step | startswith("Run cede resume to allow new jobs.")' >/dev/null
 test ! -e "$state/pause-w1-ran"
 test ! -e "$state/pause-w2-ran"
 "$bin" resume >/dev/null
@@ -3773,6 +3775,7 @@ for sig in TERM INT KILL; do
     ' >/dev/null
   }
   wait_for disc_done
+  test "$sig" != INT || grep -F "Disconnected from job $disc_id." "disc-$sig.err" >/dev/null
   "$bin" inspect "$disc_id" | grep -F 'Cede told this job to stop because its client disconnected.' >/dev/null
   if "$bin" inspect "$disc_id" | grep -F 'owner cancelled' >/dev/null; then exit 1; fi
   "$bin" explain "$disc_id" --json | jq -e '.stopped_on_disconnect == true and .termination == null' >/dev/null
@@ -3860,6 +3863,28 @@ dq_done() {
 wait_for dq_done
 "$bin" inspect "$dq_id" | grep -F 'Cede removed the queued request because its client disconnected.' >/dev/null
 "$bin" explain "$dq_id" | grep -F 'Cede removed the queued request because its client disconnected.' >/dev/null
+
+# Ctrl-C removes a waiting job even without the flag, and a short ID that also
+# fits a saved receipt cancels nothing.
+start_client_with_int "$bin" run --service --need-mib 80 --wait 30s -- touch "$state/disc-q-unexpected" 2>int-wait.err &
+client=$!
+wait_for grep -q '^cede: queued ' int-wait.err
+int_id=$(awk '/^cede: receipt / {print $3}' int-wait.err)
+"$bin" explain "${int_id:0:8}" | grep -F 'If Cede says that it never started, you can send it again with a smaller --need-mib' >/dev/null
+int_twin="${int_id:0:8}-0000-4000-8000-000000000000"
+cp "$state/cede/$dq_id.json" "$state/cede/$int_twin.json"
+if "$bin" cancel "${int_id:0:8}" 2>int-cancel.err; then exit 1; fi
+grep -F 'Nothing cancelled.' int-cancel.err >/dev/null
+grep -F "$int_id" int-cancel.err | grep -F "$int_twin" >/dev/null
+rm "$state/cede/$int_twin.json"
+kill -INT "$client"
+rc=0
+wait "$client" || rc=$?
+client=''
+test "$rc" = 1
+grep -Fx 'The command did not start. Cede cancelled the queued request before it started.' int-wait.err >/dev/null
+if grep -F 'may still run' int-wait.err; then exit 1; fi
+"$bin" inspect "$int_id" --json | jq -e '.outcome == {kind:"cancelled"} and .stopped_on_disconnect == null' >/dev/null
 touch disc-q-hold-rel
 wait "$r1"
 r1=''
@@ -3880,10 +3905,15 @@ for sig in TERM INT KILL; do
   nf_id=$(awk '/^cede: receipt / {print $3}' "disc-noflag-$sig.err")
   nf_pid=$(<"disc-noflag-$sig.pid")
   kill "-$sig" "$client"
-  wait "$client" 2>/dev/null || true
+  rc=0
+  wait "$client" 2>/dev/null || rc=$?
   client=''
   sleep 0.15
   kill -0 "$nf_pid"
+  if test "$sig" = INT; then
+    test "$rc" = 130
+    grep -F "Disconnected from job $nf_id." "disc-noflag-$sig.err" >/dev/null
+  fi
   "$bin" inspect "$nf_id" --json | jq -e '.view.state == "running"' >/dev/null
   touch disc-noflag-rel
   nf_done() {
