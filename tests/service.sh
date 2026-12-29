@@ -102,8 +102,11 @@ trap 'report_failure "$?" "$LINENO" "$BASH_COMMAND"' ERR
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 143; fi' TERM
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 130; fi' INT
 cd "$state"
+# This returns as soon as the state is reached. The limit only ends a hang, so
+# leave room for a slow disk.
 wait_for() {
-  for _ in {1..400}; do
+  local deadline=$((SECONDS + 30))
+  while ((SECONDS < deadline)); do
     if "$@"; then return; fi
     sleep .01
   done
@@ -4414,6 +4417,8 @@ echo 'PASS: service --wait queued behind a VM, cached its size by inode, retried
 
 # Service jobs raise oom_score_adj to 1000 in the job and its child without
 # changing the service, guard, or caller, and log a write failure once.
+# Checks may run inside a Cede job, which already has the highest score.
+if test "$(</proc/self/oom_score_adj)" -ge 1000; then echo 500 >/proc/self/oom_score_adj; fi
 orig_oom=$(</proc/self/oom_score_adj)
 test "$orig_oom" -lt 1000
 oom_probe='import pathlib, subprocess; print(pathlib.Path("/proc/self/oom_score_adj").read_text().strip(), subprocess.check_output(["cat", "/proc/self/oom_score_adj"], text=True).strip())'

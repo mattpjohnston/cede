@@ -1818,6 +1818,8 @@ mkdir -p "$oom_state"
 oom_probe='import os, pathlib, subprocess, time; r = lambda p: pathlib.Path(p).read_text().strip(); s, c = r("/proc/self/oom_score_adj"), subprocess.check_output(["cat", "/proc/self/oom_score_adj"], text=True).strip(); p = r(f"/proc/{os.getppid()}/oom_score_adj"); d = time.monotonic() + 2
 while p == "1000" and time.monotonic() < d: time.sleep(0.01); p = r(f"/proc/{os.getppid()}/oom_score_adj")
 print(s, c, p)'
+# Checks may run inside a Cede job, which already has the highest score.
+if test "$(</proc/self/oom_score_adj)" -ge 1000; then echo 500 >/proc/self/oom_score_adj; fi
 orig_oom=$(</proc/self/oom_score_adj)
 test "$orig_oom" -lt 1000
 "${scope[@]}" --unit="$unit-direct-oom" -- env XDG_STATE_HOME="$oom_state" "$bin" run --need-mib 1 -- python3 -c "$oom_probe" >"$oom_state/inh.out" 2>"$oom_state/inh.err"
