@@ -3922,7 +3922,7 @@ for i in range(20):
             "1",
             "--",
             "sleep",
-            "10",
+            "300",
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
