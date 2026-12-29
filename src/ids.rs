@@ -1,6 +1,6 @@
 //! Find the one job that a full ID, or the start of an ID, names.
 use anyhow::{Result, bail};
-use std::{collections::BTreeSet, path::Path, str::FromStr};
+use std::{collections::BTreeSet, path::Path, str::FromStr, time::Duration};
 use uuid::Uuid;
 
 const MIN_CHARS: usize = 8;
@@ -37,6 +37,13 @@ impl FromStr for JobId {
 
 impl JobId {
     pub fn resolve(&self, state: &Path) -> Result<Uuid> {
+        self.resolve_within(state, Duration::MAX)
+    }
+
+    /// Give the service no longer than `limit` to list its jobs.
+    pub fn resolve_within(&self, state: &Path, limit: Duration) -> Result<Uuid> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = limit;
         let short = match self {
             Self::Full(id) => return Ok(*id),
             Self::Short(short) => short,
@@ -45,7 +52,7 @@ impl JobId {
         // Ask for live jobs before listing receipts. A waiting job has no
         // receipt yet, and one that ends in between has saved it by then.
         #[cfg(target_os = "linux")]
-        ids.extend(crate::linux::service::live_ids(state)?);
+        ids.extend(crate::linux::service::live_ids(state, limit)?);
         if state.try_exists()? {
             // Damaged and old receipts count too, so none is passed over.
             let listing = crate::receipt::receipt_files(state)?;

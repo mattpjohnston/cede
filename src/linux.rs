@@ -9,6 +9,7 @@ mod runtime;
 pub mod scope;
 pub mod service;
 mod usage;
+pub mod wait;
 mod work_group;
 pub mod workload;
 
@@ -653,17 +654,19 @@ fn prepare(state: &Path) -> Result<u64> {
 }
 
 pub fn is_scope_empty_for(id: Uuid, host: &str, uid: u32, boundary: Option<&Boundary>) -> bool {
-    let (Ok(cur_host), Some(scope)) = (hostname(), boundary.map(|b| b.cgroup.as_str())) else {
-        return false;
-    };
+    job_scope_empty(id, host, uid, boundary) == Some(true)
+}
+
+/// Whether nothing of a job is left in its scope. `None` if Cede cannot tell.
+fn job_scope_empty(id: Uuid, host: &str, uid: u32, boundary: Option<&Boundary>) -> Option<bool> {
+    let scope = boundary?.cgroup.as_str();
     let cur_uid = getuid().as_raw();
-    host == cur_host
-        && uid == cur_uid
-        && scope::is_job_scope_cgroup(scope, cur_uid, id)
-        && matches!(
-            cgroup::probe_scope_in_root(Path::new("/sys/fs/cgroup"), scope),
-            Ok(cgroup::ScopeProbe::EmptyOrGone)
-        )
+    if host != hostname().ok()? || uid != cur_uid || !scope::is_job_scope_cgroup(scope, cur_uid, id)
+    {
+        return None;
+    }
+    let probe = cgroup::probe_scope_in_root(Path::new("/sys/fs/cgroup"), scope).ok()?;
+    Some(matches!(probe, cgroup::ScopeProbe::EmptyOrGone))
 }
 
 pub fn set_pause(state: &Path, pause: bool) -> Result<PauseReport> {
@@ -775,14 +778,15 @@ pub fn run(
     Ok(code)
 }
 
-fn outcome_from_status(status: ExitStatus) -> Result<(Outcome, u8)> {
-    if let Some(code) = status.code() {
-        let code = u8::try_from(code)?;
-        Ok((Outcome::Exited { code }, code))
+fn outcome_from_status(status: ExitStatus) -> Result<Outcome> {
+    Ok(if let Some(code) = status.code() {
+        Outcome::Exited {
+            code: u8::try_from(code)?,
+        }
     } else {
         let signal = status.signal().context("missing signal")?;
-        Ok((Outcome::Signaled { signal }, u8::try_from(128 + signal)?))
-    }
+        Outcome::Signaled { signal }
+    })
 }
 
 fn finish_receipt(
@@ -792,8 +796,7 @@ fn finish_receipt(
     termination: Option<crate::receipt::Termination>,
     peak: Option<crate::receipt::PeakUsage>,
 ) -> Result<u8> {
-    let (outcome, exit) = outcome_from_status(status)?;
-    receipt.outcome = outcome;
+    receipt.outcome = outcome_from_status(status)?;
     receipt.termination = termination;
     receipt.peak = peak;
     receipt.recorded_at_unix_ms = now_unix_ms()?;
@@ -802,7 +805,7 @@ fn finish_receipt(
     if let Some(notice) = receipt.format_end_notice() {
         crate::stderr::write_line(format_args!("{notice}"));
     }
-    Ok(exit)
+    Ok(receipt.outcome.exit_code())
 }
 
 fn finish_launch_failed(
@@ -981,7 +984,7 @@ fn supervise_direct_scoped(
         save(state, &receipt)
             .context("Cede could not save the receipt. The command did not start.")?;
         announce(&receipt);
-        return Ok(75);
+        return Ok(receipt.outcome.exit_code());
     }
     let cgroup = match cgroup::JobCgroup::open(&prepared.boundary.cgroup) {
         Ok(cgroup) => cgroup,
@@ -1016,7 +1019,7 @@ fn supervise_direct_scoped(
     };
     let (status, mut memory_watch, peak) = watch_direct_scoped_child(child, pidfd, &cgroup)
         .context("Cede lost the exit status. Check the command before you retry.")?;
-    let (outcome, _) = outcome_from_status(status)?;
+    let outcome = outcome_from_status(status)?;
     let termination = cgroup.classify_memory_termination(&mut memory_watch, &outcome);
     finish_receipt(state, &mut receipt, status, termination, peak)
 }
@@ -1071,7 +1074,7 @@ fn supervise_direct(
     save(state, &receipt).context("Cede could not save the receipt. The command did not start.")?;
     announce(&receipt);
     if let Outcome::Deferred { .. } = receipt.outcome {
-        return Ok(75);
+        return Ok(receipt.outcome.exit_code());
     }
 
     let recheck =

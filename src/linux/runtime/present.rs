@@ -42,7 +42,7 @@ pub(super) fn to_receipt_reserved(reserved: SchedReserved) -> ReceiptReserved {
     }
 }
 
-fn receipt_outcome_from_scheduler(outcome: SchedOutcome) -> ReceiptOutcome {
+pub(super) fn receipt_outcome_from_scheduler(outcome: SchedOutcome) -> ReceiptOutcome {
     match outcome {
         SchedOutcome::Exited(code) => ReceiptOutcome::Exited { code },
         SchedOutcome::Signaled(signal) => ReceiptOutcome::Signaled { signal },

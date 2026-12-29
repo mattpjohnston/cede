@@ -87,7 +87,7 @@ fn a_saved_pause_does_not_tell_you_to_lift_a_newer_one() {
 mod linux {
     use super::*;
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use rustix::fs::{Mode, OFlags, fcntl_getfl, fcntl_setfl};
+    use rustix::fs::{FlockOperation, Mode, OFlags, fcntl_getfl, fcntl_lock, fcntl_setfl};
     use rustix::net::sockopt::{Timeout, set_socket_timeout};
     use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
     use std::{
@@ -232,6 +232,153 @@ mod linux {
         let _listener = listen(state.path());
         let (_, text) = cede(state.path(), &args);
         assert!(text.contains("Add --service"), "{text}");
+    }
+
+    fn wait(state: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+        let mut command = Command::new(BIN);
+        command.env("XDG_STATE_HOME", state).arg("wait").args(args);
+        let out = command.output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (out.status.code(), text(out.stdout), text(out.stderr))
+    }
+
+    #[test]
+    fn wait_exits_like_the_job_when_it_has_already_ended() {
+        let busy = json!({"kind": "deferred", "reason": "busy"});
+        for (outcome, code, want) in [
+            (json!({"kind": "exited", "code": 0}), 0, "exited 0"),
+            (json!({"kind": "exited", "code": 42}), 42, "exited 42"),
+            // Cede also exits 75 when a job never started, so the text differs.
+            (json!({"kind": "exited", "code": 75}), 75, "exited 75"),
+            (busy, 75, "did not start"),
+            (json!({"kind": "signaled", "signal": 15}), 143, "Signal 15"),
+            (json!({"kind": "launch_failed"}), 1, "could not start"),
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            save(state.path(), LOST, &outcome, &Value::Null);
+            let (got, stdout, stderr) = wait(state.path(), &["6bb95931"]);
+            assert_eq!((got, stdout.as_str()), (Some(code), ""), "{stderr}");
+            assert!(stderr.contains(want), "{stderr}");
+            assert_eq!(stderr.matches("cede: ").count(), 1, "{stderr}");
+            // A result that is already there counts even when no time is left.
+            let args = [LOST, "--json", "--timeout", "0"];
+            let (got, stdout, stderr) = wait(state.path(), &args);
+            assert_eq!((got, stderr.as_str()), (Some(code), ""));
+            assert_eq!(cede(state.path(), &["inspect", LOST, "--json"]).1, stdout);
+        }
+    }
+
+    #[test]
+    fn wait_never_makes_up_a_result() {
+        let state = seeded();
+        // The receipt is from another PC, so nothing here can show how it ended.
+        let (code, stdout, stderr) = wait(state.path(), &[LOST, "--timeout", "0"]);
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
+        assert!(stderr.contains("no final result"), "{stderr}");
+        let (code, stdout, stderr) = wait(state.path(), &[NEVER_SEEN, "--json"]);
+        assert_eq!(code, Some(1));
+        assert!(stderr.contains("found no receipt"), "{stderr}");
+        assert!(stdout.contains(r#""ok":false"#), "{stdout}");
+        // A direct run has no service to wait for.
+        let path = state.path().join(format!("cede/{LOST}.json"));
+        let direct = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            direct.replace(r#""service":true"#, r#""service":false"#),
+        )
+        .unwrap();
+        let (code, _, stderr) = wait(state.path(), &[LOST]);
+        assert_eq!(code, Some(1));
+        assert!(stderr.contains("without --service"), "{stderr}");
+        assert_eq!(wait(state.path(), &[LOST, "--timeout", "5"]).0, Some(2));
+    }
+
+    #[test]
+    fn wait_outlasts_a_busy_service_that_then_stops() {
+        let state = seeded();
+        let listener = listen(state.path());
+        let mut command = Command::new(BIN);
+        command.env("XDG_STATE_HOME", state.path());
+        let mut child = command.args(["wait", NEVER_SEEN]).spawn().unwrap();
+        // The job waits in the queue, so only the service knows it.
+        drop(take_request(&listener));
+        let full = "cede: The service cannot accept another request. Nothing started.";
+        drop(answer(&listener, full));
+        let queued = live_view(&json!({"state": "queued"}));
+        let view = &serde_json::from_str::<Value>(&queued).unwrap()["Inspect"];
+        let held = json!({"InspectLive": {"view": view}}).to_string();
+        drop(answer(&listener, &held));
+        let stopping = "The service is stopping. Jobs that are already running carry on.";
+        let (conn, _) = take_request(&listener);
+        let refused = json!({"kind": "deferred", "reason": "busy"});
+        save(state.path(), NEVER_SEEN, &refused, &Value::Null);
+        let stopping = json!({"Error": stopping}).to_string();
+        net::send(&conn, stopping.as_bytes(), net::SendFlags::NOSIGNAL).unwrap();
+        drop(conn);
+        wait_until(|| child.try_wait().unwrap().is_some());
+        assert_eq!(child.wait().unwrap().code(), Some(75));
+    }
+
+    #[test]
+    fn wait_does_not_retry_an_error_that_would_only_repeat() {
+        let state = tempfile::tempdir().unwrap();
+        let listener = listen(state.path());
+        let mut command = Command::new(BIN);
+        command.env("XDG_STATE_HOME", state.path()).arg("wait");
+        command.arg(NEVER_SEEN).stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        drop(answer(&listener, r#"{"Error":"Cannot read the clock."}"#));
+        wait_until(|| child.try_wait().unwrap().is_some());
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text.contains("Cannot read the clock."), "{text}");
+
+        let socket = state.path().join("cede/owner.sock");
+        rustix::fs::chmod(socket, Mode::empty()).unwrap();
+        let mut child = command.spawn().unwrap();
+        wait_until(|| child.try_wait().unwrap().is_some());
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text.contains("Permission denied"), "{text}");
+    }
+
+    #[test]
+    fn a_silent_service_does_not_hold_up_the_end_of_a_wait() {
+        let state = seeded();
+        // Connections queue here, and nothing ever answers them.
+        let listener = listen(state.path());
+        for id in [NEVER_SEEN, LOST] {
+            let start = Instant::now();
+            let args = [id, "--json", "--timeout", "300ms"];
+            let (code, stdout, stderr) = wait(state.path(), &args);
+            // One unanswered question can take 5 seconds without a limit.
+            assert!(start.elapsed() < Duration::from_secs(4));
+            assert_eq!((code, stderr.as_str()), (Some(124), ""));
+            let report: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(report["ok"], false, "{stdout}");
+        }
+        let flags = fcntl_getfl(&listener).unwrap();
+        fcntl_setfl(&listener, flags | OFlags::NONBLOCK).unwrap();
+        let questions = std::iter::from_fn(|| net::accept(&listener).ok()).count();
+        assert_eq!(questions, 2, "a wait asked again after its time ran out");
+    }
+
+    #[test]
+    fn a_result_is_not_lost_while_a_service_process_remains() {
+        let state = seeded();
+        // A service that starts or stops has this lock but no socket.
+        let lock = std::fs::File::create(state.path().join("cede/owner.lock")).unwrap();
+        fcntl_lock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let args = [LOST, "--timeout", "300ms"];
+        let (code, _, stderr) = wait(state.path(), &args);
+        assert_eq!(code, Some(124), "{stderr}");
+        assert!(stderr.contains("had not seen job"), "{stderr}");
+        drop(lock);
+        let (code, _, stderr) = wait(state.path(), &[LOST]);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stderr.contains("no final result"), "{stderr}");
     }
 
     /// The debug build takes the client's own time limit from here, so that no

@@ -322,6 +322,18 @@ impl InspectOutput {
         Self::build(receipt, Some(live), false)
     }
 
+    /// Only how the job ended, for stderr.
+    #[cfg(target_os = "linux")]
+    pub fn end_notice(&self) -> String {
+        if self.view.facts.confirmed_not_running {
+            return format!(
+                "{SCOPE_GONE_MSG} Check what the command changed before you run it again."
+            );
+        }
+        let text = fmt::from_fn(|f| self.receipt.fmt_outcome(f)).to_string();
+        text.trim_end().to_owned()
+    }
+
     fn build(receipt: Receipt, live: Option<WorkloadView>, saved_on_disk: bool) -> Self {
         let view = if let Some(active) = live {
             LiveInfo {

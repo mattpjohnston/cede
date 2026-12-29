@@ -20,6 +20,10 @@ use uuid::Uuid;
 use view::{ExplainReport, InspectOutput};
 
 const EXIT_CONFIG: u8 = 78;
+/// As `timeout` does. 75 would say that nothing started.
+#[cfg(target_os = "linux")]
+const EXIT_WAIT_TIMED_OUT: u8 = 124;
+const NO_RECEIPT: &str = "Cede found no receipt for this ID. Check the ID and state directory. A job that was waiting when the service stopped may never have started. Run cede status to check for live jobs, and check what the command could have changed before you retry.";
 
 mod stdout {
     use anyhow::Result;
@@ -187,6 +191,18 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Wait until a service job has ended, then exit with its exit code.
+    ///
+    /// Ctrl-C and --timeout end only the waiting. They do not touch the job.
+    Wait {
+        /// Job ID, or at least its first 8 characters.
+        id: JobId,
+        #[arg(long)]
+        json: bool,
+        /// Stop waiting after this long and exit 124 (for example 0, 30s, 10m).
+        #[arg(long, value_name = "DURATION", value_parser = parse_wait_ms)]
+        timeout: Option<u64>,
+    },
     /// Ask the live service to stop a running job or remove a waiting one.
     Cancel {
         /// Job ID, or at least its first 8 characters.
@@ -297,9 +313,51 @@ fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
     if let Some(receipt) = read_receipt_if_present(state, id)? {
         return Ok(InspectOutput::from_receipt(receipt, None));
     }
-    anyhow::bail!(
-        "Cede found no receipt for this ID. Check the ID and state directory. A job that was waiting when the service stopped may never have started. Run cede status to check for live jobs, and check what the command could have changed before you retry."
-    );
+    anyhow::bail!(NO_RECEIPT);
+}
+
+fn execute_wait(state: &Path, id: &JobId, timeout_ms: Option<u64>, json: bool) -> Result<u8> {
+    #[cfg(target_os = "linux")]
+    {
+        use linux::wait::{End, TimeLimit, until_over};
+        let limit = TimeLimit::start(timeout_ms);
+        let id = id.resolve_within(state, limit.for_first_question())?;
+        let say = |message: &str| {
+            if !json {
+                stderr::write_line(format_args!("cede: {message}"));
+            }
+        };
+        let end = until_over(state, id, &limit, || {
+            say(&format!(
+                "Waiting for job {id} to end. Ctrl-C ends only the waiting."
+            ));
+        })?;
+        match end {
+            End::Over(output) => {
+                say(&output.end_notice());
+                if json {
+                    stdout::write_report(&output, true)?;
+                }
+                Ok(output.receipt.outcome.exit_code())
+            }
+            End::TimedOut => {
+                let text = format!(
+                    "The time ran out, and Cede had not seen job {id} end. Cede left it alone. Run cede wait {id} to wait again."
+                );
+                say(&text);
+                if json {
+                    stdout::write_json_error(&text);
+                }
+                Ok(EXIT_WAIT_TIMED_OUT)
+            }
+            End::NoReceipt => anyhow::bail!(NO_RECEIPT),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, id, timeout_ms, json);
+        anyhow::bail!("Waiting for a job requires Linux.")
+    }
 }
 
 fn execute_guard() -> Result<u8> {
@@ -341,6 +399,7 @@ fn wants_json(action: &Action) -> bool {
             | Action::Status { json: true, .. }
             | Action::Inspect { json: true, .. }
             | Action::Explain { json: true, .. }
+            | Action::Wait { json: true, .. }
             | Action::Cancel { json: true, .. }
             | Action::Pause { json: true }
             | Action::Resume { json: true }
@@ -394,6 +453,7 @@ fn execute(json_out: &mut bool) -> Result<u8> {
             stdout::write_report(&report, json)?;
             Ok(0)
         }
+        Action::Wait { id, json, timeout } => execute_wait(&state, &id, timeout, json),
         Action::Cancel {
             id,
             json,

@@ -3,6 +3,7 @@ use super::{
     JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth,
     cleanup::teardown_cgroup,
     guard::{GuardHandle, RemoveWait, remove_and_wait_opt},
+    present::receipt_outcome_from_scheduler,
 };
 use crate::{
     linux::{
@@ -877,9 +878,9 @@ fn finish_job(
     {
         announce(RunNotice::Diagnostic(&notice));
     }
+    let code = receipt_outcome_from_scheduler(outcome).exit_code();
     match outcome {
-        SchedOutcome::Exited(code) => Ok(Some(code)),
-        SchedOutcome::Signaled(signal) => Ok(Some(u8::try_from(128 + signal)?)),
+        SchedOutcome::Exited(_) | SchedOutcome::Signaled(_) => Ok(Some(code)),
         SchedOutcome::Deferred(_) | SchedOutcome::Expired(_) | SchedOutcome::Cancelled => {
             if let Some(receipt) = last_saved_receipt {
                 announce(RunNotice::Receipt {
@@ -887,11 +888,7 @@ fn finish_job(
                     already_announced_id: announced_id,
                 });
             }
-            Ok(Some(if outcome == SchedOutcome::Cancelled {
-                1
-            } else {
-                75
-            }))
+            Ok(Some(code))
         }
         SchedOutcome::LaunchFailed => {
             if let Some(receipt) = last_saved_receipt

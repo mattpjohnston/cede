@@ -263,6 +263,9 @@ pub(super) enum OwnerMessage {
     PanicForTest,
 }
 
+/// How each reply starts once the service takes no more questions.
+pub const STOPPING: &str = "The service is stopping";
+
 const CANCEL_UNKNOWN: &str =
     "Cede cannot tell whether the cancel worked. Run cede inspect with the job ID.";
 
@@ -515,10 +518,10 @@ impl Runtime {
     /// For status, inspect and cancel. They must not say that nothing started,
     /// because the job they ask about may be running.
     fn control_error(&self) -> anyhow::Error {
-        if self.fatal_error().is_some() {
-            return self.health.stopped_error();
-        }
-        anyhow::anyhow!("The service is stopping. Jobs that are already running carry on.")
+        let detail = self
+            .fatal_error()
+            .unwrap_or_else(|| "Jobs that are already running carry on.".to_owned());
+        anyhow::anyhow!("{STOPPING}. {detail}")
     }
 
     pub fn snapshot(&self, host: &str, actor: u32, now_ms: u64) -> Result<RuntimeStatus> {

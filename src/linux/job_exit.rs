@@ -133,7 +133,7 @@ pub fn run_as_parent(
     }
     started();
     let status = child.wait()?;
-    let outcome = super::outcome_from_status(status).ok().map(|(o, _)| o);
+    let outcome = super::outcome_from_status(status).ok();
     let name = match outcome {
         Some(Outcome::Exited { code }) => format!("{EXITED_NAME}{code}"),
         Some(Outcome::Signaled { signal }) => format!("{SIGNALED_NAME}{signal}"),
