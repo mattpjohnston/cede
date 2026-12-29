@@ -227,6 +227,7 @@ the virtual machine's unclaimed memory.
 
 Cede keeps up to 256 receipts in `$XDG_STATE_HOME/cede` or `~/.local/state/cede`.
 It keeps unresolved attempts even when newer receipts arrive.
+Each receipt can be at most 1 MiB.
 See [Security and recovery](docs/SECURITY.md).
 
 ## Try the Linux service

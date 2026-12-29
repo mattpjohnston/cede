@@ -92,6 +92,8 @@ The `cleanup` subcommand performs these steps:
 - It stops the run's transient `cede-verify-<hash>.scope` unit and stops and reverts its disposable `<slice>-cedeverify_<hash>.slice` unit.
 - It deletes `$RUN_DIR/scratch/` and `$RUN_DIR/state.json`.
 - It preserves `$RUN_DIR/evidence/` and prints the exact preserved file list in JSON.
+- If anything is still running, cleanup keeps scratch and state so you can retry.
+  Its JSON includes `stopped_service`, `stopped_jobs`, and `remaining_pids`.
 
 ## Helpers
 

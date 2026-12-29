@@ -55,7 +55,7 @@ fn a_short_id_finds_one_job_and_never_guesses() {
     let (code, text) = cede(state.path(), &["explain", "21522c24"]);
     assert_eq!(code, Some(1));
     assert!(text.contains(RAN) && text.contains(REFUSED), "{text}");
-    assert!(!text.contains(LOST), "{text}");
+    assert!(!text.contains(LOST) && !text.contains('\\'), "{text}");
     let (code, text) = cede(state.path(), &["inspect", "99999999"]);
     assert_eq!(code, Some(1));
     assert!(text.contains("cede status --recent"), "{text}");

@@ -549,7 +549,7 @@ fn execute_doctor(state: &Path, json: bool) -> Result<u8> {
     #[cfg(not(target_os = "linux"))]
     let (report, exit) = {
         let observed_at_unix_ms = receipt::now_unix_ms()?;
-        let scan = receipt::scan_receipts(state);
+        let (unresolved_receipts, receipt_scan_error) = receipt::scan_unresolved_ids(state);
         let report = view::DoctorReport {
             host: fallback_hostname(),
             actor: None,
@@ -567,9 +567,9 @@ fn execute_doctor(state: &Path, json: bool) -> Result<u8> {
             enforced_limits: Vec::new(),
             pause: receipt::pause_hold_record(&receipt::read_pause_file(state)),
             host_checks: None,
-            receipt_scan_ok: scan.ok,
-            receipt_scan_error: scan.error,
-            unresolved_receipts: scan.unresolved.into_iter().map(|r| r.id).collect(),
+            receipt_scan_ok: receipt_scan_error.is_none(),
+            receipt_scan_error,
+            unresolved_receipts,
             permissions: vec![
                 view::ActionPermission::Doctor,
                 view::ActionPermission::Status,
@@ -589,7 +589,12 @@ fn execute_status(state: &Path, json: bool, recent_limit: Option<usize>) -> Resu
     #[cfg(not(target_os = "linux"))]
     let report = {
         let observed_at_unix_ms = receipt::now_unix_ms()?;
-        let scan = receipt::scan_receipts(state);
+        let scan = receipt::scan_status_receipts(
+            state,
+            receipt::MAX_STATUS_UNRESOLVED,
+            recent_limit.unwrap_or(0),
+            |_| false,
+        );
         view::StatusReport::offline(
             fallback_hostname(),
             None,
@@ -615,7 +620,8 @@ fn main() -> ExitCode {
             if json_out && !error.is::<stdout::StdoutWriteError>() {
                 stdout::write_json_error(&message);
             }
-            stderr::write_line(format_args!("cede: {message}"));
+            let terminal_message = receipt::sanitize_terminal_text(&message);
+            stderr::write_line(format_args!("cede: {terminal_message}"));
             ExitCode::FAILURE
         }
     }

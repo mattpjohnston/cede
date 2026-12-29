@@ -1,10 +1,10 @@
 //! Shared CLI and JSON views for doctor, status, inspect, explain and cancel.
 use crate::receipt::{
-    BindingLimit, Boundary, BoundaryKind, GroupLimit, GuardRecord, HoldRecord, LimitKind,
-    MAX_STATUS_UNRESOLVED, Memory, Outcome, PressurePct, Reason, Receipt, ReceiptScan, Termination,
-    VmMemory, WaitReason, WaitRecord, WaitResolution, format_bytes, format_group_limit_spec,
-    format_group_use, format_held_back, format_recheck_reserved, format_timestamp, format_wait_ms,
-    is_false, is_zero, is_zero_usize, now_unix_ms, sanitize_terminal_text,
+    BindingLimit, Boundary, BoundaryKind, GroupLimit, GuardRecord, HoldRecord, LimitKind, Memory,
+    Outcome, PressurePct, Reason, Receipt, ReceiptScan, Termination, VmMemory, WaitReason,
+    WaitRecord, WaitResolution, format_bytes, format_group_limit_spec, format_group_use,
+    format_held_back, format_recheck_reserved, format_timestamp, format_wait_ms, is_false, is_zero,
+    is_zero_usize, now_unix_ms, sanitize_terminal_text,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, num::NonZeroU64};
@@ -975,17 +975,14 @@ impl StatusReport {
         recent_limit: Option<usize>,
         pause: Option<HoldRecord>,
     ) -> Self {
-        let mut unresolved = scan.unresolved;
-        let omitted_unresolved_receipts = unresolved.len().saturating_sub(MAX_STATUS_UNRESOLVED);
-        unresolved.truncate(MAX_STATUS_UNRESOLVED);
-        let workloads = unresolved
+        let workloads = scan
+            .unresolved
             .into_iter()
             .map(WorkloadView::from_receipt)
             .collect();
-        let recent = recent_limit.map(|limit| {
+        let recent = recent_limit.map(|_| {
             scan.resolved
                 .into_iter()
-                .take(limit)
                 .map(WorkloadView::from_receipt)
                 .collect()
         });
@@ -1018,14 +1015,14 @@ impl StatusReport {
                 ActionPermission::Explain,
             ],
             workloads,
-            omitted_unresolved_receipts,
+            omitted_unresolved_receipts: scan.omitted_unresolved.len(),
             host_memory: None,
             recent,
         }
     }
 
     #[cfg(target_os = "linux")]
-    pub fn attach_recent(&mut self, scan: ReceiptScan, limit: usize) {
+    pub fn attach_recent(&mut self, scan: ReceiptScan) {
         if !scan.ok {
             self.receipt_scan_ok = false;
             if self.receipt_scan_error.is_none() {
@@ -1035,8 +1032,6 @@ impl StatusReport {
         let recent = scan
             .resolved
             .into_iter()
-            .filter(|saved| !self.workloads.iter().any(|w| w.id == saved.id))
-            .take(limit)
             .map(WorkloadView::from_receipt)
             .collect();
         self.recent = Some(recent);

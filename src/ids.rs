@@ -62,8 +62,10 @@ impl JobId {
             }
             many => {
                 let list = many.iter().map(Uuid::to_string).collect::<Vec<_>>();
-                let list = list.join("\n  ");
-                bail!("More than one job ID starts with {short}. Use more characters.\n  {list}")
+                let list = list.join(", ");
+                bail!(
+                    "More than one job ID starts with {short}. Use more characters. The matches are {list}."
+                )
             }
         }
     }
