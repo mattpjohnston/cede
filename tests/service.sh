@@ -3375,9 +3375,15 @@ set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"gua
 ad_paused() {
   "$bin" status --json | jq -e --arg id "$ad_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
-wait_for ad_paused
 ad_gpid=$(guard_pid_of "$owner")
-kill -STOP "$owner"
+# On a busy PC the guard can resume the job for a moment, for example after a late
+# reading. Stop both processes while the job is really frozen.
+for _ in {1..50}; do
+  wait_for ad_paused
+  kill -STOP "$ad_gpid" "$owner"
+  if test "$(<"/sys/fs/cgroup$ad_cg/cgroup.freeze")" = 1; then break; fi
+  kill -CONT "$ad_gpid" "$owner"
+done
 kill -KILL "$ad_gpid"
 kill -KILL "$owner"
 wait "$owner" 2>/dev/null || true
