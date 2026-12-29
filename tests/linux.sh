@@ -1916,3 +1916,11 @@ XDG_STATE_HOME="$peak_state" "$bin" inspect "$p40_id" | grep -E 'Asked for 16 Mi
 XDG_STATE_HOME="$peak_state" "$bin" inspect "$pinh_id" --json | jq -e 'has("peak") | not' >/dev/null
 if XDG_STATE_HOME="$peak_state" "$bin" inspect "$pinh_id" | grep -F 'used up to '; then exit 1; fi
 echo 'PASS: direct scoped runs record 5 MiB and 40 MiB peak memory and inherited runs omit it'
+
+# File cache counts in the peak, but not in what the job holds itself.
+XDG_STATE_HOME="$peak_state" "$bin" run --need-mib 16 --limit-mib 256 -- sh -c 'dd if=/dev/zero of="$1" bs=1M count=64 conv=fsync 2>/dev/null; exec python3 -S -c "$2" 40' sh "$peak_state/cached" "$alloc_py" 2>"$peak_state/cache.err"
+rm "$peak_state/cached"
+cache_id=$(awk '/^cede: receipt / {print $3}' "$peak_state/cache.err")
+XDG_STATE_HOME="$peak_state" "$bin" inspect "$cache_id" --json | jq -e '.peak | .memory_bytes >= 104857600 and .own_bytes >= 41943040 and .own_bytes <= 73400320' >/dev/null
+XDG_STATE_HOME="$peak_state" "$bin" inspect "$cache_id" | grep -F 'Without file cache, it held at least ' >/dev/null
+echo 'PASS: a receipt tells what a job held itself from its file cache'

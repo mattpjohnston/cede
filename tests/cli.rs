@@ -5052,6 +5052,7 @@ fn inspect_displays_and_validates_peak_memory_offline() {
         (json!({"memory_bytes": big, "swap_bytes": 0}), false),
         (json!({"memory_bytes": big, "swap_bytes": 64 * mib}), true),
         (json!({"memory_bytes": big, "at_least": true}), false),
+        (json!({"memory_bytes": big, "own_bytes": 3 * mib}), false),
     ] {
         let mut rec = base.clone();
         rec["peak"] = peak.clone();
@@ -5064,6 +5065,8 @@ fn inspect_displays_and_validates_peak_memory_offline() {
         };
         let want = format!("Asked for 64 MiB (67108864 bytes), used {how} {used}");
         assert!(ok && val["peak"] == peak && txt.contains(&want) && txt.contains(swap_txt) == swap);
+        let own_txt = "Without file cache, it held at least 3 MiB (3145728 bytes).";
+        assert_eq!(txt.contains(own_txt), peak.get("own_bytes").is_some());
     }
     let mut adopted = base.clone();
     (adopted["service"], adopted["outcome"]) = (json!(true), json!({"kind": "uncollected"}));
