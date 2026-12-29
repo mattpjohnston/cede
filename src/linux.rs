@@ -345,10 +345,15 @@ fn meminfo_bytes(info: &str, key: &str) -> Result<u64> {
 }
 
 fn read_host_meminfo() -> Result<(u64, u64, u64)> {
-    let path = host_memory::test_root_path().map_or_else(
-        || PathBuf::from("/proc/meminfo"),
-        |r| r.join("proc/meminfo"),
-    );
+    let path = if let Some(r) = host_memory::test_root_path() {
+        r.join("proc/meminfo")
+    } else {
+        if let Some((available_bytes, total_memory_bytes)) = host::test_host_memory() {
+            let reserve_bytes = cede::host_reserve_bytes(total_memory_bytes);
+            return Ok((available_bytes, total_memory_bytes, reserve_bytes));
+        }
+        PathBuf::from("/proc/meminfo")
+    };
     let info = fs::read_to_string(path)?;
     let available_bytes = meminfo_bytes(&info, "MemAvailable:")?;
     let total_memory_bytes = meminfo_bytes(&info, "MemTotal:")?;

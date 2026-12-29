@@ -53,7 +53,7 @@ trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 143; fi' TERM
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 130; fi' INT
 export XDG_STATE_HOME="$state"
 quiet_host="$state/quiet-host.json"
-printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"host_memory":{"available_bytes":50000000000,"total_bytes":100000000000},"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$quiet_host"
 export CEDE_TEST_HOST_READINGS="$quiet_host"
 scope=(systemd-run --user --scope --quiet --collect --slice="$base_slice"
        -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=30s)
@@ -471,15 +471,18 @@ for _ in {1..400}; do grep -q ready "$hsvc/owner.log" && break; sleep .01; done
 
 # Exceeding memory.high (80 MiB > 64 MiB) refuses upfront even with --wait.
 rc=0
-timeout 2 "$bin" run --service --need-mib 80 --wait 10s -- touch "$state/unexpected" 2>"$hsvc/imp.err" || rc=$?
+"$bin" run --service --need-mib 80 --wait 10s -- touch "$state/unexpected" 2>"$hsvc/imp.err" || rc=$?
 test "$rc" = 75
 test ! -e "$state/unexpected"
+if grep -Fq 'cede: queued ' "$hsvc/imp.err"; then exit 1; fi
+grep -F 'Cede did not queue' "$hsvc/imp.err" >/dev/null
 imp_id=$(awk '/^cede: receipt / {print $3}' "$hsvc/imp.err")
 "$bin" inspect "$imp_id" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"}
   and .wait == null
   and .memory.binding_limit.kind == "memory_high"
 ' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 
 # Touch 36 MiB in the same scope: ~92 MiB remains below memory.max (128 MiB),
 # but only ~28 MiB remains below memory.high (64 MiB). A 40 MiB request must
@@ -763,13 +766,25 @@ wait "$holder_pid"
 # starts once, and a queued scoped request that defers at scope verification
 # saves a valid receipt and exits 75.
 rc=0
-timeout 2 "$bin" run --service --need-mib 65 --limit-mib 128 --wait 10s -- touch "$state/unexpected" 2>"$svc_state/scoped-imp1.err" || rc=$?
+"$bin" run --service --need-mib 65 --limit-mib 128 --wait 10s -- touch "$state/unexpected" 2>"$svc_state/scoped-imp1.err" || rc=$?
 test "$rc" = 75
 test ! -e "$state/unexpected"
+if grep -Fq 'cede: queued ' "$svc_state/scoped-imp1.err"; then exit 1; fi
+grep -F 'Cede did not queue' "$svc_state/scoped-imp1.err" >/dev/null
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-imp1.err")" --json | jq -e '
+  .outcome == {kind:"deferred", reason:"memory"} and .wait == null
+' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 rc=0
-timeout 2 "$bin" run --service --need-mib 40 --limit-mib 32 --wait 10s -- touch "$state/unexpected" 2>"$svc_state/scoped-imp2.err" || rc=$?
+"$bin" run --service --need-mib 40 --limit-mib 32 --wait 10s -- touch "$state/unexpected" 2>"$svc_state/scoped-imp2.err" || rc=$?
 test "$rc" = 75
 test ! -e "$state/unexpected"
+if grep -Fq 'cede: queued ' "$svc_state/scoped-imp2.err"; then exit 1; fi
+grep -F 'Cede did not queue' "$svc_state/scoped-imp2.err" >/dev/null
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-imp2.err")" --json | jq -e '
+  .outcome == {kind:"deferred", reason:"memory"} and .wait == null
+' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 
 # An impossible scoped request (--need-mib 40 --limit-mib 32) submitted while a
 # 40 MiB reservation also exhausts parent headroom must preserve the requested
@@ -779,9 +794,11 @@ rm -f "$svc_state/holder-ready" "$svc_state/holder-release"
 holder_pid=$!
 for _ in {1..400}; do test -e "$svc_state/holder-ready" && break; sleep .01; done
 rc=0
-timeout 2 "$bin" run --service --need-mib 40 --limit-mib 32 --wait 10s -- touch "$state/unexpected" 2>"$svc_state/scoped-imp-reserved.err" || rc=$?
+"$bin" run --service --need-mib 40 --limit-mib 32 --wait 10s -- touch "$state/unexpected" 2>"$svc_state/scoped-imp-reserved.err" || rc=$?
 test "$rc" = 75
 test ! -e "$state/unexpected"
+if grep -Fq 'cede: queued ' "$svc_state/scoped-imp-reserved.err"; then exit 1; fi
+grep -F 'Cede did not queue' "$svc_state/scoped-imp-reserved.err" >/dev/null
 scoped_imp_res_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-imp-reserved.err")
 "$bin" inspect "$scoped_imp_res_id" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"}
@@ -789,6 +806,7 @@ scoped_imp_res_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-imp-re
   and .boundary.requested_limit_bytes == 33554432
   and .wait == null
 ' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 "$bin" explain "$scoped_imp_res_id" --json | jq -e '
   .next_step | contains("Lower --need-mib or raise the memory limit")
 ' >/dev/null
@@ -807,17 +825,22 @@ for _ in {1..400}; do test -e "$svc_state/direct-ready" && break; sleep .01; don
 big_arg=$(python3 -c 'print("x" * 40000, end="")')
 over_64k=$(python3 -c 'print("x" * 66000, end="")')
 rc=0
-timeout 2 "$bin" run --service --need-mib 40 --limit-mib 32 --wait 10s -- echo "$big_arg" 2>"$svc_state/scoped-imp-busy.err" || rc=$?
+"$bin" run --service --need-mib 40 --limit-mib 32 --wait 10s -- echo "$big_arg" 2>"$svc_state/scoped-imp-busy.err" || rc=$?
 test "$rc" = 75
+if grep -Fq 'cede: queued ' "$svc_state/scoped-imp-busy.err"; then exit 1; fi
+grep -F 'Cede did not queue' "$svc_state/scoped-imp-busy.err" >/dev/null
 scoped_imp_busy_id=$(awk '/^cede: receipt / {print $3}' "$svc_state/scoped-imp-busy.err")
 "$bin" inspect "$scoped_imp_busy_id" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"} and .boundary.kind == "created_scope" and .wait == null
 ' >/dev/null
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 rc=0
-timeout 2 "$bin" run --service --need-mib 1 --limit-mib 32 --wait 10s -- echo "$over_64k" 2>"$svc_state/scoped-oversize.err" || rc=$?
+"$bin" run --service --need-mib 1 --limit-mib 32 --wait 10s -- echo "$over_64k" 2>"$svc_state/scoped-oversize.err" || rc=$?
 test "$rc" = 1
+if grep -Fq 'cede: queued ' "$svc_state/scoped-oversize.err"; then exit 1; fi
 grep -F 'exceeds 64 KiB' "$svc_state/scoped-oversize.err" >/dev/null
 if grep '^cede: receipt ' "$svc_state/scoped-oversize.err"; then exit 1; fi
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 rc=0
 "$bin" run --service --need-mib 40 --limit-mib 32 -- true 2>"$svc_state/scoped-nowait-busy.err" || rc=$?
 test "$rc" = 75
@@ -1102,12 +1125,14 @@ cleanup_esc() {
 trap cleanup_esc EXIT
 for _ in {1..400}; do grep -q ready "$esc_state/owner.log" && break; sleep .01; done
 rc=0
-timeout 4 systemd-run --user --scope --quiet --collect --slice="$base_slice" \
+systemd-run --user --scope --quiet --collect --slice="$base_slice" \
   --unit="$unit-caller-scope-client" -p MemoryMax=64M -p MemorySwapMax=0 -p RuntimeMaxSec=15s -- \
   "$bin" run --service --need-mib 1 --limit-mib 32 --wait 10s -- touch "$state/unexpected" 2>"$esc_state/escape.err" || rc=$?
 test "$rc" = 1
+if grep -Fq 'cede: queued ' "$esc_state/escape.err"; then exit 1; fi
 grep -F 'without leaving the bounded cgroup' "$esc_state/escape.err" >/dev/null
 test ! -e "$state/unexpected"
+"$bin" status --json | jq -e '.stale == false and all(.workloads[]; .state != "queued")' >/dev/null
 ESCAPESVC
 echo 'PASS: refused to escape a bounded caller scope into a sibling scope'
 
@@ -1223,14 +1248,17 @@ exit 1
 SH
 chmod +x "$state/fake-fail/systemd-run"
 rc=0
-timeout 3 systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
+fake_fail_start=$SECONDS
+systemd-run --user --quiet --collect --scope --slice="$parent_slice" \
   --unit="$unit-fake-fail" -p RuntimeMaxSec=20s -- \
   env PATH="$state/fake-fail:$PATH" XDG_STATE_HOME="$state" \
   "$bin" run --need-mib 1 --limit-mib 32 -- touch "$state/unexpected" 2>"$state/fake-fail.err" || rc=$?
 test "$rc" != 0
-test "$rc" != 124
 test -e "$state/fake-fail-ran"
-grep -F 'could not create a verified Linux memory scope' "$state/fake-fail.err" >/dev/null
+grep -F 'Cede could not create a verified Linux memory scope. Nothing started.' "$state/fake-fail.err" >/dev/null
+if grep -F 'in time.' "$state/fake-fail.err"; then exit 1; fi
+# Cede waits 10 s for a helper, so a whole wait takes at least 9 on this clock.
+((SECONDS - fake_fail_start < 9))
 test ! -e "$state/unexpected"
 
 # If a service job cannot create its scope, Cede refuses to start it.
@@ -1619,21 +1647,21 @@ echo 'PASS: interrupted collection does not imply success'
 
 # Direct runs without the service apply the same hold check once.
 direct_host="$state/direct-host.json"
-printf '{"memory_pressure":0,"disk_pressure":65.0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$direct_host"
+printf '{"memory_pressure":0,"disk_pressure":65.0,"host_memory":{"available_bytes":50000000000,"total_bytes":100000000000},"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$direct_host"
 rc=0
 "${scope[@]}" --unit="$unit-direct-hold" -- env CEDE_TEST_HOST_READINGS="$direct_host" "$bin" run --need-mib 1 -- touch "$state/unexpected" 2>"$state/direct-hold.err" || rc=$?
 test "$rc" = 75
 test ! -e "$state/unexpected"
 direct_hold_id=$(awk '/^cede: receipt / {print $3}' "$state/direct-hold.err")
 "$bin" inspect "$direct_hold_id" --json | jq -e '.schema == 3 and .outcome == {kind:"deferred", reason:"busy"} and .hold.kind == "disk_pressure"' >/dev/null
-printf '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":1073741824,"total_bytes":107374182400},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$direct_host"
+printf '{"memory_pressure":0,"disk_pressure":0,"host_memory":{"available_bytes":50000000000,"total_bytes":100000000000},"state_disk":{"available_bytes":1073741824,"total_bytes":107374182400},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}\n' >"$direct_host"
 rc=0
 systemd-run --user --quiet --collect --scope --slice="$parent_slice" --unit="$unit-direct-disk" -p RuntimeMaxSec=20s -- env CEDE_TEST_HOST_READINGS="$direct_host" "$bin" run --need-mib 1 --limit-mib 32 -- touch "$state/unexpected" 2>"$state/direct-disk.err" || rc=$?
 test "$rc" = 75
 test ! -e "$state/unexpected"
 direct_disk_id=$(awk '/^cede: receipt / {print $3}' "$state/direct-disk.err")
 "$bin" inspect "$direct_disk_id" --json | jq -e '.outcome == {kind:"deferred", reason:"busy"} and .hold.kind == "disk_space" and .hold.target == "state_dir"' >/dev/null
-printf '{"memory_pressure":{"error":"no psi"},"disk_pressure":{"error":"no psi"},"state_disk":{"error":"no reading"},"working_dir_disk":{"error":"no reading"}}\n' >"$direct_host"
+printf '{"memory_pressure":{"error":"no psi"},"disk_pressure":{"error":"no psi"},"host_memory":{"available_bytes":50000000000,"total_bytes":100000000000},"state_disk":{"error":"no reading"},"working_dir_disk":{"error":"no reading"}}\n' >"$direct_host"
 "${scope[@]}" --unit="$unit-direct-unread" -- env CEDE_TEST_HOST_READINGS="$direct_host" "$bin" run --need-mib 1 -- true 2>"$state/direct-unread.err"
 echo 'PASS: direct runs enforce holds once and carry on when pressure cannot be read'
 
@@ -1758,6 +1786,7 @@ vm_fake="$state/vm-fake"
 vm_state="$state/vm-state"
 mkdir -p "$vm_fake/proc/self" "$vm_fake/proc/7701" "$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-box.scope/libvirt/emulator" "$vm_state"
 printf 'MemTotal: 204800 kB\nMemAvailable: 122880 kB\n' >"$vm_fake/proc/meminfo"
+printf '{"budget_ms":60000}\n' >"$vm_fake/test.json"
 printf 'anon %d\nshmem 0\n' "$((10 * 1024 * 1024))" >"$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-box.scope/memory.stat"
 printf '7701\n' >"$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-box.scope/libvirt/emulator/cgroup.procs"
 printf '%s\0' /usr/bin/qemu-system-x86_64 -m size=64M -object secret,data=VM_SECRET >"$vm_fake/proc/7701/cmdline"
