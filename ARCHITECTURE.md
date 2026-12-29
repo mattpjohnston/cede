@@ -28,6 +28,17 @@ private Unix socket instead of the `systemd-run` command line so systemd does
 not expand variables in them. If any check fails, the helper exits without
 starting the command.
 
+Before starting a command, Cede raises `/proc/self/oom_score_adj` to `1000` so
+the command and its children inherit it, without lowering a higher score. Scope
+helpers raise their own score before `exec`, so `cede serve` and `cede __guard`
+never change theirs. Direct `cede run` without `--limit-mib` raises its score
+for `spawn` and restores it straight after. On failure, Cede starts the command
+anyway and warns once in the service log or on direct stderr. This affects only
+the Linux kernel OOM killer. `systemd-oomd` ignores `oom_score_adj` and kills
+eligible cgroups by swap usage above 5% or reclaim activity. It honours
+`ManagedOOMPreference` only for root-owned cgroups on swap, and also for
+same-owner cgroups under a monitored ancestor on memory pressure.
+
 The Linux reader checks each visible ancestor for both the `memory.max` hard
 limit and the `memory.high` throttle. Admission requires at least one finite
 `memory.max` hard limit in the visible tree, and creating a new scope preserves
@@ -462,6 +473,8 @@ guard uses one thread, no async runtime, bounded buffers allocated at start,
 and no disk access after startup. Before reporting `ready`, it calls
 `mlockall(CURRENT | FUTURE | ONFAULT)`. If memory locking fails, the guard
 keeps running and `status` and `doctor` report that its memory is not locked.
+If the guard has not reported `ready` within 5 s of service start, `status`
+and `doctor` report that it is still starting until `ready` arrives.
 
 The service and guard speak a non-blocking line protocol over stdin and stdout.
 The guard writes a single ordered FIFO output queue so pipe order matches the
@@ -473,15 +486,24 @@ never registers a job while the scope helper still waits for `GO`. When a job
 cancels, tears down, or exits, the worker or cancel thread sends `remove <id>`.
 The guard accepts only verified `cede-<id>.scope` paths under the user's slice
 tree and opens `cgroup.freeze`, `cgroup.kill`, and `memory.current` once per
-scope. It never touches agent sessions, virtual machines, or anything outside
-those scopes. When a job is added and should not be paused, the guard writes
-`0` to `cgroup.freeze` first and retries on later ticks if that write fails, so
-a replacement guard starts from a known unpaused state. Before answering
-`removed <id>`, the guard thaws the job and forgets it. Cancel, teardown, and
-final receipt collection wait up to 1 s for `removed <id>` off the owner
-thread, end the wait at once if the guard is dead, and thaw the scope again
-after the wait. If `removed <id>` does not arrive within 1 s, the service
-prints one notice with the job ID on stderr. When `removed <id>` times out or
+scope. It skips a scope that already ended without logging an error. It never
+touches agent sessions, virtual machines, or anything outside those scopes. When
+a job is added and should not be paused, the guard writes `0` to `cgroup.freeze`
+first and retries on later ticks if that write fails, so a replacement guard
+starts from a known unpaused state. Before answering `removed <id>`, the guard
+thaws the job and forgets it. When the owner starts cancel or teardown, it
+queues `remove <id>` at once and keeps any `memory_guard` hold active until
+`removed <id>` arrives, the guard dies, or stop signaling finishes. Cancel,
+teardown, and final receipt collection wait up to 1 s for `removed <id>` off
+the owner thread, end the wait at once if the guard is dead, and thaw the scope
+again after the wait. If the guard stalls for over 1 s right before writing
+`cgroup.kill` and resumes during cancellation, it may still stop that cancelling
+job without its 2 s cleanup grace, because Cede keeps a slow guard alive rather
+than dropping protection when memory is tightest. If `removed <id>` does not
+arrive within 1 s, the service queues one notice with the job ID for a
+background stderr writer and drops notices when that queue is full, so a full
+stderr pipe never blocks the service or changes fd 2 flags. When `removed <id>`
+times out or
 the guard dies without confirming removal, the saved receipt leaves out the
 `guard` field rather than claiming `stopped: false`. Final receipt collection
 decides `owner_cancel` from whether cancel was already requested when the

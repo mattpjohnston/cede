@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
     fs,
-    io::{IoSlice, IoSliceMut},
+    io::{IoSlice, IoSliceMut, Write},
     mem::MaybeUninit,
     num::NonZeroU64,
     os::{
@@ -32,6 +32,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -41,6 +42,7 @@ const GO: u8 = 1;
 const GO_WITH_ENV: u8 = 2;
 const ABORT: u8 = 0;
 const SCOPE_SOCK_ENV: &str = "CEDE_SCOPE_SOCK";
+const JOB_OOM_SCORE_ADJ: i32 = 1000;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct CallerLimit {
@@ -213,6 +215,7 @@ enum ScopeLaunchError {
         message: String,
         memory: Box<Memory>,
     },
+    OomScoreWarning(String),
 }
 
 pub enum ScopeOutcome {
@@ -843,7 +846,22 @@ impl PreparedScope {
         .context("Cede lost contact with the scope launcher before starting the command.")?;
         drop(env);
         let mut buf = vec![0u8; MAX_SCOPE_PACKET];
-        match rustix::io::read(&sock, &mut buf[..]) {
+        let mut oom_warned = false;
+        let read = loop {
+            let read = rustix::io::read(&sock, &mut buf[..]);
+            if let Ok(n) = read
+                && n > 0
+                && !oom_warned
+                && let Ok(ScopeLaunchError::OomScoreWarning(detail)) =
+                    serde_json::from_slice(&buf[..n])
+            {
+                oom_warned = true;
+                warn_oom_score_adj_once(&detail);
+                continue;
+            }
+            break read;
+        };
+        match read {
             Ok(0) => {
                 // The CLOEXEC socket closed without an error packet: either exec
                 // replaced the helper or an external signal ended it before exec.
@@ -857,6 +875,7 @@ impl PreparedScope {
                         Ok(ScopeLaunchError::MemoryRecheck { message, memory }) => {
                             (message, Some(memory))
                         }
+                        Ok(ScopeLaunchError::OomScoreWarning(detail)) => (detail, None),
                         Err(_) => (String::from_utf8_lossy(&buf[..count]).into_owned(), None),
                     };
                 drop(sock);
@@ -1113,6 +1132,58 @@ fn exec_command(program: &OsStr, args: &[OsString], env: Option<&CallerEnv>) -> 
     command.env_remove(SCOPE_SOCK_ENV).args(args).exec().into()
 }
 
+fn oom_score_adj_path() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("CEDE_TEST_OOM_SCORE_ADJ_PATH") {
+        return PathBuf::from(path);
+    }
+    PathBuf::from("/proc/self/oom_score_adj")
+}
+
+fn write_oom_score_adj_at(path: &Path, value: i32) -> Result<()> {
+    let mut file = fs::File::options().write(true).truncate(true).open(path)?;
+    file.write_all(format!("{value}\n").as_bytes())?;
+    Ok(())
+}
+
+fn raise_oom_score_adj_at(path: &Path) -> Result<Option<i32>> {
+    let current = fs::read_to_string(path)?.trim().parse::<i32>()?;
+    if current >= JOB_OOM_SCORE_ADJ {
+        return Ok(None);
+    }
+    write_oom_score_adj_at(path, JOB_OOM_SCORE_ADJ)?;
+    Ok(Some(current))
+}
+
+fn warn_oom_score_adj_once(detail: &str) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        crate::stderr::write_line(format_args!(
+            "cede: Could not raise oom_score_adj to {JOB_OOM_SCORE_ADJ}. Starting the command anyway. {detail}"
+        ));
+    }
+}
+
+pub(super) fn spawn_with_oom_score_adj(command: &mut Command) -> std::io::Result<Child> {
+    let path = oom_score_adj_path();
+    let prev = raise_oom_score_adj_at(&path)
+        .inspect_err(|e| warn_oom_score_adj_once(&format!("{e:#}")))
+        .ok()
+        .flatten();
+    let spawned = command.spawn();
+    if let Some(prev) = prev
+        && let Err(error) = write_oom_score_adj_at(&path, prev)
+    {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            crate::stderr::write_line(format_args!(
+                "cede: Could not restore oom_score_adj to {prev}. {error:#}"
+            ));
+        }
+    }
+    spawned
+}
+
 pub fn enter_scope() -> Result<u8> {
     let sock_path = std::env::var_os(SCOPE_SOCK_ENV)
         .map(PathBuf::from)
@@ -1199,6 +1270,13 @@ pub fn enter_scope() -> Result<u8> {
         .iter()
         .map(|a| OsString::from(OsStr::from_bytes(a)))
         .collect();
+    if let Err(error) = raise_oom_score_adj_at(&oom_score_adj_path())
+        && let Ok(payload) =
+            serde_json::to_vec(&ScopeLaunchError::OomScoreWarning(format!("{error:#}")))
+        && payload.len() <= MAX_SCOPE_PACKET
+    {
+        let _ = net::send(&sock, &payload, SendFlags::NOSIGNAL);
+    }
     let error = exec_command(&program, &args, env.as_ref());
     let _ = net::send(&sock, format!("{error:#}").as_bytes(), SendFlags::NOSIGNAL);
     Ok(1)
@@ -1208,6 +1286,28 @@ pub fn enter_scope() -> Result<u8> {
 mod tests {
     use super::*;
     use crate::receipt::GroupLimit;
+
+    #[test]
+    fn raise_and_restore_oom_score_adj_never_lowers_or_creates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("oom_score_adj");
+        fs::write(&path, "200\n").unwrap();
+        assert_eq!(raise_oom_score_adj_at(&path).unwrap(), Some(200));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "1000\n");
+        write_oom_score_adj_at(&path, 200).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "200\n");
+        for val in ["1000\n", "1001\n"] {
+            fs::write(&path, val).unwrap();
+            assert_eq!(raise_oom_score_adj_at(&path).unwrap(), None);
+            assert_eq!(fs::read_to_string(&path).unwrap(), val);
+        }
+        fs::write(&path, "bad\n").unwrap();
+        assert!(raise_oom_score_adj_at(&path).is_err());
+        let missing = dir.path().join("missing");
+        assert!(raise_oom_score_adj_at(&missing).is_err());
+        assert!(write_oom_score_adj_at(&missing, 200).is_err());
+        assert!(!missing.exists());
+    }
 
     #[test]
     fn can_preserve_limits_detects_throttled_delegated_scope_ancestor() {

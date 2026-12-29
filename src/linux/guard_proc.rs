@@ -176,11 +176,12 @@ impl GuardHandles {
     }
     fn open_and_insert(
         &mut self,
+        cgroup_root: &Path,
         id: JobId,
         cgroup_path: &str,
-    ) -> std::result::Result<(), &'static str> {
+    ) -> std::result::Result<bool, &'static str> {
         if self.find(id).is_some() {
-            return Ok(());
+            return Ok(true);
         }
         if self.jobs.len() >= MAX_GUARD_JOBS {
             return Err("Guard tracked job limit reached.");
@@ -188,33 +189,47 @@ impl GuardHandles {
         let rel = cgroup_path
             .strip_prefix('/')
             .ok_or("Invalid cgroup path.")?;
-        let dir = open(
-            Path::new("/sys/fs/cgroup").join(rel),
+        let dir = match open(
+            cgroup_root.join(rel),
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
-        )
-        .map_err(|_| "Cannot open job cgroup directory.")?;
-        let ctl = |name, flags, err| {
-            openat(&dir, name, flags | OFlags::CLOEXEC, Mode::empty()).map_err(|_| err)
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NODEV) => return Ok(false),
+            Err(_) => return Err("Cannot open job cgroup directory."),
         };
-        let freeze = ctl(
+        let ctl =
+            |name, flags, err| match openat(&dir, name, flags | OFlags::CLOEXEC, Mode::empty()) {
+                Ok(fd) => Ok(Some(fd)),
+                Err(Errno::NOENT | Errno::NODEV) => Ok(None),
+                Err(_) => Err(err),
+            };
+        let Some(freeze) = ctl(
             "cgroup.freeze",
             OFlags::WRONLY,
             "Cannot open cgroup.freeze.",
-        )?;
-        let kill = ctl("cgroup.kill", OFlags::WRONLY, "Cannot open cgroup.kill.")?;
-        let mem_current = ctl(
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some(kill) = ctl("cgroup.kill", OFlags::WRONLY, "Cannot open cgroup.kill.")? else {
+            return Ok(false);
+        };
+        let Some(mem_current) = ctl(
             "memory.current",
             OFlags::RDONLY,
             "Cannot open memory.current.",
-        )?;
+        )?
+        else {
+            return Ok(false);
+        };
         self.jobs.push(JobHandles {
             id,
             freeze,
             kill,
             mem_current,
         });
-        Ok(())
+        Ok(true)
     }
     fn remove_and_thaw(&mut self, id: JobId) {
         if let Some(pos) = self.jobs.iter().position(|j| j.id == id) {
@@ -263,6 +278,9 @@ impl GuardOps for GuardHandles {
         let job = self.jobs.remove(pos);
         let _ = write(&job.freeze, b"0");
         true
+    }
+    fn now_ms(&mut self, _fallback_ms: u64) -> u64 {
+        now_ms()
     }
 }
 
@@ -558,10 +576,14 @@ fn handle_cmd(
                 return out.push_normal("error Rejected non-job cgroup path.");
             }
             let id = JobId(uuid.as_u128());
-            if let Err(msg) = handles.open_and_insert(id, path) {
-                buf.clear();
-                let _ = write!(buf, "error {msg}");
-                return out.push_normal(buf);
+            match handles.open_and_insert(Path::new("/sys/fs/cgroup"), id, path) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(msg) => {
+                    buf.clear();
+                    let _ = write!(buf, "error {msg}");
+                    return out.push_normal(buf);
+                }
             }
             if let Some(GuardAction::Pause(pid)) = state.add_job(id, parent, can_stop, handles) {
                 fmt_id(buf, "paused", pid);
@@ -659,6 +681,7 @@ pub fn run() -> Result<u8> {
         if fds[0]
             .revents()
             .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+            || now_ms() >= next_tick
         {
             let mut eof = false;
             loop {
@@ -799,5 +822,27 @@ mod tests {
             drain_lines(&mut q2),
             vec!["paused a", "resumed a", "paused a"]
         );
+    }
+
+    #[test]
+    fn vanished_scope_is_ignored_while_unreadable_control_reports_error() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut h = GuardHandles::new();
+        let gone = h.open_and_insert(root.path(), JobId(1), "/gone.scope");
+        assert_eq!(gone, Ok(false));
+        let partial = root.path().join("partial.scope");
+        fs::create_dir(&partial).unwrap();
+        fs::write(partial.join("cgroup.freeze"), "0").unwrap();
+        fs::write(partial.join("cgroup.kill"), "").unwrap();
+        let missing = h.open_and_insert(root.path(), JobId(2), "/partial.scope");
+        assert_eq!(missing, Ok(false));
+        let mem = partial.join("memory.current");
+        fs::write(&mem, "0\n").unwrap();
+        fs::set_permissions(&mem, fs::Permissions::from_mode(0o000)).unwrap();
+        let res = h.open_and_insert(root.path(), JobId(3), "/partial.scope");
+        fs::set_permissions(&mem, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(res, Err("Cannot open memory.current."));
     }
 }

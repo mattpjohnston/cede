@@ -706,7 +706,7 @@ pub(super) fn drive_job_commands(
                         crate::stderr::write_line(format_args!("{note}"));
                         announce(RunNotice::Diagnostic(note));
                     };
-                    if teardown_cgroup(cgroup, sigterm, sigterm, &mut on_slow).is_err() {
+                    if teardown_cgroup(cgroup, sigterm, sigterm, || {}, &mut on_slow).is_err() {
                         anyhow::bail!(
                             "Cede could not confirm that the cgroup is empty. Keeping the memory reservation."
                         );
@@ -1022,6 +1022,14 @@ pub(super) fn watch_running_job(
                     disconnect_signaled = true;
                 }
                 cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
+                if guard.is_some() && !exit_sent {
+                    owner_tx
+                        .send(OwnerMessage::CancelSignaled {
+                            reply: None,
+                            id: job_id,
+                        })
+                        .map_err(|_| WatchError::SchedulerStopped)?;
+                }
             }
             teardown_deadline = Some(Instant::now() + TEARDOWN_GRACE);
         }
