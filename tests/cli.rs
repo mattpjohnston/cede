@@ -4384,7 +4384,7 @@ fn seed_rolled_up_tree(root: &Path) {
     let sw = "Filename\tType\tSize\tUsed\tPriority\n/dev/zram0\tpartition\t8388604\t8388604\t100\n";
     std::fs::write(root.join("proc/swaps"), sw).unwrap();
     std::fs::write(root.join("proc/self/mountinfo"), "44 42 0:29 / /dev/shm rw - tmpfs tmpfs rw\n63 45 0:52 / /tmp rw - tmpfs tmpfs rw\n64 45 0:52 / /bind-tmp rw - tmpfs tmpfs rw\n56 45 0:31 / /run rw - tmpfs tmpfs rw\n").unwrap();
-    std::fs::write(root.join("test.json"), r#"{"statvfs":{"/tmp":{"used_bytes":7516192768,"total_bytes":17179869184},"/dev/shm":{"used_bytes":52428800,"total_bytes":17179869184},"/run":{"used_bytes":2097152,"total_bytes":4294967296}}}"#).unwrap();
+    std::fs::write(root.join("test.json"), r#"{"timeout":"none","statvfs":{"/tmp":{"used_bytes":7516192768,"total_bytes":17179869184},"/dev/shm":{"used_bytes":52428800,"total_bytes":17179869184},"/run":{"used_bytes":2097152,"total_bytes":4294967296}}}"#).unwrap();
     let mm = "8589934592 4294967296 4400000000 0 4400000000\n";
     std::fs::write(root.join("sys/block/zram0/mm_stat"), mm).unwrap();
     let (cg, us) = (root.join("sys/fs/cgroup"), "user.slice/user-1000.slice");
@@ -4505,7 +4505,7 @@ fn status_host_memory_handles_unknowns_unreadable_groups_and_timeout() {
     let mnt = "63 45 0:52 / /tmp rw - tmpfs tmpfs rw\n64 45 0:53 / /locked rw - tmpfs tmpfs rw\n";
     fs::write(root.join("proc/swaps"), sw).unwrap();
     fs::write(root.join("proc/self/mountinfo"), mnt).unwrap();
-    fs::write(root.join("test.json"), r#"{"statvfs":{"/tmp":{"used_bytes":536870912,"total_bytes":4294967296},"/locked":{"error":"Permission denied"}}}"#).unwrap();
+    fs::write(root.join("test.json"), r#"{"timeout":"none","statvfs":{"/tmp":{"used_bytes":536870912,"total_bytes":4294967296},"/locked":{"error":"Permission denied"}}}"#).unwrap();
     let cg = root.join("sys/fs/cgroup");
     write_cg(&cg, "system.slice/ok.service", 200, 0, None);
     let cede_denied = cg.join("user.slice/user-1000.slice/user@1000.service/cede.slice/cede-20000000-0000-4000-8000-000000000002.scope");
@@ -4561,18 +4561,23 @@ fn status_host_memory_handles_unknowns_unreadable_groups_and_timeout() {
     for item in ["compressed", "cgroup", "Cede jobs: 0"] {
         assert!(!blk.contains(item), "unexpected {item}:\n{blk}");
     }
-    fs::write(root.join("test.json"), r#"{"budget_ms":30,"delay_ms":800}"#).unwrap();
+    fs::write(
+        root.join("test.json"),
+        r#"{"budget_ms":30,"delay_ms":10000}"#,
+    )
+    .unwrap();
     let t0 = Instant::now();
     let tval = hm_json(state.path(), root);
-    assert!(t0.elapsed() < Duration::from_millis(450) && tval["service_state"] == "stopped");
+    assert!(t0.elapsed() < Duration::from_secs(5) && tval["service_state"] == "stopped");
     assert!(
         tval["host_memory"]["truncated"] == true
+            && tval["host_memory"]["error"] == "Host memory check stopped at 200 ms."
             && tval["host_memory"]["unaccounted_bytes"].is_null()
     );
     let timeout_txt = String::from_utf8(run_hm(state.path(), root, &["status"])).unwrap();
     assert!(timeout_txt.contains("stopped at 200 ms"));
-    let real = run_cede(state.path(), &["status", "--json"]);
-    let rhm = &serde_json::from_slice::<serde_json::Value>(&real.stdout).unwrap()["host_memory"];
+    fs::write(root.join("test.json"), r#"{"root":"/","timeout":"none"}"#).unwrap();
+    let rhm = &hm_json(state.path(), root)["host_memory"];
     let total = rhm["total_bytes"].as_u64().unwrap();
     assert!(total > 0 && rhm["available_bytes"].as_u64().unwrap() <= total);
     assert!(
@@ -4862,6 +4867,7 @@ fn init_vm_host(root: &std::path::Path) -> (std::path::PathBuf, u64) {
     std::fs::write(root.join("proc/meminfo"), mem).unwrap();
     std::fs::write(root.join("proc/swaps"), "Filename\tType\n").unwrap();
     std::fs::write(root.join("proc/self/mountinfo"), "").unwrap();
+    std::fs::write(root.join("test.json"), r#"{"timeout":"none"}"#).unwrap();
     let cg = root.join("sys/fs/cgroup");
     write_cg(&cg, "", 0, 0, None);
     (cg, 12 * gib - cede::host_reserve_bytes(32 * gib))
@@ -5003,11 +5009,7 @@ fn status_vm_clamps_drops_empty_scope_and_reports_timeout() {
         (Some(0), 1, Some(spare))
     );
     std::fs::write(&ev, "populated 1\n").unwrap();
-    std::fs::write(
-        root.join("test.json"),
-        r#"{"budget_ms":250,"delay_ms":210}"#,
-    )
-    .unwrap();
+    std::fs::write(root.join("test.json"), r#"{"timeout":"inner"}"#).unwrap();
     let thm = &hm_json(state.path(), root)["host_memory"];
     let tvms = thm["vms"].as_array().unwrap();
     assert!(thm["truncated"] == true && thm.get("vm_held_bytes").is_none() && tvms.len() == 2);

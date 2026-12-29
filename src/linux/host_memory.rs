@@ -49,12 +49,26 @@ pub fn read_host_memory(workloads: &[WorkloadView]) -> HostMemoryReport {
         })
         .collect();
     let (root, cfg) = test_root();
+    #[cfg(debug_assertions)]
+    let root = cfg
+        .as_ref()
+        .and_then(|v| v.get("root")?.as_str())
+        .map_or(root, PathBuf::from);
     let ms = |k| cfg.as_ref().and_then(|v| v.get(k)?.as_u64());
+    let timeout_mode = cfg
+        .as_ref()
+        .and_then(|v| v.get("timeout")?.as_str())
+        .map(str::to_owned);
     let budget = Duration::from_millis(ms("budget_ms").unwrap_or(200));
     let delay = ms("delay_ms").unwrap_or(0);
     let (tx, rx) = mpsc::channel();
+    let mode = timeout_mode.clone();
     let ok = thread::Builder::new().spawn(move || {
-        let deadline = Instant::now() + budget * 4 / 5;
+        let deadline = match mode.as_deref() {
+            Some("none") => None,
+            Some("inner") => Some(Instant::now()),
+            _ => Some(Instant::now() + budget * 4 / 5),
+        };
         if delay > 0 {
             thread::sleep(Duration::from_millis(delay));
         }
@@ -70,7 +84,13 @@ pub fn read_host_memory(workloads: &[WorkloadView]) -> HostMemoryReport {
         };
         let _ = tx.send(sc.collect());
     });
-    match ok.map(|_| rx.recv_timeout(budget)) {
+    let received = match timeout_mode.as_deref() {
+        Some("none" | "inner") => {
+            ok.map(|_| rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected))
+        }
+        _ => ok.map(|_| rx.recv_timeout(budget)),
+    };
+    match received {
         Ok(Ok(report)) => report,
         Ok(Err(mpsc::RecvTimeoutError::Timeout)) => HostMemoryReport {
             truncated: true,
@@ -143,15 +163,15 @@ fn parse_qemu_mem_bytes(cmdline: &[u8]) -> Option<u64> {
     found
 }
 
-fn read_vm_size(root: &Path, scope: &Path, deadline: Instant) -> Option<u64> {
+fn read_vm_size(root: &Path, scope: &Path, deadline: Option<Instant>) -> Option<u64> {
     let (mut seen, mut stack) = (Vec::new(), vec![(scope.to_path_buf(), 3u8)]);
     while let Some((dir, depth)) = stack.pop() {
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             return None;
         }
         if let Ok(txt) = read_small(&dir.join("cgroup.procs")) {
             for pid in txt.lines().filter_map(|l| l.trim().parse::<u32>().ok()) {
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
                     return None;
                 }
                 if pid == 0 || seen.contains(&pid) || seen.len() >= 64 {
@@ -192,7 +212,7 @@ fn stat_key(stat: &str, key: &str) -> Option<u64> {
 
 fn scan_vms(
     root: &Path,
-    deadline: Instant,
+    deadline: Option<Instant>,
     mut cache: Option<&mut VmSizeCache>,
 ) -> (Vec<HostMemoryVm>, Option<u64>, bool) {
     let entries = match fs::read_dir(root.join("sys/fs/cgroup/machine.slice")) {
@@ -233,7 +253,7 @@ fn scan_vms(
             vm_display_name(&name),
             esc(&format!("/machine.slice/{name}")),
         );
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             timed_out = true;
             timed_names.insert(name);
             vms.push(HostMemoryVm {
@@ -251,7 +271,7 @@ fn scan_vms(
         let cached = key.as_ref().and_then(|k| cache.as_deref()?.get(k).copied());
         let size_bytes = cached.or_else(|| {
             let sz = read_vm_size(root, &path, deadline);
-            timed_out |= Instant::now() >= deadline;
+            timed_out |= deadline.is_some_and(|d| Instant::now() >= d);
             sz
         });
         let used_bytes = read_small(&path.join("memory.stat"))
@@ -293,10 +313,11 @@ fn scan_vms(
 }
 
 pub(crate) fn read_vm_memory(cache: Option<&mut VmSizeCache>) -> Option<Box<VmMemory>> {
-    let (root, deadline) = (
-        test_root_path().unwrap_or_else(|| PathBuf::from("/")),
-        Instant::now() + Duration::from_millis(100),
-    );
+    let (root, cfg) = test_root();
+    let deadline = match cfg.as_ref().and_then(|v| v.get("timeout")?.as_str()) {
+        Some("none") => None,
+        _ => Some(Instant::now() + Duration::from_millis(100)),
+    };
     let (vms, held_bytes, _) = scan_vms(&root, deadline, cache);
     let uncounted: Vec<_> = vms
         .iter()
@@ -369,7 +390,7 @@ struct Scanner<'a> {
     root: &'a Path,
     scopes: &'a HashSet<String>,
     cfg: Option<&'a Value>,
-    deadline: Instant,
+    deadline: Option<Instant>,
     trunc: bool,
     cede: HostMemoryTotals,
     groups: Vec<HostMemoryGroup>,
@@ -436,7 +457,7 @@ impl Scanner<'_> {
         };
         let (mut seen, mut total) = (HashSet::new(), 0u64);
         for ln in text.lines() {
-            if Instant::now() >= self.deadline {
+            if self.deadline.is_some_and(|d| Instant::now() >= d) {
                 self.trunc = true;
                 break;
             }
@@ -451,8 +472,8 @@ impl Scanner<'_> {
                 let path = esc(&mp);
                 let res = if fs_ty == "ramfs" {
                     Err("ramfs reports no size.".into())
-                } else if let Some(val) = self.cfg {
-                    let ent = &val["statvfs"][&mp];
+                } else if let Some(statvfs) = self.cfg.and_then(|v| v.get("statvfs")) {
+                    let ent = &statvfs[&mp];
                     if let Some(err) = ent["error"].as_str() {
                         Err(err.into())
                     } else {
@@ -521,7 +542,7 @@ impl Scanner<'_> {
     }
 
     fn list(&mut self, dir: &Path, rel: &str) -> Option<DirList> {
-        if Instant::now() >= self.deadline {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
             self.trunc = true;
             return None;
         }

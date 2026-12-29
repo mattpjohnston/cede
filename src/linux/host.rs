@@ -258,6 +258,7 @@ mod test_override {
         pub working_dir_disk: Option<Val<DiskVal>>,
         #[serde(default)]
         pub working_dir_disks: BTreeMap<String, Val<DiskVal>>,
+        pub host_memory: Option<DiskVal>,
     }
     pub fn load() -> Option<Result<Overrides, String>> {
         let raw = fs::read_to_string(env::var_os("CEDE_TEST_HOST_READINGS")?)
@@ -299,6 +300,16 @@ mod test_override {
                 .map(|v| disk(v).map_err(|_| ())),
         }
     }
+}
+
+pub(super) fn test_host_memory() -> Option<(u64, u64)> {
+    #[cfg(debug_assertions)]
+    if let Some(Ok(ov)) = test_override::load()
+        && let Some(mem) = ov.host_memory
+    {
+        return Some((mem.available_bytes.min(mem.total_bytes), mem.total_bytes));
+    }
+    None
 }
 
 pub fn read_host_observation(state_dir: &Path, prober: &DiskProber) -> HostObservation {
@@ -496,5 +507,18 @@ mod tests {
         }
         let space = statvfs_space(Path::new(".")).expect("statvfs current dir");
         assert!(space.total_bytes > 0 && space.available_bytes <= space.total_bytes);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_override_parses_and_clamps_host_memory() {
+        let ov: test_override::Overrides =
+            serde_json::from_str(r#"{"host_memory":{"available_bytes":120,"total_bytes":100}}"#)
+                .unwrap();
+        let mem = ov.host_memory.unwrap();
+        assert_eq!(
+            (mem.available_bytes.min(mem.total_bytes), mem.total_bytes),
+            (100, 100)
+        );
     }
 }
