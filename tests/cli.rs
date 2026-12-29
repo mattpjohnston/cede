@@ -5016,3 +5016,56 @@ fn status_vm_clamps_drops_empty_scope_and_reports_timeout() {
             .all(|v| v["held_back_bytes"].is_null() && v["error"].is_string())
     );
 }
+
+#[test]
+fn inspect_displays_and_validates_peak_memory_offline() {
+    use serde_json::{Value, json};
+    let (state, mib, big) = (tempdir().unwrap(), 1024u64 * 1024, 1_288_490_189u64);
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let ok_out = json!({"kind": "exited", "code": 0});
+    write_offline_receipt(&dir, ID, 100, 64 * mib, &ok_out);
+    let base: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let check = |doc: &Value| {
+        std::fs::write(&file, doc.to_string()).unwrap();
+        let out = run_cede(state.path(), &["inspect", ID, "--json"]);
+        (
+            out.status.success(),
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        )
+    };
+    let mut extra = base.clone();
+    extra["future_field"] = json!({"a": 1});
+    assert!(check(&base).0 && check(&base).1.get("peak").is_none());
+    assert!(check(&extra).0 && check(&extra).1.get("peak").is_none());
+    let want = "Asked for 64 MiB (67108864 bytes), used up to 1.2 GiB (1288490189 bytes)";
+    let swap_txt = "and up to 64 MiB (67108864 bytes) of swap";
+    for (peak, swap) in [
+        (json!({"memory_bytes": big}), false),
+        (json!({"memory_bytes": big, "swap_bytes": 0}), false),
+        (json!({"memory_bytes": big, "swap_bytes": 64 * mib}), true),
+    ] {
+        let mut rec = base.clone();
+        rec["peak"] = peak.clone();
+        let (ok, val) = check(&rec);
+        let txt = String::from_utf8(run_cede(state.path(), &["inspect", ID]).stdout).unwrap();
+        assert!(ok && val["peak"] == peak && txt.contains(want) && txt.contains(swap_txt) == swap);
+    }
+    let mut adopted = base.clone();
+    (adopted["service"], adopted["outcome"]) = (json!(true), json!({"kind": "uncollected"}));
+    adopted["memory"]["limits"][0]["path"] = json!("/pool");
+    adopted["boundary"] = json!({"kind": "inherited_cgroup", "cgroup": "/pool/cede-job.scope",
+        "covers": ["command", "ordinary_children", "same_cgroup_processes", "shared_ancestor_cgroups"],
+        "leaves_outside": ["other_cgroups"]});
+    adopted["peak"] = json!({"memory_bytes": 40 * mib});
+    assert!(check(&adopted).0);
+    (adopted["service"], adopted["outcome"]) = (json!(false), ok_out);
+    let mut deferred = base;
+    (deferred["requested_bytes"], deferred["outcome"]) = (
+        json!(200 * mib),
+        json!({"kind": "deferred", "reason": "memory"}),
+    );
+    deferred["peak"] = json!({"memory_bytes": 40 * mib});
+    assert!(!check(&adopted).0 && !check(&deferred).0);
+}

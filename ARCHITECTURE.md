@@ -155,6 +155,18 @@ Memory guard stops record `guard.stopped: true`, and disconnect stops record
 `stopped_on_disconnect: true`. Cede leaves `termination` absent for both so
 older builds still read the receipt.
 
+For a job in its own scope, Cede reads cgroup v2 `memory.peak` and, when
+present, `memory.swap.peak` through file descriptors pinned before launch. Cede
+reads them after no process remains in the group, before systemd removes the
+scope, and without delaying the exit code. `memory.peak` is the highest memory
+charged to that group, including private memory, file cache, shared memory, and
+kernel memory. Cede saves those byte counts in the optional `peak` field of
+schema 3 receipts so older builds ignore the unknown field and earlier schema 3
+receipts still read. Direct runs in an inherited cgroup leave `peak` out
+because the group holds other processes too. When a file is missing,
+unreadable, or gone before Cede reads it, Cede omits the value rather than
+writing zero.
+
 systemd can remove a scope before Cede reads its counters. Cede then checks the
 parent slice's counters, and asks the user journal about this unit only if they
 show a kill. While waiting, Cede reads the active user journal file with
@@ -326,8 +338,9 @@ and `cancel` mark adopted jobs with `adopted: true` in JSON.
 Unfiltered `cancel` runs one `SIGTERM` round, grace period, and `cgroup.kill`,
 PID and start-time filters are refused, and requests from inside the scope run
 as its children. If the scope is empty or gone with cgroupfs mounted, Cede holds
-nothing and starts. Cede never writes a new outcome or replays a command. For
-service jobs whose scope is empty or gone on this host, `status`, `inspect`,
+nothing and starts. Cede never writes a new outcome or replays a command. When an adopted job's
+scope empties, Cede records its peak memory in the receipt while leaving the
+outcome `uncollected`. For service jobs whose scope is empty or gone on this host, `status`, `inspect`,
 and `explain` report `confirmed_not_running: true` and say the job is no longer
 running and its exit status was lost when the earlier service stopped. Direct
 runs keep the unknown outcome text. If

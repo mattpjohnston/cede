@@ -913,11 +913,16 @@ pub(super) fn watch_running_job(
     let mut teardown_deadline: Option<Instant> = None;
     let mut torn_down_sent = false;
 
-    let report = |status,
+    let report = |status: Option<ExitStatus>,
                   owner_cancelled: bool,
                   disconnect_stopped: bool,
                   watch: &mut MemoryWatch,
                   remove_wait: &mut Option<RemoveWait>| {
+        if status.is_some()
+            && let Some(peak) = cgroup.read_peak_if_empty()
+        {
+            let _ = owner_tx.send(OwnerMessage::PeakRecorded(job_id, peak));
+        }
         let wait =
             *remove_wait.get_or_insert_with(|| remove_and_wait_opt(guard, job_id, uuid, cgroup));
         let guard_unknown = matches!(wait, RemoveWait::TimedOut | RemoveWait::GuardDead);
@@ -1063,6 +1068,9 @@ pub(super) fn watch_running_job(
                 false
             };
             if empty {
+                if let Some(peak) = cgroup.read_peak() {
+                    let _ = owner_tx.send(OwnerMessage::PeakRecorded(job_id, peak));
+                }
                 torn_down_sent = true;
                 owner_tx
                     .send(OwnerMessage::ScopeTornDown(job_id))

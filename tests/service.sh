@@ -26,7 +26,7 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/adopt-after-release" "$state/adopt-before-release" "$state/adopt-nonascii-rel" "$state/adopt-mt-rel" "$state/adopt-reused-rel" "$state/adopt-reuse-normal-rel" "$state/adopt-reuse-tid-rel" "$state/adopt-cc-main-rel" "$state/adopt-cc-work-rel" "$state/guard-adexit-rel" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/guard-above-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" "$state/store-final-rel" 2>/dev/null || true
+  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/adopt-after-release" "$state/adopt-before-release" "$state/adopt-nonascii-rel" "$state/adopt-mt-rel" "$state/adopt-reused-rel" "$state/adopt-reuse-normal-rel" "$state/adopt-reuse-tid-rel" "$state/adopt-cc-main-rel" "$state/adopt-cc-work-rel" "$state/guard-adexit-rel" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/guard-above-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" "$state/store-final-rel" "$state/peak-adopt-rel" 2>/dev/null || true
   if [[ -n ${to_gpid:-} ]]; then
     kill -CONT "$to_gpid" 2>/dev/null || true
   fi
@@ -4516,3 +4516,31 @@ test "$(grep -Fc 'Could not raise oom_score_adj to 1000' owner.log)" = 1
 wait_for service_idle
 kill_owner
 echo 'PASS: service jobs raise oom_score_adj to 1000 and log write failure once'
+
+# Service jobs (including adopted jobs after a restart) record peak memory for their own scopes.
+start
+alloc_py='import mmap, os, sys, time; mib = int(sys.argv[1]); m = mmap.mmap(-1, mib << 20); m[0::4096] = b"x" * (mib * 256)
+if len(sys.argv) > 3:
+  open(sys.argv[2], "w").close()
+  while not os.path.exists(sys.argv[3]): time.sleep(0.01)
+m.close()'
+"$bin" run --service --need-mib 16 -- python3 -S -c "$alloc_py" 5 2>svc-p5.err
+"$bin" run --service --need-mib 16 -- python3 -S -c "$alloc_py" 40 2>svc-p40.err
+sp5_b=$("$bin" inspect "$(awk '/^cede: receipt / {print $3}' svc-p5.err)" --json | jq -er '.peak.memory_bytes')
+sp40_id=$(awk '/^cede: receipt / {print $3}' svc-p40.err)
+sp40_b=$("$bin" inspect "$sp40_id" --json | jq -er '.peak.memory_bytes')
+test "$sp5_b" -ge 5242880 -a "$sp5_b" -le 26214400 -a "$sp40_b" -ge 41943040 -a "$sp40_b" -le 73400320 -a "$((sp40_b - sp5_b))" -ge 26214400
+"$bin" inspect "$sp40_id" | grep -F 'Asked for 16 MiB (16777216 bytes), used up to ' >/dev/null
+rm -f peak-adopt-ready peak-adopt-rel peak-adopt.err
+"$bin" run --service --need-mib 16 -- python3 -S -c "$alloc_py" 40 "$state/peak-adopt-ready" "$state/peak-adopt-rel" 2>peak-adopt.err &
+client=$!
+wait_for test -e peak-adopt-ready
+wait_for grep -q '^cede: receipt ' peak-adopt.err
+pa_id=$(awk '/^cede: receipt / {print $3}' peak-adopt.err)
+kill_owner; wait "$client" 2>/dev/null || true; client=''; start; touch peak-adopt-rel
+wait_for adopted_released "$pa_id"
+pa_b=$("$bin" inspect "$pa_id" --json | jq -er 'select(.outcome == {kind:"uncollected"} and .view.confirmed_not_running == true) | .peak.memory_bytes')
+test "$pa_b" -ge 41943040 -a "$pa_b" -le 73400320
+"$bin" inspect "$pa_id" | grep -F 'Asked for 16 MiB (16777216 bytes), used up to ' >/dev/null
+kill_owner
+echo 'PASS: service and adopted jobs record peak memory'

@@ -1,6 +1,6 @@
 //! Pin a job's cgroup v2 directory for teardown, empty checks, and termination evidence.
 use super::{parse_cgroup_limit_file, process_cgroup_path};
-use crate::receipt::{Outcome, Termination, TerminationCause};
+use crate::receipt::{Outcome, PeakUsage, Termination, TerminationCause};
 use anyhow::{Context, Result, ensure};
 use cede::{is_same_or_descendant, is_valid_cgroup_path};
 use rustix::{
@@ -141,6 +141,8 @@ pub struct JobCgroup {
     freeze: Option<OwnedFd>,
     // [0] = memory.events, [1] = memory.events.local
     memory_events: [Option<OwnedFd>; 2],
+    // [0] = memory.peak, [1] = memory.swap.peak
+    peak_fds: [Option<OwnedFd>; 2],
     base_events: [MemoryEventCounts; 2],
     parent_events: Option<OwnedFd>,
     base_parent_events: MemoryEventCounts,
@@ -189,6 +191,10 @@ impl JobCgroup {
             open_ctl("memory.events", OFlags::RDONLY).ok(),
             open_ctl("memory.events.local", OFlags::RDONLY).ok(),
         ];
+        let peak_fds = [
+            open_ctl("memory.peak", OFlags::RDONLY).ok(),
+            open_ctl("memory.swap.peak", OFlags::RDONLY).ok(),
+        ];
         let base_events = memory_events
             .each_ref()
             .map(|file| read_memory_events_opt(file.as_ref()));
@@ -213,6 +219,7 @@ impl JobCgroup {
             kill,
             freeze,
             memory_events,
+            peak_fds,
             base_events,
             parent_events,
             base_parent_events,
@@ -229,6 +236,20 @@ impl JobCgroup {
 
     pub fn events_fd(&self) -> &OwnedFd {
         &self.events
+    }
+
+    /// Read peak memory and optional swap from pinned cgroup files. Returns
+    /// `None` if `memory.peak` is missing, unreadable, or the group is gone.
+    pub fn read_peak(&self) -> Option<PeakUsage> {
+        Some(PeakUsage {
+            memory_bytes: read_u64_fd(self.peak_fds[0].as_ref()?)?,
+            swap_bytes: self.peak_fds[1].as_ref().and_then(read_u64_fd),
+        })
+    }
+
+    /// Read peak usage only after confirming no process remains in this cgroup.
+    pub fn read_peak_if_empty(&self) -> Option<PeakUsage> {
+        matches!(self.is_empty(), Ok(true)).then(|| self.read_peak())?
     }
 
     /// Best-effort thaw of this job's cgroup so SIGTERM or normal execution can proceed.
@@ -457,6 +478,12 @@ impl JobCgroup {
             || on_slow(&notice),
         )
     }
+}
+
+fn read_u64_fd(fd: &OwnedFd) -> Option<u64> {
+    let mut buf = [0u8; 64];
+    let n = pread(fd, &mut buf, 0).ok()?;
+    std::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok()
 }
 
 fn wait_until_empty(
@@ -992,5 +1019,29 @@ mod tests {
             active_user_journal_files_in(&[&run_root, &var_root], mid, 1000),
             vec![active_run]
         );
+    }
+
+    #[test]
+    fn reads_peak_files_without_guessing_on_missing_or_active_cgroup() {
+        let root = tempfile::tempdir().unwrap();
+        let cg = root.path().join("job.scope");
+        fs::create_dir(&cg).unwrap();
+        let put = |f, v: &str| fs::write(cg.join(f), v).unwrap();
+        put("cgroup.events", "populated 0\n");
+        put("cgroup.kill", "");
+        put("cgroup.procs", "");
+        let open = || JobCgroup::open_at(root.path(), "/job.scope").unwrap();
+        let pair = |p: Option<PeakUsage>| p.map(|x| (x.memory_bytes, x.swap_bytes));
+        assert_eq!(open().read_peak(), None);
+        put("memory.peak", "41943040\n");
+        assert_eq!(pair(open().read_peak()), Some((41_943_040, None)));
+        put("memory.swap.peak", "0\n");
+        put("cgroup.events", "populated 1\n");
+        let live = open();
+        assert_eq!(live.read_peak_if_empty(), None);
+        put("cgroup.events", "populated 0\n");
+        assert_eq!(pair(live.read_peak_if_empty()), Some((41_943_040, Some(0))));
+        put("memory.peak", "bad\n");
+        assert_eq!(live.read_peak(), None);
     }
 }

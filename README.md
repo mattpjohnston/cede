@@ -181,6 +181,14 @@ ended:
   that a signal from Cede ended the command. For a queued or unstarted job,
   Cede removed or stopped the request before launch for the same reason.
 
+For a finished job in its own scope, the receipt also records optional `peak`
+(`memory_bytes` and, when the kernel provides it, `swap_bytes`) from cgroup v2
+`memory.peak` and `memory.swap.peak`. `memory.peak` counts the highest memory
+charged to that group, including private memory, file cache, shared memory, and
+kernel memory. `cede inspect` shows peak memory next to what was asked for.
+Direct runs in an inherited cgroup leave `peak` out, and Cede omits any value
+whose kernel file is missing, unreadable, or gone before Cede can read it.
+
 Repeat the launch with `--need-mib 129 --limit-mib 128`. The scope cannot
 accommodate the request. Cede returns 75 without starting the command. Compare
 `outcome.kind`: `exited` with `code: 75` versus `deferred` with `reason: memory`.

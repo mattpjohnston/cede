@@ -704,10 +704,12 @@ fn finish_receipt(
     receipt: &mut Receipt,
     status: ExitStatus,
     termination: Option<crate::receipt::Termination>,
+    peak: Option<crate::receipt::PeakUsage>,
 ) -> Result<u8> {
     let (outcome, exit) = outcome_from_status(status)?;
     receipt.outcome = outcome;
     receipt.termination = termination;
+    receipt.peak = peak;
     receipt.recorded_at_unix_ms = now_unix_ms()?;
     save(state, receipt)
         .context("The command ran. Cede could not save the result. Check before you retry.")?;
@@ -762,6 +764,7 @@ fn build_receipt_at(
         stopped_on_disconnect: false,
         service: false,
         process: None,
+        peak: None,
     })
 }
 
@@ -809,18 +812,24 @@ fn watch_direct_scoped_child(
     mut child: std::process::Child,
     pidfd: Option<OwnedFd>,
     cgroup: &cgroup::JobCgroup,
-) -> Result<(ExitStatus, cgroup::MemoryWatch)> {
+) -> Result<(
+    ExitStatus,
+    cgroup::MemoryWatch,
+    Option<crate::receipt::PeakUsage>,
+)> {
     let mut memory_watch = cgroup::MemoryWatch::new(cgroup);
     let Some(pidfd) = pidfd else {
         let status = child.wait()?;
+        let peak = cgroup.read_peak_if_empty();
         memory_watch.sample(cgroup);
-        return Ok((status, memory_watch));
+        return Ok((status, memory_watch, peak));
     };
     loop {
         memory_watch.sample(cgroup);
         if let Some(status) = child.try_wait()? {
+            let peak = cgroup.read_peak_if_empty();
             memory_watch.sample(cgroup);
-            return Ok((status, memory_watch));
+            return Ok((status, memory_watch, peak));
         }
         let mut poll_fds = Vec::with_capacity(3);
         poll_fds.push(rustix::event::PollFd::new(
@@ -916,11 +925,11 @@ fn supervise_direct_scoped(
             return Err(error);
         }
     };
-    let (status, mut memory_watch) = watch_direct_scoped_child(child, pidfd, &cgroup)
+    let (status, mut memory_watch, peak) = watch_direct_scoped_child(child, pidfd, &cgroup)
         .context("Cede lost the exit status. Check the command before you retry.")?;
     let (outcome, _) = outcome_from_status(status)?;
     let termination = cgroup.classify_memory_termination(&mut memory_watch, &outcome);
-    finish_receipt(state, &mut receipt, status, termination)
+    finish_receipt(state, &mut receipt, status, termination, peak)
 }
 
 fn supervise_direct(
@@ -1030,7 +1039,7 @@ fn supervise_direct(
     let status = child
         .wait()
         .context("Cede lost the exit status. Check the command before you retry.")?;
-    finish_receipt(state, &mut receipt, status, None)
+    finish_receipt(state, &mut receipt, status, None, None)
 }
 
 pub fn status(state: &Path, recent_limit: Option<usize>) -> Result<StatusReport> {
