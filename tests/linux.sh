@@ -1919,7 +1919,7 @@ echo 'PASS: direct scoped runs record 5 MiB and 40 MiB peak memory and inherited
 
 # File cache counts in the peak, but not in what the job holds itself. A file in
 # memory would be neither, so keep this one on disk.
-cache_file=$(mktemp "$PWD/target/cede-cache.XXXXXX")
+cache_file=$(mktemp "$(dirname "$bin")/cede-cache.XXXXXX")
 XDG_STATE_HOME="$peak_state" "$bin" run --need-mib 16 --limit-mib 256 -- sh -c 'dd if=/dev/zero of="$1" bs=1M count=64 conv=fsync 2>/dev/null; exec python3 -S -c "$2" 40' sh "$cache_file" "$alloc_py" 2>"$peak_state/cache.err"
 rm "$cache_file"
 cache_id=$(awk '/^cede: receipt / {print $3}' "$peak_state/cache.err")
