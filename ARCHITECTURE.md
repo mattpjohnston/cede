@@ -400,8 +400,9 @@ and then ends in the same way. A running service collects that exit as before, s
 the receipt and removes the file. The file matters only if the service has gone.
 
 - The parent outlives the `SIGTERM` of a cancel and a Ctrl-C to the service, so it
-  can record how the command ended. It renames itself `cede-ended` first, so the
-  service can tell a command that ended by itself from one it stopped. `cgroup.kill` ends both at once, and then the result can be lost.
+  can record how the command ended. It first puts the result in its process
+  name, such as `cede-exit-0`. If a stop comes while the disk is slow, the service
+  reads the result there and does not blame the stop. `cgroup.kill` ends both at once, and then the result can be lost.
 - Its `oom_score_adj` returns to the value it had before the job, so when memory
   runs out Linux ends the command first.
 - It holds none of the caller's streams and stays in `/`.

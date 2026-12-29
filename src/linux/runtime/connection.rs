@@ -22,7 +22,7 @@ use cede::scheduler::{
 };
 use rustix::{
     event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
-    process::{Pid, PidfdFlags, Signal, pidfd_open},
+    process::{Pid, PidfdFlags, pidfd_open},
 };
 use std::{
     collections::VecDeque,
@@ -88,18 +88,13 @@ impl Drop for PreparingScopeGuard {
 }
 
 /// How the command ended, from the exit of its parent. A teardown can kill the
-/// parent after the command ended by itself. Then what the parent recorded is true.
-fn command_outcome(status: ExitStatus, state_dir: &Path, id: Uuid) -> ExitOutcome {
-    if status.signal() == Some(Signal::KILL.as_raw())
-        && let Some((outcome, _)) = job_exit::read_exit(state_dir, id)
-    {
-        match outcome {
-            ReceiptOutcome::Exited { code } => return ExitOutcome::Exited(code),
-            ReceiptOutcome::Signaled { signal } => return ExitOutcome::Signaled(signal),
-            _ => {}
-        }
+/// parent after the command ended by itself. Then `ended` is true instead.
+fn command_outcome(status: ExitStatus, ended: Option<&ReceiptOutcome>) -> ExitOutcome {
+    match ended {
+        Some(ReceiptOutcome::Exited { code }) => ExitOutcome::Exited(*code),
+        Some(ReceiptOutcome::Signaled { signal }) => ExitOutcome::Signaled(*signal),
+        _ => exit_outcome_from_status(status),
     }
-    exit_outcome_from_status(status)
 }
 
 fn exit_outcome_from_status(status: ExitStatus) -> ExitOutcome {
@@ -749,7 +744,6 @@ pub(super) fn drive_job_commands(
                 match watch_running_job(
                     job_id,
                     uuid,
-                    state_dir,
                     connection_id,
                     child,
                     pidfd,
@@ -975,7 +969,6 @@ fn report_child_exit(
 pub(super) fn watch_running_job(
     job_id: JobId,
     uuid: Uuid,
-    state_dir: &Path,
     connection_id: ConnId,
     mut child: Child,
     child_pidfd: &OwnedFd,
@@ -999,7 +992,10 @@ pub(super) fn watch_running_job(
     let mut teardown_deadline: Option<Instant> = None;
     let mut torn_down_sent = false;
 
+    let mut ended: Option<ReceiptOutcome> = None;
+
     let report = |status: Option<ExitStatus>,
+                  ended: Option<&ReceiptOutcome>,
                   owner_cancelled: bool,
                   disconnect_stopped: bool,
                   watch: &mut MemoryWatch,
@@ -1015,7 +1011,7 @@ pub(super) fn watch_running_job(
         let guard_unknown = matches!(wait, RemoveWait::TimedOut | RemoveWait::GuardDead);
         report_child_exit(
             job_id,
-            status.map(|status| command_outcome(status, state_dir, uuid)),
+            status.map(|status| command_outcome(status, ended)),
             owner_cancelled,
             disconnect_stopped,
             guard_unknown,
@@ -1052,6 +1048,7 @@ pub(super) fn watch_running_job(
                     let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                     report(
                         Some(status),
+                        ended.as_ref(),
                         owner_cancelled,
                         disconnect_signaled,
                         &mut memory_watch,
@@ -1064,6 +1061,7 @@ pub(super) fn watch_running_job(
                     let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                     return report(
                         None,
+                        ended.as_ref(),
                         owner_cancelled,
                         disconnect_signaled,
                         &mut memory_watch,
@@ -1089,6 +1087,7 @@ pub(super) fn watch_running_job(
                         let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                         report(
                             Some(status),
+                            ended.as_ref(),
                             owner_cancelled,
                             disconnect_signaled,
                             &mut memory_watch,
@@ -1101,6 +1100,7 @@ pub(super) fn watch_running_job(
                         let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                         return report(
                             None,
+                            ended.as_ref(),
                             owner_cancelled,
                             disconnect_signaled,
                             &mut memory_watch,
@@ -1110,7 +1110,10 @@ pub(super) fn watch_running_job(
                 }
             }
             if sigterm && !cgroup.is_empty().unwrap_or(false) {
-                if disconnect && !exit_sent && !job_exit::command_ended(child.id()) {
+                if !exit_sent {
+                    ended = job_exit::exit_from_name(child.id());
+                }
+                if disconnect && !exit_sent && ended.is_none() {
                     disconnect_signaled = true;
                 }
                 cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
@@ -1136,6 +1139,9 @@ pub(super) fn watch_running_job(
             let empty = if matches!(cgroup.is_empty(), Ok(true)) {
                 true
             } else if Instant::now() >= deadline {
+                if !exit_sent && ended.is_none() {
+                    ended = job_exit::exit_from_name(child.id());
+                }
                 if cgroup
                     .kill_and_wait_empty(|note: &str| {
                         crate::stderr::write_line(format_args!("{note}"));
@@ -1165,6 +1171,7 @@ pub(super) fn watch_running_job(
                     let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                     report(
                         status,
+                        ended.as_ref(),
                         owner_cancelled,
                         disconnect_signaled,
                         &mut memory_watch,

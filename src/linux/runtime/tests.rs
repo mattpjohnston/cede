@@ -1126,7 +1126,6 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
         let result = watch_running_job(
             JobId(1),
             Uuid::from_u128(1),
-            Path::new("/nonexistent"),
             ConnId(1),
             child,
             &pidfd,
@@ -1387,7 +1386,6 @@ fn watch_and_finish_guarded_job(mut job: GuardedTestJob) -> crate::receipt::Rece
         watch_running_job(
             job.id,
             job.uuid,
-            Path::new("/nonexistent"),
             ConnId(1),
             job.child.take().unwrap(),
             &job.pidfd,
@@ -1787,7 +1785,6 @@ fn disconnect_on_last_paused_job_releases_guard_hold_once_signaled() {
         let _ = watch_running_job(
             id,
             uuid,
-            Path::new("/nonexistent"),
             ConnId(1),
             child,
             &w_pidfd,
@@ -2190,7 +2187,6 @@ fn self_exit_before_disconnect_sigterm_never_marks_stopped_on_disconnect() {
         watch_running_job(
             JobId(1),
             Uuid::from_u128(1),
-            Path::new("/nonexistent"),
             ConnId(1),
             child,
             &pidfd,

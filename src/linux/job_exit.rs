@@ -20,7 +20,7 @@ use std::{
     io::{self, Read},
     os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -32,8 +32,10 @@ use uuid::Uuid;
 const MAX_EXIT_BYTES: u64 = 256;
 /// The last Linux signal number.
 const MAX_SIGNAL: i32 = 64;
-/// The parent takes this process name before it records the exit.
-const ENDED_NAME: &str = "cede-ended";
+/// The parent takes one of these process names, with the number, before it records
+/// the exit. A process name holds 15 bytes.
+const EXITED_NAME: &str = "cede-exit-";
+const SIGNALED_NAME: &str = "cede-signal-";
 
 pub fn exit_path(state: &Path, id: Uuid) -> PathBuf {
     state.join(format!("{id}.exit"))
@@ -63,22 +65,29 @@ pub fn read_exit(state: &Path, id: Uuid) -> Option<(Outcome, u64)> {
     }
 }
 
-/// Whether the command has ended, though its parent may still be busy recording
+/// How the command ended, if it has, though its parent may still be busy recording
 /// that on a slow disk.
-pub fn command_ended(parent: u32) -> bool {
-    fs::read_to_string(format!("/proc/{parent}/comm")).is_ok_and(|name| name.trim() == ENDED_NAME)
+pub fn exit_from_name(parent: u32) -> Option<Outcome> {
+    let name = fs::read_to_string(format!("/proc/{parent}/comm")).ok()?;
+    let name = name.trim();
+    if let Some(code) = name.strip_prefix(EXITED_NAME) {
+        return Some(Outcome::Exited {
+            code: code.parse().ok()?,
+        });
+    }
+    let signal = name.strip_prefix(SIGNALED_NAME)?.parse().ok()?;
+    Some(Outcome::Signaled { signal })
 }
 
 /// Without a sync, a power cut can leave this empty. That reads as a lost result,
 /// and saves every job a disk sync.
-fn write_exit(path: &Path, status: ExitStatus) -> Result<()> {
-    let (outcome, _) = super::outcome_from_status(status)?;
+fn write_exit(path: &Path, outcome: &Outcome) -> Result<()> {
     let file = File::options()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    serde_json::to_writer(file, &outcome)?;
+    serde_json::to_writer(file, outcome)?;
     Ok(())
 }
 
@@ -124,13 +133,22 @@ pub fn run_as_parent(
     }
     started();
     let status = child.wait()?;
-    let _ = fs::write("/proc/self/comm", ENDED_NAME);
-    let _ = write_exit(exit_file, status);
+    let outcome = super::outcome_from_status(status).ok().map(|(o, _)| o);
+    let name = match outcome {
+        Some(Outcome::Exited { code }) => format!("{EXITED_NAME}{code}"),
+        Some(Outcome::Signaled { signal }) => format!("{SIGNALED_NAME}{signal}"),
+        _ => String::new(),
+    };
+    let _ = fs::write("/proc/self/comm", name);
+    // Stand in for a slow disk.
     #[cfg(debug_assertions)]
     if let Some(hold) = std::env::var_os("CEDE_TEST_EXIT_HOLD") {
         while Path::new(&hold).exists() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+    if let Some(outcome) = outcome {
+        let _ = write_exit(exit_file, &outcome);
     }
     if let Some(code) = status.code() {
         return Ok(u8::try_from(code).unwrap_or(u8::MAX));

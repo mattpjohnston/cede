@@ -2265,15 +2265,17 @@ has_outcome "$(awk '/^cede: receipt / {print $3}' exit-io.err)" '{"kind":"signal
 kill_owner
 echo 'PASS: a job that outlives its service keeps its exit code or signal'
 
-# The command ends by itself, but its parent is slow to finish. The client goes away
-# in between, and the teardown then kills the parent. The command's own exit counts.
+# The command ends by itself, but a slow disk holds up its parent. The client goes
+# away in between, and the teardown then kills the parent before it has recorded
+# anything. The command's own exit counts.
 touch exit-hold
 CEDE_TEST_EXIT_HOLD="$state/exit-hold" start
 "$bin" run --service --stop-on-disconnect --need-mib 1 -- sh -c 'exit 5' 2>exit-slow.err &
 client=$!
 wait_for grep -q '^cede: receipt ' exit-slow.err
 slow_id=$(awk '/^cede: receipt / {print $3}' exit-slow.err)
-wait_for test -s "cede/$slow_id.exit"
+slow_ended() { test "$(cat "/proc/$(jq -r .process.pid "cede/$slow_id.json")/comm")" = cede-exit-5; }
+wait_for slow_ended
 kill -KILL "$client"
 wait "$client" 2>/dev/null || true
 client=''
