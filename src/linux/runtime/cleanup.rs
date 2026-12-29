@@ -8,7 +8,7 @@ use crate::{
         cgroup::{JobCgroup, TEARDOWN_GRACE, poll_timeout},
         process::{ProcStatProbe, is_gone_io_error, probe_process_start_ticks, process_identity},
     },
-    receipt::{PeakUsage, ProcessIdentity, Receipt},
+    receipt::{PeakUsage, ProcessIdentity},
 };
 use anyhow::{Context, Result};
 use cede::{
@@ -28,9 +28,11 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Saves the peak of an adopted job. Only call it after reporting the empty
+/// scope, because a slow disk must not hold the job's reservation.
 pub(super) struct AdoptedPeakSaver {
     state_dir: PathBuf,
-    receipt: Receipt,
+    id: Uuid,
     done: Mutex<bool>,
 }
 
@@ -43,15 +45,27 @@ impl AdoptedPeakSaver {
         let (false, Some(peak)) = (*done, peak) else {
             return;
         };
-        let mut updated = self.receipt.clone();
-        updated.peak = Some(peak);
-        if let Err(err) = crate::linux::save(&self.state_dir, &updated) {
-            crate::stderr::write_line(format_args!(
+        match crate::linux::save_peak(&self.state_dir, self.id, peak) {
+            Ok(()) => *done = true,
+            Err(err) => crate::stderr::write_line(format_args!(
                 "cede: Could not save peak memory for adopted job {}: {err:#}",
-                updated.id
+                self.id
+            )),
+        }
+    }
+
+    /// Save on another thread, so the watcher can go on to the other jobs.
+    fn save_in_background(self: &Arc<Self>, peak: Option<PeakUsage>) {
+        let saver = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("cede-peak".to_owned())
+            .spawn(move || saver.save_if_needed(peak));
+        if let Err(err) = spawned {
+            crate::stderr::write_line(format_args!(
+                "cede: Could not save peak memory for adopted job {}: {err}",
+                self.id
             ));
         }
-        *done = true;
     }
 }
 
@@ -66,7 +80,7 @@ pub(super) fn prepare_adopted(
             let (cg, proc) = (Arc::clone(&job.cgroup), job.receipt.process);
             let saver = Arc::new(AdoptedPeakSaver {
                 state_dir: state_dir.to_owned(),
-                receipt: job.receipt.clone(),
+                id: job.receipt.id,
                 done: Mutex::new(false),
             });
             let watch = AdoptedWatch {
@@ -239,10 +253,11 @@ fn run_detached_cleanup(
     };
     match teardown_cgroup(target, sigterm, true, on_signaled, on_slow) {
         Ok(()) => {
-            if let Some(saver) = peak_saver {
-                saver.save_if_needed(target.read_peak());
-            }
+            let peak = target.read_peak();
             let _ = owner_tx.send(OwnerMessage::ScopeTornDown(id));
+            if let Some(saver) = peak_saver {
+                saver.save_if_needed(peak);
+            }
         }
         Err(error) => {
             crate::stderr::write_line(format_args!(
@@ -391,16 +406,14 @@ pub(super) fn spawn_adopted_watcher(
                 for mut entry in entries.drain(..) {
                     match entry.watch.cgroup.is_empty() {
                         Ok(true) => {
-                            entry
-                                .watch
-                                .peak_saver
-                                .save_if_needed(entry.watch.cgroup.read_peak());
+                            let peak = entry.watch.cgroup.read_peak();
                             if owner_tx
                                 .send(OwnerMessage::ScopeTornDown(entry.watch.id))
                                 .is_err()
                             {
                                 return;
                             }
+                            entry.watch.peak_saver.save_in_background(peak);
                             continue;
                         }
                         Ok(false) => {}

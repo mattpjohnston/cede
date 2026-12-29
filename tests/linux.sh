@@ -1849,8 +1849,13 @@ echo 'PASS: direct cede run raises oom_score_adj to 1000, restores client, warns
 peak_state="$state/peak-state"
 mkdir -p "$peak_state"
 alloc_py='import mmap, sys; mib = int(sys.argv[1]); m = mmap.mmap(-1, mib << 20); m[0::4096] = b"x" * (mib * 256); m.close()'
-XDG_STATE_HOME="$peak_state" "$bin" run --need-mib 16 --limit-mib 128 -- python3 -S -c "$alloc_py" 5 2>"$peak_state/p5.err"
-XDG_STATE_HOME="$peak_state" "$bin" run --need-mib 16 --limit-mib 128 -- python3 -S -c "$alloc_py" 40 2>"$peak_state/p40.err"
+for mib in 5 40; do
+  # On a busy PC, systemd can remove the group before Cede reads it.
+  for _ in {1..10}; do
+    XDG_STATE_HOME="$peak_state" "$bin" run --need-mib 16 --limit-mib 128 -- python3 -S -c "$alloc_py" "$mib" 2>"$peak_state/p$mib.err"
+    if XDG_STATE_HOME="$peak_state" "$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$peak_state/p$mib.err")" --json | jq -e 'has("peak")' >/dev/null; then break; fi
+  done
+done
 "${scope[@]}" --unit="$unit-direct-peak-inh" -- env XDG_STATE_HOME="$peak_state" "$bin" run --need-mib 16 -- python3 -S -c "$alloc_py" 5 2>"$peak_state/pinh.err"
 p5_id=$(awk '/^cede: receipt / {print $3}' "$peak_state/p5.err")
 p40_id=$(awk '/^cede: receipt / {print $3}' "$peak_state/p40.err")

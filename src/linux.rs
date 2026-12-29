@@ -14,9 +14,9 @@ use crate::{
     receipt::{
         BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, HoldRecord, MAX_RECEIPT_BYTES,
         MAX_RECEIPTS, MAX_STATUS_UNRESOLVED, Memory, NonRegularReceipt, Outcome, PAUSE_FILE,
-        PauseFile, Reason, Receipt, Reserved, UnsupportedSchema, effective_limits, now_unix_ms,
-        pause_hold_record, read_pause_file, read_receipt_file_if_present, receipt_files,
-        receipt_path, scan_status_receipts, scan_unresolved_ids,
+        PauseFile, PeakUsage, Reason, Receipt, Reserved, UnsupportedSchema, effective_limits,
+        now_unix_ms, pause_hold_record, read_pause_file, read_receipt_file_if_present,
+        receipt_files, receipt_path, scan_status_receipts, scan_unresolved_ids,
     },
     view::{ActionPermission, DoctorReport, HostChecks, PauseReport, ServiceHealth, StatusReport},
 };
@@ -469,10 +469,26 @@ pub(super) fn try_acquire_shared_slot(state: &Path) -> Result<Option<File>> {
     }
 }
 
-pub(super) fn save(state: &Path, receipt: &Receipt) -> Result<()> {
-    receipt.validate(receipt.id)?;
+/// Add the peak to a saved receipt. Everything else stays as the last writer
+/// left it. A receipt that is gone stays gone.
+fn save_peak(state: &Path, id: Uuid, peak: PeakUsage) -> Result<()> {
     let directory = File::open(state)?;
     directory.lock()?;
+    let Some(mut receipt) = read_receipt_file_if_present(&receipt_path(state, id), id)? else {
+        return Ok(());
+    };
+    receipt.peak = Some(peak);
+    save_locked(&directory, state, &receipt)
+}
+
+pub(super) fn save(state: &Path, receipt: &Receipt) -> Result<()> {
+    let directory = File::open(state)?;
+    directory.lock()?;
+    save_locked(&directory, state, receipt)
+}
+
+fn save_locked(directory: &File, state: &Path, receipt: &Receipt) -> Result<()> {
+    receipt.validate(receipt.id)?;
     let target = receipt_path(state, receipt.id);
     let target_exists = match target.symlink_metadata() {
         Ok(meta) => {
@@ -1178,6 +1194,28 @@ mod tests {
         let error = save(state.path(), &receipt).unwrap_err();
         assert!(error.to_string().contains("1 MiB size limit"));
         assert_eq!(fs::metadata(&path).unwrap().len(), 1 << 20);
+
+        receipt.host = "test".to_owned();
+        // Saving the peak keeps an outcome that another writer has saved.
+        receipt.outcome = Outcome::Exited { code: 3 };
+        save(state.path(), &receipt).unwrap();
+        let peak = PeakUsage {
+            memory_bytes: 7,
+            swap_bytes: None,
+        };
+        // Only a job in its own scope can have a peak.
+        assert!(save_peak(state.path(), id, peak).is_err());
+        receipt.service = true;
+        save(state.path(), &receipt).unwrap();
+        save_peak(state.path(), id, peak).unwrap();
+        let saved = read_receipt_file_if_present(&receipt_path(state.path(), id), id);
+        let saved = saved.unwrap().unwrap();
+        assert_eq!(saved.outcome, Outcome::Exited { code: 3 });
+        assert_eq!(saved.peak.unwrap().memory_bytes, 7);
+        // A receipt that is gone stays gone.
+        let gone = Uuid::new_v4();
+        save_peak(state.path(), gone, peak).unwrap();
+        assert!(!receipt_path(state.path(), gone).exists());
     }
 
     #[test]

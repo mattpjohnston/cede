@@ -187,7 +187,8 @@ For a finished job in its own scope, the receipt also records optional `peak`
 charged to that group, including private memory, file cache, shared memory, and
 kernel memory. `cede inspect` shows peak memory next to what was asked for.
 Direct runs in an inherited cgroup leave `peak` out, and Cede omits any value
-whose kernel file is missing, unreadable, or gone before Cede can read it.
+whose kernel file is missing, unreadable, or gone before Cede can read it. A
+direct run also leaves it out when a background child outlives the command.
 
 Repeat the launch with `--need-mib 129 --limit-mib 128`. The scope cannot
 accommodate the request. Cede returns 75 without starting the command. Compare

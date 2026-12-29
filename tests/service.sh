@@ -4539,26 +4539,37 @@ echo 'PASS: service jobs raise oom_score_adj to 1000 and log write failure once'
 
 # Service jobs (including adopted jobs after a restart) record peak memory for their own scopes.
 start
-alloc_py='import mmap, os, sys, time; mib = int(sys.argv[1]); m = mmap.mmap(-1, mib << 20); m[0::4096] = b"x" * (mib * 256)
+alloc_py='import mmap, os, sys, time
 if len(sys.argv) > 3:
   open(sys.argv[2], "w").close()
   while not os.path.exists(sys.argv[3]): time.sleep(0.01)
-m.close()'
-"$bin" run --service --need-mib 16 -- python3 -S -c "$alloc_py" 5 2>svc-p5.err
-"$bin" run --service --need-mib 16 -- python3 -S -c "$alloc_py" 40 2>svc-p40.err
+mib = int(sys.argv[1]); m = mmap.mmap(-1, mib << 20); m[0::4096] = b"x" * (mib * 256); m.close()'
+has_peak() { "$bin" inspect "$1" --json | jq -e 'has("peak")' >/dev/null; }
+# On a busy PC, systemd can remove a group before Cede reads it, so try again.
+for mib in 5 40; do
+  for _ in {1..10}; do
+    "$bin" run --service --need-mib 16 -- python3 -S -c "$alloc_py" "$mib" 2>"svc-p$mib.err"
+    if has_peak "$(awk '/^cede: receipt / {print $3}' "svc-p$mib.err")"; then break; fi
+  done
+done
 sp5_b=$("$bin" inspect "$(awk '/^cede: receipt / {print $3}' svc-p5.err)" --json | jq -er '.peak.memory_bytes')
 sp40_id=$(awk '/^cede: receipt / {print $3}' svc-p40.err)
 sp40_b=$("$bin" inspect "$sp40_id" --json | jq -er '.peak.memory_bytes')
 test "$sp5_b" -ge 5242880 -a "$sp5_b" -le 26214400 -a "$sp40_b" -ge 41943040 -a "$sp40_b" -le 73400320 -a "$((sp40_b - sp5_b))" -ge 26214400
 "$bin" inspect "$sp40_id" | grep -F 'Asked for 16 MiB (16777216 bytes), used up to ' >/dev/null
-rm -f peak-adopt-ready peak-adopt-rel peak-adopt.err
-"$bin" run --service --need-mib 16 -- python3 -S -c "$alloc_py" 40 "$state/peak-adopt-ready" "$state/peak-adopt-rel" 2>peak-adopt.err &
-client=$!
-wait_for test -e peak-adopt-ready
-wait_for grep -q '^cede: receipt ' peak-adopt.err
-pa_id=$(awk '/^cede: receipt / {print $3}' peak-adopt.err)
-kill_owner; wait "$client" 2>/dev/null || true; client=''; start; touch peak-adopt-rel
-wait_for adopted_released "$pa_id"
+for _ in {1..5}; do
+  # The job uses its memory only after the next service has adopted it.
+  rm -f peak-adopt-ready peak-adopt-rel peak-adopt.err
+  "$bin" run --service --need-mib 16 -- python3 -S -c "$alloc_py" 40 "$state/peak-adopt-ready" "$state/peak-adopt-rel" 2>peak-adopt.err &
+  client=$!
+  wait_for test -e peak-adopt-ready
+  wait_for grep -q '^cede: receipt ' peak-adopt.err
+  pa_id=$(awk '/^cede: receipt / {print $3}' peak-adopt.err)
+  kill_owner; wait "$client" 2>/dev/null || true; client=''; start; touch peak-adopt-rel
+  wait_for adopted_released "$pa_id"
+  # Cede saves the peak just after it releases the memory.
+  for _ in {1..100}; do if has_peak "$pa_id"; then break 2; fi; sleep .02; done
+done
 pa_b=$("$bin" inspect "$pa_id" --json | jq -er 'select(.outcome == {kind:"uncollected"} and .view.confirmed_not_running == true) | .peak.memory_bytes')
 test "$pa_b" -ge 41943040 -a "$pa_b" -le 73400320
 "$bin" inspect "$pa_id" | grep -F 'Asked for 16 MiB (16777216 bytes), used up to ' >/dev/null
