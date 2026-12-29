@@ -1015,7 +1015,7 @@ fn supervise_direct(
     }
     // Close any stream descriptors owned by Command right after spawn so we do
     // not keep child pipes open while waiting for exit.
-    let spawned = command.spawn();
+    let spawned = scope::spawn_with_oom_score_adj(&mut command);
     drop(command);
     drop(spec.dir_pin);
     let mut child = match spawned {
