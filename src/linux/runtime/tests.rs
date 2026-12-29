@@ -1865,6 +1865,13 @@ fn disconnect_on_last_paused_job_releases_guard_hold_once_signaled() {
     let disc = Err(mpsc::RecvTimeoutError::Disconnected);
     assert_eq!(cleanup.watch_done.recv_timeout(TIMEOUT), disc);
     cleanup.watch_thread.take().unwrap().join().unwrap();
+    // The owner may have seen the job end before the stop. It then waits for
+    // the final receipt, which no worker saves in this test.
+    let _ = cleanup.owner_tx.send(OwnerMessage::ReceiptSaved {
+        id,
+        phase: SavePhase::Final,
+        result: Ok(()),
+    });
     assert_eq!(cleanup.owner_done.recv_timeout(TIMEOUT), disc);
     cleanup.owner_thread.take().unwrap().join().unwrap();
     assert_eq!(cleanup.guard_done.recv_timeout(TIMEOUT), disc);
