@@ -316,19 +316,22 @@ pub fn submit(
     let sent = rustix::io::retry_on_intr(|| {
         net::sendmsg(&client, &packet, &mut control, SendFlags::NOSIGNAL)
     });
+    let _ = ctrl_c.events.send(interrupt::Event::SendEnded);
     let (stop, err) = (stop_on_disconnect, &mut io::stderr());
     if let Err(error) = sent {
-        drop(ctrl_c.events);
         if matches!(
             error,
             rustix::io::Errno::PIPE | rustix::io::Errno::CONNRESET
         ) {
             // The service rejected or closed the socket before reading the request.
-            return read_replies(&client, true, stop, |_| {}, err);
+            let result = read_replies(&client, true, stop, |_| {}, err);
+            if result.is_err() && pressed() {
+                ctrl_c.leave(NOTHING_SENT);
+            }
+            return result;
         }
         return Err(error).context("Cannot send the request to the Cede service. Nothing started.");
     }
-    let _ = ctrl_c.events.send(interrupt::Event::Sent);
     // Release the client's stdin and stdout descriptors once the service owns
     // them so closing child pipes delivers EOF before the client exits.
     if let Err(error) = rustix::stdio::dup2_stdin(&null) {
@@ -542,7 +545,8 @@ fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Optio
             };
             return Err(ProtocolVersionMismatch(message).into());
         }
-        return Ok(Some(ControlReply::Error(detail.to_owned())));
+        // The service refused the connection, so it never saw the request.
+        anyhow::bail!("{detail}");
     }
     let reply: ControlReply = serde_json::from_slice(&response)?;
     if let ControlReply::Error(ref message) = reply

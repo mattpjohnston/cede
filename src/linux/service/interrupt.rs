@@ -36,7 +36,8 @@ fn end_from_ctrl_c() -> ! {
 
 /// What the reader tells the Ctrl-C thread.
 pub enum Event {
-    Sent,
+    /// The send is over, so closing the socket is safe. It may have failed.
+    SendEnded,
     Id(Uuid),
 }
 
@@ -93,16 +94,16 @@ fn sigint_ignored() -> io::Result<bool> {
 }
 
 fn disconnect(state: &Path, client: &OwnedFd, events: &Receiver<Event>) {
-    // Never close the socket under a send. If the send fails, no event comes.
-    if !matches!(events.recv(), Ok(Event::Sent)) {
+    // Never close the socket under a send.
+    if !matches!(events.recv(), Ok(Event::SendEnded)) {
         return;
     }
     let deadline = Instant::now() + limit();
-    let started = match events.recv_timeout(limit()) {
+    let answer_follows = match events.recv_timeout(limit()) {
         Ok(Event::Id(id)) => leave_queue(state, id),
         _ => false,
     };
-    if !started {
+    if answer_follows {
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
     let _ = shutdown(client, Shutdown::Both);
@@ -116,14 +117,20 @@ fn limit() -> Duration {
     CTRL_C_TIMEOUT
 }
 
-/// Take the job out of the queue. True if it has already started. The reader
-/// gets the final answer on its own connection.
+/// Take the job out of the queue. True if the service will now send the reader a
+/// final answer on its own connection. It will not if the job has started, or if
+/// the service did not take this request. Then waiting only gives a queued job
+/// time to start.
 fn leave_queue(state: &Path, id: Uuid) -> bool {
     let Ok(token) = read_owner_token(state) else {
         return false;
     };
     let reply = send_control_optional(state, &ControlRequest::CancelWaiting { token, id });
-    matches!(reply, Ok(Some(ControlReply::Inspect(Some(view)))) if matches!(view.state, Running | Starting))
+    match reply {
+        Ok(Some(ControlReply::Inspect(Some(view)))) => !matches!(view.state, Running | Starting),
+        Ok(Some(_)) => true,
+        _ => false,
+    }
 }
 
 /// The reader may be stuck writing to a terminal that stopped reading. Then

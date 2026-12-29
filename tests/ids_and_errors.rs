@@ -418,6 +418,50 @@ mod linux {
     }
 
     #[test]
+    fn ctrl_c_does_not_wait_when_the_service_takes_no_more_requests() {
+        let client = Waiting::start(NO_LIMIT, false);
+        client.send(format!("cede: receipt {LOST}").as_bytes());
+        client.press_ctrl_c();
+        client.answer_removal("cede: The service cannot accept another request.");
+        let (status, text) = client.end();
+        assert_eq!(text.matches("may still run").count(), 1, "{text}");
+        assert_eq!(status.signal(), Some(2));
+    }
+
+    #[test]
+    fn ctrl_c_ends_the_wait_for_a_refusal_after_a_failed_send() {
+        // The service stops reading before the client sends, and then stalls.
+        // Try again whenever the client was faster.
+        for _ in 0..200 {
+            let state = tempfile::tempdir().unwrap();
+            let listener = listen(state.path());
+            let (mut stderr, writer) = pipe().unwrap();
+            let mut child = client(state.path(), "--default-signal=INT", "0", writer);
+            let conn = net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
+            net::shutdown(&conn, net::Shutdown::Read).unwrap();
+            let sent = net::recv(&conn, &mut [0u8; 8][..], net::RecvFlags::DONTWAIT);
+            if !matches!(sent, Ok((_, 0)) | Err(_)) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                continue;
+            }
+            wait_until(|| has_sigint(&child, "SigCgt:"));
+            // The main thread waits for the refusal once it sleeps.
+            wait_until(|| {
+                let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+                stat.rsplit_once(") ").unwrap().1.starts_with('S')
+            });
+            interrupt(&child);
+            wait_until(|| child.try_wait().unwrap().is_some());
+            let text = read_up_to(&mut stderr, usize::MAX);
+            assert_eq!(text.matches("Nothing started.").count(), 1, "{text}");
+            assert_eq!(child.wait().unwrap().signal(), Some(2));
+            return;
+        }
+        panic!("the client always sent its request first");
+    }
+
+    #[test]
     fn ctrl_c_says_how_to_check_when_no_job_id_arrives() {
         let client = Waiting::start("0", false);
         client.press_ctrl_c();
