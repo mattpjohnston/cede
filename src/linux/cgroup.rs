@@ -111,8 +111,11 @@ impl MemoryWatch {
         if !self.emptied {
             // Check first: only a reading taken after the last process left is exact.
             self.emptied = matches!(cgroup.is_empty(), Ok(true));
+            // An empty group holds nothing, so only a live one shows what the job needs.
+            let own_bytes = (!self.emptied).then(|| cgroup.read_own_bytes()).flatten();
             let now = cgroup.read_peak().map(|usage| PeakUsage {
                 at_least: !self.emptied,
+                own_bytes,
                 ..usage
             });
             self.usage = PeakUsage::merge(self.usage, now);
@@ -175,6 +178,7 @@ pub struct JobCgroup {
     memory_events: [Option<OwnedFd>; 2],
     // [0] = memory.peak, [1] = memory.swap.peak
     peak_fds: [Option<OwnedFd>; 2],
+    stat: Option<OwnedFd>,
     base_events: [MemoryEventCounts; 2],
     parent_events: Option<OwnedFd>,
     base_parent_events: MemoryEventCounts,
@@ -227,6 +231,7 @@ impl JobCgroup {
             open_ctl("memory.peak", OFlags::RDONLY).ok(),
             open_ctl("memory.swap.peak", OFlags::RDONLY).ok(),
         ];
+        let stat = open_ctl("memory.stat", OFlags::RDONLY).ok();
         let base_events = memory_events
             .each_ref()
             .map(|file| read_memory_events_opt(file.as_ref()));
@@ -252,6 +257,7 @@ impl JobCgroup {
             freeze,
             memory_events,
             peak_fds,
+            stat,
             base_events,
             parent_events,
             base_parent_events,
@@ -277,7 +283,16 @@ impl JobCgroup {
             memory_bytes: read_u64_fd(self.peak_fds[0].as_ref()?)?,
             swap_bytes: self.peak_fds[1].as_ref().and_then(read_u64_fd),
             at_least: false,
+            own_bytes: None,
         })
+    }
+
+    /// The RAM that the job holds right now without file cache. Swap is left out: it
+    /// is in another file, so a page that moves between two reads would count twice.
+    fn read_own_bytes(&self) -> Option<u64> {
+        let mut buf = [0u8; 16 * 1024];
+        let n = pread(self.stat.as_ref()?, &mut buf, 0).ok()?;
+        own_bytes_in_stat(std::str::from_utf8(&buf[..n]).ok()?)
     }
 
     /// Best-effort thaw of this job's cgroup so SIGTERM or normal execution can proceed.
@@ -506,6 +521,25 @@ impl JobCgroup {
             || on_slow(&notice),
         )
     }
+}
+
+fn own_bytes_in_stat(stat: &str) -> Option<u64> {
+    let field = |name: &str| {
+        stat.lines().find_map(|line| {
+            let (key, value) = line.split_once(' ')?;
+            (key == name).then(|| value.parse::<u64>().ok())?
+        })
+    };
+    // Linux before 5.18 has no `kernel` line.
+    let kernel = field("kernel")
+        .unwrap_or(0)
+        .saturating_sub(field("slab_reclaimable").unwrap_or(0));
+    Some(
+        field("anon")?
+            .saturating_add(field("shmem")?)
+            .saturating_add(field("sock").unwrap_or(0))
+            .saturating_add(kernel),
+    )
 }
 
 fn read_u64_fd(fd: &OwnedFd) -> Option<u64> {
@@ -1084,5 +1118,37 @@ mod tests {
         assert_eq!(watch.next_sample_in(), None);
         put("memory.peak", "bad\n");
         assert_eq!(live.read_peak(), None);
+    }
+
+    #[test]
+    fn own_memory_leaves_out_file_cache_and_an_emptied_group() {
+        let root = tempfile::tempdir().unwrap();
+        let cg = root.path().join("job.scope");
+        fs::create_dir(&cg).unwrap();
+        let put = |f, v: &str| fs::write(cg.join(f), v).unwrap();
+        put("cgroup.events", "populated 1\n");
+        put("cgroup.kill", "");
+        put("cgroup.procs", "");
+        put("memory.peak", "9000\n");
+        let stat = |anon: u64| {
+            format!("anon {anon}\nfile 8000\nkernel 50\nsock 7\nshmem 200\nslab_reclaimable 30\n")
+        };
+        put("memory.stat", &stat(1000));
+        let live = JobCgroup::open_at(root.path(), "/job.scope").unwrap();
+        let mut watch = MemoryWatch::new(&live);
+        let own = |w: &MemoryWatch| w.usage().unwrap().own_bytes;
+        watch.sample(&live);
+        assert_eq!(own(&watch), Some(1227));
+        put("memory.stat", &stat(100));
+        watch.sample(&live);
+        assert_eq!(own(&watch), Some(1227), "the highest reading counts");
+        put("cgroup.events", "populated 0\n");
+        watch.sample(&live);
+        assert_eq!(own(&watch), Some(1227));
+        let mut late = MemoryWatch::new(&live);
+        late.sample(&live);
+        assert_eq!(own(&late), None, "too late to tell");
+        assert_eq!(own_bytes_in_stat("anon 5\n"), None);
+        assert_eq!(own_bytes_in_stat("anon 5\nshmem 1\n"), Some(6));
     }
 }

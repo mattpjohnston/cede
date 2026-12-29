@@ -1287,6 +1287,7 @@ mod tests {
             memory_bytes: 7,
             swap_bytes: None,
             at_least: false,
+            own_bytes: None,
         };
         // Only a job in its own scope can have a peak.
         assert!(settle_adopted(state.path(), id, Some(peak)).is_err());
