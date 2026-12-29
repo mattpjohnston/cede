@@ -1822,14 +1822,14 @@ echo 'PASS: direct cede run refuses when a VM holds back memory and warns on unr
 # Jobs keep temporary files on disk when /tmp is held in memory, unless their
 # caller set TMPDIR, even to nothing.
 want='unset'
-if [[ $(stat -f -c %T /tmp) == tmpfs && $(stat -f -c %T /var/tmp) != tmpfs && -w /var/tmp ]]; then want=/var/tmp; fi
+if [[ $(stat -f -c %T /tmp) == tmpfs && $(stat -f -c %T /var/tmp) != tmpfs && -w /var/tmp && -x /var/tmp ]]; then want=/var/tmp; fi
 for limit in "" "--limit-mib 16"; do
   for chosen in -u\ TMPDIR TMPDIR=/tmp TMPDIR=; do
     case $chosen in TMPDIR=*) expected=${chosen#TMPDIR=} ;; *) expected=$want ;; esac
-    # shellcheck disable=SC2016,SC2086 # The job shell expands these. Options are split on purpose.
+    # shellcheck disable=SC2086 # Options are split on purpose.
     got=$(systemd-run --user --quiet --collect --scope --slice="$parent_slice" -p RuntimeMaxSec=20s -- \
       env $chosen XDG_STATE_HOME="$state/temp-state" "$bin" run --need-mib 1 $limit -- \
-      sh -c 'echo "${TMPDIR-unset}"' 2>"$state/temp.err")
+      sh -c 'printenv TMPDIR || echo unset' 2>"$state/temp.err")
     test "$got" = "$expected"
   done
 done

@@ -4678,12 +4678,12 @@ echo 'PASS: bad receipt entries, non-canonical names, and 2,500 unresolved recei
 # Jobs keep temporary files on disk when /tmp is held in memory, unless their
 # caller set TMPDIR, even to nothing.
 want='unset'
-if [[ $(stat -f -c %T /tmp) == tmpfs && $(stat -f -c %T /var/tmp) != tmpfs && -w /var/tmp ]]; then want=/var/tmp; fi
+if [[ $(stat -f -c %T /tmp) == tmpfs && $(stat -f -c %T /var/tmp) != tmpfs && -w /var/tmp && -x /var/tmp ]]; then want=/var/tmp; fi
 start
 for chosen in -u\ TMPDIR TMPDIR=/tmp TMPDIR=; do
   case $chosen in TMPDIR=*) expected=${chosen#TMPDIR=} ;; *) expected=$want ;; esac
-  # shellcheck disable=SC2016,SC2086 # The job shell expands this. Options are split on purpose.
-  got=$(env $chosen "$bin" run --service --need-mib 1 -- sh -c 'echo "${TMPDIR-unset}"' 2>temp.err)
+  # shellcheck disable=SC2086 # Options are split on purpose.
+  got=$(env $chosen "$bin" run --service --need-mib 1 -- sh -c 'printenv TMPDIR || echo unset' 2>temp.err)
   test "$got" = "$expected"
 done
 kill_owner
