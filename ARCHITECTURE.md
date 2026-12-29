@@ -399,8 +399,9 @@ the command, writes the exit code or signal to `<id>.exit` in the state director
 and then ends in the same way. A running service collects that exit as before, saves
 the receipt and removes the file. The file matters only if the service has gone.
 
-- The parent outlives the `SIGTERM` of a cancel, so it can record how the command
-  ended. `cgroup.kill` ends both at once, and then the result can be lost.
+- The parent outlives the `SIGTERM` of a cancel and a Ctrl-C to the service, so it
+  can record how the command ended. It renames itself `cede-ended` first, so the
+  service can tell a command that ended by itself from one it stopped. `cgroup.kill` ends both at once, and then the result can be lost.
 - Its `oom_score_adj` returns to the value it had before the job, so when memory
   runs out Linux ends the command first.
 - It holds none of the caller's streams and stays in `/`.

@@ -255,23 +255,11 @@ fn query_inspect_live_if_reachable(
 #[cfg(target_os = "linux")]
 fn with_scope_check(
     state: &Path,
-    id: Uuid,
     mut r: Receipt,
     live: Option<view::WorkloadView>,
 ) -> InspectOutput {
-    let empty = r.service
-        && live.is_none()
-        && matches!(r.outcome, receipt::Outcome::Uncollected)
-        && linux::is_scope_empty_for(r.id, &r.host, r.uid, r.boundary.as_ref())
-        && !linux::settle_in_memory(state, &mut r)
-        && {
-            // A service that saves the final receipt then removes the recorded exit.
-            if let Ok(Some(fresh)) = read_receipt_if_present(state, id) {
-                r = fresh;
-            }
-            r.service && matches!(r.outcome, receipt::Outcome::Uncollected)
-        };
-    InspectOutput::from_receipt(r, live).with_confirmed_not_running(empty)
+    let lost = live.is_none() && linux::settle_if_ended(state, &mut r);
+    InspectOutput::from_receipt(r, live).with_confirmed_not_running(lost)
 }
 
 fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
@@ -289,7 +277,7 @@ fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
             } else {
                 None
             };
-            return Ok(with_scope_check(state, id, receipt, live));
+            return Ok(with_scope_check(state, receipt, live));
         }
         if let Some(reply) = query_inspect_live_if_reachable(state, id)?
             && let Some(snapshot) = reply.snapshot
@@ -302,7 +290,7 @@ fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
             } else {
                 None
             };
-            return Ok(with_scope_check(state, id, refreshed, live));
+            return Ok(with_scope_check(state, refreshed, live));
         }
     }
     #[cfg(not(target_os = "linux"))]

@@ -22,7 +22,7 @@ use cede::scheduler::{
 };
 use rustix::{
     event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
-    process::{Pid, PidfdFlags, pidfd_open},
+    process::{Pid, PidfdFlags, Signal, pidfd_open},
 };
 use std::{
     collections::VecDeque,
@@ -85,6 +85,21 @@ impl Drop for PreparingScopeGuard {
             on_drop();
         }
     }
+}
+
+/// How the command ended, from the exit of its parent. A teardown can kill the
+/// parent after the command ended by itself. Then what the parent recorded is true.
+fn command_outcome(status: ExitStatus, state_dir: &Path, id: Uuid) -> ExitOutcome {
+    if status.signal() == Some(Signal::KILL.as_raw())
+        && let Some((outcome, _)) = job_exit::read_exit(state_dir, id)
+    {
+        match outcome {
+            ReceiptOutcome::Exited { code } => return ExitOutcome::Exited(code),
+            ReceiptOutcome::Signaled { signal } => return ExitOutcome::Signaled(signal),
+            _ => {}
+        }
+    }
+    exit_outcome_from_status(status)
 }
 
 fn exit_outcome_from_status(status: ExitStatus) -> ExitOutcome {
@@ -734,6 +749,7 @@ pub(super) fn drive_job_commands(
                 match watch_running_job(
                     job_id,
                     uuid,
+                    state_dir,
                     connection_id,
                     child,
                     pidfd,
@@ -913,7 +929,7 @@ pub(super) enum WatchError {
 #[allow(clippy::too_many_arguments)]
 fn report_child_exit(
     job_id: JobId,
-    status: Option<ExitStatus>,
+    outcome: Option<ExitOutcome>,
     owner_cancelled_at_reap: bool,
     disconnect_stopped_at_reap: bool,
     guard_unknown: bool,
@@ -921,8 +937,7 @@ fn report_child_exit(
     memory_watch: &mut MemoryWatch,
     owner_tx: &mpsc::Sender<OwnerMessage>,
 ) -> std::result::Result<(), WatchError> {
-    if let Some(status) = status {
-        let outcome = exit_outcome_from_status(status);
+    if let Some(outcome) = outcome {
         let receipt_outcome = match outcome {
             ExitOutcome::Exited(code) => Some(ReceiptOutcome::Exited { code }),
             ExitOutcome::Signaled(signal) => Some(ReceiptOutcome::Signaled { signal }),
@@ -960,6 +975,7 @@ fn report_child_exit(
 pub(super) fn watch_running_job(
     job_id: JobId,
     uuid: Uuid,
+    state_dir: &Path,
     connection_id: ConnId,
     mut child: Child,
     child_pidfd: &OwnedFd,
@@ -999,7 +1015,7 @@ pub(super) fn watch_running_job(
         let guard_unknown = matches!(wait, RemoveWait::TimedOut | RemoveWait::GuardDead);
         report_child_exit(
             job_id,
-            status,
+            status.map(|status| command_outcome(status, state_dir, uuid)),
             owner_cancelled,
             disconnect_stopped,
             guard_unknown,
@@ -1094,7 +1110,7 @@ pub(super) fn watch_running_job(
                 }
             }
             if sigterm && !cgroup.is_empty().unwrap_or(false) {
-                if disconnect && !exit_sent {
+                if disconnect && !exit_sent && !job_exit::command_ended(child.id()) {
                     disconnect_signaled = true;
                 }
                 cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());

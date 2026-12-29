@@ -2096,7 +2096,7 @@ start
 "$bin" inspect "$id" --json | jq -e '.view.adopted == true' >/dev/null
 "$bin" explain "$id" --json | jq -e '.adopted == true' >/dev/null
 "$bin" inspect "$id" | grep -F 'Something from this job is still running' >/dev/null
-"$bin" inspect "$id" | grep -F 'records its exit status when it finishes' >/dev/null
+"$bin" inspect "$id" | grep -F 'will record its exit status if it can' >/dev/null
 "$bin" explain "$id" | grep -F 'Something from this job is still running after a service restart' >/dev/null
 rc=0
 "$bin" run --service --need-mib 80 -- touch unexpected 2>adopt-comp.err || rc=$?
@@ -2227,6 +2227,8 @@ has_outcome() { test "$(outcome_of "$1")" = "$2"; }
 }
 wait_for test -e exit-cancel-on
 kill_owner
+# A Ctrl-C or a hangup for the service must not end the parent before the command.
+for signal in INT HUP QUIT TERM; do kill -"$signal" "$(jq -r .process.pid "cede/$later_id.json")"; done
 touch exit-down-go
 wait_proc_gone "$(jq -r '.process.pid' "cede/$down_id.json")"
 # No service runs, so reading changes no file.
@@ -2237,6 +2239,13 @@ test "$(stat -c %a "cede/$down_id.exit")" = 600
   all(.workloads[]; .id != $id) and any(.recent[]; .id == $id)' >/dev/null
 echo 1 >"/sys/fs/cgroup$(jq -r .boundary.cgroup "cede/$killed_id.json")/cgroup.kill"
 wait_proc_gone "$(jq -r '.process.pid' "cede/$killed_id.json")"
+# A bad receipt stops the start before any recorded result is saved.
+exit_bad="$state/cede/ffffffff-ffff-4fff-8fff-ffffffffffff.json"
+printf '{not-json\n' >"$exit_bad"
+expect_serve_refused exit-bad.err 1
+rm "$exit_bad"
+jq -e '.outcome.kind == "uncollected"' "cede/$down_id.json" >/dev/null
+test -e "cede/$down_id.exit"
 start
 jq -e '.outcome == {kind:"exited", code:42}' "cede/$down_id.json" >/dev/null
 has_outcome "$killed_id" '{"kind":"uncollected"}'
@@ -2248,8 +2257,32 @@ wait_for has_outcome "$cancel_id" '{"kind":"exited","code":3}'
 no_exit_files() { ! compgen -G 'cede/*.exit' >/dev/null; }
 wait_for no_exit_files
 wait "${exit_clients[@]}" || true
+# Linux ends a command on SIGIO, which few programs know.
+rc=0
+"$bin" run --service --need-mib 1 -- sh -c 'kill -IO $$' 2>exit-io.err || rc=$?
+test "$rc" = 157
+has_outcome "$(awk '/^cede: receipt / {print $3}' exit-io.err)" '{"kind":"signaled","signal":29}'
 kill_owner
 echo 'PASS: a job that outlives its service keeps its exit code or signal'
+
+# The command ends by itself, but its parent is slow to finish. The client goes away
+# in between, and the teardown then kills the parent. The command's own exit counts.
+touch exit-hold
+CEDE_TEST_EXIT_HOLD="$state/exit-hold" start
+"$bin" run --service --stop-on-disconnect --need-mib 1 -- sh -c 'exit 5' 2>exit-slow.err &
+client=$!
+wait_for grep -q '^cede: receipt ' exit-slow.err
+slow_id=$(awk '/^cede: receipt / {print $3}' exit-slow.err)
+wait_for test -s "cede/$slow_id.exit"
+kill -KILL "$client"
+wait "$client" 2>/dev/null || true
+client=''
+slow_saved() { jq -e '.outcome.kind != "uncollected"' "cede/$slow_id.json" >/dev/null; }
+wait_for slow_saved
+jq -e '.outcome == {kind:"exited", code:5} and (.stopped_on_disconnect // false) == false' "cede/$slow_id.json" >/dev/null
+rm exit-hold
+kill_owner
+echo 'PASS: a command that ended by itself is not blamed on its client or the teardown'
 
 # Leftover child processes of an adopted job must be torn down automatically once
 # its first process is confirmed gone, while working jobs (non-ASCII names,

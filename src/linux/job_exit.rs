@@ -2,7 +2,7 @@
 //!
 //! The service collects the exit of this parent as it would the command's own. If
 //! the service has gone by then, the file written here still says how it ended.
-use super::scope::write_oom_score_adj;
+use super::{process::signal_ignored, scope::write_oom_score_adj};
 use crate::receipt::Outcome;
 use anyhow::Result;
 use rustix::{
@@ -11,12 +11,12 @@ use rustix::{
     stdio::{dup2_stderr, dup2_stdin, dup2_stdout},
 };
 use signal_hook::{
-    consts::SIGTERM,
+    consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM},
     flag,
     low_level::{emulate_default_handler, raise},
 };
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, Read},
     os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
@@ -25,33 +25,48 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::UNIX_EPOCH,
 };
 use uuid::Uuid;
 
 const MAX_EXIT_BYTES: u64 = 256;
+/// The last Linux signal number.
+const MAX_SIGNAL: i32 = 64;
+/// The parent takes this process name before it records the exit.
+const ENDED_NAME: &str = "cede-ended";
 
 pub fn exit_path(state: &Path, id: Uuid) -> PathBuf {
     state.join(format!("{id}.exit"))
 }
 
-/// How the command ended, as its parent recorded it. Only trust this once the
-/// job's scope is empty: until then the parent may still be writing.
-pub fn read_exit(state: &Path, id: Uuid) -> Option<Outcome> {
+/// How and when the command ended, as its parent recorded it. Only trust this once
+/// that parent is gone. Until then it may still be writing.
+pub fn read_exit(state: &Path, id: Uuid) -> Option<(Outcome, u64)> {
     let file = File::options()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
         .open(exit_path(state, id))
         .ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_EXIT_BYTES {
         return None;
     }
+    let ended_at = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_EXIT_BYTES).read_to_end(&mut bytes).ok()?;
     match serde_json::from_slice(&bytes).ok()? {
-        outcome @ Outcome::Exited { .. } => Some(outcome),
-        outcome @ Outcome::Signaled { signal } if signal > 0 => Some(outcome),
+        Outcome::Signaled { signal } if !(1..=MAX_SIGNAL).contains(&signal) => None,
+        outcome @ (Outcome::Exited { .. } | Outcome::Signaled { .. }) => {
+            Some((outcome, u64::try_from(ended_at.as_millis()).ok()?))
+        }
         _ => None,
     }
+}
+
+/// Whether the command has ended, though its parent may still be busy recording
+/// that on a slow disk.
+pub fn command_ended(parent: u32) -> bool {
+    fs::read_to_string(format!("/proc/{parent}/comm")).is_ok_and(|name| name.trim() == ENDED_NAME)
 }
 
 /// Without a sync, a power cut can leave this empty. That reads as a lost result,
@@ -75,17 +90,30 @@ pub fn run_as_parent(
     oom_score_before: Option<i32>,
     started: impl FnOnce(),
 ) -> io::Result<u8> {
-    // A cancel sends SIGTERM to every process of the job. The parent must outlive
-    // the command to record its exit. The command does not inherit a handler, as it
-    // would an ignored signal.
-    let stop = Arc::new(AtomicBool::new(false));
-    flag::register(SIGTERM, Arc::clone(&stop))?;
+    // A cancel or a Ctrl-C reaches every process of the job. The parent must outlive
+    // the command to record its exit. The command does not inherit a handler, but it
+    // does inherit an ignored signal, so leave those alone.
+    let mut early = Vec::new();
+    for (number, signal) in [
+        (SIGHUP, Signal::HUP),
+        (SIGINT, Signal::INT),
+        (SIGQUIT, Signal::QUIT),
+        (SIGTERM, Signal::TERM),
+    ] {
+        if !signal_ignored(number)? {
+            let seen = Arc::new(AtomicBool::new(false));
+            flag::register(number, Arc::clone(&seen))?;
+            early.push((signal, seen));
+        }
+    }
     let mut child = command.spawn()?;
-    if stop.load(Ordering::Relaxed)
-        && let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw)
-    {
-        // It came before the command existed.
-        let _ = kill_process(pid, Signal::TERM);
+    if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+        // Pass on what came before the command existed.
+        for (signal, seen) in early {
+            if seen.load(Ordering::Relaxed) {
+                let _ = kill_process(pid, signal);
+            }
+        }
     }
     // Frees the copy of the caller's environment.
     drop(command);
@@ -96,16 +124,23 @@ pub fn run_as_parent(
     }
     started();
     let status = child.wait()?;
+    let _ = fs::write("/proc/self/comm", ENDED_NAME);
     let _ = write_exit(exit_file, status);
+    #[cfg(debug_assertions)]
+    if let Some(hold) = std::env::var_os("CEDE_TEST_EXIT_HOLD") {
+        while Path::new(&hold).exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     if let Some(code) = status.code() {
         return Ok(u8::try_from(code).unwrap_or(u8::MAX));
     }
     let signal = status.signal().unwrap_or(SIGTERM);
     // The command has already dumped core if it was going to.
     let _ = set_dumpable_behavior(DumpableBehavior::NotDumpable);
-    if emulate_default_handler(signal).is_err() {
-        let _ = raise(signal);
-    }
+    // This restores the default action first, but skips some signals, such as SIGIO.
+    let _ = emulate_default_handler(signal);
+    let _ = raise(signal);
     Ok(u8::try_from(128 + signal).unwrap_or(u8::MAX))
 }
 

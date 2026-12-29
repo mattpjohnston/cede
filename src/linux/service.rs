@@ -7,7 +7,7 @@ use super::{
     cgroup::{ScopeProbe, probe_scope_in_root},
     current_cgroup_path, hostname, is_scope_empty_for, observe_live_service_binding, prepare,
     runtime::{AdoptedJob, CancelIf, Runtime, RuntimeStatus},
-    save_locked, scope, settle_from_recorded_exit, settle_in_memory,
+    save_locked, scope, settle_from_recorded_exit, settle_if_ended,
     work_group::WorkGroup,
     workload::InspectReply,
 };
@@ -910,11 +910,10 @@ fn build_live_status(
             // A saved workload can finish between the scan and the live snapshot.
             // Treat read or validation failures conservatively.
             match read_receipt_file_if_present(&receipt_path(state, saved.id), saved.id) {
-                Ok(Some(mut receipt)) => (
-                    matches!(receipt.outcome, Outcome::Uncollected)
-                        && !settle_in_memory(state, &mut receipt),
-                    None,
-                ),
+                Ok(Some(mut receipt)) => {
+                    settle_if_ended(state, &mut receipt);
+                    (matches!(receipt.outcome, Outcome::Uncollected), None)
+                }
                 Ok(None) => (false, None),
                 Err(error) => {
                     let detail =
@@ -1396,7 +1395,7 @@ fn check_recovery_in_root(
             bad.error
         );
     }
-    let mut adopted = Vec::new();
+    let (mut adopted, mut settled) = (Vec::new(), Vec::new());
     for (_, path, id) in listing.files {
         let refusal = |reason: &str| {
             anyhow::anyhow!("Receipt file {} {reason} {RECOVERY_HINT}", path.display())
@@ -1434,17 +1433,8 @@ fn check_recovery_in_root(
             }),
             Ok(ScopeProbe::EmptyOrGone) => {
                 // The job ended while no service was there to collect its exit.
-                let settled = settle_from_recorded_exit(state, &mut saved).and_then(|settled| {
-                    if settled {
-                        save_locked(&directory, state, &saved)
-                    } else {
-                        Ok(())
-                    }
-                });
-                if let Err(error) = settled {
-                    crate::stderr::write_line(format_args!(
-                        "cede: Could not save the result of job {id}: {error:#}"
-                    ));
+                if settle_from_recorded_exit(state, &mut saved) {
+                    settled.push(saved);
                 }
             }
             Err(error) => {
@@ -1452,6 +1442,15 @@ fn check_recovery_in_root(
                     "cannot be verified for {scope}. {error:#}"
                 )));
             }
+        }
+    }
+    // Only now, because a bad receipt must stop the start before any file changes.
+    for receipt in settled {
+        if let Err(error) = save_locked(&directory, state, &receipt) {
+            crate::stderr::write_line(format_args!(
+                "cede: Could not save the result of job {}: {error:#}",
+                receipt.id
+            ));
         }
     }
     Ok(adopted)

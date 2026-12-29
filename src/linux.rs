@@ -492,7 +492,7 @@ fn settle_adopted(state: &Path, id: Uuid, peak: Option<PeakUsage>) -> Result<()>
     let Some(mut receipt) = read_receipt_file_if_present(&receipt_path(state, id), id)? else {
         return Ok(());
     };
-    let settled = settle_from_recorded_exit(state, &mut receipt)?;
+    let settled = settle_from_recorded_exit(state, &mut receipt);
     if peak.is_none() && !settled {
         return Ok(());
     }
@@ -502,30 +502,39 @@ fn settle_adopted(state: &Path, id: Uuid, peak: Option<PeakUsage>) -> Result<()>
 
 /// Fill in the exit that the job's parent recorded. Only call this once the job's
 /// scope is empty. Without a record the result stays lost.
-fn settle_from_recorded_exit(state: &Path, receipt: &mut Receipt) -> Result<bool> {
+fn settle_from_recorded_exit(state: &Path, receipt: &mut Receipt) -> bool {
     if !receipt.service || !matches!(receipt.outcome, Outcome::Uncollected) {
-        return Ok(false);
+        return false;
     }
-    let Some(outcome) = job_exit::read_exit(state, receipt.id) else {
-        return Ok(false);
+    let Some((outcome, ended_at_unix_ms)) = job_exit::read_exit(state, receipt.id) else {
+        return false;
     };
     receipt.outcome = outcome;
     receipt.process = None;
-    receipt.recorded_at_unix_ms = now_unix_ms()?.max(receipt.sampled_at_unix_ms);
-    Ok(true)
+    receipt.recorded_at_unix_ms = ended_at_unix_ms.max(receipt.sampled_at_unix_ms);
+    true
 }
 
-/// Show a finished job as finished while no service has updated its receipt yet.
-/// Changes nothing on disk.
-pub fn settle_in_memory(state: &Path, receipt: &mut Receipt) -> bool {
-    matches!(receipt.outcome, Outcome::Uncollected)
+/// Bring an uncollected receipt up to date if its job has ended. Changes nothing on
+/// disk. True means that the result is lost.
+pub fn settle_if_ended(state: &Path, receipt: &mut Receipt) -> bool {
+    let ended = receipt.service
+        && matches!(receipt.outcome, Outcome::Uncollected)
         && is_scope_empty_for(
             receipt.id,
             &receipt.host,
             receipt.uid,
             receipt.boundary.as_ref(),
-        )
-        && settle_from_recorded_exit(state, receipt).unwrap_or(false)
+        );
+    if !ended || settle_from_recorded_exit(state, receipt) {
+        return false;
+    }
+    // A service that saves the final receipt then removes the recorded exit.
+    let path = receipt_path(state, receipt.id);
+    if let Ok(Some(fresh)) = read_receipt_file_if_present(&path, receipt.id) {
+        *receipt = fresh;
+    }
+    matches!(receipt.outcome, Outcome::Uncollected)
 }
 
 pub(super) fn save(state: &Path, receipt: &Receipt) -> Result<()> {
@@ -1156,7 +1165,7 @@ fn status_without_host_memory(state: &Path, recent_limit: Option<usize>) -> Resu
         |_| false,
     );
     scan.settle(recent_limit.unwrap_or(0), |receipt| {
-        settle_in_memory(state, receipt)
+        settle_if_ended(state, receipt);
     });
     Ok(StatusReport::offline(
         host,

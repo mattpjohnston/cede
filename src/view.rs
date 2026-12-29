@@ -366,9 +366,9 @@ impl InspectOutput {
 
 fn adopted_inspect_line(state: WorkloadState) -> &'static str {
     if state == WorkloadState::Running {
-        "Adopted after a service restart. Something from this job is still running, and Cede records its exit status when it finishes, unless something kills the whole job."
+        "Adopted after a service restart. Something from this job is still running, and Cede will record its exit status if it can."
     } else {
-        "Adopted after a service restart. Cede records its exit status when it finishes, unless something kills the whole job."
+        "Adopted after a service restart. Cede will record its exit status if it can."
     }
 }
 
@@ -1325,7 +1325,7 @@ fn fmt_workload_view(
         };
         write!(
             f,
-            "\nAdopted after a service restart. {live}Cede records its exit status when it finishes, unless something kills the whole job."
+            "\nAdopted after a service restart. {live}Cede will record its exit status if it can."
         )?;
     }
     if w.paused == Some(true) {
@@ -2197,7 +2197,7 @@ fn explain_live_uncollected(receipt: &Receipt, view: &LiveInfo) -> (String, Stri
         ),
         WorkloadState::Running if adopted => (
             format!(
-                "Something from this job is still running after a service restart with {req} requested.{pause_note} Cede records its exit status when it finishes, unless something kills the whole job."
+                "Something from this job is still running after a service restart with {req} requested.{pause_note} Cede will record its exit status if it can."
             ),
             if can_cancel {
                 format!(

@@ -76,6 +76,15 @@ pub(super) fn ancestor_identities(peer: (u32, u64)) -> Vec<(u32, u64)> {
     chain
 }
 
+/// Whether this process ignores a signal, which a command it starts would inherit.
+pub fn signal_ignored(signal: i32) -> std::io::Result<bool> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let mask = status.lines().find_map(|l| l.strip_prefix("SigIgn:"));
+    Ok(mask
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask & (1 << (signal - 1)) != 0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
