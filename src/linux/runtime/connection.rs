@@ -1139,9 +1139,6 @@ pub(super) fn watch_running_job(
             let empty = if matches!(cgroup.is_empty(), Ok(true)) {
                 true
             } else if Instant::now() >= deadline {
-                if !exit_sent && ended.is_none() {
-                    ended = job_exit::exit_from_name(child.id());
-                }
                 if cgroup
                     .kill_and_wait_empty(|note: &str| {
                         crate::stderr::write_line(format_args!("{note}"));
@@ -1167,6 +1164,8 @@ pub(super) fn watch_running_job(
                     .send(OwnerMessage::ScopeTornDown(job_id))
                     .map_err(|_| WatchError::SchedulerStopped)?;
                 if !exit_sent {
+                    // A killed parent keeps its name until this collects it.
+                    ended = ended.or_else(|| job_exit::exit_from_name(child.id()));
                     let status = child.wait().ok();
                     let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                     report(
