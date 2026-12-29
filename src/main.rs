@@ -293,14 +293,14 @@ fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
             };
             return Ok(with_scope_check(state, id, refreshed, live));
         }
-        anyhow::bail!("Cede cannot read this receipt. Check the ID and state directory.");
     }
     #[cfg(not(target_os = "linux"))]
-    {
-        let receipt = read_receipt_if_present(state, id)?
-            .context("Cede cannot read this receipt. Check the ID and state directory.")?;
-        Ok(InspectOutput::from_receipt(receipt, None))
+    if let Some(receipt) = read_receipt_if_present(state, id)? {
+        return Ok(InspectOutput::from_receipt(receipt, None));
     }
+    anyhow::bail!(
+        "Cede found no receipt for this ID. Check the ID and state directory. A job that was waiting when the service stopped may never have started. Run cede status to check for live jobs, and check what the command could have changed before you retry."
+    );
 }
 
 fn execute_guard() -> Result<u8> {

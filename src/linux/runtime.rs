@@ -36,7 +36,7 @@ use std::{
     fs::File,
     num::NonZeroU64,
     os::fd::OwnedFd,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -357,11 +357,13 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn start(
-        state_dir: PathBuf,
+        state_dir: &Path,
+        state_dev: u64,
         adopted: Vec<AdoptedJob>,
         slot: Option<File>,
         max_running: usize,
     ) -> Result<Self> {
+        let state_dir = state_dir.to_owned();
         let host = hostname()?;
         let uid = getuid().as_raw();
         for job in &adopted {
@@ -384,7 +386,7 @@ impl Runtime {
         let sampler_owner_tx = owner_tx.clone();
         let sampler_health = Arc::clone(&health);
         let sampler_dir = state_dir.clone();
-        let disk_prober = Arc::new(DiskProber::new());
+        let disk_prober = Arc::new(DiskProber::new(Some(state_dev)));
         let sampler_prober = Arc::clone(&disk_prober);
         let vm_cache = Arc::new(Mutex::new(super::host_memory::VmSizeCache::new()));
         let sampler_vm_cache = Arc::clone(&vm_cache);

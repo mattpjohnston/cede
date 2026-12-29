@@ -113,7 +113,7 @@ pub struct HostChecks {
 impl HostChecks {
     #[cfg(target_os = "linux")]
     pub fn from_observation(obs: &crate::linux::host::HostObservation) -> Self {
-        let disk = obs.state_disk.as_ref().ok();
+        let disk = obs.state_disk;
         Self {
             memory_pressure_avg10: obs.mem_pressure.as_ref().ok().map(|&b| PressurePct(b)),
             memory_pressure_error: obs.mem_pressure.as_ref().err().cloned(),
@@ -121,8 +121,8 @@ impl HostChecks {
             disk_pressure_error: obs.io_pressure.as_ref().err().cloned(),
             state_disk_available_bytes: disk.map(|s| s.available_bytes),
             state_disk_total_bytes: disk.map(|s| s.total_bytes),
-            state_disk_floor_bytes: disk.map(|s| s.floor_bytes()),
-            state_disk_error: obs.state_disk.as_ref().err().cloned(),
+            state_disk_floor_bytes: disk.map(cede::DiskSpace::floor_bytes),
+            state_disk_error: obs.state_disk_error.clone(),
         }
     }
 
@@ -164,15 +164,24 @@ impl HostChecks {
             self.state_disk_available_bytes,
             self.state_disk_total_bytes,
             self.state_disk_floor_bytes,
+            self.state_disk_error.as_deref(),
         ) {
-            (Some(a), Some(t), Some(fl)) if include_readable => writeln!(
+            (Some(a), Some(t), Some(fl), Some(error)) => writeln!(
+                f,
+                "Free disk space on the state directory filesystem could not be read. {} The last reading was {} of {} with a {} floor.",
+                sanitize_terminal_text(error),
+                format_bytes(a),
+                format_bytes(t),
+                format_bytes(fl)
+            ),
+            (Some(a), Some(t), Some(fl), None) if include_readable => writeln!(
                 f,
                 "Free disk space on the state directory filesystem is {} of {} with a {} floor.",
                 format_bytes(a),
                 format_bytes(t),
                 format_bytes(fl)
             ),
-            (Some(_), Some(_), Some(_)) => Ok(()),
+            (Some(_), Some(_), Some(_), None) => Ok(()),
             _ => writeln!(
                 f,
                 "Free disk space on the state directory filesystem could not be read. {} Cede {carry} on without that hold.",

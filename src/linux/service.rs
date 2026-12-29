@@ -1488,13 +1488,13 @@ pub fn serve(state: &Path, max_running: usize) -> Result<u8> {
 
 fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, ServeError> {
     let term = SigTermGuard::install().map_err(ServeError::Transient)?;
-    prepare(state).map_err(classify_io_error)?;
+    let state_dev = prepare(state).map_err(classify_io_error)?;
     let (_owner, slot) = claim_locks(state)?;
     memory().map_err(ServeError::Transient)?;
     let (service_cgroup, service_limits) = read_cgroup_limits().map_err(ServeError::Transient)?;
     if !scope::can_preserve_limits_for_new_scope(&service_cgroup, &service_limits) {
         return Err(ServeError::Permanent(anyhow::anyhow!(
-            "The service cgroup {service_cgroup} has its own memory limit, which sibling job scopes would leave behind. Put MemoryMax and MemorySwapMax=0 on a systemd user slice instead: run 'systemctl --user set-property --runtime app-cede.slice MemoryMax=128M MemorySwapMax=0' and start cede serve inside 'systemd-run --user --scope --collect --slice=app-cede.slice -- cede serve'."
+            "The service cgroup {service_cgroup} has its own memory limit, which sibling job scopes would leave behind. Start the service in a new systemd user slice with a memory limit sized for its jobs. See 'Try the Linux service' in the Cede README."
         )));
     }
     let (adopted, initial_slot) = check_recovery(state, &service_cgroup, slot)?;
@@ -1505,7 +1505,7 @@ fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, Serv
     let token = write_owner_token(state).map_err(ServeError::Transient)?;
     let sock_path = state.join(SOCKET);
     let listener = bind_service_socket(&sock_path, max_running)?;
-    let runtime = Runtime::start(state.to_owned(), adopted, initial_slot, max_running)
+    let runtime = Runtime::start(state, state_dev, adopted, initial_slot, max_running)
         .map_err(ServeError::Transient)?;
     let service = Arc::new(ServiceState {
         dir: state.to_owned(),

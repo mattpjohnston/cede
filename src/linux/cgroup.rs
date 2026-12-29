@@ -60,7 +60,7 @@ fn shared_limit(ancestor: &AncestorLimit) -> Termination {
 struct AncestorLimit {
     path: String,
     dir: PathBuf,
-    base_local_oom: u64,
+    base_local_oom: Option<u64>,
 }
 
 /// Tracks live `memory.events` and `memory.events.local` peak counters.
@@ -243,8 +243,9 @@ impl JobCgroup {
     fn ancestor_oom_hits(&self) -> Option<Vec<&AncestorLimit>> {
         let mut hits = Vec::new();
         for ancestor in &self.ancestors {
+            let baseline = ancestor.base_local_oom?;
             let text = fs::read_to_string(ancestor.dir.join("memory.events.local")).ok()?;
-            if parse_memory_events(&text)?.oom > ancestor.base_local_oom {
+            if parse_memory_events(&text)?.oom > baseline {
                 hits.push(ancestor);
             }
         }
@@ -575,15 +576,21 @@ fn snapshot_ancestors(root: &Path, leaf: &Path) -> Vec<AncestorLimit> {
         } else {
             break;
         };
-        if let Ok(text) = fs::read_to_string(dir.join("memory.events.local"))
-            && let Some(counts) = parse_memory_events(&text)
+        let events = dir.join("memory.events.local");
+        // The host root has no memory limit or local events. A delegated root can have both.
+        if dir == root
+            && matches!(events.try_exists(), Ok(false))
+            && matches!(dir.join("memory.max").try_exists(), Ok(false))
         {
-            ancestors.push(AncestorLimit {
-                path,
-                dir: dir.to_path_buf(),
-                base_local_oom: counts.oom,
-            });
+            break;
         }
+        ancestors.push(AncestorLimit {
+            path,
+            dir: dir.to_path_buf(),
+            base_local_oom: fs::read_to_string(events)
+                .ok()
+                .and_then(|text| parse_memory_events(&text).map(|counts| counts.oom)),
+        });
         if dir == root {
             break;
         }
@@ -928,6 +935,17 @@ mod tests {
             Some(memory.clone())
         );
         assert_eq!(refine(&cgroup, unique), memory);
+
+        // The ancestor was unreadable when the scope was opened.
+        fs::write(leaf.join("memory.events"), zero).unwrap();
+        fs::write(leaf.join("memory.events.local"), zero).unwrap();
+        let cgroup = JobCgroup::open_at(root.path(), &cgroup.path).unwrap();
+        let mut watch = MemoryWatch::new(&cgroup);
+        fs::write(leaf.join("memory.events.local"), own_limit).unwrap();
+        assert_eq!(
+            cgroup.classify_memory_termination(&mut watch, &sig9),
+            Some(memory)
+        );
     }
 
     #[test]

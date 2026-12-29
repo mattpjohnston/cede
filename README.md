@@ -84,9 +84,10 @@ permissions while waiting.
 includes live service workloads and adds up to 256 newest unresolved saved
 receipts within the 2 MiB service reply limit. When Cede shortens the list,
 `status` says how many unresolved receipts it left out and sets
-`omitted_unresolved_receipts` in JSON. On Linux, `status` also prints a brief
-read-only host memory summary after Cede's workloads and includes raw byte
-counts under `host_memory` in `status --json`. That pass shows Cede service
+`omitted_unresolved_receipts` in JSON. The scan caps retained file data at
+4 MiB for unresolved receipts and 4 MiB for recent resolved receipts. On Linux,
+`status` also prints a read-only host memory summary after Cede's workloads and
+includes raw byte counts under `host_memory` in `status --json`. That pass shows Cede service
 jobs, notes that direct runs are counted in the group they run in, lists
 running libvirt virtual machines under `/machine.slice` with their full size,
 use so far, and held-back memory, rolls other
@@ -230,12 +231,14 @@ See [Security and recovery](docs/SECURITY.md).
 By default, the client waits for the command and records its exit. With
 `--service`, a separate process does that work. Put the memory limit on a
 disposable systemd user slice rather than on the service scope itself, because
-every service job runs in a sibling scope under that slice. Keep this shell
-open while trying the service.
+every service job runs in a sibling scope under that slice. Use a fresh slice
+and choose a limit that fits your jobs. This example uses 128 MiB for a
+disposable job. Keep this shell open while trying the service.
 
 ```sh
-slice="app-cede-try-$$.slice"
-systemctl --user set-property --runtime "$slice" MemoryMax=128M MemorySwapMax=0
+slice_id=$(tr -d '-' </proc/sys/kernel/random/uuid) &&
+slice="app-cede-try_$slice_id.slice" &&
+systemctl --user set-property --runtime "$slice" MemoryMax=128M MemorySwapMax=0 &&
 systemd-run --user --scope --collect --slice="$slice" -- bash
 export XDG_STATE_HOME="$(mktemp -d)"
 ./target/debug/cede serve &
@@ -344,7 +347,7 @@ scripts/measure-responsiveness --window-sec 15 --need-mib 256 --limit-mib 512 --
 ## Development
 
 Install Rust with rustup, Bash and ShellCheck. The Linux checks also
-need jq and a systemd user session.
+need jq, Python 3 and a systemd user session.
 
 ```sh
 scripts/check
