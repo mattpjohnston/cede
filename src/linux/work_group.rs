@@ -1,6 +1,6 @@
 use super::{meminfo_bytes, parse_cgroup_limit_file, read_limits_for_cgroup_path};
 use crate::{receipt::GroupLimit, view::WorkGroupReport};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     fs,
     num::NonZeroU64,
@@ -14,6 +14,13 @@ pub(super) struct WorkGroup {
     cgroup: String,
     owner_max: Option<NonZeroU64>,
     configured: Mutex<(u64, u64)>,
+}
+
+/// Limits that cgroupfs confirmed. `groups` starts with the work group itself.
+pub(super) struct VerifiedLimits {
+    memory_max_bytes: u64,
+    pub(super) swap_max_bytes: u64,
+    pub(super) groups: Vec<GroupLimit>,
 }
 
 impl WorkGroup {
@@ -46,7 +53,7 @@ impl WorkGroup {
             owner_max,
             configured: Mutex::default(),
         };
-        group.apply(group.desired_limits()?, true)?;
+        group.apply(group.desired_limits()?)?;
         Ok(group)
     }
 
@@ -85,7 +92,7 @@ impl WorkGroup {
         Ok(())
     }
 
-    fn apply(&self, wanted: (u64, u64), start: bool) -> Result<Vec<GroupLimit>> {
+    fn apply(&self, wanted: (u64, u64)) -> Result<VerifiedLimits> {
         // Publish the new ceiling only after systemd and cgroupfs agree.
         self.systemctl(
             "set-property",
@@ -95,13 +102,11 @@ impl WorkGroup {
                 &format!("MemorySwapMax={}", wanted.1),
             ],
         )?;
-        if start {
-            self.systemctl("start", &[], &[])?;
-        }
-        let (report, limits) = self.read_limits(wanted)?;
+        self.systemctl("start", &[], &[])?;
+        let limits = self.read_limits(wanted)?;
         ensure!(
-            (report.memory_max_bytes, report.memory_swap_max_bytes) == wanted,
-            "Systemd did not apply the requested limits to {}. Nothing started.",
+            (limits.memory_max_bytes, limits.swap_max_bytes) == wanted,
+            "Systemd did not apply the requested limits to {}.",
             self.slice
         );
         *self
@@ -111,55 +116,83 @@ impl WorkGroup {
         Ok(limits)
     }
 
-    pub(super) fn sample_limits(&self) -> Result<Vec<GroupLimit>> {
-        let wanted = self.desired_limits()?;
-        let configured = *self
+    fn configured(&self) -> (u64, u64) {
+        *self
             .configured
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if configured == wanted {
-            self.read_limits(configured).map(|(_, limits)| limits)
-        } else {
-            self.apply(wanted, false)
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Read the limits before a job starts. If the computer's memory changed, or
+    /// someone stopped the group or loosened its limits, set the group up again.
+    /// This can run `systemctl`, so status and doctor must not call it.
+    pub(super) fn ensure_limits(&self) -> Result<VerifiedLimits> {
+        let wanted = self.desired_limits()?;
+        if self.configured() == wanted
+            && let Ok(limits) = self.read_limits(wanted)
+        {
+            return Ok(limits);
+        }
+        self.apply(wanted)
+            .map_err(|error| anyhow!("{error:#} Nothing started."))
+    }
+
+    /// Read the limits without changing anything.
+    pub(super) fn verified_limits(&self) -> Result<VerifiedLimits> {
+        self.read_limits(self.configured())
+            .map_err(|error| anyhow!("{error:#} Nothing started."))
+    }
+
+    /// What status and doctor show, also when the limits are gone.
+    pub(super) fn report(&self) -> (WorkGroupReport, Vec<GroupLimit>) {
+        let mut report = WorkGroupReport {
+            cgroup: self.cgroup.clone(),
+            memory_max_bytes: None,
+            memory_swap_max_bytes: None,
+            error: None,
+        };
+        match self.read_limits(self.configured()) {
+            Ok(limits) => {
+                report.memory_max_bytes = Some(limits.memory_max_bytes);
+                report.memory_swap_max_bytes = Some(limits.swap_max_bytes);
+                (report, limits.groups)
+            }
+            Err(error) => {
+                report.error = Some(format!("{error:#}"));
+                let groups = read_limits_for_cgroup_path(&self.cgroup).unwrap_or_default();
+                (report, groups)
+            }
         }
     }
 
-    pub(super) fn observe(&self) -> Result<(WorkGroupReport, Vec<GroupLimit>)> {
-        let configured = *self
-            .configured
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.read_limits(configured)
-    }
-
-    fn read_limits(&self, configured: (u64, u64)) -> Result<(WorkGroupReport, Vec<GroupLimit>)> {
-        let limits = read_limits_for_cgroup_path(&self.cgroup)?;
-        let max = limits
+    fn read_limits(&self, configured: (u64, u64)) -> Result<VerifiedLimits> {
+        let directory = Path::new("/sys/fs/cgroup").join(self.cgroup.trim_start_matches('/'));
+        ensure!(
+            directory.is_dir(),
+            "The work group {} is stopped.",
+            self.cgroup
+        );
+        let groups = read_limits_for_cgroup_path(&self.cgroup)?;
+        let max = groups
             .first()
             .filter(|g| g.path == self.cgroup)
             .and_then(|g| g.max_bytes);
-        let swap_path = Path::new("/sys/fs/cgroup")
-            .join(self.cgroup.trim_start_matches('/'))
-            .join("memory.swap.max");
-        let swap = parse_cgroup_limit_file(&swap_path)?;
-        let (Some(memory_max_bytes), Some(memory_swap_max_bytes)) = (max, swap) else {
+        let swap = parse_cgroup_limit_file(&directory.join("memory.swap.max"))?;
+        let (Some(memory_max_bytes), Some(swap_max_bytes)) = (max, swap) else {
             anyhow::bail!(
-                "Cannot verify the work group memory and swap limits on {}. Nothing started.",
+                "The work group {} has no memory limit or no swap limit.",
                 self.cgroup
             );
         };
         ensure!(
-            memory_max_bytes <= configured.0 && memory_swap_max_bytes <= configured.1,
-            "The work group limits loosened on {}. Nothing started.",
+            memory_max_bytes <= configured.0 && swap_max_bytes <= configured.1,
+            "The limits of the work group {} were raised.",
             self.cgroup
         );
-        Ok((
-            WorkGroupReport {
-                cgroup: self.cgroup.clone(),
-                memory_max_bytes,
-                memory_swap_max_bytes,
-            },
-            limits,
-        ))
+        Ok(VerifiedLimits {
+            memory_max_bytes,
+            swap_max_bytes,
+            groups,
+        })
     }
 }

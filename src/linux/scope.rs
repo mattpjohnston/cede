@@ -554,8 +554,12 @@ pub(super) fn check_can_create_scope(
 ) -> Result<String> {
     let uid = getuid().as_raw();
     let (caller_cgroup, caller_limits, swap_max) = if let Some(group) = work_group {
-        let (report, limits) = group.observe()?;
-        (report.cgroup, limits, Some(report.memory_swap_max_bytes))
+        let limits = group.ensure_limits()?;
+        (
+            group.cgroup().to_owned(),
+            limits.groups,
+            Some(limits.swap_max_bytes),
+        )
     } else {
         let (cgroup, limits) = read_cgroup_limits()?;
         (cgroup, limits, None)

@@ -16,7 +16,8 @@ Cede sets runtime `MemoryMax` to total RAM minus the host reserve and
 pages. `cede serve --max-memory-mib N` can lower the RAM cap. On the next
 admission sample after a change in total RAM or swap, Cede updates the caps.
 It verifies the settings in cgroupfs and refuses to launch if it cannot verify
-them. The hard caps are a backstop. Admission still checks free memory and all
+them. If someone stops the group or loosens its limits, `status` and `doctor` say
+so, and Cede sets the group up again before the next job starts. The hard caps are a backstop. Admission still checks free memory and all
 bounded ancestors. With `--limit-mib`, the job scope also sets its own
 `MemoryMax` and `MemorySwapMax=0`. Otherwise it inherits the work group's
 limits. A caller's memory limits must remain in force in either case.
@@ -237,8 +238,7 @@ and the service compares both with `/proc`. If they differ, the client exited,
 moved or lost its process ID to another process, and Cede refuses the request.
 Once verified, the service resolves any active parent job once and refuses
 admission if that parent exits or is stopping before the child is admitted.
-Every service job runs in its own transient scope under the service's nearest
-slice, with `MemoryMax` and `MemorySwapMax=0` when `--limit-mib` is set or
+Every service job runs in its own transient scope under the work group, with `MemoryMax` and `MemorySwapMax=0` when `--limit-mib` is set or
 without its own memory limit otherwise. Every cgroup above the client with a
 finite `memory.max` or `memory.high` must also be above the command.
 Otherwise the command would escape a limit, so Cede refuses it. Cede checks

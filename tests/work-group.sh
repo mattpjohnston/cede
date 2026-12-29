@@ -70,6 +70,8 @@ ready
 "$bin" status --json >"$state/before.json"
 guard=$(pgrep -P "$owner" -f 'cede __guard$')
 test "$(<"/sys/fs/cgroup$group/memory.max")" = 33554432
+# With free swap, Linux would swap the job out instead of stopping it.
+systemctl --user set-property --runtime "${group##*/}" MemorySwapMax=0
 rc=0
 "$bin" run --service --need-mib 4 -- sh -c 'sleep 5 & exec python3 -c "buf = bytearray(48 << 20)"' 2>"$state/oom.err" || rc=$?
 if [[ $rc != 137 ]]; then cat "$state/oom.err" >&2; exit 1; fi
@@ -85,8 +87,26 @@ test "$(pgrep -P "$owner" -f 'cede __guard$')" = "$guard"
   .service_state == "running" and .guard.running and .guard == $before[0].guard and .total_reserved_bytes == 0
 ' >/dev/null
 "$bin" run --service --need-mib 4 -- true
-systemctl --user set-property --runtime "${group##*/}" MemorySwapMax=infinity
-if "$bin" run --service --need-mib 4 -- touch "$state/unexpected" 2>"$state/loosened.err"; then exit 1; fi
-grep -F 'Cannot verify the work group memory and swap limits' "$state/loosened.err" >/dev/null
-test ! -e "$state/unexpected"
 echo 'PASS: the work group stopped a job at its memory limit while the service and guard carried on'
+
+# Status and doctor say so when someone loosens or stops the group. The next job
+# gets the limits back before it starts.
+for change in 'set-property --runtime' stop; do
+  # shellcheck disable=SC2086 # The verb and its option are two words.
+  case $change in
+    stop) systemctl --user stop "${group##*/}"; want='is stopped' ;;
+    *) systemctl --user $change "${group##*/}" MemoryMax=infinity MemorySwapMax=infinity; want='has no memory limit' ;;
+  esac
+  "$bin" status --json | jq -e --arg want "$want" '
+    .service_state == "running" and .stale == false
+    and (.work_group.error | contains($want)) and .work_group.memory_max_bytes == null
+  ' >/dev/null
+  "$bin" status | grep -F "$want" >/dev/null
+  "$bin" doctor --json | jq -e --arg want "$want" '.work_group.error | contains($want)' >/dev/null
+  # shellcheck disable=SC2016 # The job shell expands this.
+  "$bin" run --service --need-mib 4 -- sh -c 'cat "/sys/fs/cgroup$1/memory.max" "/sys/fs/cgroup$1/memory.swap.max"' _ "$group" >"$state/restored"
+  test "$(head -n 1 "$state/restored")" = 33554432
+  test "$(tail -n 1 "$state/restored")" != max
+  "$bin" status --json | jq -e '.work_group.memory_max_bytes == 33554432 and (.work_group | has("error") | not)' >/dev/null
+done
+echo 'PASS: status reported a stopped or loosened work group and the next job got its limits back'

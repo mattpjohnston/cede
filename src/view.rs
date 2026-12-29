@@ -657,18 +657,28 @@ pub struct HostMemoryVm {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct WorkGroupReport {
     pub cgroup: String,
-    pub memory_max_bytes: u64,
-    pub memory_swap_max_bytes: u64,
+    pub memory_max_bytes: Option<u64>,
+    pub memory_swap_max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl fmt::Display for WorkGroupReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(error) = &self.error {
+            return write!(
+                f,
+                "{} Cede sets its limits again before it starts another job.",
+                error.escape_default()
+            );
+        }
+        let size = |bytes: Option<u64>| bytes.map_or("an unknown amount".to_owned(), format_bytes);
         write!(
             f,
             "The Cede work group {} can use up to {} of RAM and {} of swap. Parent limits still apply.",
             self.cgroup.escape_default(),
-            format_bytes(self.memory_max_bytes),
-            format_bytes(self.memory_swap_max_bytes)
+            size(self.memory_max_bytes),
+            size(self.memory_swap_max_bytes)
         )
     }
 }

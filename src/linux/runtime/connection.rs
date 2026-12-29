@@ -188,10 +188,10 @@ fn prepare_scope_for_job(
         )
     })?;
     let swap_max = work_group
-        .map(WorkGroup::observe)
+        .map(WorkGroup::verified_limits)
         .transpose()
         .map_err(|error| PrepareFailure::Launch(format!("{error:#}")))?
-        .map(|(report, _)| report.memory_swap_max_bytes);
+        .map(|limits| limits.swap_max_bytes);
     let prep = scope::prepare(
         state_dir,
         uuid,

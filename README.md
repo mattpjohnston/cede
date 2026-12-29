@@ -124,8 +124,8 @@ IDs.
   missing or invalid receipt on `inspect` or `explain`, or `doctor` when the
   Linux memory controller is not ready. For `cede serve`, exit `1` covers
   failures that a restart may fix: an active direct `cede run`, a missing
-  memory controller or finite `memory.max` limit, a saved job that Cede cannot
-  check, a failure to set up files, sockets, signals or threads, or a fatal
+  memory controller, a work group whose limits Cede cannot set and check, a
+  saved job that Cede cannot check, a failure to set up files, sockets, signals or threads, or a fatal
   error while running.
 - `2`: Invalid CLI arguments, such as `--need-mib 0`, `--limit-mib 0`,
   `--max-running` outside `1` to `64`, `--wait` with a nonzero duration without
@@ -142,9 +142,8 @@ IDs.
   matching systemd `RestartPreventExitStatus=78`. This covers missing
   `XDG_STATE_HOME` and home directory, running `cede serve` outside Linux, bad
   state directory ownership or mode other than `0700`, a lock file that Cede may
-  not open, another `cede serve` holding `owner.lock`, a service cgroup with its own memory limit instead of a
-  bounded slice, a non-socket at `owner.sock`, and a socket path over the Linux
-  Unix socket limit.
+  not open, another `cede serve` holding `owner.lock`, a non-socket at
+  `owner.sock`, and a socket path over the Linux Unix socket limit.
 - Child exit code (`0` to `255`) or `128 + signal`: The command started and
   finished with that status or signal. Retry with a higher `--limit-mib` only
   when `termination.cause` is `job_limit`.
@@ -232,7 +231,8 @@ Start `cede serve` in a user session. It creates a work group for jobs inside
 its parent slice. The service and guard run outside the work group. Cede sets a
 hard limit of total RAM minus its host reserve and lets jobs use at most half
 the machine's swap. Free memory and any tighter parent limit still govern
-admission. Use `cede serve --max-memory-mib N` to lower the RAM cap.
+admission. Use `cede serve --max-memory-mib N` to lower the RAM cap. If jobs from
+an earlier service still use more than a lower cap, Linux may stop them.
 
 To try a second service with its own state and work group, use a disposable slice.
 

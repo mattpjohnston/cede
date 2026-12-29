@@ -894,7 +894,7 @@ fn handle_control(payload: &[u8], service: &ServiceState) -> ControlReply {
                 .runtime
                 .work_group
                 .as_ref()
-                .and_then(|group| group.observe().ok().map(|(report, _)| report)),
+                .map(|group| group.report().0),
         },
         ControlRequest::Status { token } => {
             build_live_status(&service.dir, &ctx, token_matches(token.as_deref()), || {
@@ -905,7 +905,7 @@ fn handle_control(payload: &[u8], service: &ServiceState) -> ControlReply {
                     .work_group
                     .as_ref()
                     .context("The service has no work group.")?
-                    .observe()?;
+                    .report();
                 let binding_limit = observe_live_service_binding(
                     &enforced_limits,
                     snap.total_reserved,

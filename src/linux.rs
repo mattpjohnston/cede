@@ -443,7 +443,12 @@ fn memory_with_cgroup_for_service(
     };
     let mut vm_sizes = lock_vm_sizes(vm_cache).clone();
     let sample = sample_memory(
-        || Ok((work_group.cgroup().to_owned(), work_group.sample_limits()?)),
+        || {
+            Ok((
+                work_group.cgroup().to_owned(),
+                work_group.ensure_limits()?.groups,
+            ))
+        },
         Some(&mut vm_sizes),
     );
     *lock_vm_sizes(vm_cache) = vm_sizes;
