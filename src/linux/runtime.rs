@@ -101,6 +101,7 @@ pub(super) enum JobCommand {
         parent_cgroup: Option<String>,
     },
     AbortScope,
+    InterruptLaunch,
     SaveReceipt {
         phase: SavePhase,
         receipt: Box<Receipt>,

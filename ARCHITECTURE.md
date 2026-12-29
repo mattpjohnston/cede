@@ -308,7 +308,11 @@ any processes that remain in the job's cgroup. The job thread then waits a fixed
 submitted in sibling scopes and cancels any queued jobs it submitted. The same
 cgroup teardown runs when a job's first process exits while other processes
 remain in its cgroup. By default, a client disconnect does not stop a running
-job, and stopping the service leaves running scopes intact. When a client
+job, and stopping the service leaves running scopes intact. A stop that is under
+way is finished first, so that a job which ignores `SIGTERM` does not outlive its
+cancel. After 10 seconds the service leaves a job that still has a live process to
+the next service. If the command itself had ended, its exit code is then lost. Once
+the scope is empty, the service stays until the result is saved. When a client
 passes `--stop-on-disconnect` with `--service`, the existing connection thread
 watches the client Unix socket for `POLLHUP` or `POLLERR` with no heartbeat,
 signal protocol, or extra thread. If the socket closes while the job is queued,
@@ -318,13 +322,19 @@ or starting before launch, Cede aborts the scope without starting the command
 and records `launch_failed` with `stopped_on_disconnect: true`. Once the
 service releases launch to the scope helper, a very short command can still run
 if its client dies during startup. The service then tears the scope down and
-records the actual exit or signal instead of claiming nothing started. If the socket
+records the actual exit or signal instead of claiming nothing started. The helper
+can hang at that point, for example when the program is on a dead network mount.
+`cede cancel`, a lost client or a service stop ends the service's wait for it
+after one more second. The job then counts as running, so the usual teardown or
+adoption applies. If the socket
 closes while the job is running or paused by the memory guard, Cede thaws the
 scope if needed, rechecks whether the command already exited on its own, and
 otherwise runs the same single `SIGTERM` round, 2 second grace period, and
 `cgroup.kill` teardown on the job and any descendants it submitted. Cede never
 records a command that exits by itself before `SIGTERM` as stopped on
-disconnect. Schema 3 receipts record optional `stopped_on_disconnect: true` and
+disconnect. If the command ends by itself and its client goes away before the last
+receipt is saved, Cede still stops the jobs it submitted. After that, a lost
+client changes nothing. Schema 3 receipts record optional `stopped_on_disconnect: true` and
 leave `termination` empty unless a kernel memory kill or guard stop happened,
 so older builds still read the receipt without a new enum value. The receipt
 records the first process's exit result, and Cede saves the final receipt and
