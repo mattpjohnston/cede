@@ -306,8 +306,9 @@ cgroup teardown runs when a job's first process exits while other processes
 remain in its cgroup. By default, a client disconnect does not stop a running
 job, and stopping the service leaves running scopes intact. A stop that is under
 way is finished first, so that a job which ignores `SIGTERM` does not outlive its
-cancel. After 10 seconds the service leaves a job that is still running to the next
-service, but never a job whose result it still has to save. When a client
+cancel. After 10 seconds the service leaves a job that still has a live process to
+the next service. If the command itself had ended, its exit code is then lost. Once
+the scope is empty, the service stays until the result is saved. When a client
 passes `--stop-on-disconnect` with `--service`, the existing connection thread
 watches the client Unix socket for `POLLHUP` or `POLLERR` with no heartbeat,
 signal protocol, or extra thread. If the socket closes while the job is queued,

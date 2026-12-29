@@ -3247,9 +3247,10 @@ fn stopping_service_waits_for_a_job_that_is_being_stopped() {
     d.cancel(1, 1, 1_200);
     let fx = d.step(Event::ServiceStopRequested);
     assert!(!fx.contains(&Effect::ExitService) && no_teardown(&fx, 2));
-    // Only the live scope may be left after a long wait, never a result to save.
+    // After a long wait, a live process may be left but never a result to save.
     assert!(d.st.can_leave_jobs());
     d.exited(1);
+    assert!(d.st.can_leave_jobs(), "a child can hang in the kernel");
     d.torn_down(1);
     assert!(!d.st.can_leave_jobs());
     let fx = d.save_ok(1, SavePhase::Final);
