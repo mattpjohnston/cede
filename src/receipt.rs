@@ -228,6 +228,7 @@ pub fn read_regular_receipt_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+#[cfg(target_os = "linux")]
 pub fn read_receipt_file_if_present(path: &Path, id: Uuid) -> Result<Option<Receipt>> {
     Ok(read_sized_receipt(path, id)?.map(|(receipt, _)| receipt))
 }
@@ -735,18 +736,20 @@ impl HoldRecord {
                 target: DiskTarget::WorkingDir,
                 ..
             } => "free disk space on the working directory filesystem",
-            Self::Pacing => "the post-hold start gap",
+            Self::Pacing => "its turn to start",
         }
     }
     pub fn sentence(&self, live: bool) -> String {
         let verb = if live { "is" } else { "was" };
         let are = if live { "are" } else { "were" };
+        // A saved pause may be over by the time someone reads this.
+        let run = if live { "Run" } else { "If still paused, run" };
         match self {
             Self::Paused {
                 since_unix_ms: Some(ts),
                 ..
             } => format!(
-                "New jobs {are} paused since {}. Run cede resume to allow new jobs.",
+                "New jobs {are} paused since {}. {run} cede resume to allow new jobs.",
                 format_timestamp(*ts, now_unix_ms().ok())
             ),
             Self::Paused { error, .. } => {
@@ -754,7 +757,7 @@ impl HoldRecord {
                     .as_deref()
                     .map_or(String::new(), |e| format!(" {}", sanitize_terminal_text(e)));
                 format!(
-                    "New jobs {are} paused because the pause file could not be read.{d} Run cede resume to clear it and allow new jobs."
+                    "New jobs {are} paused because the pause file could not be read.{d} {run} cede resume to clear it and allow new jobs."
                 )
             }
             Self::MemoryGuard if live => {
@@ -814,7 +817,9 @@ impl HoldRecord {
     }
     pub fn advice(&self) -> &'static str {
         match self {
-            Self::Paused { .. } => "Run cede resume to allow new jobs, then submit a new request.",
+            Self::Paused { .. } => {
+                "Run cede status to check for a pause, then submit a new request."
+            }
             Self::MemoryGuard => "Wait for paused jobs to resume, then submit a new request.",
             Self::MemoryPressure(_) => {
                 "Wait for host memory pressure to fall, then submit a new request."
@@ -2299,8 +2304,20 @@ impl Receipt {
         None
     }
 
+    /// Lines for stderr once a started command has ended.
     #[cfg(target_os = "linux")]
-    pub fn format_termination_notice(&self) -> Option<String> {
+    pub fn format_end_notice(&self) -> Option<String> {
+        let mut notice = self.format_termination_notice();
+        if matches!(self.outcome, Outcome::Exited { code: 75 }) {
+            // Cede also exits 75 when it refuses a request, so say which this was.
+            let before = notice.map_or(String::new(), |notice| notice + "\n");
+            notice = Some(before + "cede: The command ran and exited 75 itself.");
+        }
+        notice
+    }
+
+    #[cfg(target_os = "linux")]
+    fn format_termination_notice(&self) -> Option<String> {
         if self.guard.is_some_and(|g| g.stopped) {
             return Some(
                 "cede: The memory guard sent SIGKILL to this job because the PC was still short of memory after pausing it. Files may have changed. Check what changed, then run it again when the PC is less busy."

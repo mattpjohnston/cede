@@ -2,8 +2,8 @@
 #[cfg(test)]
 use super::cleanup::CleanupTestConfig;
 use super::{
-    AdoptedJob, ControlAction, DiskTarget, JobCommand, OwnerMessage, RuntimeHealth, SamplerMessage,
-    ScopeTarget, StartupAdoption, boottime_nanos,
+    AdoptedJob, CancelIf, ControlAction, DiskTarget, JobCommand, OwnerMessage, RuntimeHealth,
+    SamplerMessage, ScopeTarget, StartupAdoption, boottime_nanos,
     cleanup::spawn_detached_cleanup,
     guard::{GuardCommand, GuardHandle},
     present::{
@@ -981,14 +981,23 @@ impl Owner {
             OwnerMessage::CancelRequested {
                 reply,
                 id,
-                pid,
-                start_ticks,
+                when,
                 boot_ns,
                 host,
                 actor,
                 now_ms,
                 control_tx,
             } => {
+                let phase = self.state.jobs().get(&id).map(|job| &job.phase);
+                let (pid, start_ticks) = match when {
+                    CancelIf::Identity { pid, start_ticks } => (pid, start_ticks),
+                    CancelIf::Waiting if matches!(phase, Some(JobPhase::Queued(_))) => (None, None),
+                    // This thread also starts jobs, so none can start in between.
+                    CancelIf::Waiting => {
+                        let _ = control_tx.send(ControlAction::CancelDone(Ok(None)));
+                        return;
+                    }
+                };
                 let (last_boundary, enforced_limits, live) =
                     self.jobs.get(&id).map_or_default(|meta| {
                         (
