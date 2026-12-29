@@ -28,18 +28,16 @@ private Unix socket instead of the `systemd-run` command line so systemd does
 not expand variables in them. If any check fails, the helper exits without
 starting the command.
 
-Before starting a command, Cede raises `/proc/self/oom_score_adj` to `1000` in
-the helper process that replaces itself with the command, so child processes
-inherit `1000`. This applies to service jobs and to direct `cede run` with or
-without `--limit-mib`, and leaves the caller, `cede serve`, and `cede __guard`
-unchanged. Cede never lowers an existing score. If reading or writing the file
-fails, Cede starts the command anyway and writes one warning to the service log,
-or to stderr for a direct run. Raising `oom_score_adj` affects only the Linux
-kernel out-of-memory killer. `systemd-oomd` ignores `oom_score_adj` and kills
-eligible descendant cgroups by highest swap usage above 5% for swap limits, or
-by most reclaim activity for memory pressure. It honours `ManagedOOMPreference`
-only when a unit's cgroup belongs to root or to the same user as the monitored
-ancestor cgroup, so Cede cannot steer `systemd-oomd` on its own.
+Before starting a command, Cede raises `/proc/self/oom_score_adj` to `1000` so
+the command and its children inherit it, without lowering a higher score. Scope
+helpers raise their own score before `exec`, so `cede serve` and `cede __guard`
+never change theirs. Direct `cede run` without `--limit-mib` raises its score
+for `spawn` and restores it straight after. On failure, Cede starts the command
+anyway and warns once in the service log or on direct stderr. This affects only
+the Linux kernel OOM killer. `systemd-oomd` ignores `oom_score_adj` and kills
+eligible cgroups by swap usage above 5% or reclaim activity. It honours
+`ManagedOOMPreference` only for root-owned cgroups on swap, and also for
+same-owner cgroups under a monitored ancestor on memory pressure.
 
 The Linux reader checks each visible ancestor for both the `memory.max` hard
 limit and the `memory.high` throttle. Admission requires at least one finite

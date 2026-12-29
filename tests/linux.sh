@@ -1812,16 +1812,32 @@ VMSCRIPT
 echo 'PASS: direct cede run refuses when a VM holds back memory and warns on unreadable VMs'
 
 # Direct runs raise oom_score_adj to 1000 in the job and its child without
-# changing the caller or Cede client process, and warn once if the write fails.
-oom_state="$state/oom-state"; mkdir -p "$oom_state"
-oom_probe='import os, pathlib, subprocess; r = lambda p: pathlib.Path(p).read_text().strip(); print(r("/proc/self/oom_score_adj"), subprocess.check_output(["cat", "/proc/self/oom_score_adj"], text=True).strip(), r(f"/proc/{os.getppid()}/oom_score_adj"))'
-orig_oom=$(</proc/self/oom_score_adj); test "$orig_oom" -lt 1000
+# leaving the caller or client changed, warn once on failure, and keep ENOEXEC.
+oom_state="$state/oom-state"
+mkdir -p "$oom_state"
+oom_probe='import os, pathlib, subprocess, time; r = lambda p: pathlib.Path(p).read_text().strip(); s, c = r("/proc/self/oom_score_adj"), subprocess.check_output(["cat", "/proc/self/oom_score_adj"], text=True).strip(); p = r(f"/proc/{os.getppid()}/oom_score_adj"); d = time.monotonic() + 2
+while p == "1000" and time.monotonic() < d: time.sleep(0.01); p = r(f"/proc/{os.getppid()}/oom_score_adj")
+print(s, c, p)'
+orig_oom=$(</proc/self/oom_score_adj)
+test "$orig_oom" -lt 1000
 "${scope[@]}" --unit="$unit-direct-oom" -- env XDG_STATE_HOME="$oom_state" "$bin" run --need-mib 1 -- python3 -c "$oom_probe" >"$oom_state/inh.out" 2>"$oom_state/inh.err"
-test "$(<"$oom_state/inh.out")" = "1000 1000 $orig_oom" && test "$(</proc/self/oom_score_adj)" = "$orig_oom"
+test "$(<"$oom_state/inh.out")" = "1000 1000 $orig_oom"
+test "$(</proc/self/oom_score_adj)" = "$orig_oom"
+if grep -Fq 'oom_score_adj' "$oom_state/inh.err"; then exit 1; fi
 systemd-run --user --quiet --collect --scope --slice="$parent_slice" --unit="$unit-direct-oom-scoped" -p RuntimeMaxSec=20s -- env XDG_STATE_HOME="$oom_state" "$bin" run --need-mib 1 --limit-mib 16 -- python3 -c "$oom_probe" >"$oom_state/scoped.out" 2>"$oom_state/scoped.err"
-test "$(<"$oom_state/scoped.out")" = "1000 1000 $orig_oom" && test "$(</proc/self/oom_score_adj)" = "$orig_oom" && if grep -Fq 'oom_score_adj' "$oom_state/inh.err" "$oom_state/scoped.err"; then exit 1; fi
+test "$(<"$oom_state/scoped.out")" = "1000 1000 $orig_oom"
+test "$(</proc/self/oom_score_adj)" = "$orig_oom"
+if grep -Fq 'oom_score_adj' "$oom_state/scoped.err"; then exit 1; fi
 "${scope[@]}" --unit="$unit-direct-oom-fail" -- env XDG_STATE_HOME="$oom_state" CEDE_TEST_OOM_SCORE_ADJ_PATH="$oom_state/missing/oom" "$bin" run --need-mib 1 -- echo ok >"$oom_state/inh-fail.out" 2>"$oom_state/inh-fail.err"
-test "$(<"$oom_state/inh-fail.out")" = ok && grep -Fq 'Could not raise oom_score_adj to 1000' "$oom_state/inh-fail.err"
+test "$(<"$oom_state/inh-fail.out")" = ok
+test "$(grep -Fc 'Could not raise oom_score_adj to 1000' "$oom_state/inh-fail.err")" = 1
 systemd-run --user --quiet --collect --scope --slice="$parent_slice" --unit="$unit-direct-oom-scoped-fail" -p RuntimeMaxSec=20s -- env XDG_STATE_HOME="$oom_state" CEDE_TEST_OOM_SCORE_ADJ_PATH="$oom_state/missing/oom" "$bin" run --need-mib 1 --limit-mib 16 -- echo ok >"$oom_state/scoped-fail.out" 2>"$oom_state/scoped-fail.err"
-test "$(<"$oom_state/scoped-fail.out")" = ok && grep -Fq 'Could not raise oom_score_adj to 1000' "$oom_state/scoped-fail.err"
-echo 'PASS: direct cede run raises oom_score_adj to 1000 in jobs and children and warns on failure'
+test "$(<"$oom_state/scoped-fail.out")" = ok
+test "$(grep -Fc 'Could not raise oom_score_adj to 1000' "$oom_state/scoped-fail.err")" = 1
+printf 'exit 42\n' >"$oom_state/noshebang"
+chmod +x "$oom_state/noshebang"
+rc=0
+"${scope[@]}" --unit="$unit-direct-noshebang" -- env XDG_STATE_HOME="$oom_state" "$bin" run --need-mib 1 -- "$oom_state/noshebang" 2>"$oom_state/noshebang.err" || rc=$?
+test "$rc" = 1
+XDG_STATE_HOME="$oom_state" "$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$oom_state/noshebang.err")" --json | jq -e '.outcome == {kind:"launch_failed"}' >/dev/null
+echo 'PASS: direct cede run raises oom_score_adj to 1000, restores client, warns once on failure, and keeps ENOEXEC'

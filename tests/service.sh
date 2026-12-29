@@ -1220,7 +1220,7 @@ kill "$owner"
 wait "$owner" 2>/dev/null || true
 owner=''
 start --max-running 1
-rm -f nc-parent-ready nc-step1 nc-step1-done nc-c1-done nc-c2-done nc-step2 nc-step2-done nc-step3 nc-step3-done nc-c33.rc nc-c33.err nc-c34.rc nc-c34.err nc-step4 nc-step4-done nc-c35.err nc-c35-done nc-release nc-wait.*.err nc-c.*.err nc-parent.err
+rm -f nc-parent-ready nc-step1 nc-step1-done nc-c1-done nc-c2-done nc-step2 nc-step2-b* nc-step2-done nc-step3 nc-step3-done nc-c33.rc nc-c33.err nc-c34.rc nc-c34.err nc-step4 nc-step4-done nc-c35.err nc-c35-done nc-release nc-wait.*.err nc-c.*.err nc-parent.err
 cat >nc-parent.sh <<'SH'
 #!/bin/sh
 set -eu
@@ -1246,11 +1246,6 @@ if test -f "$state/nc-step2"; then
       i=$((i + 1))
       j=$((j + 1))
     done
-    for _ in $(seq 1 400); do
-      cur=$("$bin" status --json | jq '[.workloads[] | select(.state == "running")] | length')
-      if test "$cur" -ge "$i"; then break; fi
-      sleep .01
-    done
     k=$start_i
     while test "$k" -lt "$i"; do
       for _ in $(seq 1 400); do
@@ -1259,12 +1254,18 @@ if test -f "$state/nc-step2"; then
       done
       k=$((k + 1))
     done
+    for _ in $(seq 1 400); do
+      cur=$("$bin" status --json | jq '[.workloads[] | select(.state == "running")] | length')
+      if test "$cur" -ge "$i"; then break; fi
+      sleep .01
+    done
     for p in $pids; do
       kill -KILL "$p" 2>/dev/null || true
     done
     for p in $pids; do
       wait "$p" 2>/dev/null || true
     done
+    touch "$state/nc-step2-b$((i - 1))"
   done
   touch "$state/nc-step2-done"
 fi
@@ -1297,6 +1298,7 @@ test -e nc-c1-done
 test -e nc-c2-done
 queue_detached nc-wait 2 64 1
 touch nc-step2
+for b in 8 16 24 32; do wait_for test -e "nc-step2-b$b"; done
 wait_for test -e nc-step2-done
 "$bin" status --json | jq -e '.service_state == "running" and ([.workloads[] | select(.state == "running")] | length) == 33 and ([.workloads[] | select(.state == "queued")] | length) == 64 and all(.workloads[] | select(.state == "queued"); .queue.reason == "busy")' >/dev/null
 touch nc-step3
@@ -4412,21 +4414,32 @@ echo 'PASS: service --wait queued behind a VM, cached its size by inode, retried
 
 # Service jobs raise oom_score_adj to 1000 in the job and its child without
 # changing the service, guard, or caller, and log a write failure once.
-orig_oom=$(</proc/self/oom_score_adj); test "$orig_oom" -lt 1000
+orig_oom=$(</proc/self/oom_score_adj)
+test "$orig_oom" -lt 1000
 oom_probe='import pathlib, subprocess; print(pathlib.Path("/proc/self/oom_score_adj").read_text().strip(), subprocess.check_output(["cat", "/proc/self/oom_score_adj"], text=True).strip())'
 (cd / && exec "$bin" serve) >owner.log 2>&1 &
 owner=$!
 wait_for grep -q 'ready' owner.log
 gpid=$(guard_pid_of "$owner")
-"$bin" run --service --need-mib 1 -- python3 -c "$oom_probe" >svc-oom.out 2>svc-oom.err && test "$(<svc-oom.out)" = '1000 1000'
-"$bin" run --service --need-mib 1 --limit-mib 16 -- python3 -c "$oom_probe" >svc-oom-scoped.out 2>svc-oom-scoped.err && test "$(<svc-oom-scoped.out)" = '1000 1000'
-test "$(<"/proc/$owner/oom_score_adj")" = "$orig_oom" && test "$(<"/proc/$gpid/oom_score_adj")" = "$orig_oom" && test "$(</proc/self/oom_score_adj)" = "$orig_oom" && if grep -Fq 'oom_score_adj' owner.log; then exit 1; fi
-wait_for service_idle; kill_owner
+"$bin" run --service --need-mib 1 -- python3 -c "$oom_probe" >svc-oom.out 2>svc-oom.err
+test "$(<svc-oom.out)" = '1000 1000'
+"$bin" run --service --need-mib 1 --limit-mib 16 -- python3 -c "$oom_probe" >svc-oom-scoped.out 2>svc-oom-scoped.err
+test "$(<svc-oom-scoped.out)" = '1000 1000'
+test "$(<"/proc/$owner/oom_score_adj")" = "$orig_oom"
+test "$(<"/proc/$gpid/oom_score_adj")" = "$orig_oom"
+test "$(</proc/self/oom_score_adj)" = "$orig_oom"
+if grep -Fq 'oom_score_adj' owner.log; then exit 1; fi
+wait_for service_idle
+kill_owner
 (cd / && exec env CEDE_TEST_OOM_SCORE_ADJ_PATH="$state/missing/oom" "$bin" serve) >owner.log 2>&1 &
 owner=$!
 wait_for grep -q 'ready' owner.log
-for k in 1 2; do "$bin" run --service --need-mib 1 -- echo "ok$k" >"svc-oom-fail$k.out" 2>"svc-oom-fail$k.err" && test "$(<"svc-oom-fail$k.out")" = "ok$k"; done
+for k in 1 2; do
+  "$bin" run --service --need-mib 1 -- echo "ok$k" >"svc-oom-fail$k.out" 2>"svc-oom-fail$k.err"
+  test "$(<"svc-oom-fail$k.out")" = "ok$k"
+done
 if grep -F 'oom_score_adj' svc-oom-fail1.err svc-oom-fail2.err; then exit 1; fi
 test "$(grep -Fc 'Could not raise oom_score_adj to 1000' owner.log)" = 1
-wait_for service_idle; kill_owner
+wait_for service_idle
+kill_owner
 echo 'PASS: service jobs raise oom_score_adj to 1000 and log write failure once'

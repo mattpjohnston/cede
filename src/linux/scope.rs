@@ -28,11 +28,7 @@ use std::{
     num::NonZeroU64,
     os::{
         fd::{AsFd, OwnedFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, OpenOptionsExt},
-            process::CommandExt,
-        },
+        unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command},
@@ -46,7 +42,6 @@ const GO: u8 = 1;
 const GO_WITH_ENV: u8 = 2;
 const ABORT: u8 = 0;
 const SCOPE_SOCK_ENV: &str = "CEDE_SCOPE_SOCK";
-pub(super) const EXEC_ERR_ENV: &str = "CEDE_EXEC_ERR";
 const JOB_OOM_SCORE_ADJ: i32 = 1000;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -853,19 +848,18 @@ impl PreparedScope {
         let mut buf = vec![0u8; MAX_SCOPE_PACKET];
         let mut oom_warned = false;
         let read = loop {
-            match rustix::io::read(&sock, &mut buf[..]) {
-                Ok(count) if count > 0 && !oom_warned => {
-                    if let Ok(ScopeLaunchError::OomScoreWarning(detail)) =
-                        serde_json::from_slice::<ScopeLaunchError>(&buf[..count])
-                    {
-                        oom_warned = true;
-                        warn_oom_score_adj_once(&detail);
-                        continue;
-                    }
-                    break Ok(count);
-                }
-                other => break other,
+            let read = rustix::io::read(&sock, &mut buf[..]);
+            if let Ok(n) = read
+                && n > 0
+                && !oom_warned
+                && let Ok(ScopeLaunchError::OomScoreWarning(detail)) =
+                    serde_json::from_slice(&buf[..n])
+            {
+                oom_warned = true;
+                warn_oom_score_adj_once(&detail);
+                continue;
             }
+            break read;
         };
         match read {
             Ok(0) => {
@@ -1138,19 +1132,27 @@ fn exec_command(program: &OsStr, args: &[OsString], env: Option<&CallerEnv>) -> 
     command.env_remove(SCOPE_SOCK_ENV).args(args).exec().into()
 }
 
-fn raise_oom_score_adj_at(path: &Path) -> Result<()> {
-    let current = fs::read_to_string(path)?.trim().parse::<i32>()?;
-    if current < JOB_OOM_SCORE_ADJ {
-        let mut file = fs::File::options().write(true).truncate(true).open(path)?;
-        file.write_all(format!("{JOB_OOM_SCORE_ADJ}\n").as_bytes())?;
+fn oom_score_adj_path() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("CEDE_TEST_OOM_SCORE_ADJ_PATH") {
+        return PathBuf::from(path);
     }
+    PathBuf::from("/proc/self/oom_score_adj")
+}
+
+fn write_oom_score_adj_at(path: &Path, value: i32) -> Result<()> {
+    let mut file = fs::File::options().write(true).truncate(true).open(path)?;
+    file.write_all(format!("{value}\n").as_bytes())?;
     Ok(())
 }
 
-fn raise_oom_score_adj() -> Result<()> {
-    let path = std::env::var_os("CEDE_TEST_OOM_SCORE_ADJ_PATH")
-        .map_or_else(|| PathBuf::from("/proc/self/oom_score_adj"), PathBuf::from);
-    raise_oom_score_adj_at(&path)
+fn raise_oom_score_adj_at(path: &Path) -> Result<Option<i32>> {
+    let current = fs::read_to_string(path)?.trim().parse::<i32>()?;
+    if current >= JOB_OOM_SCORE_ADJ {
+        return Ok(None);
+    }
+    write_oom_score_adj_at(path, JOB_OOM_SCORE_ADJ)?;
+    Ok(Some(current))
 }
 
 fn warn_oom_score_adj_once(detail: &str) {
@@ -1162,23 +1164,24 @@ fn warn_oom_score_adj_once(detail: &str) {
     }
 }
 
-pub fn exec_direct(command: &[OsString]) -> Result<u8> {
-    let (program, args) = command.split_first().context("missing command")?;
-    let err_path = std::env::var_os(EXEC_ERR_ENV)
-        .map(PathBuf::from)
-        .context("Cede did not receive the launch error path.")?;
-    if let Err(error) = raise_oom_score_adj() {
-        warn_oom_score_adj_once(&format!("{error:#}"));
+pub(super) fn spawn_with_oom_score_adj(command: &mut Command) -> std::io::Result<Child> {
+    let path = oom_score_adj_path();
+    let prev = raise_oom_score_adj_at(&path)
+        .inspect_err(|e| warn_oom_score_adj_once(&format!("{e:#}")))
+        .ok()
+        .flatten();
+    let spawned = command.spawn();
+    if let Some(prev) = prev
+        && let Err(error) = write_oom_score_adj_at(&path, prev)
+    {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            crate::stderr::write_line(format_args!(
+                "cede: Could not restore oom_score_adj to {prev}. {error:#}"
+            ));
+        }
     }
-    let error = Command::new(program)
-        .env_remove(EXEC_ERR_ENV)
-        .args(args)
-        .exec();
-    let mut f = fs::File::options();
-    if let Ok(mut file) = f.write(true).create_new(true).mode(0o600).open(&err_path) {
-        let _ = write!(file, "{error}");
-    }
-    Ok(1)
+    spawned
 }
 
 pub fn enter_scope() -> Result<u8> {
@@ -1267,7 +1270,7 @@ pub fn enter_scope() -> Result<u8> {
         .iter()
         .map(|a| OsString::from(OsStr::from_bytes(a)))
         .collect();
-    if let Err(error) = raise_oom_score_adj()
+    if let Err(error) = raise_oom_score_adj_at(&oom_score_adj_path())
         && let Ok(payload) =
             serde_json::to_vec(&ScopeLaunchError::OomScoreWarning(format!("{error:#}")))
         && payload.len() <= MAX_SCOPE_PACKET
@@ -1285,22 +1288,25 @@ mod tests {
     use crate::receipt::GroupLimit;
 
     #[test]
-    fn raise_oom_score_adj_never_lowers_and_errors_without_creating() {
+    fn raise_and_restore_oom_score_adj_never_lowers_or_creates() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("oom_score_adj");
-        for (before, after) in [
-            ("0\n", "1000\n"),
-            ("1000\n", "1000\n"),
-            ("1001\n", "1001\n"),
-        ] {
-            fs::write(&path, before).unwrap();
-            raise_oom_score_adj_at(&path).unwrap();
-            assert_eq!(fs::read_to_string(&path).unwrap(), after);
+        fs::write(&path, "200\n").unwrap();
+        assert_eq!(raise_oom_score_adj_at(&path).unwrap(), Some(200));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "1000\n");
+        write_oom_score_adj_at(&path, 200).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "200\n");
+        for val in ["1000\n", "1001\n"] {
+            fs::write(&path, val).unwrap();
+            assert_eq!(raise_oom_score_adj_at(&path).unwrap(), None);
+            assert_eq!(fs::read_to_string(&path).unwrap(), val);
         }
         fs::write(&path, "bad\n").unwrap();
         assert!(raise_oom_score_adj_at(&path).is_err());
         let missing = dir.path().join("missing");
-        assert!(raise_oom_score_adj_at(&missing).is_err() && !missing.exists());
+        assert!(raise_oom_score_adj_at(&missing).is_err());
+        assert!(write_oom_score_adj_at(&missing, 200).is_err());
+        assert!(!missing.exists());
     }
 
     #[test]
