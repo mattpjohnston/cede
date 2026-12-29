@@ -7,15 +7,16 @@ use super::{
     cgroup::{ScopeProbe, probe_scope_in_root},
     hostname, is_scope_empty_for, memory, observe_live_service_binding, prepare,
     read_cgroup_limits,
-    runtime::{AdoptedJob, Runtime},
+    runtime::{AdoptedJob, Runtime, RuntimeStatus},
     scope,
     workload::InspectReply,
 };
 use crate::{
     receipt::{
-        MAX_STATUS_UNRESOLVED, NonRegularReceipt, Receipt, UnsupportedSchema,
-        is_non_canonical_uuid_filename, now_unix_ms, read_receipt_file_if_present, receipt_files,
-        receipt_path, scan_receipts, truncate_scan_error,
+        BindingLimit, GroupLimit, MAX_RECEIPTS, MAX_STATUS_UNRESOLVED, NonRegularReceipt, Receipt,
+        UnsupportedSchema, is_non_canonical_uuid_filename, now_unix_ms,
+        read_receipt_file_if_present, receipt_files, receipt_path, scan_status_receipts,
+        truncate_scan_error,
     },
     view::{
         ActionPermission, CancelReport, GuardHealth, ServiceHealth, StatusReport, WorkloadView,
@@ -707,18 +708,20 @@ fn append_unresolved_within_budget(
         added_sizes.push(view_len);
         report.workloads.push(view);
     }
-    report.omitted_unresolved_receipts = omitted;
+    report.omitted_unresolved_receipts += omitted;
 }
 
 fn build_live_status(
-    service: &ServiceState,
-    host: String,
-    uid: u32,
-    now_ms: u64,
+    state: &Path,
+    ctx: &ControlContext<'_>,
     cancel_authorized: bool,
+    observe_live: impl FnOnce()
+        -> Result<(RuntimeStatus, String, Vec<GroupLimit>, Option<BindingLimit>)>,
 ) -> ControlReply {
-    let scan = scan_receipts(&service.dir);
-    let snap = match service.runtime.snapshot(&host, uid, now_ms) {
+    // Scan before taking the snapshot so a job that starts after it cannot look lost.
+    // Retain room for live jobs, which can account for the whole regular receipt store.
+    let scan = scan_status_receipts(state, MAX_STATUS_UNRESOLVED + MAX_RECEIPTS, 0, |_| false);
+    let (snap, cgroup, enforced_limits, binding_limit) = match observe_live() {
         Ok(v) => v,
         Err(error) => return ControlReply::Error(format!("{error:#}")),
     };
@@ -730,12 +733,6 @@ fn build_live_status(
         snap.guard,
     );
     let (running_jobs, max_running) = (snap.running_jobs, snap.max_running);
-    let (cgroup, enforced_limits) = match read_cgroup_limits() {
-        Ok(v) => v,
-        Err(error) => return ControlReply::Error(format!("{error:#}")),
-    };
-    let binding_limit =
-        observe_live_service_binding(&enforced_limits, total_reserved, service.runtime.vm_cache());
     if !cancel_authorized {
         for w in &mut workloads {
             w.permissions.retain(|p| *p != ActionPermission::Cancel);
@@ -752,9 +749,9 @@ fn build_live_status(
         permissions.push(ActionPermission::Cancel);
     }
     let mut report = StatusReport {
-        host,
-        actor: Some(uid),
-        observed_at_unix_ms: now_ms,
+        host: ctx.host.to_owned(),
+        actor: Some(ctx.uid),
+        observed_at_unix_ms: ctx.now_ms,
         stale: false,
         service_state: ServiceHealth::Running,
         service_cgroup: Some(cgroup),
@@ -770,7 +767,11 @@ fn build_live_status(
         receipt_scan_error: scan.error,
         permissions,
         workloads,
-        omitted_unresolved_receipts: 0,
+        omitted_unresolved_receipts: scan
+            .omitted_unresolved
+            .iter()
+            .filter(|id| !live_ids.contains(id))
+            .count(),
         host_memory: None,
         recent: None,
     };
@@ -781,10 +782,9 @@ fn build_live_status(
         MAX_STATUS_UNRESOLVED,
         MAX_CONTROL_REPLY,
         |saved| {
-            // Re-read the receipt once so a workload that finished between
-            // scanning receipts and snapshotting reservations is not reported as
-            // unresolved. Treat read or validation failures conservatively.
-            match read_receipt_file_if_present(&receipt_path(&service.dir, saved.id), saved.id) {
+            // A saved workload can finish between the scan and the live snapshot.
+            // Treat read or validation failures conservatively.
+            match read_receipt_file_if_present(&receipt_path(state, saved.id), saved.id) {
                 Ok(Some(receipt)) => (matches!(receipt.outcome, Outcome::Uncollected), None),
                 Ok(None) => (false, None),
                 Err(error) => {
@@ -867,7 +867,16 @@ fn handle_control(payload: &[u8], service: &ServiceState) -> ControlReply {
             guard: service.runtime.guard_health(),
         },
         ControlRequest::Status { token } => {
-            build_live_status(service, host, uid, now_ms, token_matches(token.as_deref()))
+            build_live_status(&service.dir, &ctx, token_matches(token.as_deref()), || {
+                let snap = service.runtime.snapshot(&host, uid, now_ms)?;
+                let (cgroup, limits) = read_cgroup_limits()?;
+                let binding = observe_live_service_binding(
+                    &limits,
+                    snap.total_reserved,
+                    service.runtime.vm_cache(),
+                );
+                Ok((snap, cgroup, limits, binding))
+            })
         }
         ControlRequest::Inspect { id, token } => {
             handle_control_inspect(service, &ctx, id, token_matches(token.as_deref()), false)
@@ -1090,7 +1099,11 @@ fn handle(connection: &OwnedFd, service: &ServiceState) {
             ) {
                 Ok(Some(code)) => reply(connection, &[code]),
                 Ok(None) => {}
-                Err(error) => reject(connection, format!("cede: {error:#}").as_bytes()),
+                Err(error) => {
+                    let message =
+                        crate::receipt::sanitize_terminal_text(&format!("cede: {error:#}"));
+                    reject(connection, message.as_bytes());
+                }
             }
         }
         [VERSION_CONTROL, payload @ ..] => {
@@ -1781,6 +1794,70 @@ mod tests {
             "{dir_err}"
         );
         fs::remove_dir(&dir_entry).unwrap();
+    }
+
+    #[test]
+    fn live_status_reconciles_receipts_with_a_later_snapshot() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let state = state_dir.path();
+        let ctx = ControlContext {
+            host: "test-host",
+            uid: 1000,
+            now_ms: 100,
+        };
+        let limit = MAX_STATUS_UNRESOLVED;
+        let total = limit + MAX_RECEIPTS + 4;
+        let (late_id, finished_id, live_id) =
+            (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let oldest_live_id = Uuid::from_u128((total + 1) as u128);
+        let write_receipt = |id| {
+            write_uncollected_receipt(state, id, ctx.host, ctx.uid, "/user.slice/cede-job.scope")
+        };
+        for number in 2..=total + 1 {
+            write_receipt(Uuid::from_u128(number as u128));
+        }
+
+        let ControlReply::Status(report) = build_live_status(state, &ctx, false, || {
+            let workloads = [live_id, oldest_live_id]
+                .into_iter()
+                .map(|id| {
+                    let saved = read_receipt_file_if_present(&receipt_path(state, id), id)
+                        .unwrap()
+                        .unwrap();
+                    let mut view = WorkloadView::from_receipt(saved);
+                    view.state = crate::view::WorkloadState::Running;
+                    view
+                })
+                .collect();
+            let snap = RuntimeStatus {
+                total_reserved: crate::receipt::Reserved::default(),
+                running_jobs: 2,
+                max_running: 16,
+                workloads,
+                holds: Vec::new(),
+                host_checks: None,
+                guard: None,
+            };
+            // Change the store after taking the snapshot, before returning it to status.
+            write_receipt(late_id);
+            let path = receipt_path(state, finished_id);
+            let mut saved = read_receipt_file_if_present(&path, finished_id)
+                .unwrap()
+                .unwrap();
+            saved.outcome = Outcome::Exited { code: 0 };
+            fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+            Ok((snap, "/user.slice".to_owned(), Vec::new(), None))
+        }) else {
+            panic!("expected a status reply");
+        };
+
+        assert!(
+            report.workloads.iter().all(|w| w.id != late_id),
+            "reported a job that started after the snapshot"
+        );
+        assert!(report.workloads.iter().all(|w| w.id != finished_id));
+        assert_eq!(report.workloads.len(), limit + 2);
+        assert_eq!(report.omitted_unresolved_receipts, total - 3 - limit);
     }
 
     #[test]
