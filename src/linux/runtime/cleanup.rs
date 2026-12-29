@@ -43,15 +43,18 @@ pub(super) fn teardown_cgroup(
     cgroup: &JobCgroup,
     sigterm: bool,
     wait_grace: bool,
+    mut on_signaled: impl FnMut(),
     mut on_slow: impl FnMut(&str),
 ) -> Result<()> {
     if cgroup.is_empty()? {
+        on_signaled();
         return Ok(());
     }
     cgroup.thaw();
     if sigterm {
         cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
     }
+    on_signaled();
     if wait_grace {
         let deadline = Instant::now() + TEARDOWN_GRACE;
         while !cgroup.is_empty()? {
@@ -169,10 +172,15 @@ fn run_detached_cleanup(
         }
     };
     let _ = remove_and_wait_opt(guard, id, uuid, target);
+    let on_signaled = || {
+        if guard.is_some() {
+            let _ = owner_tx.send(OwnerMessage::CancelSignaled { reply: None, id });
+        }
+    };
     let on_slow = |note: &str| {
         crate::stderr::write_line(format_args!("{note}"));
     };
-    match teardown_cgroup(target, sigterm, true, on_slow) {
+    match teardown_cgroup(target, sigterm, true, on_signaled, on_slow) {
         Ok(()) => {
             let _ = owner_tx.send(OwnerMessage::ScopeTornDown(id));
         }
@@ -393,4 +401,58 @@ pub(super) fn spawn_adopted_watcher(
         })
         .context("Cannot start the adopted workload watcher thread.")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::guard::{GuardCommand, fake_guard_script, start_guard_supervisor};
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    #[test]
+    fn detached_cleanup_releases_guard_hold_before_cgroup_empties() {
+        const T: Duration = Duration::from_secs(2);
+        struct Unblock(PathBuf, GuardHandle, mpsc::Receiver<()>);
+        impl Drop for Unblock {
+            fn drop(&mut self) {
+                let _ = fs::write(&self.0, "populated 0\nfrozen 0\n");
+                self.1.send(GuardCommand::Stop);
+                let _ = self.2.recv_timeout(T);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cg = dir.path().join("fake/adopt");
+        fs::create_dir_all(&cg).unwrap();
+        let events = cg.join("cgroup.events");
+        fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+        fs::write(cg.join("cgroup.freeze"), "1").unwrap();
+        fs::write(cg.join("cgroup.kill"), "").unwrap();
+        fs::write(cg.join("cgroup.procs"), "").unwrap();
+        let cgroup = JobCgroup::open_at(dir.path(), "/fake/adopt").unwrap();
+        let body = "printf 'ready locked=false psi=ok\\n'\nwhile IFS= read -r l; do case \"$l\" in remove\\ *) sleep 5 ;; esac; done";
+        let (tx, rx) = mpsc::channel();
+        let script = fake_guard_script(dir.path(), body);
+        let (guard, health, guard_done) = start_guard_supervisor(script, tx.clone()).unwrap();
+        assert!(health.running, "guard health: {health:?}");
+        let (uuid, (done_tx, done_rx)) = (Uuid::new_v4(), mpsc::sync_channel::<()>(0));
+        let (id, wg) = (JobId(uuid.as_u128()), guard.clone());
+        let worker = thread::spawn(move || {
+            run_detached_cleanup(&tx, id, uuid, "/fake/adopt", Some(&cgroup), Some(&wg), true);
+            drop(done_tx);
+        });
+        let unblock = Unblock(events, guard, done_rx);
+        let dl = Instant::now() + T;
+        let mut saw = false;
+        while let Ok(m) = rx.recv_timeout(dl.saturating_duration_since(Instant::now())) {
+            if matches!(m, OwnerMessage::CancelSignaled { reply: None, id: g } if g == id) {
+                saw = true;
+                break;
+            }
+        }
+        assert!(saw, "expected CancelSignaled before cgroup became empty");
+        drop(unblock);
+        worker.join().unwrap();
+        let disc = Err(mpsc::RecvTimeoutError::Disconnected);
+        assert_eq!(guard_done.recv_timeout(T), disc);
+    }
 }

@@ -706,7 +706,7 @@ pub(super) fn drive_job_commands(
                         crate::stderr::write_line(format_args!("{note}"));
                         announce(RunNotice::Diagnostic(note));
                     };
-                    if teardown_cgroup(cgroup, sigterm, sigterm, &mut on_slow).is_err() {
+                    if teardown_cgroup(cgroup, sigterm, sigterm, || {}, &mut on_slow).is_err() {
                         anyhow::bail!(
                             "Cede could not confirm that the cgroup is empty. Keeping the memory reservation."
                         );

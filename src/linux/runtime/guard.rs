@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         mpsc::{self, RecvTimeoutError, TryRecvError},
     },
     thread,
@@ -56,19 +56,27 @@ impl StderrQueue {
     }
 }
 
+fn push_stderr_slot(
+    slot: &Mutex<Option<StderrQueue>>,
+    line: String,
+    spawn: impl FnOnce() -> Option<StderrQueue>,
+) -> bool {
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_none() {
+        *guard = spawn();
+    }
+    guard.as_ref().is_some_and(|queue| queue.push(line))
+}
+
 fn write_stderr_nonblocking(args: fmt::Arguments<'_>) {
-    static QUEUE: OnceLock<Option<StderrQueue>> = OnceLock::new();
-    let Some(queue) = QUEUE
-        .get_or_init(|| {
-            StderrQueue::spawn(STDERR_QUEUE_CAP, |line| {
-                crate::stderr::write_line(format_args!("{line}"));
-            })
+    static QUEUE: Mutex<Option<StderrQueue>> = Mutex::new(None);
+    let _ = push_stderr_slot(&QUEUE, format!("{args}"), || {
+        StderrQueue::spawn(STDERR_QUEUE_CAP, |line| {
+            crate::stderr::write_line(format_args!("{line}"));
         })
-        .as_ref()
-    else {
-        return;
-    };
-    let _ = queue.push(format!("{args}"));
+    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1025,16 +1033,14 @@ done"#,
 
         assert!(queue.push("warn-0".to_owned()));
         assert!(blocking_rx.recv_timeout(Duration::from_secs(2)).is_ok());
-        // Wait briefly for the writer thread to enter the blocking pipe write;
-        // once blocked, 4 more items fill the channel and the rest drop at once.
-        let started = Instant::now();
         let mut accepted = 1usize;
         for i in 1..32 {
             if queue.push(format!("warn-{i}")) {
                 accepted += 1;
             }
         }
-        assert!(started.elapsed() < Duration::from_millis(200));
+        let mut pfd = [PollFd::new(&wr_check, PollFlags::OUT)];
+        assert_eq!(poll(&mut pfd, Some(&Timespec::default())), Ok(0));
         assert!((4..=5).contains(&accepted), "accepted={accepted}");
         assert!(!fcntl_getfl(&wr_check).unwrap().contains(OFlags::NONBLOCK));
         drop(queue);
@@ -1101,7 +1107,6 @@ done"#,
 
     #[test]
     fn shared_pipe_writer_does_not_block_guard_warning() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         let (rd, wr) = std::io::pipe().unwrap();
         let wr_fill = wr.try_clone().unwrap();
         let wr_check = wr.try_clone().unwrap();
@@ -1111,66 +1116,45 @@ done"#,
         while write(&wr, &[b'x'; 4096]).is_ok() {}
         fcntl_setfl(&wr, orig).unwrap();
 
+        let (writer_tx, writer_rx) = mpsc::sync_channel::<()>(1);
         let queue = StderrQueue::spawn(4, move |mut line| {
             line.push('\n');
+            let _ = writer_tx.try_send(());
             let _ = write(&wr, line.as_bytes());
         })
         .unwrap();
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_fill = Arc::clone(&stop);
+        let (fill_tx, fill_rx) = mpsc::sync_channel::<()>(0);
         let filler = thread::spawn(move || {
-            let chunk = [b'f'; 4096];
-            while !stop_fill.load(Ordering::Relaxed) {
-                if write(&wr_fill, &chunk).is_err() {
-                    break;
-                }
-            }
+            let _ = write(&wr_fill, &[b'f'; 4096]);
+            drop(fill_tx);
         });
-        let stop_drain = Arc::clone(&stop);
-        let drainer = thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            let pause_at = Instant::now() + Duration::from_millis(80);
-            let rescue_at = Instant::now() + Duration::from_millis(400);
-            while !stop_drain.load(Ordering::Relaxed) && Instant::now() < rescue_at {
-                if Instant::now() < pause_at {
-                    let _ = read(&rd, &mut buf);
-                } else {
-                    thread::sleep(Duration::from_millis(5));
-                }
-            }
-            fcntl_setfl(&rd, fcntl_getfl(&rd).unwrap() | OFlags::NONBLOCK).unwrap();
-            let dl = Instant::now() + Duration::from_secs(1);
-            while !stop_drain.load(Ordering::Relaxed) && Instant::now() < dl {
-                if read(&rd, &mut buf).is_err() {
-                    thread::sleep(Duration::from_millis(5));
-                }
-            }
-            drop(rd);
-        });
-
-        let mut max_call = Duration::ZERO;
-        let window_end = Instant::now() + Duration::from_millis(200);
-        while Instant::now() < window_end {
-            let t0 = Instant::now();
-            let _ = queue.push("guard warning".to_owned());
-            let dt = t0.elapsed();
-            if dt > max_call {
-                max_call = dt;
-            }
-            if dt >= Duration::from_millis(100) {
-                break;
-            }
-        }
+        assert!(queue.push("warn-0".to_owned()));
+        assert!(writer_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert!((1..32).any(|i| !queue.push(format!("warn-{i}"))));
+        let mut pfd = [PollFd::new(&wr_check, PollFlags::OUT)];
+        assert_eq!(poll(&mut pfd, Some(&Timespec::default())), Ok(0));
         assert!(!fcntl_getfl(&wr_check).unwrap().contains(OFlags::NONBLOCK));
-        stop.store(true, Ordering::Relaxed);
-        drop(queue);
-        drop(wr_check);
-        let _ = drainer.join();
-        let _ = filler.join();
-        assert!(
-            max_call < Duration::from_millis(100),
-            "guard warning blocked for {max_call:?} on shared pipe"
-        );
+        drop((rd, queue, wr_check));
+        let disc = Err(mpsc::RecvTimeoutError::Disconnected);
+        assert_eq!(fill_rx.recv_timeout(Duration::from_secs(2)), disc);
+        filler.join().unwrap();
+    }
+
+    #[test]
+    fn stderr_queue_retries_spawn_after_initial_failure() {
+        let slot = Mutex::new(None);
+        assert!(!push_stderr_slot(&slot, "first".to_owned(), || None));
+        let (tx, rx) = mpsc::channel();
+        let ok = push_stderr_slot(&slot, "second".to_owned(), move || {
+            StderrQueue::spawn(4, move |l| {
+                let _ = tx.send(l);
+            })
+        });
+        assert!(ok);
+        assert!(push_stderr_slot(&slot, "third".to_owned(), || panic!(
+            "must reuse started writer"
+        )));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "second");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "third");
     }
 }
