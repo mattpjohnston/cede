@@ -690,9 +690,10 @@ test "$svc_max" = 33554432
 ' >/dev/null
 
 # A caller outside the pool gets a new scope inside it, with the caller's exact
-# environment. A caller with its own limit is refused, not moved out of it.
+# environment, here with its own TMPDIR. A caller with its own limit is refused,
+# not moved out of it.
 outside=(systemd-run --user --quiet --collect --scope --slice="$base_slice" -p RuntimeMaxSec=10s)
-caller_env=("XDG_STATE_HOME=$svc_state" "PATH=$PATH" "CALLER_ONLY=$$" $'MULTI=a\nb=c' EMPTY=)
+caller_env=("XDG_STATE_HOME=$svc_state" "PATH=$PATH" "CALLER_ONLY=$$" $'MULTI=a\nb=c' EMPTY= TMPDIR=/tmp)
 env -i "${caller_env[@]}" env -0 | sort -z >"$svc_state/env-expected"
 "${outside[@]}" -- env -i "${caller_env[@]}" "$bin" run --service --need-mib 1 --limit-mib 32 -- \
   env -0 2>"$svc_state/outside-env.err" | sort -z >"$svc_state/env-actual"
