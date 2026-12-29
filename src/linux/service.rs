@@ -270,7 +270,7 @@ pub fn submit(
             return Err(error).context("Cannot reach the Cede service. Nothing started.");
         }
         if pressed() {
-            return Ok(ctrl_c.leave(NOTHING_SENT));
+            ctrl_c.leave(NOTHING_SENT);
         }
     }
     pre_delivery(peer_uid(&client))?;
@@ -310,7 +310,7 @@ pub fn submit(
     );
     // A signal after this check is no different from one just after the send.
     if pressed() {
-        return Ok(ctrl_c.leave(NOTHING_SENT));
+        ctrl_c.leave(NOTHING_SENT);
     }
     let packet = [IoSlice::new(&packet)];
     let sent = rustix::io::retry_on_intr(|| {
@@ -352,10 +352,10 @@ pub fn submit(
     };
     let result = read_replies(&client, false, stop, on_id, err);
     if result.is_err() && pressed() {
-        return Ok(ctrl_c.leave(&receipt_id.map_or_else(
+        ctrl_c.leave(&receipt_id.map_or_else(
             || "Disconnected before a job ID arrived, so the command may still run. Run cede status to check.".to_owned(),
             |id| format!("Disconnected from job {id}. The service did not confirm that it was removed, so it may still run. Run cede inspect {id} to check, or cede cancel {id} to stop it."),
-        )));
+        ));
     }
     result
 }

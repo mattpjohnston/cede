@@ -228,6 +228,7 @@ pub fn read_regular_receipt_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+#[cfg(target_os = "linux")]
 pub fn read_receipt_file_if_present(path: &Path, id: Uuid) -> Result<Option<Receipt>> {
     Ok(read_sized_receipt(path, id)?.map(|(receipt, _)| receipt))
 }

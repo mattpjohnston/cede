@@ -7,7 +7,11 @@ use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     net::{Shutdown, shutdown},
 };
-use signal_hook::{consts::SIGINT, flag, low_level::pipe};
+use signal_hook::{
+    consts::SIGINT,
+    flag,
+    low_level::{emulate_default_handler, pipe},
+};
 use std::{
     io::{self, Read},
     os::{fd::OwnedFd, unix::net::UnixStream},
@@ -23,8 +27,12 @@ use std::{
 };
 use uuid::Uuid;
 
-/// The exit code when Ctrl-C ended the wait before the service gave an answer.
-const EXIT: u8 = 130;
+/// End from the signal itself, which a shell shows as 130. A shell loop then
+/// stops too, as it does for any other command.
+fn end_from_ctrl_c() -> ! {
+    let _ = emulate_default_handler(SIGINT);
+    process::exit(130)
+}
 
 /// What the reader tells the Ctrl-C thread.
 pub enum Event {
@@ -39,11 +47,11 @@ pub struct CtrlC {
 
 impl CtrlC {
     /// Say how the run ended, because Ctrl-C came before any answer.
-    pub fn leave(self, message: &str) -> u8 {
+    pub fn leave(self, message: &str) -> ! {
         // The thread must not wait for news while this waits for the terminal.
         drop(self.events);
         crate::stderr::write_line(format_args!("cede: {message}"));
-        EXIT
+        end_from_ctrl_c()
     }
 }
 
@@ -133,5 +141,5 @@ fn exit_if_nothing_reads_stderr() {
     {
         thread::sleep(Duration::from_millis(500));
     }
-    process::exit(EXIT.into());
+    end_from_ctrl_c()
 }

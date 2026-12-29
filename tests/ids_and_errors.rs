@@ -362,7 +362,7 @@ mod linux {
         let text = read_up_to(&mut stderr, usize::MAX);
         assert_eq!(text.matches("Nothing started.").count(), 1, "{text}");
         wait_until(|| child.try_wait().unwrap().is_some());
-        assert_eq!(child.wait().unwrap().code(), Some(130));
+        assert_eq!(child.wait().unwrap().signal(), Some(2));
         drop(queued);
         assert_no_request(&listener);
     }
@@ -414,7 +414,7 @@ mod linux {
         let (status, text) = client.end();
         assert_eq!(text.matches("may still run").count(), 1, "{text}");
         assert!(text.contains(&format!("cede inspect {LOST}")), "{text}");
-        assert_eq!(status.code(), Some(130));
+        assert_eq!(status.signal(), Some(2));
     }
 
     #[test]
@@ -424,7 +424,7 @@ mod linux {
         let (status, text) = client.end();
         assert_eq!(text.matches("may still run").count(), 1, "{text}");
         assert!(text.contains("cede status"), "{text}");
-        assert_eq!(status.code(), Some(130));
+        assert_eq!(status.signal(), Some(2));
     }
 
     #[test]
@@ -445,7 +445,7 @@ mod linux {
         interrupt(&client.child);
         client.answer_removal(&live_view(&json!({"state": "running"})));
         wait_until(|| client.child.try_wait().unwrap().is_some());
-        assert_eq!(client.child.wait().unwrap().code(), Some(130));
+        assert_eq!(client.child.wait().unwrap().signal(), Some(2));
     }
 
     #[test]
