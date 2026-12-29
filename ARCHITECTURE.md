@@ -639,9 +639,10 @@ socket protocol and 2 MiB reply cap unchanged and stops a slow read from
 blocking `status`. The same reading names the biggest holders of memory when a
 request waits, or is refused, because the host has too little memory. The job's
 own connection thread takes it after it has reported the wait, so no other job is
-held up. Cede prints the names and does not save them in the receipt. It prints
-nothing when the reading is incomplete, because a missing part could be the
-biggest holder. Offline `status` on macOS and Windows omits `host_memory`.
+held up. A direct run takes it after it has released its lock. A group counts with
+its RAM only, because its swap can include files in `/tmp`, which have their own
+entry. Cede prints the names and does not save them in the receipt. It prints
+nothing when a reading is missing, because that could be the biggest holder. Offline `status` on macOS and Windows omits `host_memory`.
 
 The collector reads `/proc/meminfo`, `/proc/swaps`, active `/dev/zram*`
 `mm_stat`, `/proc/self/mountinfo` with deduplicated `statvfs` on `tmpfs`, and

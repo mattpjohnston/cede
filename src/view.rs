@@ -784,52 +784,50 @@ fn clip_80(text: &str) -> String {
 
 impl HostMemoryReport {
     /// Name what holds the most memory, for work that has to wait or cannot start.
-    /// `None` when the scan is incomplete, because a missing part could be the
-    /// biggest holder, and when nothing stands out.
+    /// `None` when a reading is missing, because that could be the biggest holder,
+    /// and when nothing stands out.
     #[cfg(target_os = "linux")]
     pub fn holders_line(&self) -> Option<String> {
-        if self.truncated || self.error.is_some() || !self.unreadable_groups.is_empty() {
+        let files = &self.files_in_memory;
+        if self.truncated
+            || self.error.is_some()
+            || !self.unreadable_groups.is_empty()
+            || !files.unreadable_mounts.is_empty()
+        {
             return None;
         }
-        let with_swap = |label: String, ram: Option<u64>, swap: Option<u64>| {
-            let (ram, swap) = (ram.unwrap_or(0), swap.unwrap_or(0));
-            let mut size = format!("{} in RAM", compact_bytes(ram));
-            if swap > 0 {
-                size = format!("{size} and {} in swap", compact_bytes(swap));
-            }
-            (ram.saturating_add(swap), format!("{label} ({size})"))
-        };
-        // A VM can claim all its memory at any time, so its full size counts.
-        let vms = self.vms.iter().filter_map(|vm| {
-            let size = vm.size_bytes?;
-            let text = format!("virtual machine {} ({})", vm.name, compact_bytes(size));
-            Some((size, text))
-        });
-        let groups = self.other_groups.groups.iter().filter(|g| g.kind != "vm");
-        let groups = groups.map(|g| {
-            with_swap(
-                format!("{} {}", g.kind, g.entry.name),
-                g.entry.private_bytes,
-                g.entry.swap_including_files_bytes,
-            )
-        });
-        let files = self.files_in_memory.mounts.iter().map(|m| {
-            let text = format!("files in {} ({})", m.path, compact_bytes(m.used_bytes));
-            (m.used_bytes, text)
-        });
-        let jobs = with_swap(
+        let mut all = vec![(
+            self.cede_jobs.private_bytes?,
             "Cede jobs".to_owned(),
-            self.cede_jobs.private_bytes,
-            self.cede_jobs.swap_including_files_bytes,
-        );
-        let mut all: Vec<_> = vms.chain(groups).chain(files).chain([jobs]).collect();
+            "in RAM",
+        )];
+        // Only RAM counts for a group. Its swap can include files in `/tmp`.
+        for group in self.other_groups.groups.iter().filter(|g| g.kind != "vm") {
+            let label = format!("{} {}", group.kind, group.entry.name);
+            all.push((group.entry.private_bytes?, label, "in RAM"));
+        }
+        // A virtual machine can claim its full size at any time.
+        for vm in &self.vms {
+            let label = format!("virtual machine {}", vm.name);
+            all.push(match vm.size_bytes {
+                Some(size) => (size, label, "at most"),
+                None => (vm.used_bytes?, label, "in RAM"),
+            });
+        }
+        for mount in &files.mounts {
+            let label = format!("files in {}", mount.path);
+            all.push((mount.used_bytes, label, "in RAM or swap"));
+        }
         let floor = self.total_bytes? / HOLDER_MIN_SHARE;
-        all.retain(|(bytes, _)| *bytes >= floor);
-        all.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+        all.retain(|(bytes, ..)| *bytes >= floor);
+        all.sort_by_key(|(bytes, ..)| std::cmp::Reverse(*bytes));
+        all.truncate(HOLDERS_SHOWN);
         let names: Vec<_> = all
-            .into_iter()
-            .take(HOLDERS_SHOWN)
-            .map(|(_, t)| t)
+            .iter()
+            .map(|(bytes, label, how)| {
+                let label = crate::receipt::sanitize_terminal_text(label);
+                format!("{label} ({} {how})", compact_bytes(*bytes))
+            })
             .collect();
         let list = match names.split_last()? {
             (last, []) => last.clone(),

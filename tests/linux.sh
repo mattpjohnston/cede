@@ -1792,7 +1792,8 @@ mkdir -p "$vm_fake/proc/self" "$vm_fake/proc/7701" "$vm_fake/sys/fs/cgroup/machi
 printf 'MemTotal: 204800 kB\nMemAvailable: 122880 kB\n' >"$vm_fake/proc/meminfo"
 printf '{"budget_ms":60000,"statvfs":{"/tmp":{"used_bytes":20971520,"total_bytes":104857600}}}\n' >"$vm_fake/test.json"
 printf '63 45 0:52 / /tmp rw - tmpfs tmpfs rw\n' >"$vm_fake/proc/self/mountinfo"
-for group in "agent.service 40 30" "tiny.service 1 0"; do
+# The first name holds a character that turns text around in a terminal.
+for group in "agent"$'\xe2\x80\xae'".service 40 30" "tiny.service 1 0"; do
   read -r name ram swap <<<"$group"
   mkdir -p "$vm_fake/sys/fs/cgroup/user.slice/$name"
   printf 'anon %d\nshmem 0\n' "$((ram * 1024 * 1024))" >"$vm_fake/sys/fs/cgroup/user.slice/$name/memory.stat"
@@ -1814,7 +1815,13 @@ grep -F 'A running virtual machine may still use 54 MiB' "$st/refuse.err" >/dev/
 if grep -F 'VM_SECRET' "$st/refuse.err" >/dev/null; then exit 1; fi
 # The refusal names what holds the memory, biggest first, and leaves out small groups.
 test "$(grep -F 'cede: The biggest holders of memory are ' "$st/refuse.err")" = \
-  'cede: The biggest holders of memory are service agent.service (40 MiB in RAM and 30 MiB in swap), virtual machine box (64 MiB) and files in /tmp (20 MiB). Run cede status to see the rest.'
+  'cede: The biggest holders of memory are virtual machine box (64 MiB at most), service agent\u{202e}.service (40 MiB in RAM) and files in /tmp (20 MiB in RAM or swap). Run cede status to see the rest.'
+# A machine whose size is unknown counts with the memory it uses.
+cp "$fake/proc/7701/cmdline" "$fake/cmdline"
+printf '%s\0' /usr/bin/qemu-system-x86_64 -name box >"$fake/proc/7701/cmdline"
+"$bin" run --need-mib 100 -- true 2>"$st/unknown.err" || true
+grep -F 'virtual machine box (10 MiB in RAM)' "$st/unknown.err" >/dev/null
+mv "$fake/cmdline" "$fake/proc/7701/cmdline"
 # A request that can never fit is not about what is running now.
 rc=0
 "$bin" run --need-mib 500 -- true 2>"$st/never.err" || rc=$?
