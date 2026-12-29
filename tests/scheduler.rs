@@ -760,11 +760,19 @@ impl RefModel {
         };
         let (fx, rid, jid) = (ctx.fx, r.0, id.0);
         match ctx.pre.jobs().get(&id).map(|job| &job.phase) {
-            Some(JobPhase::Running { live, .. }) if !hit(live) => {
+            Some(JobPhase::Running { live, .. } | JobPhase::Starting { live, .. })
+                if !hit(live) =>
+            {
                 ctx.ok(rej_ok(fx, rid, jid, "identity mismatch"), "mismatch");
             }
             Some(JobPhase::Running { cancel: false, .. }) => {
                 ctx.ok(has_sig(fx, id) && teardown(fx, jid), "first cancel");
+                self.accepted_cancels.insert(r, id);
+                self.check_desc(st, ctx, id, true);
+            }
+            Some(JobPhase::Starting { cancel: false, .. }) => {
+                let interrupted = fx.contains(&Effect::InterruptLaunch(id));
+                ctx.ok(has_sig(fx, id) && interrupted, "cancel while starting");
                 self.accepted_cancels.insert(r, id);
                 self.check_desc(st, ctx, id, true);
             }
@@ -874,6 +882,12 @@ impl RefModel {
                             && teardown(ctx.fx, id.0),
                         "running stop_on_disconnect not torn down",
                     );
+                    self.check_desc(st, ctx, id, true);
+                }
+                JobPhase::Draining(d) if d.live.is_none() => {}
+                JobPhase::Draining(_)
+                | JobPhase::Finalizing(Outcome::Exited(_) | Outcome::Signaled(_), ..) => {
+                    ctx.ok(no_teardown(ctx.fx, id.0), "ended job torn down again");
                     self.check_desc(st, ctx, id, true);
                 }
                 _ => {}
@@ -1440,9 +1454,14 @@ fn random_traces_match_reference_model() {
             } else if step_idx < 100 {
                 tg.next_event(&mut drv)
             } else {
+                // A stopping service still waits for jobs that are being stopped.
                 let live = |j: &Job| {
-                    matches!(j.phase, JobPhase::Running { .. } | JobPhase::Uncollected(_))
-                        || is_adopted(&j.phase)
+                    matches!(
+                        j.phase,
+                        JobPhase::Running { cancel: false, .. }
+                            | JobPhase::Adopted { cancel: false, .. }
+                            | JobPhase::Uncollected(_)
+                    )
                 };
                 let Some((&id, _)) = drv.st.jobs().iter().find(|(_, j)| !stop_seed || !live(j))
                 else {
@@ -3166,7 +3185,10 @@ fn stop_on_disconnect_covers_all_phases_and_leaves_default_alone() {
     assert!(prepared(&d.reply(s.clone(), 1_000), 1));
     d.step(ev_prep(JobId(1), 11));
     d.save_ok(1, SavePhase::Uncollected);
-    assert_eq!(d.step(Event::ClientDisconnected(ConnId(1))), Vec::new());
+    assert_eq!(
+        d.step(Event::ClientDisconnected(ConnId(1))),
+        vec![Effect::InterruptLaunch(JobId(1))]
+    );
     let fx = d.step(Event::LaunchStarted(JobId(1)));
     assert!(teardown(&fx, 1) && sig_n(&fx, 1) == 1);
     assert_eq!(
@@ -3192,6 +3214,71 @@ fn stop_on_disconnect_covers_all_phases_and_leaves_default_alone() {
         d.st.jobs()[&JobId(2)].cancel_source(),
         Some(CancelSource::ClientDisconnect)
     );
+}
+
+#[test]
+fn lost_client_stops_children_even_if_the_parent_ended_first() {
+    let s = pool(200 * MIB, 0);
+    for final_save_started in [false, true] {
+        for flag in [true, false] {
+            let mut d = Driver::default();
+            let parent = if flag { req_stop } else { req };
+            d.submit(1, parent(1, None, 40 * MIB, 0));
+            assert!(prepared(&d.reply(s.clone(), 1_000), 1));
+            d.run_prepared(1, 10, &s, 1_100);
+            d.start(2, Some(1), 40 * MIB, 20, &s, 1_200);
+            d.exited(1);
+            if final_save_started {
+                d.torn_down(1);
+            }
+            let fx = d.step(Event::ClientDisconnected(ConnId(1)));
+            assert!(no_teardown(&fx, 1));
+            assert_eq!(teardown(&fx, 2), flag, "saving={final_save_started}");
+        }
+    }
+}
+
+#[test]
+fn stopping_service_waits_for_a_job_that_is_being_stopped() {
+    let s = pool(200 * MIB, 0);
+    let mut d = Driver::default();
+    d.start(1, None, 40 * MIB, 10, &s, 1_000);
+    d.start(2, None, 40 * MIB, 20, &s, 1_100);
+    d.cancel(1, 1, 1_200);
+    let fx = d.step(Event::ServiceStopRequested);
+    assert!(!fx.contains(&Effect::ExitService) && no_teardown(&fx, 2));
+    d.exited(1);
+    d.torn_down(1);
+    let fx = d.save_ok(1, SavePhase::Final);
+    assert!(fx.contains(&Effect::ExitService));
+}
+
+#[test]
+fn a_hung_launch_can_be_cancelled_or_left_behind_by_a_stopping_service() {
+    let s = pool(200 * MIB, 0);
+    let starting = || {
+        let mut d = Driver::default();
+        d.submit(1, req(1, None, 20 * MIB, 0));
+        assert!(prepared(&d.reply(s.clone(), 1_000), 1));
+        d.step(ev_prep(JobId(1), 11));
+        d.save_ok(1, SavePhase::Uncollected);
+        d
+    };
+    let mut d = starting();
+    let fx = d.cancel(1, 1, 1_100);
+    assert!(has_sig(&fx, JobId(1)) && fx.contains(&Effect::InterruptLaunch(JobId(1))));
+    assert!(repeat_ok(&d.cancel(2, 1, 1_200), 2, 1));
+    let fx = d.step(Event::LaunchStarted(JobId(1)));
+    assert!(
+        teardown(&fx, 1) && sig_n(&fx, 1) == 0,
+        "second SIGTERM: {fx:?}"
+    );
+
+    let mut d = starting();
+    let fx = d.step(Event::ServiceStopRequested);
+    assert_eq!(fx, vec![Effect::InterruptLaunch(JobId(1))]);
+    let fx = d.step(Event::LaunchStarted(JobId(1)));
+    assert!(no_teardown(&fx, 1) && fx.contains(&Effect::ExitService));
 }
 
 #[test]

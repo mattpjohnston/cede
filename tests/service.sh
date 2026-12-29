@@ -26,7 +26,8 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  touch "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/adopt-after-release" "$state/adopt-before-release" "$state/adopt-nonascii-rel" "$state/adopt-mt-rel" "$state/adopt-reused-rel" "$state/adopt-reuse-normal-rel" "$state/adopt-reuse-tid-rel" "$state/adopt-cc-main-rel" "$state/adopt-cc-handler-rel" "$state/adopt-cc-work-rel" "$state/guard-adexit-rel" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/guard-above-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" "$state/store-final-rel" "$state/peak-adopt-rel" 2>/dev/null || true
+  rm -f "$state/launch-hold"
+  touch "$state/disc-race-go" "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/adopt-after-release" "$state/adopt-before-release" "$state/adopt-nonascii-rel" "$state/adopt-mt-rel" "$state/adopt-reused-rel" "$state/adopt-reuse-normal-rel" "$state/adopt-reuse-tid-rel" "$state/adopt-cc-main-rel" "$state/adopt-cc-handler-rel" "$state/adopt-cc-work-rel" "$state/guard-adexit-rel" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/guard-above-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" "$state/store-final-rel" "$state/peak-adopt-rel" 2>/dev/null || true
   if [[ -n ${to_gpid:-} ]]; then
     kill -CONT "$to_gpid" 2>/dev/null || true
   fi
@@ -4142,6 +4143,115 @@ for scope in survivors:
 assert not survivors, f"stranded empty scopes left behind: {survivors}"
 PYEOF
 wait_for no_live_workloads
+
+# 10. The parent ends by itself, and its client dies before Cede can answer it.
+# The job that the parent started, without the flag, must still stop.
+rm -f disc-race.pid disc-race-go
+cat >disc-race-parent.sh <<'SH'
+#!/bin/sh
+bin=$1 state=$2
+"$bin" run --service --need-mib 8 -- \
+  sh -c 'echo "$$" >"$1"; sleep 300' _ "$state/disc-race.pid" 2>"$state/disc-race-c.err" &
+while ! test -e "$state/disc-race-go"; do sleep .01; done
+SH
+"$bin" run --service --stop-on-disconnect --need-mib 16 -- \
+  sh "$state/disc-race-parent.sh" "$bin" "$state" 2>disc-race-p.err &
+client=$!
+wait_for test -s disc-race.pid
+wait_for grep -q '^cede: receipt ' disc-race-p.err
+race_p_id=$(awk '/^cede: receipt / {print $3}' disc-race-p.err)
+race_c_pid=$(<disc-race.pid)
+# The parent's last receipt waits for this lock, so its client has no answer yet.
+exec {receipts_lock}<"$state/cede"
+flock "$receipts_lock"
+touch disc-race-go
+parent_ended() {
+  "$bin" status --json | jq -e --arg id "$race_p_id" '
+    any(.workloads[]; .id == $id and .state == "unknown")' >/dev/null
+}
+wait_for parent_ended
+kill -0 "$race_c_pid"
+kill -KILL "$client"
+wait "$client" 2>/dev/null || true
+client=''
+exec {receipts_lock}<&-
+wait_pid_gone "$race_c_pid"
+wait_for no_live_workloads
+"$bin" inspect "$race_p_id" --json | jq -e '
+  .outcome == {kind:"exited", code:0} and (.stopped_on_disconnect // false) == false' >/dev/null
+echo 'PASS: a job stopped with its parent when the client died as the parent ended'
+
+# 11. The service stops while a cancelled job uses its grace time. The job ignores
+# SIGTERM, so it must be killed and get its final receipt before the service ends.
+rm -f stop-grace.pid
+"$bin" run --service --need-mib 8 -- \
+  sh -c 'trap "" TERM; echo "$$" >"$1"; while :; do sleep .05; done' _ "$state/stop-grace.pid" 2>stop-grace.err &
+client=$!
+wait_for test -s stop-grace.pid
+grace_id=$(awk '/^cede: receipt / {print $3}' stop-grace.err)
+grace_pid=$(<stop-grace.pid)
+"$bin" cancel "$grace_id" >/dev/null
+kill -0 "$grace_pid"
+kill -TERM "$owner"
+wait "$owner"
+owner=''
+if kill -0 "$grace_pid" 2>/dev/null; then exit 1; fi
+rc=0
+wait "$client" || rc=$?
+client=''
+test "$rc" = 137
+"$bin" inspect "$grace_id" --json | jq -e '
+  .outcome == {kind:"signaled", signal:9} and .termination.cause == "owner_cancel"' >/dev/null
+echo 'PASS: a stopping service finished a cancel that was under way'
+
+# 12. The helper hangs before it starts the command, as it can on a dead network
+# mount. Cancel, a lost client and a service stop must all still work.
+launch_hold=$state/launch-hold
+rm -f hung-ran
+CEDE_TEST_LAUNCH_HOLD=$launch_hold start
+is_starting() {
+  "$bin" status --json | jq -e 'any(.workloads[]; .state == "starting")' >/dev/null
+}
+for how in cancel client; do
+  touch "$launch_hold"
+  rm -f hung.err
+  "$bin" run --service --stop-on-disconnect --need-mib 8 -- touch hung-ran 2>hung.err &
+  client=$!
+  wait_for grep -q '^cede: receipt ' hung.err
+  wait_for is_starting
+  hung_id=$(awk '/^cede: receipt / {print $3}' hung.err)
+  if [[ $how == cancel ]]; then
+    "$bin" cancel "$hung_id" >/dev/null
+  else
+    kill -KILL "$client"
+  fi
+  wait "$client" 2>/dev/null || true
+  client=''
+  wait_for no_live_workloads
+  "$bin" inspect "$hung_id" --json | jq -e --arg how "$how" '
+    .outcome.kind == "signaled"
+    and (if $how == "cancel" then .termination.cause == "owner_cancel"
+         else .stopped_on_disconnect == true end)' >/dev/null
+done
+"$bin" run --service --need-mib 8 -- touch hung-ran 2>hung.err &
+client=$!
+wait_for grep -q '^cede: receipt ' hung.err
+wait_for is_starting
+hung_id=$(awk '/^cede: receipt / {print $3}' hung.err)
+test ! -e hung-ran
+kill -TERM "$owner"
+wait "$owner"
+owner=''
+wait "$client" 2>/dev/null || true
+client=''
+# The next service adopts it, and it runs once the mount answers again.
+start
+"$bin" status --json | jq -e --arg id "$hung_id" 'any(.workloads[]; .id == $id and .adopted == true)' >/dev/null
+rm "$launch_hold"
+wait_for test -e hung-ran
+wait_for no_live_workloads
+echo 'PASS: a job that hangs while it starts can be cancelled, disconnected and left to the next service'
+
 kill_owner
 assert_no_frozen_scopes
 echo 'PASS: self-exit, rapid-kill scope cleanup, and adopted restart behavior verified for --stop-on-disconnect'

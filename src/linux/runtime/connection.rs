@@ -521,6 +521,8 @@ pub(super) fn drive_job_commands(
                     Err(PrepareFailure::Fatal(error)) => return Err(error),
                 }
             }
+            // Only the launch wait acts on it, and that wait is over.
+            JobCommand::InterruptLaunch => {}
             JobCommand::AbortScope => {
                 if let Some(prep) = driver.prepared.take() {
                     prep.abort();
@@ -550,6 +552,17 @@ pub(super) fn drive_job_commands(
                 })();
                 if save_result.is_ok() {
                     last_saved_receipt = Some(*receipt);
+                }
+                // Look once more before the job closes. After that, nothing links
+                // the jobs it started to this client.
+                if phase == SavePhase::Final && client_conn.is_some_and(is_peer_disconnected) {
+                    send_client_disconnected(
+                        owner_tx,
+                        health,
+                        drop_guard,
+                        connection_id,
+                        &mut disconnect_sent,
+                    )?;
                 }
                 if owner_tx
                     .send(OwnerMessage::ReceiptSaved {
@@ -630,7 +643,23 @@ pub(super) fn drive_job_commands(
                     drop_guard.armed = false;
                     return Err(health.stopped_error());
                 }
-                match prep.launch() {
+                let mut requested = || {
+                    if let Some(fd) = &driver.stop_fd {
+                        let _ = rustix::io::read(fd, &mut [0u8; 8]);
+                    }
+                    let mut stop = false;
+                    for command in job_rx.try_iter() {
+                        stop |= matches!(command, JobCommand::InterruptLaunch);
+                        pending_commands.push_back(command);
+                    }
+                    stop
+                };
+                let mut stop = driver.stop_fd.as_deref().map(|wake| scope::LaunchStop {
+                    wake,
+                    client: client_conn,
+                    requested: &mut requested,
+                });
+                match prep.launch(stop.as_mut()) {
                     Ok(scope::ScopeOutcome::Running(child)) => {
                         driver.running_child = Some(child);
                         if owner_tx.send(OwnerMessage::LaunchStarted(job_id)).is_err() {
@@ -1051,11 +1080,8 @@ pub(super) fn watch_running_job(
             }
             teardown_deadline = Some(Instant::now() + TEARDOWN_GRACE);
         }
-        if !exit_sent
-            && teardown_deadline.is_none()
-            && !*disconnect_sent
-            && client_conn.is_some_and(is_peer_disconnected)
-        {
+        // Also after the command ended: the jobs it started have lost this client.
+        if !*disconnect_sent && client_conn.is_some_and(is_peer_disconnected) {
             *disconnect_sent = true;
             owner_tx
                 .send(OwnerMessage::ClientDisconnected(connection_id))
@@ -1113,11 +1139,7 @@ pub(super) fn watch_running_job(
             memory_watch.push_poll_fds(cgroup, &mut poll_fds);
         }
         poll_fds.push(PollFd::new(stop_fd, PollFlags::IN));
-        if !exit_sent
-            && teardown_deadline.is_none()
-            && !*disconnect_sent
-            && let Some(conn) = client_conn
-        {
+        if !*disconnect_sent && let Some(conn) = client_conn {
             poll_fds.push(PollFd::new(conn, PollFlags::empty()));
         }
         if teardown_deadline.is_some() && !torn_down_sent {

@@ -286,6 +286,9 @@ pub enum Effect {
     PrepareScope(JobId, PoolId, ScopePlan, Reserved),
     ReleaseGo(JobId),
     AbortScope(JobId),
+    /// Stop waiting for a job's helper to start its command, which can hang on a
+    /// dead network mount. `LaunchStarted` follows, so the job can be stopped.
+    InterruptLaunch(JobId),
     SaveReceipt(JobId, SavePhase, Outcome, Reserved),
     /// Send the one SIGTERM round for an explicit cancel, then report the result.
     SignalScope(ReplyId, JobId, Option<ScopeInfo>),
@@ -351,9 +354,9 @@ impl JobPhase {
             Self::Running { cancel: false, .. } | Self::Adopted { cancel: false, .. } => {
                 JobView::Running
             }
-            Self::Running { cancel: true, .. } | Self::Adopted { cancel: true, .. } => {
-                JobView::CancelPending
-            }
+            Self::Starting { cancel: true, .. }
+            | Self::Running { cancel: true, .. }
+            | Self::Adopted { cancel: true, .. } => JobView::CancelPending,
             Self::Draining(d) if d.live.is_some() => JobView::CancelPending,
             Self::Draining(_)
             | Self::AwaitingExit
@@ -482,8 +485,9 @@ impl SchedulerState {
                     self.set_phase(id, JobPhase::Running { live, cancel });
                     fx.push(Effect::WatchPidfd(id));
                     if cancel {
+                        let sigterm = !self.jobs[&id].signaled;
                         self.mark_signaled(id);
-                        fx.push(teardown(id, &scope, true));
+                        fx.push(teardown(id, &scope, sigterm));
                     }
                 }
             }
@@ -513,14 +517,22 @@ impl SchedulerState {
                 self.stopping = true;
                 for id in self.jobs.keys().copied().collect::<Vec<_>>() {
                     let _ = self.abort_job(id, Outcome::Aborted, false, None, &mut fx);
+                    if matches!(self.jobs.get(&id), Some(j) if matches!(j.phase, JobPhase::Starting { .. }))
+                    {
+                        fx.push(Effect::InterruptLaunch(id));
+                    }
                 }
             }
         }
         self.sync_timer(&mut fx);
+        // A job that is being stopped keeps the service alive until it is gone.
+        // Otherwise a command that ignores SIGTERM would outlive its cancel.
         let live = |j: &Job| {
             matches!(
                 j.phase,
-                JobPhase::Running { .. } | JobPhase::Adopted { .. } | JobPhase::Uncollected(_)
+                JobPhase::Running { cancel: false, .. }
+                    | JobPhase::Adopted { cancel: false, .. }
+                    | JobPhase::Uncollected(_)
             )
         };
         if self.stopping && !self.exited && self.jobs.values().all(live) {
@@ -666,6 +678,12 @@ impl SchedulerState {
             | JobPhase::Starting { cancel: false, .. }
             | JobPhase::Running { cancel: false, .. } => {
                 let _ = self.abort_job(id, Outcome::Cancelled, true, Some(source), fx);
+                stop_descendants = true;
+            }
+            // The command ended by itself, but its client went away before Cede
+            // could tell it so. The jobs it started have lost that client too.
+            JobPhase::Draining(DrainingInfo { live: Some(_), .. })
+            | JobPhase::Finalizing(Outcome::Exited(_) | Outcome::Signaled(_), ..) => {
                 stop_descendants = true;
             }
             _ => {}
@@ -959,7 +977,7 @@ impl SchedulerState {
                 return drop(self.jobs.remove(&id));
             }
             Some(JobPhase::Persisting(l, _) | JobPhase::Starting { live: l, .. }) => {
-                (l.scope, true)
+                (l.scope, !self.jobs[&id].signaled)
             }
             Some(JobPhase::Running { live, cancel }) => (live.scope, !cancel),
             // Teardown was already asked for, and a second round would kill the
@@ -976,6 +994,24 @@ impl SchedulerState {
         fx.push(teardown_by(id, &scope, sigterm, run));
         let (next, live) = (None, None);
         self.set_phase(id, JobPhase::Draining(DrainingInfo { scope, next, live }));
+    }
+    fn cancel_live(&mut self, r: ReplyId, id: JobId, live: ScopeInfo, fx: &mut Vec<Effect>) {
+        self.set_cancel_source(id, CancelSource::Owner);
+        self.mark_signaled(id);
+        let scope = live.scope.clone();
+        fx.push(Effect::SignalScope(r, id, Some(live)));
+        match self.jobs.get_mut(&id).map(|j| &mut j.phase) {
+            // It is torn down once the wait for its launch ends.
+            Some(JobPhase::Starting { cancel, .. }) => {
+                *cancel = true;
+                fx.push(Effect::InterruptLaunch(id));
+            }
+            Some(JobPhase::Running { cancel, .. }) => {
+                *cancel = true;
+                fx.push(teardown(id, &scope, false));
+            }
+            _ => {}
+        }
     }
     fn on_cancel(
         &mut self,
@@ -1004,7 +1040,9 @@ impl SchedulerState {
                 let _ = self.abort_descendants(id, false, Some(CancelSource::Owner), fx);
                 return self.request_sample(fx);
             }
-            JobPhase::Running { live, cancel } => (live, !cancel),
+            JobPhase::Running { live, cancel } | JobPhase::Starting { live, cancel } => {
+                (live, !cancel)
+            }
             JobPhase::Adopted { .. } if flt => return rej(r, id, "no verified pid", fx),
             JobPhase::Adopted { scope, cancel } => {
                 if !cancel && !self.jobs[&id].signaled {
@@ -1056,17 +1094,7 @@ impl SchedulerState {
             return rej(r, id, "identity mismatch", fx);
         }
         if td && !self.jobs[&id].signaled {
-            let scope = live.scope.clone();
-            let j = self.jobs.get_mut(&id).expect("r");
-            j.signaled = true;
-            if j.cancel_source.is_none() {
-                j.cancel_source = Some(CancelSource::Owner);
-            }
-            if let JobPhase::Running { cancel, .. } = &mut j.phase {
-                *cancel = true;
-            }
-            fx.push(Effect::SignalScope(r, id, Some(live)));
-            fx.push(teardown(id, &scope, false));
+            self.cancel_live(r, id, live, fx);
         } else {
             accept_pending(r, id, true, fx);
         }
@@ -1183,6 +1211,7 @@ impl SchedulerState {
             JobPhase::Starting { cancel, .. } if live_ok && !*cancel => {
                 set_src(&mut job.cancel_source);
                 *cancel = true;
+                fx.push(Effect::InterruptLaunch(id));
                 false
             }
             JobPhase::Running { live, cancel } if live_ok && !*cancel => {
@@ -1611,8 +1640,9 @@ impl SchedulerState {
             fx.push(Effect::AbortScope(id));
         }
         let _ = self.abort_descendants(id, true, None, fx);
+        let sigterm = !self.jobs[&id].signaled;
         self.mark_signaled(id);
-        fx.push(teardown(id, &s, true));
+        fx.push(teardown(id, &s, sigterm));
         let (scope, next, live) = (s, o, None);
         self.set_phase(id, JobPhase::Draining(DrainingInfo { scope, next, live }));
     }
