@@ -809,20 +809,21 @@ impl HostMemoryReport {
             "in RAM",
         )];
         // Only RAM counts for a group. Its swap can include files in `/tmp`.
-        // A virtual machine can claim its full size at any time, so that counts
-        // instead of its group when it is known.
-        let mut sized = Vec::new();
+        // A virtual machine can claim its full size at any time. If the size is
+        // unknown, count all it uses. That includes shared memory, which can also be
+        // a file in `/dev/shm`, but often shows up nowhere else.
         for vm in &self.vms {
-            if let Some(size) = vm.size_bytes {
-                sized.push(&vm.cgroup);
-                let label = format!("virtual machine {}", vm.name);
-                all.push((size, label, "configured"));
-            }
+            let label = format!("virtual machine {}", vm.name);
+            all.push(match vm.size_bytes {
+                Some(size) => (size, label, "configured"),
+                None => (vm.used_bytes?, label, "in RAM"),
+            });
         }
         for group in &self.other_groups.groups {
-            if !sized.contains(&&group.entry.cgroup) {
+            if !self.vms.iter().any(|vm| vm.cgroup == group.entry.cgroup) {
+                // Under `/machine.slice`, the rest can be containers.
                 let kind = match group.kind.as_str() {
-                    "vm" => "virtual machine",
+                    "vm" => "machine",
                     kind => kind,
                 };
                 let label = format!("{kind} {}", group.entry.name);
