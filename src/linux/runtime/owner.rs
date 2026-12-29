@@ -39,10 +39,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
+/// How long a stopping service waits for jobs that are being stopped. That is
+/// the 2 second grace time, and room to kill what is left and save receipts.
+const STOP_WAIT: Duration = Duration::from_secs(10);
 const GUARD_PAUSED_LINE: &str =
     "cede: Paused this job because the PC is short of memory. It will carry on by itself.";
 const GUARD_RESUMED_LINE: &str = "cede: Resumed.";
@@ -180,6 +183,7 @@ struct Owner {
     released_slot_hold: u64,
     fatal_stop: bool,
     clean_exit: bool,
+    stop_deadline: Option<Instant>,
     #[cfg(test)]
     cleanup_test: CleanupTestConfig,
 }
@@ -520,6 +524,11 @@ impl Owner {
                     self.remove_from_guard(id);
                     if let Some(meta) = self.jobs.get(&id) {
                         Self::wake_job(meta, JobCommand::AbortScope);
+                    }
+                }
+                Effect::InterruptLaunch(id) => {
+                    if let Some(meta) = self.jobs.get(&id) {
+                        Self::wake_job(meta, JobCommand::InterruptLaunch);
                     }
                 }
                 Effect::SaveReceipt(id, phase, outcome, reserved) => {
@@ -1192,6 +1201,7 @@ impl Owner {
             }
             OwnerMessage::ServiceStop => {
                 self.stop_guard();
+                self.stop_deadline = Some(Instant::now() + STOP_WAIT);
                 self.state.step(Event::ServiceStopRequested)
             }
             #[cfg(test)]
@@ -1239,6 +1249,7 @@ pub(super) fn owner_loop(
         released_slot_hold: 0,
         fatal_stop: false,
         clean_exit: false,
+        stop_deadline: None,
         #[cfg(test)]
         cleanup_test,
     };
@@ -1261,6 +1272,25 @@ pub(super) fn owner_loop(
             return;
         }
         let next = match owner.armed_timer {
+            // Nothing sets a timer once the service is stopping.
+            None if let Some(deadline) = owner.stop_deadline => {
+                match owner_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(message) => Some(message),
+                    Err(RecvTimeoutError::Timeout) if !owner.state.can_leave_jobs() => {
+                        owner_rx.recv().ok()
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        // On its own thread, so a full stderr pipe cannot hold up the stop.
+                        let _ = std::thread::Builder::new().spawn(|| {
+                            crate::stderr::write_line(format_args!(
+                                "cede: A job did not stop in time. The service is stopping without it. The next service keeps track of it."
+                            ));
+                        });
+                        None
+                    }
+                    Err(RecvTimeoutError::Disconnected) => None,
+                }
+            }
             None => owner_rx.recv().ok(),
             Some(target_ns) => {
                 let Some(wait) = owner.step_timer_if_due(target_ns) else {
