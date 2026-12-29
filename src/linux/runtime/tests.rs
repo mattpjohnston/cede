@@ -1577,8 +1577,10 @@ fn cancelling_last_paused_job_notifies_guard_immediately_and_holds_queue_until_r
     send();
     let prep = rx2.recv_timeout(TIMEOUT).unwrap();
     assert!(matches!(prep, JobCommand::PrepareScope { .. }));
-    // Release Preparing (no mock connection owns id2) so ServiceStop exits cleanly.
+    // Release both jobs (no mock connection owns them) so ServiceStop exits cleanly.
     let _ = job.owner_tx.send(OwnerMessage::WorkerDied(id2));
+    let _ = job.owner_tx.send(OwnerMessage::ScopeTornDown(job.id));
+    let _ = job.owner_tx.send(OwnerMessage::WorkerDied(job.id));
     let _ = job.owner_tx.send(OwnerMessage::ServiceStop);
     drop(job.owner_tx);
     let mut child = job.child.take().unwrap();

@@ -951,7 +951,7 @@ fn supervise_direct_scoped(
         return Err(error).context("Cede could not save the receipt. The command did not start.");
     }
     announce(&receipt);
-    let child = match prepared.launch() {
+    let child = match prepared.launch(None) {
         Ok(scope::ScopeOutcome::Running(child)) => child,
         Ok(scope::ScopeOutcome::LaunchFailed {
             message,

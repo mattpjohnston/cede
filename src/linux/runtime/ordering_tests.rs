@@ -25,6 +25,7 @@ use rustix::{
 use std::{
     fs,
     num::NonZeroU64,
+    path::Path,
     process::{Command, Stdio},
     sync::{Arc, atomic::AtomicBool, mpsc},
     thread,
@@ -544,10 +545,13 @@ fn parent_cancel_during_persisting_produces_valid_launch_failed_receipt() {
         .expect("final receipt for child stopped before GO must validate");
 }
 
-#[test]
-fn buffered_release_go_after_owner_death_aborts_without_launching() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let marker = dir.path().join("unexpected-go-ran");
+/// Give the job thread `commands`, then close its channel as a dead scheduler does.
+/// The fake helper writes `marker` when it is told to start the command.
+fn drive_until_scheduler_is_gone(
+    marker: &Path,
+    commands: Vec<JobCommand>,
+    fatal: Option<&str>,
+) -> anyhow::Result<Option<u8>> {
     let uuid = Uuid::new_v4();
     let job_id = JobId(uuid.as_u128());
     let requested = NonZeroU64::new(MIB).expect("nonzero");
@@ -564,7 +568,7 @@ fn buffered_release_go_after_owner_death_aborts_without_launching() {
             "-c",
             "import pathlib, socket, sys\ns = socket.socket(fileno=0)\ndata = s.recv(64)\nif data and data[0] == 1:\n    pathlib.Path(sys.argv[1]).write_text('ran\\n')\n",
         ])
-        .arg(&marker)
+        .arg(marker)
         .stdin(Stdio::from(child_sock))
         .spawn()
         .expect("spawn fake scope helper");
@@ -580,11 +584,12 @@ fn buffered_release_go_after_owner_death_aborts_without_launching() {
     let (owner_tx, _owner_rx) = mpsc::channel();
     let health = RuntimeHealth::new().expect("health");
 
-    // Buffer ReleaseGo, then simulate owner dying before the connection reads it.
-    job_tx
-        .send(JobCommand::ReleaseGo)
-        .expect("buffer ReleaseGo");
-    health.record_fatal("The service scheduler thread died. Stopping the service.".to_owned());
+    for command in commands {
+        job_tx.send(command).expect("buffer command");
+    }
+    if let Some(message) = fatal {
+        health.record_fatal(message.to_owned());
+    }
     drop(job_tx);
 
     let mut drop_guard = WorkerDropGuard {
@@ -600,8 +605,8 @@ fn buffered_release_go_after_owner_death_aborts_without_launching() {
         stop_fd: None,
         running_child: None,
     };
-    let err = drive_job_commands(
-        dir.path(),
+    drive_job_commands(
+        marker.parent().expect("state folder"),
         None,
         &owner_tx,
         &health,
@@ -616,6 +621,31 @@ fn buffered_release_go_after_owner_death_aborts_without_launching() {
         &mut drop_guard,
         driver,
         |_| {},
+    )
+}
+
+#[test]
+fn job_that_started_never_reports_that_nothing_started() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("ran");
+    // The watch ends at once, because the fake job has no group to watch.
+    let watch = JobCommand::WatchPidfd {
+        cancel_requested: Arc::default(),
+    };
+    let result = drive_until_scheduler_is_gone(&marker, vec![JobCommand::ReleaseGo, watch], None);
+    assert!(marker.exists());
+    assert_eq!(result.expect("the result is unknown, not refused"), None);
+}
+
+#[test]
+fn buffered_release_go_after_owner_death_aborts_without_launching() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("unexpected-go-ran");
+    // The owner dies before the connection reads the buffered command.
+    let err = drive_until_scheduler_is_gone(
+        &marker,
+        vec![JobCommand::ReleaseGo],
+        Some("The service scheduler thread died. Stopping the service."),
     )
     .expect_err("buffered ReleaseGo from dead owner must fail");
     assert!(

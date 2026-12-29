@@ -422,7 +422,7 @@ pub(super) fn build_job_view(
                 _ => WorkloadState::Starting,
             };
             let adopted = matches!(phase, JobPhase::Adopted { .. });
-            let can_cancel = view_kind.can_cancel()
+            let can_cancel = (view_kind.can_cancel() || matches!(phase, JobPhase::Starting { .. }))
                 && (meta.pidfd.is_some() || (adopted && meta.cgroup.is_some()));
             let child = view_kind
                 .can_cancel()

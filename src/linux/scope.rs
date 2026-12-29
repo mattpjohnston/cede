@@ -38,6 +38,9 @@ use std::{
 use uuid::Uuid;
 
 const MAX_SCOPE_PACKET: usize = 128 * 1024;
+/// How long a helper has to finish starting a command after someone asked to stop
+/// the job. A healthy one needs milliseconds, and its answer keeps the receipt exact.
+const LAUNCH_STOP_GRACE: Duration = Duration::from_secs(1);
 const GO: u8 = 1;
 const GO_WITH_ENV: u8 = 2;
 const ABORT: u8 = 0;
@@ -796,6 +799,55 @@ fn prepare_with_request(
     }
 }
 
+/// What can end the wait for a helper that hangs while it starts the command.
+pub struct LaunchStop<'a> {
+    pub wake: &'a OwnedFd,
+    /// Watched until it is lost, which calls `client_lost` once.
+    pub client: Option<&'a OwnedFd>,
+    pub client_lost: &'a mut dyn FnMut(),
+    pub requested: &'a mut dyn FnMut() -> bool,
+    /// Set once by the first request and kept across helper messages.
+    pub give_up: Option<Instant>,
+}
+
+/// Wait until the helper answers. False means that someone asked to stop the job
+/// and the helper still said nothing `LAUNCH_STOP_GRACE` later.
+fn wait_for_launch(sock: &OwnedFd, stop: Option<&mut LaunchStop<'_>>) -> Result<bool> {
+    let Some(stop) = stop else {
+        return Ok(true);
+    };
+    loop {
+        if stop.client.is_some_and(is_peer_disconnected) {
+            stop.client = None;
+            (stop.client_lost)();
+        }
+        if stop.give_up.is_none() && (stop.requested)() {
+            stop.give_up = Some(Instant::now() + LAUNCH_STOP_GRACE);
+        }
+        let left = stop
+            .give_up
+            .map(|at| at.saturating_duration_since(Instant::now()));
+        let timeout = left.map(|d| Timespec {
+            tv_sec: i64::try_from(d.as_secs()).unwrap_or(1),
+            tv_nsec: i64::from(d.subsec_nanos()),
+        });
+        let mut fds = Vec::with_capacity(3);
+        fds.push(PollFd::new(sock, PollFlags::IN));
+        if stop.give_up.is_none() {
+            fds.push(PollFd::new(stop.wake, PollFlags::IN));
+        }
+        if let Some(client) = stop.client {
+            fds.push(PollFd::new(client, PollFlags::empty()));
+        }
+        match poll(&mut fds, timeout.as_ref()) {
+            Ok(_) if !fds[0].revents().is_empty() => return Ok(true),
+            Ok(_) if left.is_some_and(|d| d.is_zero()) => return Ok(false),
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 impl PreparedScope {
     #[cfg(test)]
     pub fn fake_for_test(sock: OwnedFd, child: Child, boundary: Boundary, memory: Memory) -> Self {
@@ -826,7 +878,10 @@ impl PreparedScope {
         stop_stranded_scope_for_cgroup(&self.boundary.cgroup, killed);
     }
 
-    pub fn launch(self) -> Result<ScopeOutcome> {
+    /// Start the command and wait until the helper has become it, or says why not.
+    /// `stop` lets a service give up on a helper that hangs. The command may then
+    /// still start, so the job counts as running and must be torn down.
+    pub fn launch(self, mut stop: Option<&mut LaunchStop<'_>>) -> Result<ScopeOutcome> {
         if let Some((expected_cgroup, admitted)) = &self.admitted_boundary
             && let Err(error) = verify_admitted_boundary(expected_cgroup, admitted)
         {
@@ -867,6 +922,9 @@ impl PreparedScope {
         let mut buf = vec![0u8; MAX_SCOPE_PACKET];
         let mut oom_warned = false;
         let read = loop {
+            if !wait_for_launch(&sock, stop.as_deref_mut())? {
+                break Ok(0);
+            }
             let read = rustix::io::read(&sock, &mut buf[..]);
             if let Ok(n) = read
                 && n > 0
@@ -884,6 +942,7 @@ impl PreparedScope {
             Ok(0) => {
                 // The CLOEXEC socket closed without an error packet: either exec
                 // replaced the helper or an external signal ended it before exec.
+                // Or the helper hangs and someone asked to stop the job.
                 drop(sock);
                 drop(dir_pin);
                 Ok(ScopeOutcome::Running(child.into_inner()))
@@ -1298,6 +1357,13 @@ pub fn enter_scope() -> Result<u8> {
         && payload.len() <= MAX_SCOPE_PACKET
     {
         let _ = net::send(&sock, &payload, SendFlags::NOSIGNAL);
+    }
+    // Stand in for a helper that hangs on a dead network mount.
+    #[cfg(debug_assertions)]
+    if let Some(hold) = std::env::var_os("CEDE_TEST_LAUNCH_HOLD") {
+        while Path::new(&hold).exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     let error = exec_command(&program, &args, env.as_ref());
     let _ = net::send(&sock, format!("{error:#}").as_bytes(), SendFlags::NOSIGNAL);
