@@ -91,6 +91,10 @@ pub trait GuardOps {
     fn freeze(&mut self, id: JobId) -> bool;
     fn thaw(&mut self, id: JobId) -> bool;
     fn kill(&mut self, id: JobId) -> bool;
+    /// Monotonic boot time in milliseconds read after cgroup writes finish.
+    fn now_ms(&mut self, fallback_ms: u64) -> u64 {
+        fallback_ms
+    }
 }
 
 /// Parse the `full` `total=` stall counter in microseconds from `/proc/pressure/memory`.
@@ -418,7 +422,7 @@ impl GuardState {
                     if resume_pct < RESUME_BELOW_PCT {
                         self.step_calm(now_ms, late, ops, out);
                     } else {
-                        self.step_middle(now_ms, late, ops, out);
+                        self.step_middle(now_ms, ops, out);
                     }
                 }
             }
@@ -495,8 +499,9 @@ impl GuardState {
         if !ops.kill(victim) {
             return;
         }
+        let after_ms = ops.now_ms(now_ms).max(now_ms);
         let _ = self.remove_job(victim);
-        self.high_since_ms = self.any_paused().then_some(now_ms);
+        self.high_since_ms = self.any_paused().then_some(after_ms);
         self.stopped_in_high = self.any_paused();
         out.push(GuardAction::Stop(victim));
     }
@@ -664,8 +669,9 @@ impl GuardState {
             }
         }
         if newly_paused {
+            let after_ms = ops.now_ms(now_ms).max(now_ms);
             self.unpaused_since_ms = None;
-            self.high_since_ms = stop_high.then_some(now_ms);
+            self.high_since_ms = stop_high.then_some(after_ms);
             self.stopped_in_high = false;
             if self
                 .last_thaw_ms
@@ -744,13 +750,7 @@ impl GuardState {
         }
     }
 
-    fn step_middle(
-        &mut self,
-        now_ms: u64,
-        late: bool,
-        ops: &mut impl GuardOps,
-        out: &mut Vec<GuardAction>,
-    ) {
+    fn step_middle(&mut self, now_ms: u64, ops: &mut impl GuardOps, out: &mut Vec<GuardAction>) {
         self.high_since_ms = None;
         self.stopped_in_high = false;
         self.calm_since_ms = None;
@@ -759,9 +759,6 @@ impl GuardState {
         let _ = self.retry_pending_thaws(now_ms, ops, out, true);
         if !self.any_paused() {
             return self.clear_active_timers();
-        }
-        if late {
-            self.below_pause_since_ms = Some(now_ms);
         }
         let since = *self.below_pause_since_ms.get_or_insert(now_ms);
         if now_ms.saturating_sub(since) >= MIDDLE_THAW_MS.max(self.resume_calm_ms) {
@@ -791,6 +788,8 @@ mod tests {
         fail_kill: BTreeSet<JobId>,
         thaw_calls: Vec<JobId>,
         kill_calls: Vec<JobId>,
+        freeze_cost_ms: u64,
+        after_ops_ms: Option<u64>,
     }
 
     impl FakeOps {
@@ -807,7 +806,11 @@ mod tests {
             self.mem.get(&id).copied().unwrap_or(self.default_mem)
         }
         fn freeze(&mut self, id: JobId) -> bool {
-            !self.fail_freeze.contains(&id)
+            let ok = !self.fail_freeze.contains(&id);
+            if ok && self.freeze_cost_ms > 0 {
+                self.after_ops_ms = Some(self.after_ops_ms.unwrap_or(0) + self.freeze_cost_ms);
+            }
+            ok
         }
         fn thaw(&mut self, id: JobId) -> bool {
             self.thaw_calls.push(id);
@@ -816,6 +819,11 @@ mod tests {
         fn kill(&mut self, id: JobId) -> bool {
             self.kill_calls.push(id);
             !self.fail_kill.contains(&id)
+        }
+        fn now_ms(&mut self, fallback_ms: u64) -> u64 {
+            self.after_ops_ms
+                .take()
+                .map_or(fallback_ms, |extra| fallback_ms.saturating_add(extra))
         }
     }
 
@@ -2313,5 +2321,32 @@ mod tests {
             g.tick(2_000, r, MemoryLevel::AboveReserve, &mut ops),
             vec![GuardAction::Pause(J1)]
         );
+    }
+
+    #[test]
+    fn late_middle_ticks_do_not_restart_long_timer() {
+        let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+        g.add_job(J1, None, true, &mut ops);
+        let pause = tick_low(&mut g, 1_000, StallReading::steady(25), &mut ops);
+        assert_eq!(pause, vec![GuardAction::Pause(J1)]);
+        let mid = run_ticks(&mut g, &mut ops, 1_100, 3_500, StallReading::steady(10));
+        assert_eq!(mid, vec![]);
+        let late = tick_low(&mut g, 5_500, StallReading::steady(10), &mut ops);
+        assert_eq!(late, vec![]);
+        let resume = tick_low(&mut g, 7_500, StallReading::steady(10), &mut ops);
+        assert_eq!(resume, vec![GuardAction::Resume(J1)]);
+    }
+
+    #[test]
+    fn pause_stop_timer_starts_after_slow_freeze() {
+        let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+        ops.freeze_cost_ms = 2_500;
+        g.add_job(J1, None, true, &mut ops);
+        let pause = tick_low(&mut g, 1_000, StallReading::steady(25), &mut ops);
+        assert_eq!(pause, vec![GuardAction::Pause(J1)]);
+        let wait = run_ticks(&mut g, &mut ops, 3_600, 6_400, StallReading::steady(25));
+        assert_eq!(wait, vec![]);
+        let stop = tick_low(&mut g, 6_500, StallReading::steady(25), &mut ops);
+        assert_eq!(stop, vec![GuardAction::Stop(J1)]);
     }
 }

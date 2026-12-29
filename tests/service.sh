@@ -2468,8 +2468,9 @@ echo 'PASS: serve refused an unresolved old receipt without modifying or deletin
 # Host pressure and disk holds: idle status, hysteresis, child hold, per-job working dir, and unreadable sensors.
 host_json="$state/host-readings.json"
 set_host() {
-  # Without its own reading, a working directory gets a roomy one, never this PC's disk.
-  jq -c '{working_dir_disk: {available_bytes: 50000000000, total_bytes: 100000000000}} + .' <<<"$1" >"$host_json.tmp"
+  # Without its own reading, a working directory gets a roomy one, never this PC's disk,
+  # and the memory guard stays quiet so real host stalls do not alter hold tests.
+  jq -c '{guard_stall_pct: 0, working_dir_disk: {available_bytes: 50000000000, total_bytes: 100000000000}} + .' <<<"$1" >"$host_json.tmp"
   mv "$host_json.tmp" "$host_json"
 }
 set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
@@ -2951,11 +2952,16 @@ set_guard_host() {
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 export CEDE_TEST_HOST_READINGS="$guard_host"
 
-# Guard refuses any path that is not a Cede job scope and answers remove with removed.
+# Guard refuses any path that is not a Cede job scope, silently ignores an already-ended scope, and answers remove with removed.
 printf 'add 11111111-1111-4111-8111-111111111111 /user.slice\nremove 11111111-1111-4111-8111-111111111111\n' | "$bin" __guard >guard-reject.out
 grep -F 'ready locked=' guard-reject.out >/dev/null
 grep -F 'error Rejected non-job cgroup path.' guard-reject.out >/dev/null
 grep -F 'removed 11111111-1111-4111-8111-111111111111' guard-reject.out >/dev/null
+ended_scope="/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice/cede-22222222-2222-4222-8222-222222222222.scope"
+printf 'add 22222222-2222-4222-8222-222222222222 %s\nremove 22222222-2222-4222-8222-222222222222\n' "$ended_scope" | timeout 5 "$bin" __guard >guard-ended.out
+grep -F 'ready locked=' guard-ended.out >/dev/null
+if grep -F 'error ' guard-ended.out; then exit 1; fi
+grep -F 'removed 22222222-2222-4222-8222-222222222222' guard-ended.out >/dev/null
 
 # When memlock fails (ulimit -l 0), the guard still runs and status/doctor report unlocked.
 : >owner.log
@@ -3466,6 +3472,55 @@ test "$(grep -Fc "cede: The memory guard did not confirm removing job $to_id wit
 kill_owner
 assert_no_frozen_scopes
 echo 'PASS: removed timeout warned once on stderr, thawed job, and omitted unknown guard receipt field'
+
+# 9b. A full unread stderr pipe on cede serve must not block saving a job's receipt
+# when guard removal times out and tries to print its stderr warning.
+python3 - "$bin" "$guard_host" <<'PYEOF'
+import fcntl, json, os, pathlib, signal, subprocess, sys, tempfile, time
+cede_bin, host_path = sys.argv[1], sys.argv[2]
+with tempfile.TemporaryDirectory() as tmp:
+    env = {**os.environ, "XDG_STATE_HOME": tmp, "CEDE_TEST_HOST_READINGS": host_path}
+    r, w = os.pipe()
+    svc = subprocess.Popen([cede_bin, "serve"], cwd="/", env=env, stdout=subprocess.DEVNULL, stderr=w)
+    gpid = None
+    try:
+        for _ in range(500):
+            st = subprocess.run([cede_bin, "status", "--json"], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+            if st.returncode == 0 and json.loads(st.stdout).get("service_state") == "running": break
+            time.sleep(0.02)
+        else: raise AssertionError("service did not become ready")
+        flags = fcntl.fcntl(w, fcntl.F_GETFL)
+        fcntl.fcntl(w, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+        try:
+            while True: os.write(w, b"x" * 4096)
+        except BlockingIOError: pass
+        fcntl.fcntl(w, fcntl.F_SETFL, flags); os.close(w); w = -1
+        for p in pathlib.Path("/proc").iterdir():
+            if p.name.isdigit():
+                try:
+                    s = (p / "stat").read_text()
+                    if s[s.rfind(")") + 2:].split()[1] == str(svc.pid) and b"__guard" in (p / "cmdline").read_bytes():
+                        gpid = int(p.name); break
+                except OSError: pass
+        assert gpid is not None
+        os.kill(gpid, signal.SIGSTOP)
+        run = subprocess.run([cede_bin, "run", "--service", "--need-mib", "1", "--", "true"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=6)
+        assert run.returncode == 0, (run.returncode, run.stderr)
+        rid = next(l.split()[2] for l in run.stderr.decode().splitlines() if l.startswith("cede: receipt "))
+        insp = subprocess.run([cede_bin, "inspect", rid, "--json"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
+        assert insp.returncode == 0 and json.loads(insp.stdout)["outcome"] == {"kind": "exited", "code": 0}
+        fdinfo = dict(line.split(":\t", 1) for line in pathlib.Path(f"/proc/{svc.pid}/fdinfo/2").read_text().splitlines() if ":\t" in line)
+        assert (int(fdinfo["flags"], 8) & os.O_NONBLOCK) == 0, fdinfo["flags"]
+    finally:
+        if gpid is not None:
+            try: os.kill(gpid, signal.SIGCONT)
+            except ProcessLookupError: pass
+        if w >= 0: os.close(w)
+        os.close(r); svc.terminate()
+        try: svc.wait(timeout=5)
+        except subprocess.TimeoutExpired: svc.kill(); svc.wait(timeout=5)
+PYEOF
+echo 'PASS: full unread stderr pipe did not hold up receipt on guard removal timeout'
 
 # 10. Above the 15% host memory reserve, the guard uses the 5 s window at the
 # same 20% threshold: a 1 s 25% burst averaged to 4% over 5 s does not pause, a
