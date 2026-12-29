@@ -1043,6 +1043,8 @@ fn supervise_direct(
     command.args(&spec.args);
     if let Some(env) = env {
         command.env_clear().envs(env);
+    } else {
+        command.envs(caller::disk_temp_dir());
     }
     if let Some(pin) = &spec.dir_pin {
         // Resolve the child working directory through the pinned O_PATH fd so

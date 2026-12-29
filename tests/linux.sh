@@ -1818,6 +1818,22 @@ grep -F 'Cede could not count virtual machine box.' "$st/bad.err" >/dev/null
 VMSCRIPT
 echo 'PASS: direct cede run refuses when a VM holds back memory and warns on unreadable VMs'
 
+# Jobs keep temporary files on disk when /tmp is held in memory, unless their
+# caller chose a folder.
+in_memory() { [[ $(stat -f -c %T "$1") =~ ^(tmpfs|ramfs)$ ]]; }
+want='unset'
+if in_memory /tmp && ! in_memory /var/tmp; then want=/var/tmp; fi
+for limit in "" "--limit-mib 16"; do
+  for chosen in "" /tmp; do
+    # shellcheck disable=SC2086 # $limit is two words or none.
+    got=$(systemd-run --user --quiet --collect --scope --slice="$parent_slice" -p MemoryMax=64M -p RuntimeMaxSec=20s -- \
+      env -u TMPDIR ${chosen:+TMPDIR=$chosen} XDG_STATE_HOME="$state/temp-state" "$bin" run --need-mib 1 $limit -- \
+      sh -c 'echo "${TMPDIR-unset}"' 2>/dev/null)
+    test "$got" = "${chosen:-$want}"
+  done
+done
+echo 'PASS: direct jobs keep temporary files on disk when /tmp is in memory'
+
 # Direct runs raise oom_score_adj to 1000 in the job and its child without
 # leaving the caller or client changed, warn once on failure, and keep ENOEXEC.
 oom_state="$state/oom-state"
