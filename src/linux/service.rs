@@ -223,7 +223,7 @@ fn read_replies(
 ) -> Result<u8> {
     let mut reply = vec![0; MAX_PACKET];
     loop {
-        let receipt_id = progress.id.get().copied();
+        let receipt_id = progress.id();
         let count = match rustix::io::read(client, &mut reply[..]) {
             Ok(count) => count,
             Err(rustix::io::Errno::INTR) => continue,
@@ -236,10 +236,9 @@ fn read_replies(
             message => {
                 let text = String::from_utf8_lossy(message);
                 if !pre_send && let Some(id) = parse_receipt_id(&text) {
-                    let _ = progress.id.set(id);
+                    progress.set_id(id);
                 }
-                // After Ctrl-C, the other thread says how the job ended up.
-                if !progress.interrupted.load(Ordering::SeqCst) {
+                if !progress.ctrl_c_speaks() {
                     let _ = writeln!(out, "{text}");
                 }
             }
@@ -304,12 +303,14 @@ pub fn submit(
         let _ = ctrl_c.map(thread::JoinHandle::join);
         anyhow::bail!("Stopped before sending the request. Nothing started.");
     }
-    if let Err(error) = net::sendmsg(
-        &client,
-        &[IoSlice::new(&packet)],
-        &mut control,
-        SendFlags::NOSIGNAL,
-    ) {
+    let packet = [IoSlice::new(&packet)];
+    let sent = rustix::io::retry_on_intr(|| {
+        net::sendmsg(&client, &packet, &mut control, SendFlags::NOSIGNAL)
+    });
+    if let Err(error) = sent {
+        if !progress.finish() {
+            let _ = ctrl_c.map(thread::JoinHandle::join);
+        }
         if matches!(
             error,
             rustix::io::Errno::PIPE | rustix::io::Errno::CONNRESET
@@ -319,6 +320,7 @@ pub fn submit(
         }
         return Err(error).context("Cannot send the request to the Cede service. Nothing started.");
     }
+    progress.set_sent();
     // Release the client's stdin and stdout descriptors once the service owns
     // them so closing child pipes delivers EOF before the client exits.
     if let Err(error) = rustix::stdio::dup2_stdin(&null) {
@@ -336,7 +338,7 @@ pub fn submit(
     // Diagnostics arrive before the one-byte exit status. Never resubmit if
     // the connection is lost after the request crossed the socket.
     let result = read_replies(&client, false, stop, &progress, err);
-    if progress.interrupted.load(Ordering::SeqCst) {
+    if !progress.finish() {
         // That thread ends this process once it has said what it knows.
         let _ = ctrl_c.map(thread::JoinHandle::join);
     }

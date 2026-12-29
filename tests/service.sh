@@ -3793,6 +3793,39 @@ client=''
 test "$rc" = 130
 test "$(tail -n 1 int-wait.err)" = "cede: Removed job $int_id from the queue. It never started."
 "$bin" inspect "$int_id" --json | jq -e '.outcome == {kind:"cancelled"} and .stopped_on_disconnect == null' >/dev/null
+
+# Ctrl-C before the service answers still removes the job once its ID arrives.
+# A client that waited 3 seconds may give up, so a slow attempt runs again.
+int_sent() {
+  test "$(readlink "/proc/$client/fd/0")" = /dev/null
+}
+int_taken() {
+  local pending
+  pending=$(awk '/^ShdPnd:/ {print $2}' "/proc/$client/status")
+  ((!(16#$pending & 2)))
+}
+for attempt in 1 2 3 4 5; do
+  kill -STOP "$owner"
+  # The client swaps its input for /dev/null once it has sent the request.
+  start_client_with_int "$bin" run --service --need-mib 80 --wait 30s -- touch "$state/disc-q-unexpected" </dev/zero 2>int-late.err &
+  client=$!
+  wait_for int_sent
+  int_start=$SECONDS
+  kill -INT "$client"
+  wait_for int_taken
+  kill -CONT "$owner"
+  rc=0
+  wait "$client" || rc=$?
+  client=''
+  test "$rc" = 130
+  if grep -q 'It never started\.$' int-late.err; then break; fi
+  test $((SECONDS - int_start)) -ge 3
+  test "$attempt" -lt 5
+  "$bin" status --json | jq -r '.workloads[] | select(.state == "queued").id' | xargs -r -n 1 "$bin" cancel
+done
+int_id=$(awk '/^cede: receipt / {print $3}' int-late.err)
+test "$(tail -n 1 int-late.err)" = "cede: Removed job $int_id from the queue. It never started."
+"$bin" inspect "$int_id" --json | jq -e '.outcome == {kind:"cancelled"} and .stopped_on_disconnect == null' >/dev/null
 touch disc-q-hold-rel
 wait "$r1"
 r1=''

@@ -288,7 +288,9 @@ never records a job that finishes on its own as stopped on disconnect. Without
 `--stop-on-disconnect`, a client disconnect leaves the job running.
 
 Ctrl-C while a job waits removes it from the queue, because it never started.
-Once the job starts, Ctrl-C disconnects the client and prints the job ID. A
+Once the job starts, Ctrl-C disconnects the client and prints the job ID. If
+you press Ctrl-C before the job ID arrives, the client waits up to 3 seconds
+for it. If no ID arrives, the job may still run, and `cede status` shows it. A
 second Ctrl-C ends the client at once.
 
 The client and `cede serve` must be the same build for Ctrl-C to remove a

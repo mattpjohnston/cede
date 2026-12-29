@@ -115,11 +115,21 @@ mod linux {
         sock
     }
 
-    /// Accept one request, and send one reply.
-    fn answer(listener: &OwnedFd, reply: &str) -> OwnedFd {
+    fn take_request(listener: &OwnedFd) -> (OwnedFd, String) {
         let conn = net::accept_with(listener, SocketFlags::CLOEXEC).unwrap();
         set_socket_timeout(&conn, Timeout::Recv, Some(LIMIT)).unwrap();
-        assert_ne!(rustix::io::read(&conn, &mut vec![0; 65536][..]), Ok(0));
+        let mut request = vec![0; 65536];
+        let count = rustix::io::read(&conn, &mut request[..]).unwrap();
+        assert_ne!(count, 0);
+        (
+            conn,
+            String::from_utf8_lossy(&request[..count]).into_owned(),
+        )
+    }
+
+    /// Accept one request, and send one reply.
+    fn answer(listener: &OwnedFd, reply: &str) -> OwnedFd {
+        let (conn, _) = take_request(listener);
         net::send(&conn, reply.as_bytes(), net::SendFlags::NOSIGNAL).unwrap();
         conn
     }
@@ -329,6 +339,77 @@ mod linux {
         assert_eq!(child.wait().unwrap().signal(), Some(2));
         drop(run);
         read_up_to(&mut reader, usize::MAX)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Then {
+        SendTheId,
+        PressAgain,
+        SayNothing,
+    }
+
+    /// Press Ctrl-C while the service holds back its answer. Returns what the
+    /// client printed, and whether it asked to remove the job.
+    fn press_ctrl_c_before_the_id(then: Then) -> (String, bool) {
+        // The client may give up after this long. If this machine was that slow,
+        // the attempt proves nothing, so try again.
+        const CLIENT_LIMIT: Duration = Duration::from_secs(3);
+        for _ in 0..5 {
+            let state = tempfile::tempdir().unwrap();
+            let listener = listen(state.path());
+            let (mut reader, writer) = stderr_pipe(false);
+            let mut child = client(state.path(), "--default-signal=INT", writer);
+            let (run, _) = take_request(&listener);
+            let pressed = Instant::now();
+            interrupt(&child);
+            wait_until(|| !has_sigint(&child, "ShdPnd:"));
+            if then == Then::SendTheId {
+                let id_line = format!("cede: receipt {LOST}");
+                // This fails if the client has already gone.
+                let _ = net::send(&run, id_line.as_bytes(), net::SendFlags::NOSIGNAL);
+            }
+            let mut asked = false;
+            wait_until(|| {
+                if then == Then::PressAgain {
+                    interrupt(&child);
+                }
+                let mut ready = [PollFd::new(&listener, PollFlags::IN)];
+                if !asked && poll(&mut ready, Some(&Timespec::default())) == Ok(1) {
+                    let (conn, request) = take_request(&listener);
+                    asked = request.contains("CancelWaiting") && request.contains(LOST);
+                    let removed = live_view(&json!({"state": "cancelled"}));
+                    net::send(&conn, removed.as_bytes(), net::SendFlags::NOSIGNAL).unwrap();
+                }
+                child.try_wait().unwrap().is_some()
+            });
+            let slow = pressed.elapsed() >= CLIENT_LIMIT;
+            assert_eq!(child.wait().unwrap().signal(), Some(2));
+            if then == Then::SayNothing || !slow {
+                return (read_up_to(&mut reader, usize::MAX), asked);
+            }
+        }
+        panic!("this machine was too slow in every attempt");
+    }
+
+    #[test]
+    fn ctrl_c_waits_for_a_late_job_id_and_removes_the_job() {
+        let (text, asked) = press_ctrl_c_before_the_id(Then::SendTheId);
+        assert!(asked, "{text}");
+        let removed = format!("Removed job {LOST} from the queue. It never started.");
+        assert!(text.contains(&removed), "{text}");
+    }
+
+    #[test]
+    fn ctrl_c_says_how_to_check_when_no_job_id_arrives() {
+        let (text, _) = press_ctrl_c_before_the_id(Then::SayNothing);
+        assert!(text.contains("may still run"), "{text}");
+        assert!(text.contains("cede status"), "{text}");
+    }
+
+    #[test]
+    fn a_second_ctrl_c_does_not_wait_for_the_job_id() {
+        let (text, _) = press_ctrl_c_before_the_id(Then::PressAgain);
+        assert_eq!(text, "");
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Ctrl-C in a client whose job belongs to the service.
-use super::{ControlReply, ControlRequest, read_owner_token, send_control_optional};
+use super::{
+    CTRL_C_TIMEOUT, ControlReply, ControlRequest, read_owner_token, send_control_optional,
+};
 use crate::view::WorkloadState;
 use rustix::net::{Shutdown, shutdown};
 use signal_hook::{consts::SIGINT, flag, low_level};
@@ -8,7 +10,7 @@ use std::{
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -17,14 +19,72 @@ use std::{
 };
 use uuid::Uuid;
 
-/// What the reader of service replies shares with the Ctrl-C thread.
+/// What the thread that talks to the service shares with the Ctrl-C thread.
 #[derive(Default)]
 pub struct Progress {
-    pub id: OnceLock<Uuid>,
     pub interrupted: Arc<AtomicBool>,
     /// Sending the request and handling Ctrl-C each swap in true. The first one
     /// wins, so a request never goes out after Ctrl-C said that nothing started.
     pub claimed: AtomicBool,
+    seen: Mutex<Seen>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Seen {
+    sent: bool,
+    id: Option<Uuid>,
+    speaker: Option<Speaker>,
+}
+
+/// The one thread that says how the run ended, so the two never disagree.
+#[derive(Clone, Copy, PartialEq)]
+enum Speaker {
+    Client,
+    CtrlC,
+}
+
+impl Progress {
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn id(&self) -> Option<Uuid> {
+        self.seen().id
+    }
+
+    pub fn set_id(&self, id: Uuid) {
+        self.seen().id = Some(id);
+        self.changed.notify_all();
+    }
+
+    pub fn set_sent(&self) {
+        self.seen().sent = true;
+    }
+
+    pub fn ctrl_c_speaks(&self) -> bool {
+        self.seen().speaker == Some(Speaker::CtrlC)
+    }
+
+    /// The client knows how the run ended. False if the Ctrl-C thread already
+    /// speaks for it.
+    pub fn finish(&self) -> bool {
+        let speaker = *self.seen().speaker.get_or_insert(Speaker::Client);
+        self.changed.notify_all();
+        speaker == Speaker::Client
+    }
+
+    /// Wait for the job ID, so the job can leave the queue. The send may still
+    /// be under way until then. None means that the client speaks.
+    fn take_over(&self) -> Option<(bool, Option<Uuid>)> {
+        let waiting = |seen: &mut Seen| seen.id.is_none() && seen.speaker.is_none();
+        let result = self
+            .changed
+            .wait_timeout_while(self.seen(), CTRL_C_TIMEOUT, waiting);
+        let (mut seen, _) = result.unwrap_or_else(PoisonError::into_inner);
+        let speaker = *seen.speaker.get_or_insert(Speaker::CtrlC);
+        (speaker == Speaker::CtrlC).then_some((seen.sent, seen.id))
+    }
 }
 
 /// Handle Ctrl-C on its own thread, because the reader may be stuck writing to
@@ -46,18 +106,11 @@ pub fn watch(
         if wake.read_exact(&mut [0]).is_err() {
             return;
         }
-        if !progress.claimed.swap(true, Ordering::SeqCst) {
-            say("cede: Stopped before sending the request. Nothing started.");
-            let _ = low_level::emulate_default_handler(SIGINT);
-            return;
+        match respond(&progress, &state, &client, stop) {
+            Some(text) => say(&text),
+            // Give the client time to say it, even if nothing reads the terminal.
+            None => thread::sleep(SAY_TIMEOUT),
         }
-        let id = progress.id.get().copied();
-        let seen = id.and_then(|id| leave_queue(&state, id));
-        if stop {
-            // The service sees this as the client going away.
-            let _ = shutdown(&*client, Shutdown::Both);
-        }
-        say(&message(id, seen, stop));
         let _ = low_level::emulate_default_handler(SIGINT);
     };
     let thread = thread::Builder::new().spawn(handler)?;
@@ -67,6 +120,20 @@ pub fn watch(
     flag::register_conditional_default(SIGINT, Arc::clone(&interrupted))?;
     flag::register(SIGINT, interrupted)?;
     Ok(Some(thread))
+}
+
+/// Act on Ctrl-C and return what to say, or None if the client says it.
+fn respond(progress: &Progress, state: &Path, client: &OwnedFd, stop: bool) -> Option<String> {
+    if !progress.claimed.swap(true, Ordering::SeqCst) {
+        return Some("cede: Stopped before sending the request. Nothing started.".to_owned());
+    }
+    let (sent, id) = progress.take_over()?;
+    let seen = id.and_then(|id| leave_queue(state, id));
+    if stop && sent {
+        // The service sees this as the client going away.
+        let _ = shutdown(client, Shutdown::Both);
+    }
+    Some(message(id, seen, stop))
 }
 
 fn sigint_ignored() -> io::Result<bool> {
@@ -117,6 +184,8 @@ fn message(id: Option<Uuid>, seen: Option<(WorkloadState, bool)>, stop: bool) ->
     format!("cede: Disconnected from job {id}. {next}")
 }
 
+const SAY_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Write past the standard library's lock, which the reader may hold, and stop
 /// waiting if the terminal does not take the text.
 fn say(text: &str) {
@@ -129,6 +198,41 @@ fn say(text: &str) {
         let _ = done.send(());
     };
     if thread::Builder::new().spawn(write).is_ok() {
-        let _ = written.recv_timeout(Duration::from_millis(500));
+        let _ = written.recv_timeout(SAY_TIMEOUT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::net::{AddressFamily, SendFlags, SocketFlags, SocketType, send, socketpair};
+
+    #[test]
+    fn ctrl_c_leaves_a_send_alone_and_only_one_thread_speaks() {
+        for works in [true, false] {
+            let (unix, packets) = (AddressFamily::UNIX, SocketType::SEQPACKET);
+            let (client, _service) = socketpair(unix, packets, SocketFlags::CLOEXEC, None).unwrap();
+            let progress = Progress::default();
+            // The client has claimed the send, but has not sent anything yet.
+            progress.claimed.store(true, Ordering::SeqCst);
+            thread::scope(|scope| {
+                let ctrl_c = scope.spawn(|| respond(&progress, Path::new("/none"), &client, true));
+                // Time for a wrong thread to close the socket. A right one never does.
+                thread::sleep(Duration::from_millis(100));
+                let sent = send(&client, b"x", SendFlags::NOSIGNAL);
+                assert_eq!(sent, Ok(1), "Ctrl-C closed the socket under a send");
+                if works {
+                    progress.set_sent();
+                    progress.set_id(Uuid::nil());
+                    let text = ctrl_c.join().unwrap().unwrap();
+                    assert!(!text.contains("othing started"), "{text}");
+                    assert!(!progress.finish(), "both threads speak");
+                } else {
+                    // The Ctrl-C thread may only speak here if it gave up waiting.
+                    let client_speaks = progress.finish();
+                    assert_ne!(client_speaks, ctrl_c.join().unwrap().is_some());
+                }
+            });
+        }
     }
 }
