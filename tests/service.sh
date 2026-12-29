@@ -105,13 +105,25 @@ cd "$state"
 # This returns as soon as the state is reached. The limit only ends a hang, so
 # leave room for a slow disk.
 wait_for() {
-  local deadline=$((SECONDS + 30))
+  local client_log='' rc=0 deadline=$((SECONDS + 30))
+  if [[ $1 == --client-log ]]; then
+    client_log=$2
+    shift 2
+  fi
+  local failure="Timed out waiting for $*"
   while ((SECONDS < deadline)); do
     if "$@"; then return; fi
+    if [[ -n $client_log ]] && ! kill -0 "$client" 2>/dev/null; then
+      wait "$client" || rc=$?
+      if "$@"; then return; fi
+      client=''
+      failure="Client exited $rc while waiting for $*"
+      break
+    fi
     sleep .01
   done
-  printf 'Timed out waiting for %s\n' "$*" >&2
-  head -10 owner.log err >&2
+  printf '%s\n' "$failure" >&2
+  head -10 owner.log "${client_log:-err}" >&2
   exit 1
 }
 start() {
@@ -192,6 +204,7 @@ rc=0
 "$bin" run --service --need-mib 80 -- touch unexpected 2>first-save-fail.err || rc=$?
 test "$rc" = 1
 grep -F 'Cede could not save the receipt. The command did not start.' first-save-fail.err >/dev/null
+grep -F 'move its receipt file out of the state directory' first-save-fail.err >/dev/null
 test ! -e unexpected
 sed -i 's/"uncollected"/"\\u001b[31m"/' cede/00000000-0000-4000-8000-000000000256.json
 rc=0
@@ -2188,7 +2201,7 @@ assert_dead "$(<adopt-after.pid)" "adopted leftover child after restart"
   exit 0
 ' _ "$state" 2>adopt-before.err &
 client=$!
-wait_for test -s adopt-before.pid
+wait_for --client-log adopt-before.err test -s adopt-before.pid
 wait_for grep -q '^cede: receipt ' adopt-before.err
 adopt_before_id=$(awk '/^cede: receipt / {print $3}' adopt-before.err)
 kill_owner

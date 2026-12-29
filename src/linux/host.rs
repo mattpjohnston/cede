@@ -6,21 +6,19 @@ use cede::{
 };
 use rustix::time::{ClockId, clock_gettime};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs, io,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
-        mpsc,
     },
     thread,
     time::Duration,
 };
 
 pub const DISK_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-const MAX_STUCK_WORKERS: usize = 2;
+const MAX_DISK_PROBE_WORKERS: usize = 256;
 
 static LAST_OBSERVED_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -46,7 +44,8 @@ pub struct HostObservation {
     pub pause: Result<Option<u64>, String>,
     pub mem_pressure: Result<u16, String>,
     pub io_pressure: Result<u16, String>,
-    pub state_disk: Result<DiskSpace, String>,
+    pub state_disk: Option<DiskSpace>,
+    pub state_disk_error: Option<String>,
     pub state_dev: Option<u64>,
 }
 impl HostObservation {
@@ -59,7 +58,7 @@ impl HostObservation {
             },
             mem_pressure_bps: self.mem_pressure.as_ref().ok().copied(),
             io_pressure_bps: self.io_pressure.as_ref().ok().copied(),
-            state_disk: self.state_disk.as_ref().ok().copied(),
+            state_disk: self.state_disk,
         }
     }
 }
@@ -110,110 +109,126 @@ fn statvfs_space(path: &Path) -> ProbeResult {
     let available_bytes = u64::try_from(u128::from(st.f_bavail) * u128::from(unit))
         .unwrap_or(u64::MAX)
         .min(total_bytes);
-    let dev = fs::metadata(path).ok().map(|m| m.dev());
-    Ok((
-        DiskSpace {
-            available_bytes,
-            total_bytes,
-        },
-        dev,
-    ))
+    Ok(DiskSpace {
+        available_bytes,
+        total_bytes,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ProbeKey {
+enum ProbeKey {
     Dev(u64),
     Path(PathBuf),
 }
-type ProbeResult = Result<(DiskSpace, Option<u64>), String>;
+type ProbeResult = Result<DiskSpace, String>;
 type ProbeFn = Arc<dyn Fn(&Path) -> ProbeResult + Send + Sync>;
 
 #[derive(Default)]
-struct StuckState {
-    keys: HashSet<ProbeKey>,
-    workers: usize,
+struct InFlightProbe {
+    result: Mutex<Option<ProbeResult>>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct Probes {
+    active: HashMap<ProbeKey, Arc<InFlightProbe>>,
+    last_readings: HashMap<ProbeKey, DiskSpace>,
+}
+
+struct ProbeSlot {
+    probes: Arc<Mutex<Probes>>,
+    key: ProbeKey,
+    flight: Arc<InFlightProbe>,
+}
+
+impl Drop for ProbeSlot {
+    fn drop(&mut self) {
+        let mut probes = lock(&self.probes);
+        let mut result = lock(&self.flight.result);
+        if let Some(Ok(space)) = *result {
+            probes.last_readings.insert(self.key.clone(), space);
+        }
+        result.get_or_insert_with(|| Err("Filesystem probe worker stopped.".to_owned()));
+        probes.active.remove(&self.key);
+        self.flight.ready.notify_all();
+    }
 }
 
 /// Runs `statvfs` on a short-lived worker thread with a bounded timeout so a
 /// hung network mount cannot block the owner, sampler, status, or healthy mounts.
-/// Healthy probes join immediately (zero idle threads); timed-out probes are
-/// detached up to `MAX_STUCK_WORKERS` and short-circuited until they return.
+/// A worker holds its slot until the filesystem call returns, even after timeout.
 pub struct DiskProber {
+    state_dev: Option<u64>,
     timeout: Duration,
     reader: ProbeFn,
-    shared: Arc<Mutex<StuckState>>,
+    probes: Arc<Mutex<Probes>>,
 }
 impl DiskProber {
-    pub fn new() -> Self {
-        Self::with_reader(Arc::new(statvfs_space), DISK_PROBE_TIMEOUT)
+    pub fn new(state_dev: Option<u64>) -> Self {
+        Self::with_reader(state_dev, Arc::new(statvfs_space), DISK_PROBE_TIMEOUT)
     }
-    pub fn with_reader(reader: ProbeFn, timeout: Duration) -> Self {
+    pub fn with_reader(state_dev: Option<u64>, reader: ProbeFn, timeout: Duration) -> Self {
         Self {
+            state_dev,
             timeout,
             reader,
-            shared: Arc::default(),
+            probes: Arc::default(),
         }
     }
-    pub fn probe(&self, key: ProbeKey, path: PathBuf) -> ProbeResult {
-        {
-            let stuck = lock(&self.shared);
-            if stuck.keys.contains(&key) {
-                return Err("Filesystem check timed out and is still blocked.".to_owned());
+    fn probe(
+        &self,
+        key: &ProbeKey,
+        read: impl FnOnce(&ProbeFn) -> ProbeResult + Send + 'static,
+    ) -> ProbeResult {
+        let (flight, slot) = {
+            let mut probes = lock(&self.probes);
+            if let Some(flight) = probes.active.get(key) {
+                (Arc::clone(flight), None)
+            } else {
+                if probes.active.len() >= MAX_DISK_PROBE_WORKERS {
+                    return Err("Too many filesystem checks are in progress.".to_owned());
+                }
+                let flight = Arc::new(InFlightProbe::default());
+                probes.active.insert(key.clone(), Arc::clone(&flight));
+                let slot = ProbeSlot {
+                    probes: Arc::clone(&self.probes),
+                    key: key.clone(),
+                    flight: Arc::clone(&flight),
+                };
+                (flight, Some(slot))
             }
-            if stuck.workers >= MAX_STUCK_WORKERS {
-                return Err("Too many filesystem checks are blocked.".to_owned());
-            }
+        };
+        if let Some(slot) = slot {
+            let reader = Arc::clone(&self.reader);
+            thread::Builder::new()
+                .name("cede-disk-probe".to_owned())
+                .spawn(move || {
+                    let result = read(&reader);
+                    *lock(&slot.flight.result) = Some(result);
+                    drop(slot);
+                })
+                .map_err(|err| format!("Cannot start filesystem probe thread: {err}."))?;
         }
-        // (done, timed_out) synchronized under `self.shared`.
-        let slot = Arc::new(Mutex::new((false, false)));
-        let (reply, rx) = mpsc::channel();
-        let (reader, shared, slot_w, key_w) = (
-            Arc::clone(&self.reader),
-            Arc::clone(&self.shared),
-            Arc::clone(&slot),
-            key.clone(),
-        );
-        let handle = thread::Builder::new()
-            .name("cede-disk-probe".to_owned())
-            .spawn(move || {
-                let res = (reader)(&path);
-                let mut stuck = lock(&shared);
-                let mut s = lock(&slot_w);
-                if s.1 {
-                    if stuck.keys.remove(&key_w) {
-                        stuck.workers = stuck.workers.saturating_sub(1);
-                    }
-                    return;
-                }
-                s.0 = true;
-                let _ = reply.send(res);
-            })
-            .map_err(|err| format!("Cannot start filesystem probe thread: {err}."))?;
-        match rx.recv_timeout(self.timeout) {
-            Ok(res) => {
-                let _ = handle.join();
-                res
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = handle.join();
-                Err("Filesystem probe worker stopped.".to_owned())
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let mut stuck = lock(&self.shared);
-                let mut s = lock(&slot);
-                if s.0 {
-                    drop((s, stuck));
-                    let _ = handle.join();
-                    return rx
-                        .try_recv()
-                        .unwrap_or_else(|_| Err("Filesystem probe failed.".to_owned()));
-                }
-                s.1 = true;
-                if stuck.keys.insert(key) {
-                    stuck.workers = stuck.workers.saturating_add(1);
-                }
-                Err("Filesystem check timed out.".to_owned())
-            }
+        let (result, _) = flight
+            .ready
+            .wait_timeout_while(lock(&flight.result), self.timeout, |r| r.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        result
+            .clone()
+            .unwrap_or_else(|| Err("Filesystem check timed out.".to_owned()))
+    }
+
+    fn read(
+        &self,
+        key: &ProbeKey,
+        read: impl FnOnce(&ProbeFn) -> ProbeResult + Send + 'static,
+    ) -> (Option<DiskSpace>, Option<String>) {
+        match self.probe(key, read) {
+            Ok(space) => (Some(space), None),
+            Err(error) => (
+                lock(&self.probes).last_readings.get(key).copied(),
+                Some(error),
+            ),
         }
     }
 }
@@ -297,7 +312,8 @@ pub fn read_host_observation(state_dir: &Path, prober: &DiskProber) -> HostObser
                 pause,
                 mem_pressure: Err(e.clone()),
                 io_pressure: Err(e.clone()),
-                state_disk: Err(e),
+                state_disk: None,
+                state_disk_error: Some(e),
                 state_dev: None,
             };
         }
@@ -313,15 +329,15 @@ pub fn read_host_observation(state_dir: &Path, prober: &DiskProber) -> HostObser
 
     let mem_pressure = mem_ov.unwrap_or_else(|| read_psi_file(Path::new("/proc/pressure/memory")));
     let io_pressure = io_ov.unwrap_or_else(|| read_psi_file(Path::new("/proc/pressure/io")));
-    let (state_disk, state_dev) = match disk_ov {
-        Some(res) => (res, None),
-        None => match prober.probe(
-            ProbeKey::Path(state_dir.to_path_buf()),
-            state_dir.to_path_buf(),
-        ) {
-            Ok((space, dev)) => (Ok(space), dev),
-            Err(err) => (Err(err), None),
-        },
+    let state_dev = disk_ov.is_none().then_some(prober.state_dev).flatten();
+    let (state_disk, state_disk_error) = match disk_ov {
+        Some(Ok(space)) => (Some(space), None),
+        Some(Err(error)) => (None, Some(error)),
+        None => {
+            let path = state_dir.to_path_buf();
+            let key = state_dev.map_or_else(|| ProbeKey::Path(path.clone()), ProbeKey::Dev);
+            prober.read(&key, move |reader| reader(&path))
+        }
     };
     HostObservation {
         observed_ns,
@@ -329,6 +345,7 @@ pub fn read_host_observation(state_dir: &Path, prober: &DiskProber) -> HostObser
         mem_pressure,
         io_pressure,
         state_disk,
+        state_disk_error,
         state_dev,
     }
 }
@@ -357,16 +374,16 @@ pub fn read_job_disks(
         }
         let reading = if obs.state_dev == Some(pin.dev) {
             obs.state_disk
-                .as_ref()
-                .ok()
-                .copied()
                 .map_or(DiskReading::Unreadable, DiskReading::Available)
         } else {
             *by_dev.entry(pin.dev).or_insert_with(|| {
+                let pin = Arc::clone(pin);
                 prober
-                    .probe(ProbeKey::Dev(pin.dev), pin.proc_fd_path())
-                    .ok()
-                    .map_or(DiskReading::Unreadable, |(s, _)| DiskReading::Available(s))
+                    .read(&ProbeKey::Dev(pin.dev), move |reader| {
+                        reader(&pin.proc_fd_path())
+                    })
+                    .0
+                    .map_or(DiskReading::Unreadable, DiskReading::Available)
             })
         };
         out.insert(*id, reading);
@@ -379,7 +396,7 @@ pub fn check_direct_hold(
     state_dir: &Path,
     work_dir: &Path,
 ) -> (Option<ActiveHold>, Option<String>) {
-    let prober = DiskProber::new();
+    let prober = DiskProber::new(None);
     let obs = read_host_observation(state_dir, &prober);
     let pause_error = obs.pause.as_ref().err().cloned();
     let mut state = HoldState::default();
@@ -391,15 +408,12 @@ pub fn check_direct_hold(
     let work_disk = if let Some(res) = ov_disk {
         res.ok()
     } else if work_dir == state_dir {
-        obs.state_disk.ok()
+        obs.state_disk
     } else {
+        let path = work_dir.to_path_buf();
         prober
-            .probe(
-                ProbeKey::Path(work_dir.to_path_buf()),
-                work_dir.to_path_buf(),
-            )
-            .ok()
-            .map(|(s, _)| s)
+            .read(&ProbeKey::Path(path.clone()), move |reader| reader(&path))
+            .0
     };
     (state.job_hold(work_disk), pause_error)
 }
@@ -407,7 +421,7 @@ pub fn check_direct_hold(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use std::sync::mpsc;
 
     #[test]
     fn parses_psi_full_avg10_and_rejects_missing_or_malformed() {
@@ -424,64 +438,49 @@ mod tests {
     }
 
     #[test]
-    fn disk_prober_isolates_hung_mount_and_recovers() {
-        let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
-        let unblock_rx = Arc::new(Mutex::new(unblock_rx));
+    fn disk_prober_checks_healthy_mounts_while_one_mount_is_stuck() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (stuck_tx, stuck_rx) = mpsc::channel::<()>();
+        let (slow_tx, slow_rx) = mpsc::channel::<()>();
+        let (stuck_rx, slow_rx) = (Mutex::new(stuck_rx), Mutex::new(slow_rx));
+        let space = DiskSpace {
+            available_bytes: 10_000,
+            total_bytes: 100_000,
+        };
         let reader: ProbeFn = Arc::new(move |path: &Path| {
-            if path == Path::new("/hung-nfs-1") || path == Path::new("/hung-nfs-2") {
-                let _ = lock(&unblock_rx).recv();
+            let wait = match path.to_str() {
+                Some("/stuck") => Some(&stuck_rx),
+                Some("/slow") => Some(&slow_rx),
+                _ => None,
+            };
+            if let Some(wait) = wait {
+                let _ = started_tx.send(path.to_path_buf());
+                let _ = lock(wait).recv_timeout(Duration::from_secs(3));
             }
-            Ok((
-                DiskSpace {
-                    available_bytes: 10_000,
-                    total_bytes: 100_000,
-                },
-                None,
-            ))
+            Ok(space)
         });
-        let prober = DiskProber::with_reader(reader, Duration::from_millis(50));
-        assert!(
-            prober
-                .probe(ProbeKey::Dev(99), PathBuf::from("/hung-nfs-1"))
-                .is_err()
-        );
-        assert!(
-            prober
-                .probe(ProbeKey::Dev(1), PathBuf::from("/local"))
-                .is_ok()
-        );
-        let t0 = Instant::now();
-        assert!(
-            prober
-                .probe(ProbeKey::Dev(99), PathBuf::from("/hung-nfs-1"))
-                .is_err()
-        );
-        assert!(t0.elapsed() < Duration::from_millis(25));
-        assert!(
-            prober
-                .probe(ProbeKey::Dev(98), PathBuf::from("/hung-nfs-2"))
-                .is_err()
-        );
-        assert_eq!(lock(&prober.shared).workers, 2);
-        // Cap of 2 stuck workers rejects further probes at once without waiting.
-        let t1 = Instant::now();
-        assert!(
-            prober
-                .probe(ProbeKey::Dev(1), PathBuf::from("/local"))
-                .is_err()
-        );
-        assert!(t1.elapsed() < Duration::from_millis(25));
-        drop(unblock_tx);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while lock(&prober.shared).workers > 0 {
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            prober
-                .probe(ProbeKey::Dev(99), PathBuf::from("/hung-nfs-1"))
-                .is_ok()
-        );
+        let prober = DiskProber::with_reader(None, reader, Duration::from_millis(500));
+        let (healthy, blocked, slow) = thread::scope(|scope| {
+            let blocked =
+                scope.spawn(|| prober.probe(&ProbeKey::Dev(99), |read| read(Path::new("/stuck"))));
+            assert_eq!(
+                started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Path::new("/stuck")
+            );
+            let slow =
+                scope.spawn(|| prober.probe(&ProbeKey::Dev(2), |read| read(Path::new("/slow"))));
+            assert_eq!(
+                started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Path::new("/slow")
+            );
+            let healthy = prober.probe(&ProbeKey::Dev(1), |read| read(Path::new("/healthy")));
+            drop(slow_tx);
+            (healthy, blocked.join().unwrap(), slow.join().unwrap())
+        });
+        drop(stuck_tx);
+        assert_eq!(healthy, Ok(space));
+        assert_eq!(blocked.unwrap_err(), "Filesystem check timed out.");
+        assert_eq!(slow, Ok(space));
     }
 
     #[test]
@@ -495,9 +494,7 @@ mod tests {
                 assert!(bps <= 10_000);
             }
         }
-        let (space, dev) = statvfs_space(Path::new(".")).expect("statvfs current dir");
-        assert!(
-            space.total_bytes > 0 && space.available_bytes <= space.total_bytes && dev.is_some()
-        );
+        let space = statvfs_space(Path::new(".")).expect("statvfs current dir");
+        assert!(space.total_bytes > 0 && space.available_bytes <= space.total_bytes);
     }
 }

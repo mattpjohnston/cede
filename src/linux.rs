@@ -547,7 +547,7 @@ pub(super) fn save(state: &Path, receipt: &Receipt) -> Result<()> {
                 anyhow::bail!("The receipt store is full. {detail}");
             }
             anyhow::bail!(
-                "Unresolved attempts fill the receipt store. Inspect them before you retry."
+                "Unresolved attempts fill the receipt store. Confirm that a workload has finished, then move its receipt file out of the state directory to make room."
             );
         }
     }
@@ -566,12 +566,14 @@ fn check_state_dir(meta: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-fn prepare(state: &Path) -> Result<()> {
+fn prepare(state: &Path) -> Result<u64> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(state)?;
-    check_state_dir(&state.symlink_metadata()?)
+    let meta = state.symlink_metadata()?;
+    check_state_dir(&meta)?;
+    Ok(meta.dev())
 }
 
 pub fn is_scope_empty_for(id: Uuid, host: &str, uid: u32, boundary: Option<&Boundary>) -> bool {
@@ -1099,7 +1101,7 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
             .output()
             .is_ok_and(|out| out.status.success());
     let (service_state, cancel_authorized, guard) = service::ping_service(state)?;
-    let obs = host::read_host_observation(state, &host::DiskProber::new());
+    let obs = host::read_host_observation(state, &host::DiskProber::new(None));
     let host_checks = HostChecks::from_observation(&obs);
     let (unresolved_receipts, receipt_scan_error) = scan_unresolved_ids(state);
     let mut permissions = vec![

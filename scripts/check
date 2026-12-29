@@ -82,7 +82,7 @@ test_pid=$!
 static_pid=$!
 
 if [[ ${1:-} == --linux ]]; then
-  bash tests/linux.sh </dev/null >"$tmp/linux.log" 2>&1 &
+  (python3 .agents/skills/verify-cede/tests/cleanup.py && bash tests/linux.sh) </dev/null >"$tmp/linux.log" 2>&1 &
   linux_pid=$!
 fi
 set +m
