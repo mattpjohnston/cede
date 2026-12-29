@@ -7,7 +7,11 @@ use std::{
     io::{self, IsTerminal, Read},
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, atomic::AtomicBool, mpsc},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -18,6 +22,9 @@ use uuid::Uuid;
 pub struct Progress {
     pub id: OnceLock<Uuid>,
     pub interrupted: Arc<AtomicBool>,
+    /// Sending the request and handling Ctrl-C each swap in true. The first one
+    /// wins, so a request never goes out after Ctrl-C said that nothing started.
+    pub claimed: AtomicBool,
 }
 
 /// Handle Ctrl-C on its own thread, because the reader may be stuck writing to
@@ -37,6 +44,11 @@ pub fn watch(
     let interrupted = Arc::clone(&progress.interrupted);
     let handler = move || {
         if wake.read_exact(&mut [0]).is_err() {
+            return;
+        }
+        if !progress.claimed.swap(true, Ordering::SeqCst) {
+            say("cede: Stopped before sending the request. Nothing started.");
+            let _ = low_level::emulate_default_handler(SIGINT);
             return;
         }
         let id = progress.id.get().copied();

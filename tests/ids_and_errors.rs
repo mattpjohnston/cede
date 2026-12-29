@@ -91,7 +91,7 @@ mod linux {
     use rustix::net::sockopt::{Timeout, set_socket_timeout};
     use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
     use std::{
-        io::{PipeReader, Read, Write, pipe},
+        io::{PipeReader, PipeWriter, Read, Write, pipe},
         os::{fd::OwnedFd, unix::process::ExitStatusExt},
         process::{Child, Stdio},
         thread::{self, sleep},
@@ -187,7 +187,11 @@ mod linux {
     fn a_short_id_needs_the_live_list() {
         let state = seeded();
         let listener = listen(state.path());
-        let server = thread::spawn(move || drop(answer(&listener, r#"{"Error":"busy"}"#)));
+        let server = thread::spawn(move || {
+            drop(answer(&listener, r#"{"Error":"busy"}"#));
+            // Another test's child may briefly hold a copy, so closing is not enough.
+            net::shutdown(&listener, net::Shutdown::Both).unwrap();
+        });
         let (code, text) = cede(state.path(), &["inspect", "6bb95931"]);
         assert_eq!(code, Some(1));
         assert!(text.contains("full job ID"), "{text}");
@@ -236,26 +240,82 @@ mod linux {
         rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
     }
 
-    /// Press Ctrl-C while the service holds a job. The client must end by itself.
-    fn press_ctrl_c(full_pipe: bool, reply: Option<&str>) -> String {
-        let state = tempfile::tempdir().unwrap();
-        let listener = listen(state.path());
-        let (mut reader, mut writer) = pipe().unwrap();
-        if full_pipe {
+    fn stderr_pipe(full: bool) -> (PipeReader, PipeWriter) {
+        let (reader, mut writer) = pipe().unwrap();
+        if full {
             let flags = fcntl_getfl(&writer).unwrap();
             fcntl_setfl(&writer, flags | OFlags::NONBLOCK).unwrap();
             while writer.write(b"x").is_ok() {}
             fcntl_setfl(&writer, flags).unwrap();
         }
+        (reader, writer)
+    }
+
+    /// Whether SIGINT is in this mask in the child's /proc status.
+    fn has_sigint(child: &Child, mask: &str) -> bool {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
+        let bits = status.split_once(mask).unwrap().1[..17].trim().to_owned();
+        u64::from_str_radix(&bits, 16).unwrap() & 2 != 0
+    }
+
+    /// Call this once every client has ended.
+    fn assert_no_request(listener: &OwnedFd) {
+        let flags = fcntl_getfl(listener).unwrap();
+        fcntl_setfl(listener, flags | OFlags::NONBLOCK).unwrap();
+        while let Ok(conn) = net::accept_with(listener, SocketFlags::CLOEXEC) {
+            let received = rustix::io::read(&conn, &mut [0; 8]);
+            assert_eq!(received, Ok(0), "the client sent its request");
+        }
+    }
+
+    #[test]
+    fn ctrl_c_before_the_request_is_sent_starts_nothing() {
+        // With a full pipe, the Ctrl-C message holds the client open for a while,
+        // and the request must not go out in that time.
+        for full in [false, true] {
+            let state = tempfile::tempdir().unwrap();
+            let listener = listen(state.path());
+            let address = SocketAddrUnix::new(state.path().join("cede/owner.sock")).unwrap();
+            // Fill the queue of connections, so the client waits to connect.
+            let mut queued = Vec::new();
+            loop {
+                let (unix, packets) = (AddressFamily::UNIX, SocketType::SEQPACKET);
+                let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+                let socket = net::socket_with(unix, packets, flags, None).unwrap();
+                if net::connect(&socket, &address).is_err() {
+                    break;
+                }
+                queued.push(socket);
+            }
+            let (mut reader, writer) = stderr_pipe(full);
+            let mut child = client(state.path(), "--default-signal=INT", writer);
+            wait_until(|| has_sigint(&child, "SigCgt:"));
+            interrupt(&child);
+            if full {
+                wait_until(|| !has_sigint(&child, "ShdPnd:"));
+                // Let the client connect and carry on.
+                queued.push(net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap());
+            } else {
+                let text = read_up_to(&mut reader, usize::MAX);
+                assert!(text.contains("Nothing started."), "{text}");
+            }
+            wait_until(|| child.try_wait().unwrap().is_some());
+            assert_eq!(child.wait().unwrap().signal(), Some(2));
+            drop(queued);
+            assert_no_request(&listener);
+        }
+    }
+
+    /// Press Ctrl-C while the service holds a job. The client must end by itself.
+    fn press_ctrl_c(full_pipe: bool, reply: Option<&str>) -> String {
+        let state = tempfile::tempdir().unwrap();
+        let listener = listen(state.path());
+        let (mut reader, writer) = stderr_pipe(full_pipe);
         let mut child = client(state.path(), "--default-signal=INT", writer);
         let id_line = format!("cede: receipt {LOST}");
         let run = answer(&listener, &id_line);
         if full_pipe {
-            wait_until(|| {
-                let status = std::fs::read_to_string(format!("/proc/{}/status", child.id()));
-                let caught = status.unwrap().split_once("SigCgt:").unwrap().1[..17].to_owned();
-                u64::from_str_radix(caught.trim(), 16).unwrap() & 2 != 0
-            });
+            wait_until(|| has_sigint(&child, "SigCgt:"));
         } else {
             // The client prints its job ID only after it handles Ctrl-C.
             read_up_to(&mut reader, id_line.len() + 1);
@@ -285,19 +345,14 @@ mod linux {
     fn a_client_that_cannot_handle_ctrl_c_starts_nothing() {
         let state = tempfile::tempdir().unwrap();
         let listener = listen(state.path());
-        let server = thread::spawn(move || {
-            let conn = net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
-            set_socket_timeout(&conn, Timeout::Recv, Some(LIMIT)).unwrap();
-            rustix::io::read(&conn, &mut [0; 8])
-        });
-        // The socket, the environment and /dev/null leave one free descriptor.
-        let script = r#"exec 3>&- 4>&- 5>&- 6>&-; ulimit -n 7
+        // The socket leaves one free descriptor.
+        let script = r#"exec 3>&- 4>&-; ulimit -n 5
             exec "$0" run --service --need-mib 1 -- true"#;
         let mut command = Command::new("sh");
         command.env("XDG_STATE_HOME", state.path());
         let out = command.args(["-c", script, BIN]).output().unwrap();
         let text = String::from_utf8(out.stderr).unwrap();
-        assert_eq!(server.join().unwrap(), Ok(0), "sent a request: {text}");
+        assert_no_request(&listener);
         assert_eq!(out.status.code(), Some(1));
         assert!(
             text.contains("Ctrl-C") && text.contains("Nothing started."),

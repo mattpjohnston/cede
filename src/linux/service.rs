@@ -255,7 +255,11 @@ pub fn submit(
     stop_on_disconnect: bool,
     args: &[OsString],
 ) -> Result<u8> {
-    let client = pre_delivery(socket())?;
+    let client = Arc::new(pre_delivery(socket())?);
+    let progress = Arc::new(interrupt::Progress::default());
+    let (stop, err) = (stop_on_disconnect, &mut io::stderr());
+    let ctrl_c = interrupt::watch(state.to_owned(), client.clone(), stop, progress.clone())
+        .context("Cannot set up Ctrl-C handling. Nothing started.")?;
     let addr = SocketAddrUnix::new(state.join(SOCKET))
         .context("Cannot reach the Cede service. Nothing started.")?;
     net::connect(&client, &addr).context("Cannot reach the Cede service. Nothing started.")?;
@@ -294,11 +298,12 @@ pub fn submit(
         control.push(SendAncillaryMessage::ScmRights(&fds)),
         "Cannot pass the command streams and environment to the Cede service. Nothing started."
     );
-    let client = Arc::new(client);
-    let progress = Arc::new(interrupt::Progress::default());
-    let (stop, err) = (stop_on_disconnect, &mut io::stderr());
-    let ctrl_c = interrupt::watch(state.to_owned(), client.clone(), stop, progress.clone())
-        .context("Cannot set up Ctrl-C handling. Nothing started.")?;
+    if progress.interrupted.load(Ordering::SeqCst) || progress.claimed.swap(true, Ordering::SeqCst)
+    {
+        // That thread ends this process once it has said that nothing started.
+        let _ = ctrl_c.map(thread::JoinHandle::join);
+        anyhow::bail!("Stopped before sending the request. Nothing started.");
+    }
     if let Err(error) = net::sendmsg(
         &client,
         &[IoSlice::new(&packet)],
