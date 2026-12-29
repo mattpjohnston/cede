@@ -1568,7 +1568,7 @@ vanish_case vanish-nojournal "$tdir/no-journal:" "$oom_py" none none 137
 # The service, its clients and three jobs share it, so leave room for everything but the victim.
 # The kernel can kill a second process before the first one's memory comes back.
 # These idle processes are its next choice, so it does not take an innocent job.
-# Use the highest scores, because GitHub's runner starts every step at 500.
+# Cede starts every job at 1000, so the innocent jobs lower their own score.
 decoys=()
 for _ in 1 2 3 4 5 6; do sh -c 'echo 1000 >/proc/self/oom_score_adj; exec sleep 60' & decoys+=($!); done
 tsvc="$tdir/svc"
@@ -1586,10 +1586,10 @@ cleanup_tsvc() {
 }
 trap cleanup_tsvc EXIT
 for _ in {1..400}; do if grep -q ready "$tsvc/owner.log"; then break; fi; sleep .01; done
-"$bin" run --service --need-mib 4 -- sh -c 'touch "$1"; while ! test -e "$2"; do sleep .01; done' _ "$tsvc/sib-ready" "$tsvc/sib-rel" 2>"$tsvc/sib.err" &
+"$bin" run --service --need-mib 4 -- sh -c 'echo 500 >/proc/self/oom_score_adj; touch "$1"; while ! test -e "$2"; do sleep .01; done' _ "$tsvc/sib-ready" "$tsvc/sib-rel" 2>"$tsvc/sib.err" &
 sib_pid=$!
 wait_path -e "$tsvc/sib-ready"
-"$bin" run --service --need-mib 1 -- sh -c "echo \$\$ >'$tsvc/k9sib.pid'; sleep 20" 2>"$tsvc/k9sib.err" &
+"$bin" run --service --need-mib 1 -- sh -c "echo 500 >/proc/self/oom_score_adj; echo \$\$ >'$tsvc/k9sib.pid'; sleep 20" 2>"$tsvc/k9sib.err" &
 k9sib_pid=$!
 wait_path -s "$tsvc/k9sib.pid"
 rc=0
