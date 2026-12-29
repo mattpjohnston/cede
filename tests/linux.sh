@@ -170,6 +170,10 @@ for _ in {1..500}; do
 done
 test "$(systemctl --user show "$unit-child.scope" -p LoadState --value)" = not-found
 "$bin" inspect "$first" --json | cmp - "$state/child"
+"$bin" status --recent 10 --json | jq -e --arg child "$first" --arg refused "$id" '
+  any(.recent[]; .id == $child and .state == "completed" and .outcome == {kind:"exited", code:75})
+  and any(.recent[]; .id == $refused and .state == "deferred" and .outcome == {kind:"deferred", reason:"memory"})
+' >/dev/null
 echo 'PASS: foreground exit 75 and pre-launch deferral remain distinct after collection'
 
 # Nested requests share the same slot even if the first child is not allocating.
