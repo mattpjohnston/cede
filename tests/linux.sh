@@ -1820,17 +1820,17 @@ VMSCRIPT
 echo 'PASS: direct cede run refuses when a VM holds back memory and warns on unreadable VMs'
 
 # Jobs keep temporary files on disk when /tmp is held in memory, unless their
-# caller chose a folder.
-in_memory() { [[ $(stat -f -c %T "$1") =~ ^(tmpfs|ramfs)$ ]]; }
+# caller set TMPDIR, even to nothing.
 want='unset'
-if in_memory /tmp && ! in_memory /var/tmp; then want=/var/tmp; fi
+if [[ $(stat -f -c %T /tmp) == tmpfs && $(stat -f -c %T /var/tmp) != tmpfs && -w /var/tmp ]]; then want=/var/tmp; fi
 for limit in "" "--limit-mib 16"; do
-  for chosen in "" /tmp; do
-    # shellcheck disable=SC2086 # $limit is two words or none.
-    got=$(systemd-run --user --quiet --collect --scope --slice="$parent_slice" -p MemoryMax=64M -p RuntimeMaxSec=20s -- \
-      env -u TMPDIR ${chosen:+TMPDIR=$chosen} XDG_STATE_HOME="$state/temp-state" "$bin" run --need-mib 1 $limit -- \
-      sh -c 'echo "${TMPDIR-unset}"' 2>/dev/null)
-    test "$got" = "${chosen:-$want}"
+  for chosen in -u\ TMPDIR TMPDIR=/tmp TMPDIR=; do
+    case $chosen in TMPDIR=*) expected=${chosen#TMPDIR=} ;; *) expected=$want ;; esac
+    # shellcheck disable=SC2016,SC2086 # The job shell expands these. Options are split on purpose.
+    got=$(systemd-run --user --quiet --collect --scope --slice="$parent_slice" -p RuntimeMaxSec=20s -- \
+      env $chosen XDG_STATE_HOME="$state/temp-state" "$bin" run --need-mib 1 $limit -- \
+      sh -c 'echo "${TMPDIR-unset}"' 2>"$state/temp.err")
+    test "$got" = "$expected"
   done
 done
 echo 'PASS: direct jobs keep temporary files on disk when /tmp is in memory'

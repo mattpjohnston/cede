@@ -265,14 +265,16 @@ If the client's cgroup has gone, Cede checks the ancestors that remain. Cede
 does not carry over the client's CPU, I/O, process count or swap limits.
 
 The client sends its environment in a sealed memory file, which nothing can
-change afterwards. If `/tmp` is a `tmpfs` or `ramfs`, `/var/tmp` is not, and the
-caller set no `TMPDIR`, the client adds `TMPDIR=/var/tmp`. Files in a `/tmp` held
-in memory outlive the job and use memory that no job accounts for. Cede creates no
-folder of its own there and deletes nothing. Direct runs do the same.
-The command gets exactly that environment and none of the
+change afterwards. The command gets exactly that environment and none of the
 service's own. For a new scope, Cede passes the file to the helper inside the
 scope, not to `systemd-run`. Cede never puts the environment in a receipt, a
 log or an error.
+
+There is one addition. If `/tmp` is a `tmpfs`, `/var/tmp` is writable and not a
+`tmpfs`, and the caller set no `TMPDIR`, the job gets `TMPDIR=/var/tmp`. Files
+left in a `/tmp` like that still use memory after the job has ended, and then no
+reservation covers them. Cede creates no folder of its own in `/var/tmp` and
+deletes nothing. Direct runs do the same.
 
 The service enforces separate bounds on running and waiting work. Running counts
 every job holding a reservation, including adopted jobs and nested children. The

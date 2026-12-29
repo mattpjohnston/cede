@@ -4676,14 +4676,15 @@ kill_owner
 echo 'PASS: bad receipt entries, non-canonical names, and 2,500 unresolved receipts handled safely'
 
 # Jobs keep temporary files on disk when /tmp is held in memory, unless their
-# caller chose a folder.
-in_memory() { [[ $(stat -f -c %T "$1") =~ ^(tmpfs|ramfs)$ ]]; }
+# caller set TMPDIR, even to nothing.
 want='unset'
-if in_memory /tmp && ! in_memory /var/tmp; then want=/var/tmp; fi
+if [[ $(stat -f -c %T /tmp) == tmpfs && $(stat -f -c %T /var/tmp) != tmpfs && -w /var/tmp ]]; then want=/var/tmp; fi
 start
-for chosen in "" /tmp; do
-  got=$(env -u TMPDIR ${chosen:+TMPDIR=$chosen} "$bin" run --service --need-mib 1 -- sh -c 'echo "${TMPDIR-unset}"' 2>/dev/null)
-  test "$got" = "${chosen:-$want}"
+for chosen in -u\ TMPDIR TMPDIR=/tmp TMPDIR=; do
+  case $chosen in TMPDIR=*) expected=${chosen#TMPDIR=} ;; *) expected=$want ;; esac
+  # shellcheck disable=SC2016,SC2086 # The job shell expands this. Options are split on purpose.
+  got=$(env $chosen "$bin" run --service --need-mib 1 -- sh -c 'echo "${TMPDIR-unset}"' 2>temp.err)
+  test "$got" = "$expected"
 done
 kill_owner
 echo 'PASS: service jobs keep temporary files on disk when /tmp is in memory'

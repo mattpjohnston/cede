@@ -93,21 +93,18 @@ fn has_exited(pid: i32) -> bool {
 }
 
 /// Where a job keeps temporary files when `/tmp` is held in memory and its caller
-/// did not choose a folder. Such files would use memory that no job accounts for,
-/// and they stay after the job ends.
+/// set no `TMPDIR`. Files left in such a `/tmp` use memory after the job has ended.
 pub fn disk_temp_dir() -> Option<(&'static str, &'static str)> {
     const DISK: &str = "/var/tmp";
-    let in_memory = |path| statfs(path).map(|fs| matches!(fs.f_type, TMPFS_MAGIC | RAMFS_MAGIC));
-    let chosen = std::env::var_os("TMPDIR").is_some_and(|dir| !dir.is_empty());
-    let use_disk = !chosen
+    const TMPFS_MAGIC: FsWord = 0x0102_1994;
+    let in_memory = |path| statfs(path).map(|fs| fs.f_type == TMPFS_MAGIC);
+    let use_disk = std::env::var_os("TMPDIR").is_none()
         && in_memory("/tmp") == Ok(true)
         && in_memory(DISK) == Ok(false)
         && access(DISK, Access::WRITE_OK | Access::EXEC_OK).is_ok();
     use_disk.then_some(("TMPDIR", DISK))
 }
 
-const TMPFS_MAGIC: FsWord = 0x0102_1994;
-const RAMFS_MAGIC: FsWord = 0x8584_58f6;
 const MAX_ENV: u64 = 4 * 1024 * 1024;
 
 /// The caller's environment in a sealed memory file. It never touches disk, and
@@ -118,8 +115,7 @@ impl CallerEnv {
     pub fn capture() -> Result<Self> {
         let mut bytes = Vec::new();
         let temp = disk_temp_dir().map(|(key, value)| (key.into(), value.into()));
-        let vars = std::env::vars_os().filter(|(key, _)| temp.is_none() || key != "TMPDIR");
-        for (key, value) in vars.chain(temp.clone()) {
+        for (key, value) in std::env::vars_os().chain(temp) {
             bytes.extend_from_slice(key.as_bytes());
             bytes.push(b'=');
             bytes.extend_from_slice(value.as_bytes());
