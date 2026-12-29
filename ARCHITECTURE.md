@@ -411,6 +411,17 @@ the receipt and removes the file. The file matters only if the service has gone.
   command during a pause, Cede sees that when the job resumes.
 - Direct runs have no such parent. The `cede run` client collects their exit.
 
+`cede wait` looks at the job four times a second and changes nothing. A final
+receipt ends the wait. While the job's scope has a live process, the job is
+running, and the wait does not need the service. Otherwise it asks the service,
+which alone knows a waiting job and may still be saving the last receipt. If no
+service holds the job, the exit recorded by the job's parent counts. A service
+that does not answer may be busy, so the wait goes on. A service that is stopping
+takes no requests while it saves its last results. The wait therefore calls a
+result lost only after it has found neither a result nor the job for 5 seconds.
+This can make a `--timeout` up to 5 seconds late. The timeout exits `124`, because
+`75` says that nothing started and could lead a caller to run the job twice.
+
 When `NOTIFY_SOCKET` is set, `cede serve` sends `READY=1` over a Unix datagram
 socket only after recovery completes and `owner.sock` is listening, and sends
 `STOPPING=1` when stopping. On `SIGTERM`, `cede serve` unlinks `owner.sock`,

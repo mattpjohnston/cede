@@ -2204,8 +2204,8 @@ echo 'PASS: adopted watcher released finished scope and restart after job finish
 # killed loses no result. Killing the whole job at once does lose it.
 start
 exit_clients=()
-exit_job() { # NAME SCRIPT
-  "$bin" run --service --need-mib 1 -- sh -c "$2" _ "$state" 2>"exit-$1.err" &
+exit_job() { # NAME SCRIPT [MIB]
+  "$bin" run --service --need-mib "${3:-1}" -- sh -c "$2" _ "$state" 2>"exit-$1.err" &
   exit_clients+=("$!")
   wait_for grep -q '^cede: receipt ' "exit-$1.err"
   exit_id=$(awk '/^cede: receipt / {print $3}' "exit-$1.err")
@@ -2264,6 +2264,128 @@ test "$rc" = 157
 has_outcome "$(awk '/^cede: receipt / {print $3}' exit-io.err)" '{"kind":"signaled","signal":29}'
 kill_owner
 echo 'PASS: a job that outlives its service keeps its exit code or signal'
+
+# cede wait ends with the job's own exit code. Neither the end of the wait nor the
+# end of the service touches the job.
+start
+exit_clients=()
+wait_pids=()
+# A background job of this script ignores Ctrl-C, so give the wait the usual action.
+wait_job() { # NAME ID...
+  local name=$1
+  shift
+  env --default-signal=INT "$bin" wait "$@" >"wait-$name.out" 2>"wait-$name.err" &
+  wait_pid=$!
+  four_pids+=("$wait_pid")
+}
+waited() { # PID CODE
+  local rc=0
+  wait "$1" || rc=$?
+  test "$rc" = "$2"
+}
+is_waiting() { grep -q '^cede: Waiting for job ' "wait-$1.err"; }
+# shellcheck disable=SC2016 # The job shells expand these.
+{
+  exit_job w42 'while ! test -e "$1/wait-go"; do sleep .01; done; exit 42'
+  w42_id=$exit_id
+  exit_job wsig 'while ! test -e "$1/wait-go"; do sleep .01; done; kill -KILL $$'
+  wsig_id=$exit_id
+  exit_job wrestart 'while ! test -e "$1/wait-restart-go"; do sleep .01; done; exit 7'
+  wrestart_id=$exit_id
+  exit_job wdown 'while ! test -e "$1/wait-down-go"; do sleep .01; done; exit 8'
+  wdown_id=$exit_id
+  exit_job wlost 'while :; do sleep 1; done'
+  wlost_id=$exit_id
+}
+rc=0
+"$bin" wait "$w42_id" --timeout 300ms >wait-time.out 2>wait-time.err || rc=$?
+test "$rc" = 124
+test ! -s wait-time.out
+grep -F 'had not ended when the time ran out' wait-time.err >/dev/null
+rc=0
+"$bin" wait "$w42_id" --timeout 0 --json >wait-time.json 2>wait-time.err || rc=$?
+test "$rc" = 124
+test ! -s wait-time.err
+jq -e --arg id "$w42_id" '.id == $id and .view.state == "running"' wait-time.json >/dev/null
+wait_job ctrlc "$w42_id"
+wait_for is_waiting ctrlc
+kill -INT "$wait_pid"
+waited "$wait_pid" 130
+"$bin" inspect "$w42_id" --json | jq -e '.view.state == "running"' >/dev/null
+wait_job w42 "${w42_id:0:8}"; w42_pid=$wait_pid
+wait_job wsig "$wsig_id"; wsig_pid=$wait_pid
+wait_for is_waiting w42
+wait_for is_waiting wsig
+touch wait-go
+waited "$w42_pid" 42
+waited "$wsig_pid" 137
+test ! -s wait-w42.out
+grep -F 'The command exited 42.' wait-w42.err >/dev/null
+waited_again=0
+"$bin" wait "$w42_id" --json >wait-again.json || waited_again=$?
+test "$waited_again" = 42
+"$bin" inspect "$w42_id" --json | cmp - wait-again.json
+
+# A waiting job has no receipt. The wait follows it through the queue.
+# shellcheck disable=SC2016 # The job shell expands this.
+exit_job whold 'while ! test -e "$1/wait-hold-go"; do sleep .01; done' 80
+for name in wqueue wcancel wstop; do
+  "$bin" run --service --need-mib 80 --wait 60s -- sh -c 'exit 9' 2>"exit-$name.err" &
+  exit_clients+=("$!")
+  wait_for grep -q '^cede: queued ' "exit-$name.err"
+  wait_job "$name" "$(awk '/^cede: receipt / {print $3}' "exit-$name.err")"
+  wait_pids+=("$wait_pid")
+  wait_for is_waiting "$name"
+done
+rc=0
+"$bin" wait "$(awk '/^cede: receipt / {print $3}' exit-wqueue.err)" --timeout 0 --json >wait-queued.json || rc=$?
+test "$rc" = 124
+jq -e '.view.state == "queued"' wait-queued.json >/dev/null
+"$bin" cancel "$(awk '/^cede: receipt / {print $3}' exit-wcancel.err)" >/dev/null
+waited "${wait_pids[1]}" 1
+grep -F 'did not start' wait-wcancel.err >/dev/null
+touch wait-hold-go
+waited "${wait_pids[0]}" 9
+waited "${wait_pids[2]}" 9
+
+# The service dies and another takes over. Later it stops for good.
+wait_job wrestart "$wrestart_id"; wrestart_pid=$wait_pid
+wait_job wdown "$wdown_id"; wdown_pid=$wait_pid
+wait_job wlost "$wlost_id"; wlost_pid=$wait_pid
+for name in wrestart wdown wlost; do wait_for is_waiting "$name"; done
+kill_owner
+start
+touch wait-restart-go
+waited "$wrestart_pid" 7
+# shellcheck disable=SC2016 # The job shell expands this.
+exit_job whold2 'while ! test -e "$1/wait-hold2-go"; do sleep .01; done' 80
+"$bin" run --service --need-mib 80 --wait 60s -- touch wait-unexpected 2>exit-wabort.err &
+exit_clients+=("$!")
+wait_for grep -q '^cede: queued ' exit-wabort.err
+wait_job wabort "$(awk '/^cede: receipt / {print $3}' exit-wabort.err)"; wabort_pid=$wait_pid
+wait_for is_waiting wabort
+kill -TERM "$owner"
+wait "$owner"
+owner=''
+waited "$wabort_pid" 1
+grep -F 'did not start' wait-wabort.err >/dev/null
+test ! -e wait-unexpected
+touch wait-down-go wait-hold2-go
+waited "$wdown_pid" 8
+jq -e '.outcome.kind == "uncollected"' "cede/$wdown_id.json" >/dev/null
+rc=0
+"$bin" wait "$wdown_id" 2>wait-down-again.err || rc=$?
+test "$rc" = 8
+# Nothing recorded how this one ended, so no code may stand in for it.
+echo 1 >"/sys/fs/cgroup$(jq -r .boundary.cgroup "cede/$wlost_id.json")/cgroup.kill"
+waited "$wlost_pid" 1
+grep -F 'Its exit status was lost.' wait-wlost.err >/dev/null
+rc=0
+"$bin" wait "$wlost_id" --json >wait-lost.json || rc=$?
+test "$rc" = 1
+jq -e '.outcome.kind == "uncollected" and .view.confirmed_not_running == true' wait-lost.json >/dev/null
+wait "${exit_clients[@]}" || true
+echo 'PASS: cede wait returned the exit code through a timeout, Ctrl-C, the queue, and a service restart or stop'
 
 # The command ends by itself, but a slow disk holds up its parent. The client goes
 # away in between, and the teardown then kills the parent before it has recorded

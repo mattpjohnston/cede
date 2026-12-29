@@ -561,7 +561,7 @@ fn send_control_optional(state: &Path, request: &ControlRequest) -> Result<Optio
 }
 
 /// A crashed service leaves its socket file behind, and connecting is refused.
-fn nobody_listens(error: &anyhow::Error) -> bool {
+pub fn nobody_listens(error: &anyhow::Error) -> bool {
     error.root_cause().downcast_ref() == Some(&rustix::io::Errno::CONNREFUSED)
 }
 

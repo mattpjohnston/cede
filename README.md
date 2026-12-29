@@ -43,6 +43,7 @@ receipts from a fresh terminal with `cede status --recent`:
 ./target/debug/cede status --recent 5
 ./target/debug/cede inspect <id>
 ./target/debug/cede explain <id>
+./target/debug/cede wait <id>
 ./target/debug/cede cancel <id>
 ./target/debug/cede pause
 ./target/debug/cede resume
@@ -124,8 +125,8 @@ IDs.
   stopped or could not recheck host capacity (saved with `outcome.kind` set to
   `"deferred"` and `reason` set to `"aborted"`), a state directory error on
   `pause` or `resume`, a
-  missing or invalid receipt on `inspect` or `explain`, a short ID that matches
-  no job or several, or `doctor` when the
+  missing or invalid receipt on `inspect`, `explain` or `wait`, a lost result on
+  `wait`, a short ID that matches no job or several, or `doctor` when the
   Linux memory controller is not ready. For `cede serve`, exit `1` covers
   failures that a restart may fix: an active direct `cede run`, a missing
   memory controller, a work group whose limits Cede cannot set and check, a
@@ -149,13 +150,15 @@ IDs.
   state directory ownership or mode other than `0700`, a lock file that Cede may
   not open, another `cede serve` holding `owner.lock`, a non-socket at
   `owner.sock`, and a socket path over the Linux Unix socket limit.
+- `124`: The `--timeout` of `cede wait` ran out. The job had not ended, and Cede
+  left it alone.
 - `130`: Ctrl-C ended `run --service` before the service gave a final answer.
   The job may still run, unless Cede says that nothing started. If an answer
   arrives first, its own code applies, such as `1` for a job that Ctrl-C removed
-  from the queue.
+  from the queue. Ctrl-C during `cede wait` ends only the waiting.
 - Child exit code (`0` to `255`) or `128 + signal`: The command started and
-  finished with that status or signal. Retry with a higher `--limit-mib` only
-  when `termination.cause` is `job_limit`.
+  finished with that status or signal. `cede wait` exits with the same code as
+  `cede run`. Retry with a higher `--limit-mib` only when `termination.cause` is `job_limit`.
 
 For a finished job in its own scope, the receipt may include
 `termination.cause`, `guard.stopped`, or `stopped_on_disconnect`. Each field
@@ -273,9 +276,8 @@ client=$!
 ```
 
 Copy the receipt ID. While the command runs, `kill "$client"` disconnects
-that client. Run `./target/debug/cede inspect <id>` again after three seconds.
-The service records exit 42 even if the client has gone. Stop the idle
-service and leave the shell:
+that client. Run `./target/debug/cede wait <id>`. It exits 42 when the job ends,
+even though the client has gone. Stop the idle service and leave the shell:
 
 ```sh
 kill "$owner"
@@ -315,6 +317,16 @@ A job that has started keeps running, and the client leaves without waiting for
 it. After Ctrl-C the client waits a few seconds for the service's answer. If
 none arrives, it says that the job may still run and how to check. A second
 Ctrl-C ends the client at once.
+
+`cede wait <id>` waits until a service job has ended, then exits with the code
+that `cede run` uses for it. Use it from any terminal after a client has gone, or
+for a job that has already ended. It follows a waiting job through the queue, and
+carries on when the service stops or restarts. Ctrl-C ends only the waiting, and
+so does `--timeout 10m`, which exits `124`. The job carries on in both cases. A
+line on stderr says how the job ended, which tells a job's own exit 1, 75 or 124
+from Cede's. With `--json`, stdout has the same report as `cede inspect --json`
+instead. If the result is lost, `cede wait` says so and exits `1`. It cannot wait
+for a direct run.
 
 The client and `cede serve` must be the same build for Ctrl-C to remove a
 waiting job, and for the last line that explains a command's own exit 75. After

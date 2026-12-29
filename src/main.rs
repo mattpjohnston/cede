@@ -20,6 +20,9 @@ use uuid::Uuid;
 use view::{ExplainReport, InspectOutput};
 
 const EXIT_CONFIG: u8 = 78;
+/// As `timeout` does. 75 would say that nothing started.
+#[cfg(target_os = "linux")]
+const EXIT_STILL_ACTIVE: u8 = 124;
 
 mod stdout {
     use anyhow::Result;
@@ -187,6 +190,18 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Wait until a service job has ended, then exit with its exit code.
+    ///
+    /// Ctrl-C and --timeout end only the waiting. The job carries on.
+    Wait {
+        /// Job ID, or at least its first 8 characters.
+        id: JobId,
+        #[arg(long)]
+        json: bool,
+        /// Stop waiting after this long and exit 124 (for example 0, 30s, 10m).
+        #[arg(long, value_name = "DURATION", value_parser = parse_wait_ms)]
+        timeout: Option<u64>,
+    },
     /// Ask the live service to stop a running job or remove a waiting one.
     Cancel {
         /// Job ID, or at least its first 8 characters.
@@ -302,6 +317,51 @@ fn load_inspect(state: &Path, id: Uuid) -> Result<InspectOutput> {
     );
 }
 
+fn execute_wait(state: &Path, id: &JobId, timeout_ms: Option<u64>, json: bool) -> Result<u8> {
+    #[cfg(target_os = "linux")]
+    {
+        let id = id.resolve(state)?;
+        let say = |message: &str| {
+            if !json {
+                stderr::write_line(format_args!("cede: {message}"));
+            }
+        };
+        let ended = linux::wait::until_ended(state, id, timeout_ms, || {
+            say(&format!(
+                "Waiting for job {id} to end. Ctrl-C ends only the waiting."
+            ));
+        })?;
+        let still_active = ended.is_none();
+        let output = match ended {
+            Some(receipt) => with_scope_check(state, receipt, None),
+            None => load_inspect(state, id)?,
+        };
+        let outcome = &output.receipt.outcome;
+        let code = if still_active
+            && matches!(
+                outcome,
+                receipt::Outcome::Uncollected | receipt::Outcome::Queued { .. }
+            ) {
+            say(&format!(
+                "Job {id} had not ended when the time ran out. Cede left it alone. Run cede wait {id} to wait again."
+            ));
+            EXIT_STILL_ACTIVE
+        } else {
+            say(&output.end_notice());
+            outcome.exit_code()
+        };
+        if json {
+            stdout::write_report(&output, true)?;
+        }
+        Ok(code)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, id, timeout_ms, json);
+        anyhow::bail!("Waiting for a job requires Linux.")
+    }
+}
+
 fn execute_guard() -> Result<u8> {
     #[cfg(target_os = "linux")]
     {
@@ -341,6 +401,7 @@ fn wants_json(action: &Action) -> bool {
             | Action::Status { json: true, .. }
             | Action::Inspect { json: true, .. }
             | Action::Explain { json: true, .. }
+            | Action::Wait { json: true, .. }
             | Action::Cancel { json: true, .. }
             | Action::Pause { json: true }
             | Action::Resume { json: true }
@@ -394,6 +455,7 @@ fn execute(json_out: &mut bool) -> Result<u8> {
             stdout::write_report(&report, json)?;
             Ok(0)
         }
+        Action::Wait { id, json, timeout } => execute_wait(&state, &id, timeout, json),
         Action::Cancel {
             id,
             json,

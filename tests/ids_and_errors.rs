@@ -234,6 +234,80 @@ mod linux {
         assert!(text.contains("Add --service"), "{text}");
     }
 
+    fn wait(state: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+        let mut command = Command::new(BIN);
+        command.env("XDG_STATE_HOME", state).arg("wait").args(args);
+        let out = command.output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (out.status.code(), text(out.stdout), text(out.stderr))
+    }
+
+    #[test]
+    fn wait_exits_like_the_job_when_it_has_already_ended() {
+        let busy = json!({"kind": "deferred", "reason": "busy"});
+        for (outcome, code, want) in [
+            (json!({"kind": "exited", "code": 0}), 0, "exited 0"),
+            (json!({"kind": "exited", "code": 42}), 42, "exited 42"),
+            // Cede also exits 75 when a job never started, so the text differs.
+            (json!({"kind": "exited", "code": 75}), 75, "exited 75"),
+            (busy, 75, "did not start"),
+            (json!({"kind": "signaled", "signal": 15}), 143, "Signal 15"),
+            (json!({"kind": "launch_failed"}), 1, "could not start"),
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            save(state.path(), LOST, &outcome, &Value::Null);
+            let (got, stdout, stderr) = wait(state.path(), &["6bb95931"]);
+            assert_eq!((got, stdout.as_str()), (Some(code), ""), "{stderr}");
+            assert!(stderr.contains(want), "{stderr}");
+            assert_eq!(stderr.matches("cede: ").count(), 1, "{stderr}");
+            let (got, stdout, stderr) = wait(state.path(), &[LOST, "--json"]);
+            assert_eq!((got, stderr.as_str()), (Some(code), ""));
+            assert_eq!(cede(state.path(), &["inspect", LOST, "--json"]).1, stdout);
+        }
+    }
+
+    #[test]
+    fn wait_never_makes_up_a_result() {
+        let state = seeded();
+        // The receipt is from another PC, so nothing here can show how it ended.
+        let (code, stdout, stderr) = wait(state.path(), &[LOST, "--timeout", "0"]);
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
+        assert!(stderr.contains("no final result"), "{stderr}");
+        let (code, stdout, stderr) = wait(state.path(), &[NEVER_SEEN, "--json"]);
+        assert_eq!(code, Some(1));
+        assert!(stderr.contains("found no receipt"), "{stderr}");
+        assert!(stdout.contains(r#""ok":false"#), "{stdout}");
+        // A direct run has no service to wait for.
+        let path = state.path().join(format!("cede/{LOST}.json"));
+        let direct = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            direct.replace(r#""service":true"#, r#""service":false"#),
+        )
+        .unwrap();
+        let (code, _, stderr) = wait(state.path(), &[LOST]);
+        assert_eq!(code, Some(1));
+        assert!(stderr.contains("without --service"), "{stderr}");
+        assert_eq!(wait(state.path(), &[LOST, "--timeout", "5"]).0, Some(2));
+    }
+
+    #[test]
+    fn wait_outlasts_a_busy_service_that_then_stops() {
+        let state = seeded();
+        let listener = listen(state.path());
+        let mut command = Command::new(BIN);
+        command.env("XDG_STATE_HOME", state.path());
+        let mut child = command.args(["wait", NEVER_SEEN]).spawn().unwrap();
+        // The job waits in the queue, so only the service knows it.
+        drop(answer(&listener, r#"{"Error":"busy"}"#));
+        drop(answer(&listener, &live_view(&json!({"state": "queued"}))));
+        net::shutdown(&listener, net::Shutdown::Both).unwrap();
+        let refused = json!({"kind": "deferred", "reason": "busy"});
+        save(state.path(), NEVER_SEEN, &refused, &Value::Null);
+        wait_until(|| child.try_wait().unwrap().is_some());
+        assert_eq!(child.wait().unwrap().code(), Some(75));
+    }
+
     /// The debug build takes the client's own time limit from here, so that no
     /// test depends on how fast this machine is.
     const NO_LIMIT: &str = "600000";

@@ -1425,6 +1425,27 @@ pub enum Outcome {
     Signaled { signal: i32 },
 }
 
+#[cfg(target_os = "linux")]
+impl Outcome {
+    /// The code that `cede run` and `cede wait` exit with.
+    pub fn exit_code(&self) -> u8 {
+        match *self {
+            Self::Exited { code } => code,
+            Self::Signaled { signal } => {
+                u8::try_from(signal.saturating_add(128)).unwrap_or(u8::MAX)
+            }
+            Self::Deferred {
+                reason: Reason::Aborted,
+            }
+            | Self::Queued { .. }
+            | Self::Cancelled
+            | Self::Uncollected
+            | Self::LaunchFailed => 1,
+            Self::Deferred { .. } => 75,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
@@ -2423,7 +2444,7 @@ impl Receipt {
         ))
     }
 
-    fn fmt_outcome(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    pub fn fmt_outcome(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some((summary, _)) = self.termination_summary() {
             return writeln!(f, "{summary}");
         }
