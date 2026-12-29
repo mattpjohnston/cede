@@ -16,6 +16,7 @@ use super::{
     cgroup::JobCgroup,
     host::{DiskProber, HostObservation, read_host_observation},
     hostname,
+    work_group::WorkGroup,
     workload::{InspectReply, QueueAnnouncement, live_limits, refresh_view_limits},
 };
 use crate::{
@@ -350,6 +351,7 @@ pub(super) fn boottime_nanos() -> u64 {
 }
 
 pub struct Runtime {
+    pub(super) work_group: Option<Arc<WorkGroup>>,
     state_dir: PathBuf,
     owner_tx: mpsc::Sender<OwnerMessage>,
     #[cfg(test)]
@@ -368,6 +370,7 @@ impl Runtime {
     pub fn start(
         state_dir: &Path,
         state_dev: u64,
+        work_group: Option<Arc<WorkGroup>>,
         adopted: Vec<AdoptedJob>,
         slot: Option<File>,
         max_running: usize,
@@ -392,13 +395,12 @@ impl Runtime {
         if let Some(file) = slot {
             let _ = sampler_tx.send(SamplerMessage::AdoptSlot(file));
         }
-        let sampler_owner_tx = owner_tx.clone();
-        let sampler_health = Arc::clone(&health);
+        let (sampler_owner_tx, sampler_health) = (owner_tx.clone(), Arc::clone(&health));
         let sampler_dir = state_dir.clone();
         let disk_prober = Arc::new(DiskProber::new(Some(state_dev)));
         let sampler_prober = Arc::clone(&disk_prober);
         let vm_cache = Arc::new(Mutex::new(super::host_memory::VmSizeCache::new()));
-        let sampler_vm_cache = Arc::clone(&vm_cache);
+        let (sampler_vm_cache, sampler_group) = (Arc::clone(&vm_cache), work_group.clone());
         thread::Builder::new()
             .name("cede-sampler".to_owned())
             .spawn(move || {
@@ -409,6 +411,7 @@ impl Runtime {
                     sampler_health,
                     &sampler_prober,
                     &sampler_vm_cache,
+                    sampler_group.as_deref(),
                 );
             })
             .context("Cannot start the sampler thread.")?;
@@ -460,6 +463,7 @@ impl Runtime {
             cleanup::spawn_adopted_watcher(owner_tx.clone(), Arc::clone(&health), watched)?;
         }
         Ok(Self {
+            work_group,
             state_dir,
             owner_tx,
             #[cfg(test)]
@@ -681,6 +685,7 @@ impl Runtime {
         let connection_id = ConnId(self.next_connection_id.fetch_add(1, Ordering::Relaxed) + 1);
         connection::run_job(
             &self.state_dir,
+            self.work_group.as_deref(),
             &self.owner_tx,
             &self.health,
             self.guard.as_ref(),

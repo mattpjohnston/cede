@@ -83,6 +83,7 @@ pub(super) fn start_mock_runtime() -> MockRuntime {
         .expect("spawn owner");
     let owner_thread_id = tid_rx.recv_timeout(TIMEOUT).expect("owner thread id");
     let runtime = Runtime {
+        work_group: None,
         state_dir: PathBuf::from("/tmp"),
         owner_tx,
         sampler_tx,
@@ -794,7 +795,7 @@ fn views_stay_stale_on_owner_and_refresh_on_caller_thread() {
 fn owner_thread_death_wakes_shutdown_fd_fails_clients_and_refuses_new_work() {
     let dir = tempfile::tempdir().expect("tempdir");
     let dev = dir.path().metadata().unwrap().dev();
-    let runtime = Runtime::start(dir.path(), dev, Vec::new(), None, 16).expect("runtime");
+    let runtime = Runtime::start(dir.path(), dev, None, Vec::new(), None, 16).expect("runtime");
     let uuid = Uuid::new_v4();
     let (_, job_rx) = submit_job(&runtime.owner_tx, 1, uuid, 16, 0, "/user.slice/test.slice");
 
@@ -831,7 +832,7 @@ fn owner_thread_death_wakes_shutdown_fd_fails_clients_and_refuses_new_work() {
 fn sampler_thread_death_wakes_shutdown_fd_stops_owner_and_refuses_new_work() {
     let dir = tempfile::tempdir().expect("tempdir");
     let dev = dir.path().metadata().unwrap().dev();
-    let runtime = Runtime::start(dir.path(), dev, Vec::new(), None, 16).expect("runtime");
+    let runtime = Runtime::start(dir.path(), dev, None, Vec::new(), None, 16).expect("runtime");
     let uuid = Uuid::new_v4();
     let (_, job_rx) = submit_job(&runtime.owner_tx, 1, uuid, 16, 0, "/user.slice/test.slice");
 

@@ -128,8 +128,8 @@ IDs.
   no job or several, or `doctor` when the
   Linux memory controller is not ready. For `cede serve`, exit `1` covers
   failures that a restart may fix: an active direct `cede run`, a missing
-  memory controller or finite `memory.max` limit, a saved job that Cede cannot
-  check, a failure to set up files, sockets, signals or threads, or a fatal
+  memory controller, a work group whose limits Cede cannot set and check, a
+  saved job that Cede cannot check, a failure to set up files, sockets, signals or threads, or a fatal
   error while running.
 - `2`: Invalid CLI arguments, such as `--need-mib 0`, `--limit-mib 0`,
   `--max-running` outside `1` to `64`, `--wait` with a nonzero duration without
@@ -147,9 +147,8 @@ IDs.
   matching systemd `RestartPreventExitStatus=78`. This covers missing
   `XDG_STATE_HOME` and home directory, running `cede serve` outside Linux, bad
   state directory ownership or mode other than `0700`, a lock file that Cede may
-  not open, another `cede serve` holding `owner.lock`, a service cgroup with its own memory limit instead of a
-  bounded slice, a non-socket at `owner.sock`, and a socket path over the Linux
-  Unix socket limit.
+  not open, another `cede serve` holding `owner.lock`, a non-socket at
+  `owner.sock`, and a socket path over the Linux Unix socket limit.
 - `130`: Ctrl-C ended `run --service` before the service gave a final answer.
   The job may still run, unless Cede says that nothing started. If an answer
   arrives first, its own code applies, such as `1` for a job that Ctrl-C removed
@@ -237,17 +236,17 @@ See [Security and recovery](docs/SECURITY.md).
 
 ## Try the Linux service
 
-By default, the client waits for the command and records its exit. With
-`--service`, a separate process does that work. Put the memory limit on a
-disposable systemd user slice rather than on the service scope itself, because
-every service job runs in a sibling scope under that slice. Use a fresh slice
-and choose a limit that fits your jobs. This example uses 128 MiB for a
-disposable job. Keep this shell open while trying the service.
+Start `cede serve` in a user session. It creates a work group for jobs inside
+its parent slice. The service and guard run outside the work group. Cede sets a
+hard limit of total RAM minus its host reserve and lets jobs use at most half
+the machine's swap. Free memory and any tighter parent limit still govern
+admission. Use `cede serve --max-memory-mib N` to lower the RAM cap. If jobs from
+an earlier service still use more than a lower cap, Linux may stop them.
+
+To try a second service with its own state and work group, use a disposable slice.
 
 ```sh
-slice_id=$(tr -d '-' </proc/sys/kernel/random/uuid) &&
-slice="app-cede-try_$slice_id.slice" &&
-systemctl --user set-property --runtime "$slice" MemoryMax=128M MemorySwapMax=0 &&
+slice="app-cede-try_$(tr -d '-' </proc/sys/kernel/random/uuid).slice"
 systemd-run --user --scope --collect --slice="$slice" -- bash
 export XDG_STATE_HOME="$(mktemp -d)"
 ./target/debug/cede serve &
@@ -274,13 +273,15 @@ exit
 Back in your original shell, remove the disposable slice:
 
 ```sh
-systemctl --user stop "$slice"
-systemctl --user revert "$slice"
+jobs_slice="${slice%.slice}-cedejobs.slice"
+systemctl --user stop "$jobs_slice" "$slice"
+systemctl --user revert "$jobs_slice"
 ```
 
 You can submit from any of your terminals or background jobs. Set the same
 `XDG_STATE_HOME` there first. Each job runs with the client's environment,
-working directory, and streams inside its own scope under the service's slice.
+working directory, and streams inside its own scope under the work group.
+`cede status` and `cede doctor` show its RAM and swap limits.
 With `--limit-mib`, that job scope also sets its own `MemoryMax` and
 `MemorySwapMax=0`. If the client's own cgroup has a memory limit that would no
 longer apply, Cede refuses the request.

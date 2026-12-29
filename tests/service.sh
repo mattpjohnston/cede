@@ -77,6 +77,8 @@ cleanup() {
     systemctl --user reset-failed "$notify_unit" 2>/dev/null || true
   fi
   if [[ -n $notify_slice ]]; then
+    systemctl --user stop "${notify_slice%.slice}-cedejobs.slice" 2>/dev/null || true
+    systemctl --user revert "${notify_slice%.slice}-cedejobs.slice" 2>/dev/null || true
     systemctl --user stop "$notify_slice" 2>/dev/null || true
     systemctl --user revert "$notify_slice" 2>/dev/null || true
   fi
@@ -370,8 +372,7 @@ test "$(tail -n 1 err)" = 'cede: The command ran and exited 75 itself.'
 printf 'ran\n' | cmp - starts
 echo 'PASS: the service collected the exit after disconnect and did not replay the command'
 
-# Rex panes and background jobs each run in their own cgroup. Callers in
-# unbounded sibling scopes share this service and its memory budget.
+# Callers in unbounded sibling scopes share this service and its memory budget.
 caller_scope() {
   systemd-run --user --quiet --collect --scope --slice="${CEDE_TEST_SLICE:-app.slice}" \
     -p RuntimeMaxSec=20s "$@"
@@ -388,14 +389,14 @@ for i in 1 2; do
 done
 wait_for test -e sib-ready.1
 wait_for test -e sib-ready.2
-service_slice_cg="${service_cg%/*}"
+work_group_cg=$("$bin" status --json | jq -er '.work_group.cgroup')
 if cmp -s sib-caller.1 sib-caller.2; then exit 1; fi
 test "$(<sib-caller.1)" != "$service_cg"
 test "$(<sib-command.1)" != "$service_cg"
 test "$(<sib-command.2)" != "$service_cg"
 test "$(<sib-command.1)" != "$(<sib-command.2)"
-case $(<sib-command.1) in "$service_slice_cg"/cede-*.scope) ;; *) exit 1 ;; esac
-case $(<sib-command.2) in "$service_slice_cg"/cede-*.scope) ;; *) exit 1 ;; esac
+case $(<sib-command.1) in "$work_group_cg"/cede-*.scope) ;; *) exit 1 ;; esac
+case $(<sib-command.2) in "$work_group_cg"/cede-*.scope) ;; *) exit 1 ;; esac
 "$bin" status --json | jq -e '
   .total_reserved_bytes == 83886080 and (.workloads | length) == 2
 ' >/dev/null
@@ -2645,7 +2646,7 @@ set_host '{"memory_pressure":0,"disk_pressure":65.0,"state_disk":{"available_byt
 "$bin" run --service --need-mib 80 --wait 20s -- touch "$state/unexpected" 2>hold-tight.err &
 r2=$!
 wait_for grep -q '^cede: queued ' hold-tight.err
-own_unit=$(basename "$(sed -n 's/^0:://p' /proc/self/cgroup)")
+own_unit=${work_group_cg##*/}
 systemctl --user set-property --runtime "$own_unit" MemoryHigh=64M
 rc=0
 wait "$r2" || rc=$?
@@ -2913,6 +2914,8 @@ caller_scope -- env "XDG_STATE_HOME=$notify_state" "CEDE_TEST_HOST_READINGS=$qui
   "$bin" run --service --need-mib 80 -- true 2>notify-after.err
 systemctl --user stop "$notify_unit"
 notify_unit=''
+systemctl --user stop "${notify_slice%.slice}-cedejobs.slice" 2>/dev/null || true
+systemctl --user revert "${notify_slice%.slice}-cedejobs.slice" 2>/dev/null || true
 systemctl --user stop "$notify_slice"
 systemctl --user revert "$notify_slice"
 notify_slice=''
@@ -4074,7 +4077,7 @@ touch disc-adopt-rel
 wait_for adopted_released "$da_id"
 
 # 9. Rapid client kills during scope startup must not leave empty active scopes behind.
-python3 - "$bin" "$service_slice_cg" <<'PYEOF'
+python3 - "$bin" "$work_group_cg" <<'PYEOF'
 import os, re, signal, subprocess, sys, time
 
 cede_bin, slice_cg = sys.argv[1], sys.argv[2]

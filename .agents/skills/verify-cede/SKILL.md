@@ -17,13 +17,13 @@ VERIFY=.agents/skills/verify-cede/scripts/verify-cede
 
 Build a fresh debug binary before launching. The helper refuses a missing or stale `target/debug/cede` binary, a non-empty `--run-dir`, an occupied socket path, or an active scope unit.
 
-On shared hosts, build through `bg-compute` after checking available memory:
+Build the debug executable.
 
 ```bash
-free -g && bg-compute cargo build --locked
+cargo build --locked
 ```
 
-Pick a fresh, nonexistent run directory under `/tmp` so parallel runs never collide, and start an isolated `cede serve` instance inside a disposable 128 MiB systemd user slice:
+Pick a fresh, nonexistent run directory under `/tmp` so parallel runs never collide, and start an isolated service under a disposable user slice. The service creates a child work group with a 128 MiB RAM cap.
 
 ```bash
 RUN_DIR="/tmp/cede-verify-$(date +%s)-$$"
@@ -37,7 +37,7 @@ The `launch` subcommand enforces these checks:
 - It verifies that `$RUN_DIR/scratch/st/cede/owner.sock` fits within the 107-byte Unix socket limit, does not exist, and has no listener in `/proc/net/unix`.
 - It verifies that the unique systemd user scope unit `cede-verify-<hash>.scope` is not already loaded.
 - It writes `$RUN_DIR/state.json` atomically before spawning `cede serve` and updates it with the exact PID, process group ID, session ID, `/proc/<pid>/stat` start ticks, binary SHA-256 digest, and scope unit before waiting for readiness.
-- It waits until `service.log` prints `cede: service ready`, `/proc/net/unix` and `/proc/<pid>/fd` confirm this run owns the listening `owner.sock` inode, `/proc/<pid>/exe` resolves to `target/debug/cede`, `cede doctor --json` passes with `cancel` permission, and `cede status --json` reports `service_state` as `"running"` with the 128 MiB enforced limit.
+- It waits until `service.log` prints `cede: service ready`, `/proc/net/unix` and `/proc/<pid>/fd` confirm this run owns the listening `owner.sock` inode, `/proc/<pid>/exe` resolves to `target/debug/cede`, `cede doctor --json` passes with `cancel` permission, and `cede status --json` reports `service_state` as `"running"` with the 128 MiB work-group limit and the service outside that group.
 - It stops only the processes, transient scope unit, and disposable slice it started if startup fails, times out, or receives `SIGINT` or `SIGTERM`.
 
 Two verification runs can execute side by side when each uses a distinct `--run-dir`. Never drive a `cede serve` instance that was not started by the active `--run-dir`.
@@ -55,7 +55,7 @@ The `doctor` subcommand writes nothing to disk and exits `0` only when all eight
 - `build_fresh` and `build_sha_matches` confirm `target/debug/cede` is newer than `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, and `src/**/*.rs`, and matches the launched digest.
 - `service_alive`, `service_exe_matches`, and `service_cgroup_matches` confirm the recorded `cede serve` PID and start ticks are alive in the expected binary and transient scope.
 - `socket_owned` confirms `/proc/net/unix` and `/proc/<pid>/fd` show `owner.sock` is owned by this run.
-- `cede_doctor_ok` and `cede_status_ok` confirm live `cede doctor --json` and `cede status --json` report a healthy, non-stale service with `cancel` permission and the 128 MiB limit.
+- `cede_doctor_ok` and `cede_status_ok` confirm live `cede doctor --json` and `cede status --json` report a healthy, non-stale service with `cancel` permission and the 128 MiB work-group limit.
 
 ## Drive
 
@@ -89,7 +89,7 @@ Always run cleanup after both passing and failed runs:
 The `cleanup` subcommand performs these steps:
 
 - It touches recorded release sentinels and stops only the job and service PIDs recorded in `state.json` after verifying their `/proc/<pid>/stat` process group, session ID, and start ticks match. It never kills processes by name.
-- It stops the run's transient `cede-verify-<hash>.scope` unit and stops and reverts its disposable `<slice>-cedeverify_<hash>.slice` unit.
+- It stops the run's transient `cede-verify-<hash>.scope` unit and stops and reverts its disposable work group and parent slice.
 - It deletes `$RUN_DIR/scratch/` and `$RUN_DIR/state.json`.
 - It preserves `$RUN_DIR/evidence/` and prints the exact preserved file list in JSON.
 - If anything is still running, cleanup keeps scratch and state so you can retry.

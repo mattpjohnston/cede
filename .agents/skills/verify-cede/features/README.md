@@ -4,9 +4,9 @@ This directory is the maintained map for verifying user-visible behaviour in Ced
 
 ## Baseline preconditions
 
-- Build a fresh debug binary before launching. Run `bg-compute cargo build --locked` on shared hosts after checking `free -g`.
+- Build a fresh debug binary before launching. Run `cargo build --locked`.
 - Set `VERIFY=.agents/skills/verify-cede/scripts/verify-cede` and choose a fresh, nonexistent run directory under `/tmp`, for example `RUN_DIR="/tmp/cede-verify-$(date +%s)-$$"`.
-- Start an isolated 128 MiB Cede service scope with `"$VERIFY" launch --run-dir "$RUN_DIR"`.
+- Start an isolated Cede service with a 128 MiB work group with `"$VERIFY" launch --run-dir "$RUN_DIR"`.
 - Check instance health with `"$VERIFY" doctor --run-dir "$RUN_DIR"` and require `"ok": true`.
 - Never drive a Cede service outside `$RUN_DIR`, never touch `~/.local/state/cede`, and never use real credentials or remote hosts.
 

@@ -654,8 +654,39 @@ pub struct HostMemoryVm {
     pub error: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct WorkGroupReport {
+    pub cgroup: String,
+    pub memory_max_bytes: Option<u64>,
+    pub memory_swap_max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl fmt::Display for WorkGroupReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(error) = &self.error {
+            return write!(
+                f,
+                "{} Cede sets its limits again before it starts another job.",
+                error.escape_default()
+            );
+        }
+        let size = |bytes: Option<u64>| bytes.map_or("an unknown amount".to_owned(), format_bytes);
+        write!(
+            f,
+            "The Cede work group {} can use up to {} of RAM and {} of swap. Parent limits still apply.",
+            self.cgroup.escape_default(),
+            size(self.memory_max_bytes),
+            size(self.memory_swap_max_bytes)
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct HostMemoryReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_group: Option<WorkGroupReport>,
     pub total_bytes: Option<u64>,
     pub available_bytes: Option<u64>,
     pub reserve_bytes: Option<u64>,
@@ -749,6 +780,9 @@ fn clip_80(text: &str) -> String {
 impl HostMemoryReport {
     fn fmt_block(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (cb, cj, og) = (compact_bytes, &self.cede_jobs, &self.other_groups);
+        if let Some(group) = &self.work_group {
+            writeln!(f, "{group}")?;
+        }
         if let Some(fr) = self.free_for_new_work_bytes {
             writeln!(f, "Host memory: {} free for new work.", cb(fr))?;
         } else {
@@ -948,6 +982,8 @@ pub struct StatusReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_cgroup: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_group: Option<WorkGroupReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<GuardHealth>,
     pub enforced_limits: Vec<GroupLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1007,6 +1043,7 @@ impl StatusReport {
             stale: true,
             service_state,
             service_cgroup: None,
+            work_group: None,
             guard: None,
             enforced_limits: Vec::new(),
             binding_limit: None,
@@ -1344,6 +1381,11 @@ impl StatusReport {
             };
             writeln!(f, "This reading is stale. {reason}")?;
         }
+        if self.host_memory.is_none()
+            && let Some(group) = &self.work_group
+        {
+            writeln!(f, "{group}")?;
+        }
         if let Some(cgroup) = &self.service_cgroup {
             writeln!(f, "The service cgroup is {}.", cgroup.escape_default())?;
         }
@@ -1356,7 +1398,11 @@ impl StatusReport {
             format_permissions(&self.permissions)
         )?;
         if let Some(binding) = &self.binding_limit {
-            writeln!(f, "The binding service limit is {}.", binding.phrase())?;
+            writeln!(
+                f,
+                "The binding limit for service jobs is {}.",
+                binding.phrase()
+            )?;
         }
         if !self.holds.is_empty() {
             if self
@@ -1378,7 +1424,7 @@ impl StatusReport {
         for group in &self.enforced_limits {
             writeln!(
                 f,
-                "Enforced service limit on {} is {} with {}.",
+                "Enforced job limit on {} is {} with {}.",
                 group.path.escape_default(),
                 format_group_limit_spec(group),
                 format_group_use(group, "")
@@ -2513,6 +2559,8 @@ pub struct DoctorReport {
     pub service_state: ServiceHealth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<GuardHealth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_group: Option<WorkGroupReport>,
     pub enforced_limits: Vec<GroupLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause: Option<HoldRecord>,
@@ -2561,6 +2609,9 @@ impl fmt::Display for DoctorReport {
         )?;
         if let Some(cgroup) = &self.cgroup {
             writeln!(f, "Current cgroup is {}.", cgroup.escape_default())?;
+        }
+        if let Some(group) = &self.work_group {
+            writeln!(f, "{group}")?;
         }
         if let Some(guard) = &self.guard {
             guard.fmt_line(f)?;

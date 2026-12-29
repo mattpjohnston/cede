@@ -18,7 +18,7 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["event", "fs", "mm", "process", "net", "stdio", "time"] }
+rustix = { version = "1", features = ["event", "fs", "mm", "param", "process", "net", "stdio", "time"] }
 signal-hook = { version = "0.4", default-features = false }
 tempfile = "3"
 

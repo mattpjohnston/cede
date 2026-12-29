@@ -8,6 +8,7 @@ mod runtime;
 pub mod scope;
 pub mod service;
 mod usage;
+mod work_group;
 pub mod workload;
 
 use crate::{
@@ -330,6 +331,19 @@ pub(super) fn read_cgroup_limits() -> Result<(String, Vec<GroupLimit>)> {
     Ok((cgroup_path, limits))
 }
 
+fn meminfo_bytes(info: &str, key: &str) -> Result<u64> {
+    let line = info
+        .lines()
+        .find_map(|s| s.strip_prefix(key))
+        .context("missing memory reading")?;
+    let kib = line
+        .trim()
+        .strip_suffix(" kB")
+        .context("unexpected memory unit")?
+        .parse::<u64>()?;
+    kib.checked_mul(1024).context("memory reading overflow")
+}
+
 fn read_host_meminfo() -> Result<(u64, u64, u64)> {
     let path = if let Some(r) = host_memory::test_root_path() {
         r.join("proc/meminfo")
@@ -341,20 +355,8 @@ fn read_host_meminfo() -> Result<(u64, u64, u64)> {
         PathBuf::from("/proc/meminfo")
     };
     let info = fs::read_to_string(path)?;
-    let bytes = |key: &str| -> Result<u64> {
-        let line = info
-            .lines()
-            .find_map(|s| s.strip_prefix(key))
-            .context("missing memory reading")?;
-        let kib = line
-            .trim()
-            .strip_suffix(" kB")
-            .context("unexpected memory unit")?
-            .parse::<u64>()?;
-        kib.checked_mul(1024).context("memory reading overflow")
-    };
-    let available_bytes = bytes("MemAvailable:")?;
-    let total_memory_bytes = bytes("MemTotal:")?;
+    let available_bytes = meminfo_bytes(&info, "MemAvailable:")?;
+    let total_memory_bytes = meminfo_bytes(&info, "MemTotal:")?;
     let reserve_bytes = cede::host_reserve_bytes(total_memory_bytes);
     Ok((available_bytes, total_memory_bytes, reserve_bytes))
 }
@@ -387,32 +389,32 @@ pub(super) fn observe_live_service_binding(
     mem.binding_limit
 }
 
-fn memory_with_cgroup_impl(
-    allow_limit_mib: bool,
+fn limited_current_cgroup() -> Result<(String, Vec<GroupLimit>)> {
+    let (cgroup, limits) = read_cgroup_limits()?;
+    if !limits.iter().any(|g| g.max_bytes.is_some()) {
+        let message = if limits.is_empty() {
+            "Cede found no memory limit. Pass --limit-mib or run this command in a bounded cgroup v2 scope."
+        } else if scope::can_preserve_limits_for_new_scope(&cgroup, &limits) {
+            "Cede found memory.high without a finite memory.max hard limit. Pass --limit-mib or run this command in a cgroup v2 scope with a finite memory.max."
+        } else {
+            "Cede found memory.high without a finite memory.max hard limit. Run this command in a cgroup v2 scope with a finite memory.max."
+        };
+        anyhow::bail!("{message}");
+    }
+    Ok((cgroup, limits))
+}
+
+pub(super) fn memory_with_cgroup() -> Result<MemorySample> {
+    sample_memory(limited_current_cgroup, None)
+}
+
+fn sample_memory(
+    read_limits: impl FnOnce() -> Result<(String, Vec<GroupLimit>)>,
     vm_cache: Option<&mut host_memory::VmSizeCache>,
 ) -> Result<MemorySample> {
     let vms = host_memory::read_vm_memory(vm_cache);
     let (available_bytes, total_memory_bytes, reserve_bytes) = read_host_meminfo()?;
-    let (cgroup, limits) = read_cgroup_limits()?;
-    let has_hard_limit = limits.iter().any(|g| g.max_bytes.is_some());
-    if !has_hard_limit {
-        let can_suggest_limit_mib =
-            allow_limit_mib && scope::can_preserve_limits_for_new_scope(&cgroup, &limits);
-        let message = if limits.is_empty() {
-            if allow_limit_mib {
-                "Cede found no memory limit. Pass --limit-mib or run this command in a bounded cgroup v2 scope."
-            } else {
-                "Cede found no memory limit. Run cede serve inside a bounded cgroup v2 slice with a finite memory.max."
-            }
-        } else if can_suggest_limit_mib {
-            "Cede found memory.high without a finite memory.max hard limit. Pass --limit-mib or run this command in a cgroup v2 scope with a finite memory.max."
-        } else if allow_limit_mib {
-            "Cede found memory.high without a finite memory.max hard limit. Run this command in a cgroup v2 scope with a finite memory.max."
-        } else {
-            "Cede found memory.high without a finite memory.max hard limit. Run cede serve inside a bounded cgroup v2 slice with a finite memory.max."
-        };
-        anyhow::bail!("{message}");
-    }
+    let (cgroup, limits) = read_limits()?;
     let eff = effective_limits(&limits)
         .context("Cede found no memory limit. Run this command in a bounded cgroup v2 scope.")?;
     let mut memory = Memory {
@@ -437,15 +439,23 @@ fn memory_with_cgroup_impl(
     })
 }
 
-pub(super) fn memory_with_cgroup() -> Result<MemorySample> {
-    memory_with_cgroup_impl(true, None)
-}
-
 fn memory_with_cgroup_for_service(
+    work_group: Option<&work_group::WorkGroup>,
     vm_cache: &std::sync::Mutex<host_memory::VmSizeCache>,
 ) -> Result<MemorySample> {
+    let Some(work_group) = work_group else {
+        return memory_with_cgroup();
+    };
     let mut vm_sizes = lock_vm_sizes(vm_cache).clone();
-    let sample = memory_with_cgroup_impl(false, Some(&mut vm_sizes));
+    let sample = sample_memory(
+        || {
+            Ok((
+                work_group.cgroup().to_owned(),
+                work_group.ensure_limits()?.groups,
+            ))
+        },
+        Some(&mut vm_sizes),
+    );
     *lock_vm_sizes(vm_cache) = vm_sizes;
     sample
 }
@@ -456,10 +466,6 @@ fn lock_vm_sizes(
     vm_cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn memory() -> Result<Memory> {
-    Ok(memory_with_cgroup_impl(false, None)?.memory)
 }
 
 pub(super) fn try_acquire_shared_slot(state: &Path) -> Result<Option<File>> {
@@ -598,7 +604,7 @@ pub fn is_scope_empty_for(id: Uuid, host: &str, uid: u32, boundary: Option<&Boun
 pub fn set_pause(state: &Path, pause: bool) -> Result<PauseReport> {
     let (host, actor, observed_at_unix_ms) = (hostname()?, getuid().as_raw(), now_unix_ms()?);
     let service_state =
-        service::ping_service(state).map_or(ServiceHealth::Unreachable, |(s, _, _)| s);
+        service::ping_service(state).map_or(ServiceHealth::Unreachable, |(s, _, _, _)| s);
     let mut report = PauseReport {
         host,
         actor,
@@ -850,7 +856,7 @@ fn supervise_direct_scoped(
     spec: LaunchSpec,
     mut announce: impl FnMut(&Receipt),
 ) -> Result<u8> {
-    let _ = scope::check_can_create_scope(requested_bytes, Some(limit_bytes), &spec)?;
+    let _ = scope::check_can_create_scope(requested_bytes, Some(limit_bytes), &spec, None)?;
     let id = Uuid::new_v4();
     let work_dir = match &spec.dir {
         Some(dir) => dir.clone(),
@@ -1040,7 +1046,9 @@ fn supervise_direct(
 
 pub fn status(state: &Path, recent_limit: Option<usize>) -> Result<StatusReport> {
     let mut report = status_without_host_memory(state, recent_limit)?;
-    report.host_memory = Some(host_memory::read_host_memory(&report.workloads));
+    let mut host_memory = host_memory::read_host_memory(&report.workloads);
+    host_memory.work_group.clone_from(&report.work_group);
+    report.host_memory = Some(host_memory);
     Ok(report)
 }
 
@@ -1105,7 +1113,7 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
             .args(["--user", "show", "--property=Version"])
             .output()
             .is_ok_and(|out| out.status.success());
-    let (service_state, cancel_authorized, guard) = service::ping_service(state)?;
+    let (service_state, cancel_authorized, guard, work_group) = service::ping_service(state)?;
     let obs = host::read_host_observation(state, &host::DiskProber::new(None));
     let host_checks = HostChecks::from_observation(&obs);
     let (unresolved_receipts, receipt_scan_error) = scan_unresolved_ids(state);
@@ -1132,6 +1140,7 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
         systemd_user_ok,
         service_state,
         guard,
+        work_group,
         enforced_limits,
         pause: pause_hold_record(&obs.pause),
         host_checks: Some(host_checks),

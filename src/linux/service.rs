@@ -5,10 +5,10 @@ use super::{
     LaunchSpec, Outcome, PinnedDir, RunNotice,
     caller::{Caller, CallerEnv},
     cgroup::{ScopeProbe, probe_scope_in_root},
-    hostname, is_scope_empty_for, memory, observe_live_service_binding, prepare,
-    read_cgroup_limits,
+    current_cgroup_path, hostname, is_scope_empty_for, observe_live_service_binding, prepare,
     runtime::{AdoptedJob, CancelIf, Runtime, RuntimeStatus},
     scope,
+    work_group::WorkGroup,
     workload::InspectReply,
 };
 use crate::{
@@ -19,7 +19,8 @@ use crate::{
         truncate_scan_error,
     },
     view::{
-        ActionPermission, CancelReport, GuardHealth, ServiceHealth, StatusReport, WorkloadView,
+        ActionPermission, CancelReport, GuardHealth, ServiceHealth, StatusReport, WorkGroupReport,
+        WorkloadView,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -134,6 +135,8 @@ enum ControlReply {
         cancel_authorized: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guard: Option<GuardHealth>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_group: Option<WorkGroupReport>,
     },
     Status(Box<StatusReport>),
     Inspect(Option<Box<WorkloadView>>),
@@ -623,16 +626,24 @@ fn read_owner_token(state: &Path) -> Result<String> {
     Ok(fs::read_to_string(path)?.trim().to_owned())
 }
 
-pub fn ping_service(state: &Path) -> Result<(ServiceHealth, bool, Option<GuardHealth>)> {
+pub fn ping_service(
+    state: &Path,
+) -> Result<(
+    ServiceHealth,
+    bool,
+    Option<GuardHealth>,
+    Option<WorkGroupReport>,
+)> {
     let token = read_owner_token(state).ok();
     match send_control_optional(state, &ControlRequest::Ping { token }) {
         Ok(Some(ControlReply::Pong {
             cancel_authorized,
             guard,
-        })) => Ok((ServiceHealth::Running, cancel_authorized, guard)),
-        Ok(None) => Ok((ServiceHealth::Stopped, false, None)),
+            work_group,
+        })) => Ok((ServiceHealth::Running, cancel_authorized, guard, work_group)),
+        Ok(None) => Ok((ServiceHealth::Stopped, false, None, None)),
         Err(error) if is_protocol_version_mismatch(&error) => Err(error),
-        Ok(Some(_)) | Err(_) => Ok((ServiceHealth::Unreachable, false, None)),
+        Ok(Some(_)) | Err(_) => Ok((ServiceHealth::Unreachable, false, None, None)),
     }
 }
 
@@ -811,17 +822,30 @@ fn append_unresolved_within_budget(
     report.omitted_unresolved_receipts += omitted;
 }
 
+struct LiveStatus {
+    snap: RuntimeStatus,
+    cgroup: String,
+    work_group: Option<WorkGroupReport>,
+    enforced_limits: Vec<GroupLimit>,
+    binding_limit: Option<BindingLimit>,
+}
+
 fn build_live_status(
     state: &Path,
     ctx: &ControlContext<'_>,
     cancel_authorized: bool,
-    observe_live: impl FnOnce()
-        -> Result<(RuntimeStatus, String, Vec<GroupLimit>, Option<BindingLimit>)>,
+    observe_live: impl FnOnce() -> Result<LiveStatus>,
 ) -> ControlReply {
     // Scan before taking the snapshot so a job that starts after it cannot look lost.
     // Retain room for live jobs, which can account for the whole regular receipt store.
     let scan = scan_status_receipts(state, MAX_STATUS_UNRESOLVED + MAX_RECEIPTS, 0, |_| false);
-    let (snap, cgroup, enforced_limits, binding_limit) = match observe_live() {
+    let LiveStatus {
+        snap,
+        cgroup,
+        work_group,
+        enforced_limits,
+        binding_limit,
+    } = match observe_live() {
         Ok(v) => v,
         Err(error) => return ControlReply::Error(format!("{error:#}")),
     };
@@ -855,6 +879,7 @@ fn build_live_status(
         stale: false,
         service_state: ServiceHealth::Running,
         service_cgroup: Some(cgroup),
+        work_group,
         guard,
         enforced_limits,
         binding_limit,
@@ -939,6 +964,34 @@ fn handle_control_inspect(
     }
 }
 
+fn observe_live_status(
+    service: &ServiceState,
+    host: &str,
+    uid: u32,
+    now_ms: u64,
+) -> Result<LiveStatus> {
+    let snap = service.runtime.snapshot(host, uid, now_ms)?;
+    let cgroup = current_cgroup_path()?;
+    let (work_group, enforced_limits) = service
+        .runtime
+        .work_group
+        .as_ref()
+        .context("The service has no work group.")?
+        .report();
+    let binding_limit = observe_live_service_binding(
+        &enforced_limits,
+        snap.total_reserved,
+        service.runtime.vm_cache(),
+    );
+    Ok(LiveStatus {
+        snap,
+        cgroup,
+        work_group: Some(work_group),
+        enforced_limits,
+        binding_limit,
+    })
+}
+
 fn handle_control(payload: &[u8], service: &ServiceState) -> ControlReply {
     let request: ControlRequest = match serde_json::from_slice(payload) {
         Ok(req) => req,
@@ -965,17 +1018,15 @@ fn handle_control(payload: &[u8], service: &ServiceState) -> ControlReply {
         ControlRequest::Ping { token } => ControlReply::Pong {
             cancel_authorized: token_matches(token.as_deref()),
             guard: service.runtime.guard_health(),
+            work_group: service
+                .runtime
+                .work_group
+                .as_ref()
+                .map(|group| group.report().0),
         },
         ControlRequest::Status { token } => {
             build_live_status(&service.dir, &ctx, token_matches(token.as_deref()), || {
-                let snap = service.runtime.snapshot(&host, uid, now_ms)?;
-                let (cgroup, limits) = read_cgroup_limits()?;
-                let binding = observe_live_service_binding(
-                    &limits,
-                    snap.total_reserved,
-                    service.runtime.vm_cache(),
-                );
-                Ok((snap, cgroup, limits, binding))
+                observe_live_status(service, &host, uid, now_ms)
             })
         }
         ControlRequest::Inspect { id, token } => {
@@ -1585,8 +1636,8 @@ fn stop_service(
     Ok(0)
 }
 
-pub fn serve(state: &Path, max_running: usize) -> Result<u8> {
-    match serve_inner(state, max_running) {
+pub fn serve(state: &Path, max_running: usize, max_memory: Option<NonZeroU64>) -> Result<u8> {
+    match serve_inner(state, max_running, max_memory) {
         Ok(code) => Ok(code),
         Err(ServeError::Permanent(error)) => {
             crate::stderr::write_line(format_args!("cede: {error:#}"));
@@ -1596,27 +1647,34 @@ pub fn serve(state: &Path, max_running: usize) -> Result<u8> {
     }
 }
 
-fn serve_inner(state: &Path, max_running: usize) -> std::result::Result<u8, ServeError> {
+fn serve_inner(
+    state: &Path,
+    max_running: usize,
+    max_memory: Option<NonZeroU64>,
+) -> std::result::Result<u8, ServeError> {
     let term = SigTermGuard::install().map_err(ServeError::Transient)?;
     let state_dev = prepare(state).map_err(classify_io_error)?;
     let (_owner, slot) = claim_locks(state)?;
-    memory().map_err(ServeError::Transient)?;
-    let (service_cgroup, service_limits) = read_cgroup_limits().map_err(ServeError::Transient)?;
-    if !scope::can_preserve_limits_for_new_scope(&service_cgroup, &service_limits) {
-        return Err(ServeError::Permanent(anyhow::anyhow!(
-            "The service cgroup {service_cgroup} has its own memory limit, which sibling job scopes would leave behind. Start the service in a new systemd user slice with a memory limit sized for its jobs. See 'Try the Linux service' in the Cede README."
-        )));
-    }
+    let service_cgroup = current_cgroup_path().map_err(ServeError::Transient)?;
     let (adopted, initial_slot) = check_recovery(state, &service_cgroup, slot)?;
     if term.triggered() {
         notify_systemd("STOPPING=1");
         return Ok(0);
     }
+    let work_group = WorkGroup::create(&service_cgroup, getuid().as_raw(), max_memory)
+        .map_err(ServeError::Transient)?;
     let token = write_owner_token(state).map_err(ServeError::Transient)?;
     let sock_path = state.join(SOCKET);
     let listener = bind_service_socket(&sock_path, max_running)?;
-    let runtime = Runtime::start(state, state_dev, adopted, initial_slot, max_running)
-        .map_err(ServeError::Transient)?;
+    let runtime = Runtime::start(
+        state,
+        state_dev,
+        Some(Arc::new(work_group)),
+        adopted,
+        initial_slot,
+        max_running,
+    )
+    .map_err(ServeError::Transient)?;
     let service = Arc::new(ServiceState {
         dir: state.to_owned(),
         token,
@@ -1956,7 +2014,13 @@ mod tests {
                 .unwrap();
             saved.outcome = Outcome::Exited { code: 0 };
             fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
-            Ok((snap, "/user.slice".to_owned(), Vec::new(), None))
+            Ok(LiveStatus {
+                snap,
+                cgroup: "/user.slice".to_owned(),
+                work_group: None,
+                enforced_limits: Vec::new(),
+                binding_limit: None,
+            })
         }) else {
             panic!("expected a status reply");
         };
@@ -2003,6 +2067,7 @@ mod tests {
             stale: false,
             service_state: ServiceHealth::Running,
             service_cgroup: Some("/user.slice/svc.scope".to_owned()),
+            work_group: None,
             guard: None,
             enforced_limits: Vec::new(),
             binding_limit: None,

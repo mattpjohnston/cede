@@ -4,15 +4,26 @@
 
 For a direct `cede run` without `--limit-mib`, Cede runs the command in its
 current Linux cgroup and refuses to start if it cannot verify a finite limit in
-the visible cgroup v2 tree. Through `cede serve`, every job runs in its own
-transient systemd scope under the service's nearest slice. The memory limit
-belongs on that slice, not on the service's own scope, and `cede serve` checks
-this at startup and refuses to start if sibling job scopes would leave a
-bounded service cgroup behind. With `--limit-mib`,
-the scope sets `MemoryMax` and `MemorySwapMax=0`. Without `--limit-mib`, the
-scope sets no memory limit of its own and inherits the slice's limits. If Cede
-cannot create the scope or open its cgroup control files, it refuses to start
-the job.
+the visible cgroup v2 tree. Through `cede serve`, each job runs in a transient systemd
+scope under a work group. The work group is a child of the service's user slice.
+For a service in `app.slice`, it is `app-cedejobs.slice`. Cede also uses that
+group when the service has no usable user slice. The service and guard run
+outside the work group. A limit on the service's own scope bounds those
+processes. Limits on the work group's ancestors also bound the jobs.
+
+Cede sets runtime `MemoryMax` to total RAM minus the host reserve and
+`MemorySwapMax` to half of total swap. Linux limits are rounded down to whole
+pages. `cede serve --max-memory-mib N` can lower the RAM cap. On the next
+admission sample after a change in total RAM or swap, Cede updates the caps.
+It verifies the settings in cgroupfs and refuses to launch if it cannot verify
+them. If someone stops the group or loosens its limits, `status` and `doctor` say
+so, and Cede sets the group up again before the next job starts. Cede may
+reset a limit on the group that someone made tighter by hand. For a lasting RAM
+cap, use `--max-memory-mib` or limit a parent slice. For a lasting swap cap,
+limit a parent slice. The hard caps are a backstop. Admission still checks free memory and all
+bounded ancestors. With `--limit-mib`, the job scope also sets its own
+`MemoryMax` and `MemorySwapMax=0`. Otherwise it inherits the work group's
+limits. A caller's memory limits must remain in force in either case.
 
 With `--limit-mib`, Cede asks the systemd user manager for a transient scope
 under the caller's nearest user slice, with `MemoryMax` set to the requested
@@ -87,7 +98,8 @@ seconds while leaving the receipt unresolved and holding the reservation.
 A running job's memory has already lowered the free memory, so the service
 holds back only the part of each reservation that the job has not used. It adds
 up the private memory of the job's processes from `/proc` before it reads free
-memory. It counts only processes inside the service's innermost limit. Use
+memory. It credits only memory used inside the work group. Adopted jobs keep their full
+reservation, including jobs that still run in the old parent slice. Use
 above the reservation adds nothing. A parent's use never counts against the
 share its children reserved. Shared memory, swap, pages the job marked as free,
 detached processes and anything Cede cannot read do not count as used, so their
@@ -229,8 +241,7 @@ and the service compares both with `/proc`. If they differ, the client exited,
 moved or lost its process ID to another process, and Cede refuses the request.
 Once verified, the service resolves any active parent job once and refuses
 admission if that parent exits or is stopping before the child is admitted.
-Every service job runs in its own transient scope under the service's nearest
-slice, with `MemoryMax` and `MemorySwapMax=0` when `--limit-mib` is set or
+Every service job runs in its own transient scope under the work group, with `MemoryMax` and `MemorySwapMax=0` when `--limit-mib` is set or
 without its own memory limit otherwise. Every cgroup above the client with a
 finite `memory.max` or `memory.high` must also be above the command.
 Otherwise the command would escape a limit, so Cede refuses it. Cede checks

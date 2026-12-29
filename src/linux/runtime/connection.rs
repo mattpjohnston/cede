@@ -12,6 +12,7 @@ use crate::{
         is_peer_disconnected,
         process::{ancestor_identities, process_identity},
         save, scope,
+        work_group::WorkGroup,
     },
     receipt::{GroupLimit, Outcome as ReceiptOutcome, Receipt},
 };
@@ -160,6 +161,7 @@ fn open_prepared_handles(
 #[allow(clippy::too_many_arguments)]
 fn prepare_scope_for_job(
     state_dir: &Path,
+    work_group: Option<&WorkGroup>,
     job_id: JobId,
     uuid: Uuid,
     requested_bytes: NonZeroU64,
@@ -168,7 +170,8 @@ fn prepare_scope_for_job(
     spec: Option<LaunchSpec>,
     client_conn: Option<&OwnedFd>,
 ) -> std::result::Result<(PreparingScopeGuard, PreparedScopePayload), PrepareFailure> {
-    let expected_cgroup = scope::expected_scope_cgroup(uuid).map_err(PrepareFailure::Fatal)?;
+    let expected_cgroup =
+        scope::expected_scope_cgroup(uuid, work_group).map_err(PrepareFailure::Fatal)?;
     let mut prep_guard = PreparingScopeGuard {
         expected_cgroup,
         prepared: None,
@@ -184,6 +187,11 @@ fn prepare_scope_for_job(
             "Cede is missing the admission cgroup limits. Nothing started.".to_owned(),
         )
     })?;
+    let swap_max = work_group
+        .map(WorkGroup::verified_limits)
+        .transpose()
+        .map_err(|error| PrepareFailure::Launch(format!("{error:#}")))?
+        .map(|limits| limits.swap_max_bytes);
     let prep = scope::prepare(
         state_dir,
         uuid,
@@ -191,7 +199,7 @@ fn prepare_scope_for_job(
         launch_spec.limit_bytes,
         launch_spec,
         client_conn,
-        Some((admitted_cgroup, parent_limits)),
+        Some((admitted_cgroup, parent_limits, swap_max)),
         false,
     )
     .map_err(|error| PrepareFailure::Launch(format!("{error:#}")))?;
@@ -293,6 +301,7 @@ fn recv_job_command(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_job(
     state_dir: &Path,
+    work_group: Option<&WorkGroup>,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: &RuntimeHealth,
     guard: Option<&GuardHandle>,
@@ -303,7 +312,8 @@ pub(super) fn run_job(
     client_conn: Option<&OwnedFd>,
     announce: impl FnMut(RunNotice<'_>),
 ) -> Result<Option<u8>> {
-    let target_cgroup = scope::check_can_create_scope(requested_bytes, spec.limit_bytes, &spec)?;
+    let target_cgroup =
+        scope::check_can_create_scope(requested_bytes, spec.limit_bytes, &spec, work_group)?;
     caller.check_placement(&target_cgroup)?;
     if client_conn.is_some_and(is_peer_disconnected) {
         return Ok(None);
@@ -353,6 +363,7 @@ pub(super) fn run_job(
     };
     drive_job_commands(
         state_dir,
+        work_group,
         owner_tx,
         health,
         guard,
@@ -372,6 +383,7 @@ pub(super) fn run_job(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn drive_job_commands(
     state_dir: &Path,
+    work_group: Option<&WorkGroup>,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     health: &RuntimeHealth,
     guard: Option<&GuardHandle>,
@@ -448,6 +460,7 @@ pub(super) fn drive_job_commands(
                 }
                 match prepare_scope_for_job(
                     state_dir,
+                    work_group,
                     job_id,
                     uuid,
                     requested_bytes,

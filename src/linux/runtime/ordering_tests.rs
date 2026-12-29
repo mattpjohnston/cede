@@ -148,6 +148,7 @@ fn connection_handles_teardown_before_watch_pidfd_without_deadlock() {
         };
         drive_job_commands(
             &state_dir,
+            None,
             &owner_tx,
             &health,
             None,
@@ -601,6 +602,7 @@ fn buffered_release_go_after_owner_death_aborts_without_launching() {
     };
     let err = drive_job_commands(
         dir.path(),
+        None,
         &owner_tx,
         &health,
         None,
