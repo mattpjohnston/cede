@@ -698,13 +698,15 @@ pub fn run(
         wait_ms: 0,
         stop_on_disconnect: false,
     };
-    supervise_direct(state, requested_bytes, spec, |receipt| {
+    let lacked_memory = std::cell::Cell::new(false);
+    let code = supervise_direct(state, requested_bytes, spec, |receipt| {
         crate::stderr::write_line(format_args!("cede: receipt {}", receipt.id));
         if matches!(
             receipt.outcome,
             Outcome::Deferred { .. } | Outcome::Cancelled
         ) {
             crate::stderr::write_line(format_args!("{receipt}"));
+            lacked_memory.set(receipt.lacked_host_memory());
         } else if let Some(msg) = receipt
             .memory
             .vms
@@ -713,7 +715,14 @@ pub fn run(
         {
             crate::stderr::write_line(format_args!("cede: {msg}"));
         }
-    })
+    })?;
+    // Only now, because the run held the lock that other direct runs need.
+    if lacked_memory.get()
+        && let Some(line) = host_memory::holders_line()
+    {
+        crate::stderr::write_line(format_args!("cede: {line}"));
+    }
+    Ok(code)
 }
 
 fn outcome_from_status(status: ExitStatus) -> Result<(Outcome, u8)> {

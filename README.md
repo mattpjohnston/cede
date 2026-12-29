@@ -214,7 +214,9 @@ up to 64 feasible requests separately from running jobs until capacity returns,
 their deadline expires, a tightened limit makes them unable to fit when idle, or
 an authorised `cede cancel <id>` removes them. When 64 requests are already
 waiting, Cede refuses another request that would wait with exit code 1 without
-starting anything. `cede serve --max-running N` sets the running bound from 1 to
+starting anything. When the PC itself lacks memory, Cede also names what holds the
+most of it now, such as agent sessions, virtual machines or files in `/tmp`.
+`cede serve --max-running N` sets the running bound from 1 to
 64 (default 16); memory still decides first. Early deferral from a tightened
 limit records `wait.resolution: "deferred"` instead of `"expired"`. Once the
 service scheduler admits a job, Cede does not refuse it if free memory dips

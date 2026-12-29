@@ -95,6 +95,11 @@ pub fn read_host_memory(workloads: &[WorkloadView]) -> HostMemoryReport {
     }
 }
 
+/// What holds the most memory now. Takes about 20 ms, and at most 200 ms.
+pub(super) fn holders_line() -> Option<String> {
+    read_host_memory(&[]).holders_line()
+}
+
 fn read_small_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let fd = open(path, flags, Mode::empty()).map_err(io::Error::from)?;
