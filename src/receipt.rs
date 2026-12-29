@@ -987,6 +987,9 @@ pub struct PeakUsage {
     pub memory_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_bytes: Option<u64>,
+    /// Cede missed the last reading, so the real peak can be higher.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_least: bool,
 }
 
 impl PeakUsage {
@@ -995,9 +998,14 @@ impl PeakUsage {
         let (Some(x), Some(y)) = (a, b) else {
             return a.or(b);
         };
+        let swap_bytes = x.swap_bytes.into_iter().chain(y.swap_bytes).max();
+        // systemd can remove the group between the two reads of the last sample. Its
+        // memory is then exact, but the swap comes from an earlier sample.
+        let exact = |p: Self| !p.at_least && p.swap_bytes.is_some() == swap_bytes.is_some();
         Some(Self {
             memory_bytes: x.memory_bytes.max(y.memory_bytes),
-            swap_bytes: x.swap_bytes.into_iter().chain(y.swap_bytes).max(),
+            swap_bytes,
+            at_least: !(exact(x) || exact(y)),
         })
     }
 
@@ -1005,9 +1013,10 @@ impl PeakUsage {
         let swap = self
             .swap_bytes
             .filter(|&b| b > 0)
-            .map_or_default(|b| format!(" and up to {} of swap", format_bytes(b)));
+            .map_or_default(|b| format!(" and {} of swap", format_bytes(b)));
         format!(
-            "Asked for {req}, used up to {}{swap}.",
+            "Asked for {req}, used {} {}{swap}.",
+            if self.at_least { "at least" } else { "up to" },
             format_bytes(self.memory_bytes)
         )
     }

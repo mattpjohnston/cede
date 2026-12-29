@@ -1854,13 +1854,9 @@ echo 'PASS: direct cede run raises oom_score_adj to 1000, restores client, warns
 # Direct scoped runs record peak memory in bytes and plain text; inherited runs omit it.
 peak_state="$state/peak-state"
 mkdir -p "$peak_state"
-alloc_py='import mmap, sys; mib = int(sys.argv[1]); m = mmap.mmap(-1, mib << 20); m[0::4096] = b"x" * (mib * 256); m.close()'
+alloc_py='import mmap, sys, time; mib = int(sys.argv[1]); m = mmap.mmap(-1, mib << 20); m[0::4096] = b"x" * (mib * 256); time.sleep(1.1); m.close()'
 for mib in 5 40; do
-  # On a busy PC, systemd can remove the group before Cede reads it.
-  for _ in {1..10}; do
-    XDG_STATE_HOME="$peak_state" "$bin" run --need-mib 16 --limit-mib 128 -- python3 -S -c "$alloc_py" "$mib" 2>"$peak_state/p$mib.err"
-    if XDG_STATE_HOME="$peak_state" "$bin" inspect "$(awk '/^cede: receipt / {print $3}' "$peak_state/p$mib.err")" --json | jq -e 'has("peak")' >/dev/null; then break; fi
-  done
+  XDG_STATE_HOME="$peak_state" "$bin" run --need-mib 16 --limit-mib 128 -- python3 -S -c "$alloc_py" "$mib" 2>"$peak_state/p$mib.err"
 done
 "${scope[@]}" --unit="$unit-direct-peak-inh" -- env XDG_STATE_HOME="$peak_state" "$bin" run --need-mib 16 -- python3 -S -c "$alloc_py" 5 2>"$peak_state/pinh.err"
 p5_id=$(awk '/^cede: receipt / {print $3}' "$peak_state/p5.err")
@@ -1871,7 +1867,7 @@ p40_bytes=$(XDG_STATE_HOME="$peak_state" "$bin" inspect "$p40_id" --json | jq -e
 test "$p5_bytes" -ge 5242880 -a "$p5_bytes" -le 26214400
 test "$p40_bytes" -ge 41943040 -a "$p40_bytes" -le 73400320
 test "$((p40_bytes - p5_bytes))" -ge 26214400
-XDG_STATE_HOME="$peak_state" "$bin" inspect "$p40_id" | grep -F 'Asked for 16 MiB (16777216 bytes), used up to ' >/dev/null
+XDG_STATE_HOME="$peak_state" "$bin" inspect "$p40_id" | grep -E 'Asked for 16 MiB \(16777216 bytes\), used (up to|at least) ' >/dev/null
 XDG_STATE_HOME="$peak_state" "$bin" inspect "$pinh_id" --json | jq -e 'has("peak") | not' >/dev/null
 if XDG_STATE_HOME="$peak_state" "$bin" inspect "$pinh_id" | grep -F 'used up to '; then exit 1; fi
 echo 'PASS: direct scoped runs record 5 MiB and 40 MiB peak memory and inherited runs omit it'

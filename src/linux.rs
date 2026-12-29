@@ -847,15 +847,15 @@ fn watch_direct_scoped_child(
     let mut memory_watch = cgroup::MemoryWatch::new(cgroup);
     let Some(pidfd) = pidfd else {
         let status = child.wait()?;
-        let peak = cgroup.read_peak_if_empty();
         memory_watch.sample(cgroup);
+        let peak = memory_watch.usage();
         return Ok((status, memory_watch, peak));
     };
     loop {
         memory_watch.sample(cgroup);
         if let Some(status) = child.try_wait()? {
-            let peak = cgroup.read_peak_if_empty();
             memory_watch.sample(cgroup);
+            let peak = memory_watch.usage();
             return Ok((status, memory_watch, peak));
         }
         let mut poll_fds = Vec::with_capacity(3);
@@ -864,8 +864,11 @@ fn watch_direct_scoped_child(
             rustix::event::PollFlags::IN,
         ));
         memory_watch.push_poll_fds(cgroup, &mut poll_fds);
+        let wait = memory_watch
+            .next_sample_in()
+            .and_then(|wait| rustix::time::Timespec::try_from(wait).ok());
         if matches!(
-            rustix::event::poll(&mut poll_fds, None),
+            rustix::event::poll(&mut poll_fds, wait.as_ref()),
             Err(error) if error != rustix::io::Errno::INTR
         ) {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1216,6 +1219,7 @@ mod tests {
         let peak = PeakUsage {
             memory_bytes: 7,
             swap_bytes: None,
+            at_least: false,
         };
         // Only a job in its own scope can have a peak.
         assert!(save_peak(state.path(), id, peak).is_err());

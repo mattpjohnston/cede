@@ -2932,7 +2932,7 @@ for p in pathlib.Path("/proc").iterdir():
     if not p.name.isdigit():
         continue
     try:
-        stat = (p / "stat").read_text()
+        stat = (p / "stat").read_text(errors="replace")
         after = stat[stat.rfind(")") + 2:].split()
         if after[1] == ppid and b"__guard" in (p / "cmdline").read_bytes():
             print(p.name)
@@ -3591,7 +3591,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for p in pathlib.Path("/proc").iterdir():
             if p.name.isdigit():
                 try:
-                    s = (p / "stat").read_text()
+                    s = (p / "stat").read_text(errors="replace")
                     if s[s.rfind(")") + 2:].split()[1] == str(svc.pid) and b"__guard" in (p / "cmdline").read_bytes():
                         gpid = int(p.name); break
                 except OSError: pass
@@ -4640,20 +4640,18 @@ alloc_py='import mmap, os, sys, time
 if len(sys.argv) > 3:
   open(sys.argv[2], "w").close()
   while not os.path.exists(sys.argv[3]): time.sleep(0.01)
-mib = int(sys.argv[1]); m = mmap.mmap(-1, mib << 20); m[0::4096] = b"x" * (mib * 256); m.close()'
+mib = int(sys.argv[1]); m = mmap.mmap(-1, mib << 20); m[0::4096] = b"x" * (mib * 256); time.sleep(1.1); m.close()'
 has_peak() { "$bin" inspect "$1" --json | jq -e 'has("peak")' >/dev/null; }
-# On a busy PC, systemd can remove a group before Cede reads it, so try again.
+# systemd often removes a group before Cede's last reading. Each job holds its
+# memory for longer than the time between two readings, so none may be missed.
 for mib in 5 40; do
-  for _ in {1..10}; do
-    "$bin" run --service --need-mib 16 -- python3 -S -c "$alloc_py" "$mib" 2>"svc-p$mib.err"
-    if has_peak "$(awk '/^cede: receipt / {print $3}' "svc-p$mib.err")"; then break; fi
-  done
+  "$bin" run --service --need-mib 16 -- python3 -S -c "$alloc_py" "$mib" 2>"svc-p$mib.err"
 done
 sp5_b=$("$bin" inspect "$(awk '/^cede: receipt / {print $3}' svc-p5.err)" --json | jq -er '.peak.memory_bytes')
 sp40_id=$(awk '/^cede: receipt / {print $3}' svc-p40.err)
 sp40_b=$("$bin" inspect "$sp40_id" --json | jq -er '.peak.memory_bytes')
 test "$sp5_b" -ge 5242880 -a "$sp5_b" -le 26214400 -a "$sp40_b" -ge 41943040 -a "$sp40_b" -le 73400320 -a "$((sp40_b - sp5_b))" -ge 26214400
-"$bin" inspect "$sp40_id" | grep -F 'Asked for 16 MiB (16777216 bytes), used up to ' >/dev/null
+"$bin" inspect "$sp40_id" | grep -E 'Asked for 16 MiB \(16777216 bytes\), used (up to|at least) ' >/dev/null
 for _ in {1..5}; do
   # The job uses its memory only after the next service has adopted it.
   rm -f peak-adopt-ready peak-adopt-rel peak-adopt.err
