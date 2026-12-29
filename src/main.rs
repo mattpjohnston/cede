@@ -193,7 +193,7 @@ enum Action {
     },
     /// Wait until a service job has ended, then exit with its exit code.
     ///
-    /// Ctrl-C and --timeout end only the waiting. The job carries on.
+    /// Ctrl-C and --timeout end only the waiting. They do not touch the job.
     Wait {
         /// Job ID, or at least its first 8 characters.
         id: JobId,

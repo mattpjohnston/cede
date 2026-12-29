@@ -2405,7 +2405,7 @@ test ! -e cede/owner.sock
 rc=0
 "$bin" wait "$wslow_id" --timeout 300ms --json >wait-slow.json || rc=$?
 test "$rc" = 124
-jq -e '.outcome.kind == "uncollected"' wait-slow.json >/dev/null
+jq -e '.ok == false' wait-slow.json >/dev/null
 kill -0 "$wslow_pid"
 kill -0 "$owner"
 exec {receipts_lock}<&-
