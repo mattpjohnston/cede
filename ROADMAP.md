@@ -81,9 +81,9 @@ Build these parts in order:
    agent does not repeat the same command without a change.
 10. **Send existing work through Cede** ([#28](https://github.com/mattpjohnston/cede/issues/28)). The guard can only pause jobs that
     Cede started, so move the local scripts soon after it. `bg-compute` is one of
-    them. Keep low CPU and disk priority, private scratch space
-    on disk, thread caps, shared compiler slots and the refusal to run without
-    limits. Delete the old capacity checks once their callers have moved.
+    them. Keep private scratch space on disk, thread caps, shared
+    compiler slots and the refusal to run without limits. Jobs get normal CPU and
+    disk priority ([#95](https://github.com/mattpjohnston/cede/issues/95)). Delete the old capacity checks once their callers have moved.
 
 ### Wait for capacity
 
@@ -104,7 +104,9 @@ Cede holds new work while disk or memory pressure is high, while free disk
 space is below a set floor, or while paused with `cede pause`. Running work
 carries on until the pressure falls or the owner runs `cede resume`.
 
-Still to build: use CPU priority instead of a CPU admission check.
+Jobs get normal CPU and disk priority, and Cede has no CPU admission check. Still to
+test: whether a lower weight for the whole job group keeps agent sessions quick
+without slowing builds much ([#98](https://github.com/mattpjohnston/cede/issues/98)).
 
 Cede lets one later request that fits pass a waiting request. A child job whose
 parent has already reserved its memory can also pass, and does not count
