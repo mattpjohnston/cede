@@ -244,6 +244,31 @@ fn raw_status(
     (total_reserved.bytes, workloads)
 }
 
+fn raw_status_holds(
+    owner_tx: &mpsc::Sender<OwnerMessage>,
+    reply_id: u64,
+) -> Vec<crate::receipt::HoldRecord> {
+    let (control_tx, control_rx) = mpsc::channel();
+    owner_tx
+        .send(OwnerMessage::ControlQuery {
+            reply: ReplyId(reply_id),
+            query: QueryKind::Status {
+                include_queued: true,
+            },
+            host: "test-host".to_owned(),
+            actor: 1000,
+            now_ms: 5_000,
+            control_tx,
+        })
+        .expect("send status query");
+    let ControlAction::Status { holds, .. } =
+        control_rx.recv_timeout(TIMEOUT).expect("status reply")
+    else {
+        panic!("expected ControlAction::Status");
+    };
+    holds
+}
+
 fn raw_inspect(
     owner_tx: &mpsc::Sender<OwnerMessage>,
     reply_id: u64,
@@ -897,6 +922,21 @@ fn tightened_memory_high_deferral_receipt_preserves_busy_wait_reason() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn watch_running_job_honors_teardown_sigterm_flag() {
+    struct DriverCleanup {
+        release: std::path::PathBuf,
+        events: std::path::PathBuf,
+        stop_fd: Arc<OwnedFd>,
+        _done: mpsc::SyncSender<()>,
+    }
+    impl Drop for DriverCleanup {
+        fn drop(&mut self) {
+            // Unblock the child and watch_running_job even if the helper panics.
+            let _ = fs::write(&self.release, "done\n");
+            let _ = fs::write(&self.events, "populated 0\nfrozen 0\n");
+            let _ = rustix::io::write(&self.stop_fd, &1u64.to_ne_bytes());
+        }
+    }
+
     let real_cgroup = current_cgroup_path().expect("current cgroup");
     for sigterm in [false, true] {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -906,7 +946,7 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
         let child = Command::new("sh")
             .args([
                 "-c",
-                "trap 'touch \"$1\"; exit 0' TERM; touch \"$2\"; while [ ! -f \"$3\" ]; do sleep 0.01; done; exit 0",
+                "trap 'touch \"$1\"; exit 0' TERM; touch \"$2\"; n=0; while [ ! -f \"$3\" ] && [ $n -lt 1000 ]; do sleep 0.01; n=$((n+1)); done; exit 0",
                 "_",
             ])
             .arg(&got_term)
@@ -944,8 +984,15 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
         let stop_fd_driver = Arc::clone(&stop_fd);
         let release_driver = release.clone();
         let got_term_driver = got_term.clone();
+        let (driver_done_tx, driver_done_rx) = mpsc::sync_channel::<()>(0);
 
         let driver = thread::spawn(move || {
+            let _cleanup = DriverCleanup {
+                release: release_driver.clone(),
+                events: events_file.clone(),
+                stop_fd: Arc::clone(&stop_fd_driver),
+                _done: driver_done_tx,
+            };
             job_tx
                 .send(JobCommand::Teardown {
                     sigterm,
@@ -996,8 +1043,12 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
             &mut pending,
             &mut announce,
         );
-        assert!(result.is_ok(), "watch_running_job failed");
+        assert_eq!(
+            driver_done_rx.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
         driver.join().expect("driver finished");
+        assert!(result.is_ok(), "watch_running_job failed");
         assert_eq!(
             got_term.exists(),
             sigterm,
@@ -1369,6 +1420,8 @@ fn removed_timeout_omits_unknown_guard_field_from_receipt() {
 
 #[test]
 fn cancelling_last_paused_job_notifies_guard_immediately_and_holds_queue_until_removed() {
+    use crate::receipt::HoldRecord;
+
     let dir = tempfile::tempdir().unwrap();
     let (seen, allow) = (dir.path().join("seen"), dir.path().join("allow"));
     let body = format!(
@@ -1408,17 +1461,25 @@ fn cancelling_last_paused_job_notifies_guard_immediately_and_holds_queue_until_r
         .unwrap();
     let sig = cancel_rx.recv_timeout(TIMEOUT).unwrap();
     assert!(matches!(sig, ControlAction::SignalScope { .. }));
-    let dl = Instant::now() + Duration::from_secs(1);
+    let dl = Instant::now() + TIMEOUT;
     while !seen.exists() && Instant::now() < dl {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(seen.exists());
-    assert!(
-        job.sampler_rx
-            .recv_timeout(Duration::from_millis(200))
-            .is_err()
-    );
+    // Query the owner's hold state directly instead of waiting for silence.
+    assert!(raw_status_holds(&job.owner_tx, 78).contains(&HoldRecord::MemoryGuard));
+    assert!(rx2.try_recv().is_err());
+
     fs::write(&allow, "").unwrap();
+    let mut seq = 79u64;
+    let hold_dl = Instant::now() + TIMEOUT;
+    while raw_status_holds(&job.owner_tx, seq).contains(&HoldRecord::MemoryGuard)
+        && Instant::now() < hold_dl
+    {
+        seq += 1;
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!raw_status_holds(&job.owner_tx, seq + 1).contains(&HoldRecord::MemoryGuard));
     send();
     let prep = rx2.recv_timeout(TIMEOUT).unwrap();
     assert!(matches!(prep, JobCommand::PrepareScope { .. }));
@@ -1436,6 +1497,285 @@ fn cancelling_last_paused_job_notifies_guard_immediately_and_holds_queue_until_r
     assert_eq!(job.owner_done.recv_timeout(TIMEOUT), disc);
     job.owner_thread.join().unwrap();
     assert_eq!(job.guard_done.recv_timeout(TIMEOUT), disc);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn disconnect_on_last_paused_job_releases_guard_hold_once_signaled() {
+    use crate::receipt::HoldRecord;
+
+    struct ReleaseOnDrop {
+        allow_exit: std::path::PathBuf,
+        allow_remove: std::path::PathBuf,
+        events_file: std::path::PathBuf,
+        stop_fd: Arc<OwnedFd>,
+        owner_tx: mpsc::Sender<OwnerMessage>,
+        id2: JobId,
+        watch_done: mpsc::Receiver<()>,
+        owner_done: mpsc::Receiver<()>,
+        guard_done: mpsc::Receiver<()>,
+        watch_thread: Option<thread::JoinHandle<()>>,
+        owner_thread: Option<thread::JoinHandle<()>>,
+    }
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.allow_exit, "");
+            let _ = fs::write(&self.allow_remove, "");
+            let _ = fs::write(&self.events_file, "populated 0\nfrozen 0\n");
+            let _ = rustix::io::write(&self.stop_fd, &1u64.to_ne_bytes());
+            let _ = self.owner_tx.send(OwnerMessage::WorkerDied(self.id2));
+            let _ = self.owner_tx.send(OwnerMessage::ServiceStop);
+            if matches!(
+                self.watch_done.recv_timeout(TIMEOUT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ) && let Some(t) = self.watch_thread.take()
+            {
+                let _ = t.join();
+            }
+            if matches!(
+                self.owner_done.recv_timeout(TIMEOUT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ) && let Some(t) = self.owner_thread.take()
+            {
+                let _ = t.join();
+            }
+            let _ = self.guard_done.recv_timeout(TIMEOUT);
+        }
+    }
+
+    let real_cgroup = current_cgroup_path().expect("current cgroup");
+    let dir = tempfile::tempdir().unwrap();
+    let (ready, got_term, allow_exit, allow_remove) = (
+        dir.path().join("ready"),
+        dir.path().join("got-term"),
+        dir.path().join("allow-exit"),
+        dir.path().join("allow-remove"),
+    );
+    let guard_body = format!(
+        "printf 'ready locked=false psi=ok\\n'\n\
+         while IFS= read -r l; do case \"$l\" in\n\
+           add\\ *) printf 'paused %s\\n' \"$(printf '%s' \"$l\" | awk '{{print $2}}')\" ;;\n\
+           remove\\ *) n=0; while [ ! -f '{}' ] && [ $n -lt 500 ]; do sleep 0.01; n=$((n+1)); done; printf 'removed %s\\n' \"${{l#remove }}\" ;;\n\
+         esac; done",
+        allow_remove.display()
+    );
+    let GuardedOwner {
+        owner_tx,
+        sampler_rx,
+        guard_handle,
+        owner_thread,
+        owner_done,
+        guard_done,
+    } = spawn_guarded_owner(dir.path(), &guard_body);
+    let uuid = Uuid::new_v4();
+    let cg_dir = dir.path().join(real_cgroup.trim_start_matches('/'));
+    fs::create_dir_all(&cg_dir).unwrap();
+    let events_file = cg_dir.join("cgroup.events");
+    let freeze_file = cg_dir.join("cgroup.freeze");
+    fs::write(&events_file, "populated 1\nfrozen 0\n").unwrap();
+    fs::write(&freeze_file, "1").unwrap();
+    fs::write(cg_dir.join("cgroup.kill"), "").unwrap();
+    let child = Command::new("sh")
+        .args([
+            "-c",
+            "trap 'touch \"$1\"' TERM; touch \"$2\"; n=0; while [ ! -f \"$3\" ] && [ $n -lt 1000 ]; do sleep 0.01; n=$((n+1)); done; exit 0",
+            "_",
+        ])
+        .arg(&got_term)
+        .arg(&ready)
+        .arg(&allow_exit)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let wait_ready = Instant::now() + TIMEOUT;
+    while !ready.exists() && Instant::now() < wait_ready {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ready.exists(), "child did not reach ready state");
+    fs::write(cg_dir.join("cgroup.procs"), format!("{pid}\n")).unwrap();
+    let cgroup = Arc::new(JobCgroup::open_at(dir.path(), &real_cgroup).unwrap());
+    let pidfd = Arc::new(
+        pidfd_open(
+            Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
+            PidfdFlags::empty(),
+        )
+        .unwrap(),
+    );
+    let stop_fd = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap());
+
+    let (id, job_rx) = submit_job_with_disconnect(&owner_tx, 1, uuid, 16, 0, "/user.slice", true);
+    let sgen = recv_sample_gen(&sampler_rx);
+    send_sample(
+        &owner_tx,
+        sgen,
+        make_memory_sample("/user.slice", 128, None, 0),
+        true,
+        boottime_nanos(),
+    );
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::PrepareScope { .. }
+    ));
+    owner_tx
+        .send(OwnerMessage::ScopePrepared(Box::new(
+            PreparedScopePayload {
+                id,
+                live: ScopeInfo {
+                    scope: real_cgroup.clone(),
+                    pid,
+                    start_ticks: 1,
+                },
+                boundary: Boundary::inherited(real_cgroup, true),
+                cgroup: Arc::clone(&cgroup),
+                pidfd: Arc::clone(&pidfd),
+                stop_fd: Some(Arc::clone(&stop_fd)),
+            },
+        )))
+        .unwrap();
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::SaveReceipt {
+            phase: SavePhase::Uncollected,
+            ..
+        }
+    ));
+    owner_tx
+        .send(OwnerMessage::ReceiptSaved {
+            id,
+            phase: SavePhase::Uncollected,
+            result: Ok(()),
+        })
+        .unwrap();
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::Notify(ClientNotice::Admitted(_))
+    ));
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::ReleaseGo
+    ));
+    owner_tx.send(OwnerMessage::LaunchStarted(id)).unwrap();
+    let JobCommand::WatchPidfd { cancel_requested } = job_rx.recv_timeout(TIMEOUT).unwrap() else {
+        panic!("expected WatchPidfd");
+    };
+    let diag = job_rx.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(diag, JobCommand::Diagnostic(m) if m.contains("Paused")));
+
+    let (id2, rx2) = submit_job(&owner_tx, 2, Uuid::new_v4(), 16, 10_000, "/user.slice");
+    let g = recv_sample_gen(&sampler_rx);
+    send_sample(
+        &owner_tx,
+        g,
+        make_memory_sample("/user.slice", 128, None, 0),
+        true,
+        boottime_nanos(),
+    );
+    assert!(matches!(
+        rx2.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::Queued(_)
+    ));
+    assert!(raw_status_holds(&owner_tx, 10).contains(&HoldRecord::MemoryGuard));
+
+    let (watch_done_tx, watch_done_rx) = mpsc::sync_channel::<()>(0);
+    let w_owner = owner_tx.clone();
+    let w_guard = guard_handle.clone();
+    let w_cgroup = Arc::clone(&cgroup);
+    let w_pidfd = Arc::clone(&pidfd);
+    let w_stop_fd = Arc::clone(&stop_fd);
+    let watch_thread = thread::spawn(move || {
+        let mut pending = VecDeque::new();
+        let mut announce = |_: crate::linux::RunNotice<'_>| {};
+        let mut disconnect_sent = false;
+        let _ = watch_running_job(
+            id,
+            uuid,
+            ConnId(1),
+            child,
+            &w_pidfd,
+            &w_cgroup,
+            &w_stop_fd,
+            None,
+            &mut disconnect_sent,
+            Some(&w_guard),
+            &cancel_requested,
+            &job_rx,
+            &w_owner,
+            None,
+            &mut pending,
+            &mut announce,
+        );
+        drop(watch_done_tx);
+    });
+
+    let mut cleanup = ReleaseOnDrop {
+        allow_exit: allow_exit.clone(),
+        allow_remove: allow_remove.clone(),
+        events_file: events_file.clone(),
+        stop_fd: Arc::clone(&stop_fd),
+        owner_tx: owner_tx.clone(),
+        id2,
+        watch_done: watch_done_rx,
+        owner_done,
+        guard_done,
+        watch_thread: Some(watch_thread),
+        owner_thread: Some(owner_thread),
+    };
+
+    owner_tx
+        .send(OwnerMessage::ClientDisconnected(ConnId(1)))
+        .unwrap();
+    let term_dl = Instant::now() + Duration::from_secs(3);
+    while !got_term.exists() && Instant::now() < term_dl {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        got_term.exists(),
+        "disconnect did not send SIGTERM after timeout"
+    );
+    assert_eq!(fs::read_to_string(&freeze_file).unwrap(), "0");
+
+    // While the job is still alive and populated 1 and removed has not arrived,
+    // the memory_guard hold must clear once SIGTERM has been sent.
+    let mut seq = 11u64;
+    let hold_dl = Instant::now() + Duration::from_secs(1);
+    while raw_status_holds(&owner_tx, seq).contains(&HoldRecord::MemoryGuard)
+        && Instant::now() < hold_dl
+    {
+        seq += 1;
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !raw_status_holds(&owner_tx, seq + 1).contains(&HoldRecord::MemoryGuard),
+        "memory_guard hold stayed active after disconnect stop signal"
+    );
+
+    let g2 = recv_sample_gen(&sampler_rx);
+    send_sample(
+        &owner_tx,
+        g2,
+        make_memory_sample("/user.slice", 128, None, 0),
+        true,
+        boottime_nanos(),
+    );
+    assert!(matches!(
+        rx2.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::PrepareScope { .. }
+    ));
+
+    let _ = fs::write(&allow_exit, "");
+    let _ = fs::write(&allow_remove, "");
+    let _ = fs::write(&events_file, "populated 0\nfrozen 0\n");
+    let _ = rustix::io::write(&stop_fd, &1u64.to_ne_bytes());
+    let _ = owner_tx.send(OwnerMessage::WorkerDied(id2));
+    let _ = owner_tx.send(OwnerMessage::ServiceStop);
+    drop(owner_tx);
+    let disc = Err(mpsc::RecvTimeoutError::Disconnected);
+    assert_eq!(cleanup.watch_done.recv_timeout(TIMEOUT), disc);
+    cleanup.watch_thread.take().unwrap().join().unwrap();
+    assert_eq!(cleanup.owner_done.recv_timeout(TIMEOUT), disc);
+    cleanup.owner_thread.take().unwrap().join().unwrap();
+    assert_eq!(cleanup.guard_done.recv_timeout(TIMEOUT), disc);
+    drop(cleanup);
 }
 
 fn cancel_queued_job(

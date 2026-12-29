@@ -1022,6 +1022,14 @@ pub(super) fn watch_running_job(
                     disconnect_signaled = true;
                 }
                 cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
+                if guard.is_some() && !exit_sent {
+                    owner_tx
+                        .send(OwnerMessage::CancelSignaled {
+                            reply: None,
+                            id: job_id,
+                        })
+                        .map_err(|_| WatchError::SchedulerStopped)?;
+                }
             }
             teardown_deadline = Some(Instant::now() + TEARDOWN_GRACE);
         }

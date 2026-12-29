@@ -7,19 +7,17 @@ use rustix::{
     event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
     io::{Errno, read, write},
-    net::{SendFlags, send},
     process::{Pid, Signal, kill_process, setpgid},
-    stdio::stderr,
     time::Timespec,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
-    os::fd::{BorrowedFd, OwnedFd},
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{self, RecvTimeoutError, TryRecvError},
     },
     thread,
@@ -31,43 +29,46 @@ const RESTART_BACKOFF: Duration = Duration::from_millis(100);
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 const REMOVE_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
-const MAX_GUARD_WARN_BYTES: usize = 4096;
+const STDERR_QUEUE_CAP: usize = 32;
 
-/// Write one guard warning line without blocking on a full stderr pipe or
-/// changing fd 2's flags; drops the line if stderr cannot accept it.
-fn write_fd_nonblocking(fd: BorrowedFd<'_>, args: fmt::Arguments<'_>) {
-    static LOCK: Mutex<()> = Mutex::new(());
-    const ZERO: Timespec = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
+/// Bounded queue backed by one detached writer thread so the guard supervisor
+/// and timeout handlers never write to stderr directly or alter fd 2 flags.
+struct StderrQueue {
+    tx: mpsc::SyncSender<String>,
+}
 
-    let mut line = format!("{args}");
-    if line.len() >= MAX_GUARD_WARN_BYTES {
-        line.truncate(line.floor_char_boundary(MAX_GUARD_WARN_BYTES - 1));
+impl StderrQueue {
+    fn spawn(cap: usize, mut write_line: impl FnMut(String) + Send + 'static) -> Option<Self> {
+        let (tx, rx) = mpsc::sync_channel::<String>(cap);
+        thread::Builder::new()
+            .name("cede-guard-err".to_owned())
+            .spawn(move || {
+                while let Ok(line) = rx.recv() {
+                    write_line(line);
+                }
+            })
+            .ok()?;
+        Some(Self { tx })
     }
-    line.push('\n');
-    let bytes = line.as_bytes();
-    let _guard = LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !matches!(
-        send(fd, bytes, SendFlags::DONTWAIT | SendFlags::NOSIGNAL),
-        Err(Errno::NOTSOCK)
-    ) {
-        return;
-    }
-    let mut pfd = [PollFd::new(&fd, PollFlags::OUT)];
-    if matches!(poll(&mut pfd, Some(&ZERO)), Ok(n) if n > 0)
-        && pfd[0].revents().contains(PollFlags::OUT)
-        && !pfd[0].revents().intersects(PollFlags::ERR | PollFlags::HUP)
-    {
-        let _ = write(fd, bytes);
+
+    fn push(&self, line: String) -> bool {
+        self.tx.try_send(line).is_ok()
     }
 }
 
 fn write_stderr_nonblocking(args: fmt::Arguments<'_>) {
-    write_fd_nonblocking(stderr(), args);
+    static QUEUE: OnceLock<Option<StderrQueue>> = OnceLock::new();
+    let Some(queue) = QUEUE
+        .get_or_init(|| {
+            StderrQueue::spawn(STDERR_QUEUE_CAP, |line| {
+                crate::stderr::write_line(format_args!("{line}"));
+            })
+        })
+        .as_ref()
+    else {
+        return;
+    };
+    let _ = queue.push(format!("{args}"));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1001,29 +1002,74 @@ done"#,
     }
 
     #[test]
-    fn nonblocking_stderr_write_drops_when_pipe_is_full() {
-        use std::os::fd::AsFd;
+    fn guard_stderr_queue_drops_overflow_while_writer_blocks_on_full_pipe() {
         let (rd, wr) = std::io::pipe().unwrap();
-        fcntl_setfl(&rd, fcntl_getfl(&rd).unwrap() | OFlags::NONBLOCK).unwrap();
-        write_fd_nonblocking(wr.as_fd(), format_args!("hello"));
-        let mut buf = [0u8; 16];
-        let n = read(&rd, &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"hello\n");
         let orig = fcntl_getfl(&wr).unwrap();
+        assert!(!orig.contains(OFlags::NONBLOCK));
         fcntl_setfl(&wr, orig | OFlags::NONBLOCK).unwrap();
-        while write(&wr, &[b'x'; 4096]).is_ok() {}
+        let mut fill_bytes = 0usize;
+        while let Ok(n) = write(&wr, &[b'x'; 4096]) {
+            fill_bytes += n;
+        }
         fcntl_setfl(&wr, orig).unwrap();
+        assert!(!fcntl_getfl(&wr).unwrap().contains(OFlags::NONBLOCK));
+
+        let wr_check = wr.try_clone().unwrap();
+        let (blocking_tx, blocking_rx) = mpsc::sync_channel::<()>(1);
+        let queue = StderrQueue::spawn(4, move |mut line| {
+            line.push('\n');
+            let _ = blocking_tx.try_send(());
+            let _ = write(&wr, line.as_bytes());
+        })
+        .unwrap();
+
+        assert!(queue.push("warn-0".to_owned()));
+        assert!(blocking_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        // Wait briefly for the writer thread to enter the blocking pipe write;
+        // once blocked, 4 more items fill the channel and the rest drop at once.
         let started = Instant::now();
-        write_fd_nonblocking(wr.as_fd(), format_args!("must not block"));
+        let mut accepted = 1usize;
+        for i in 1..32 {
+            if queue.push(format!("warn-{i}")) {
+                accepted += 1;
+            }
+        }
         assert!(started.elapsed() < Duration::from_millis(200));
+        assert!((4..=5).contains(&accepted), "accepted={accepted}");
+        assert!(!fcntl_getfl(&wr_check).unwrap().contains(OFlags::NONBLOCK));
+        drop(queue);
+        drop(wr_check);
+
+        // Drain the pre-filled bytes plus the accepted warnings within a deadline.
+        fcntl_setfl(&rd, fcntl_getfl(&rd).unwrap() | OFlags::NONBLOCK).unwrap();
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl {
+            match read(&rd, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(Errno::AGAIN | Errno::INTR) => thread::sleep(Duration::from_millis(5)),
+                Err(err) => panic!("read pipe: {err}"),
+            }
+        }
+        let tail = std::str::from_utf8(&received[fill_bytes..]).unwrap();
+        let expected: Vec<String> = (0..accepted).map(|i| format!("warn-{i}")).collect();
+        let got: Vec<String> = tail.lines().map(str::to_owned).collect();
+        assert_eq!(got, expected);
     }
 
     #[test]
     fn slow_starting_guard_reports_starting_detail_then_becomes_running() {
         let dir = tempfile::tempdir().unwrap();
+        let allow = dir.path().join("allow");
         let script = fake_guard_script(
             dir.path(),
-            "sleep 0.15\nprintf 'ready locked=false psi=ok\\n'\nwhile IFS= read -r _; do :; done",
+            &format!(
+                "n=0\nwhile [ ! -f '{}' ] && [ $n -lt 500 ]; do sleep 0.01; n=$((n+1)); done\n\
+                 printf 'ready locked=false psi=ok\\n'\nwhile IFS= read -r _; do :; done",
+                allow.display()
+            ),
         );
         let (owner_tx, owner_rx) = mpsc::channel();
         let (handle, health, done_rx) =
@@ -1031,6 +1077,7 @@ done"#,
                 .unwrap();
         assert!(!health.running, "expected not ready yet: {health:?}");
         assert_eq!(health.detail.as_deref(), Some("It is still starting."));
+        fs::write(&allow, "").unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut saw_running = false;
         while Instant::now() < deadline {
@@ -1049,6 +1096,81 @@ done"#,
         assert_eq!(
             done_rx.recv_timeout(Duration::from_secs(2)),
             Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn shared_pipe_writer_does_not_block_guard_warning() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (rd, wr) = std::io::pipe().unwrap();
+        let wr_fill = wr.try_clone().unwrap();
+        let wr_check = wr.try_clone().unwrap();
+        let orig = fcntl_getfl(&wr).unwrap();
+        assert!(!orig.contains(OFlags::NONBLOCK));
+        fcntl_setfl(&wr, orig | OFlags::NONBLOCK).unwrap();
+        while write(&wr, &[b'x'; 4096]).is_ok() {}
+        fcntl_setfl(&wr, orig).unwrap();
+
+        let queue = StderrQueue::spawn(4, move |mut line| {
+            line.push('\n');
+            let _ = write(&wr, line.as_bytes());
+        })
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_fill = Arc::clone(&stop);
+        let filler = thread::spawn(move || {
+            let chunk = [b'f'; 4096];
+            while !stop_fill.load(Ordering::Relaxed) {
+                if write(&wr_fill, &chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        let stop_drain = Arc::clone(&stop);
+        let drainer = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let pause_at = Instant::now() + Duration::from_millis(80);
+            let rescue_at = Instant::now() + Duration::from_millis(400);
+            while !stop_drain.load(Ordering::Relaxed) && Instant::now() < rescue_at {
+                if Instant::now() < pause_at {
+                    let _ = read(&rd, &mut buf);
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            fcntl_setfl(&rd, fcntl_getfl(&rd).unwrap() | OFlags::NONBLOCK).unwrap();
+            let dl = Instant::now() + Duration::from_secs(1);
+            while !stop_drain.load(Ordering::Relaxed) && Instant::now() < dl {
+                if read(&rd, &mut buf).is_err() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            drop(rd);
+        });
+
+        let mut max_call = Duration::ZERO;
+        let window_end = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < window_end {
+            let t0 = Instant::now();
+            let _ = queue.push("guard warning".to_owned());
+            let dt = t0.elapsed();
+            if dt > max_call {
+                max_call = dt;
+            }
+            if dt >= Duration::from_millis(100) {
+                break;
+            }
+        }
+        assert!(!fcntl_getfl(&wr_check).unwrap().contains(OFlags::NONBLOCK));
+        stop.store(true, Ordering::Relaxed);
+        drop(queue);
+        drop(wr_check);
+        let _ = drainer.join();
+        let _ = filler.join();
+        assert!(
+            max_call < Duration::from_millis(100),
+            "guard warning blocked for {max_call:?} on shared pipe"
         );
     }
 }

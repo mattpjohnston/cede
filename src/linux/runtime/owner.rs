@@ -1026,7 +1026,9 @@ impl Owner {
                 if let Some(meta) = self.jobs.get_mut(&id) {
                     meta.clear_guard_tracking();
                 }
-                self.state.step(Event::CancelSignaled(reply, id))
+                reply.map_or_else(Vec::new, |reply| {
+                    self.state.step(Event::CancelSignaled(reply, id))
+                })
             }
             OwnerMessage::HostObserved(obs) => {
                 let (readings, observed_ns) = (obs.readings(), obs.observed_ns);

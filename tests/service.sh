@@ -3504,6 +3504,8 @@ with tempfile.TemporaryDirectory() as tmp:
         rid = next(l.split()[2] for l in run.stderr.decode().splitlines() if l.startswith("cede: receipt "))
         insp = subprocess.run([cede_bin, "inspect", rid, "--json"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5)
         assert insp.returncode == 0 and json.loads(insp.stdout)["outcome"] == {"kind": "exited", "code": 0}
+        fdinfo = dict(line.split(":\t", 1) for line in pathlib.Path(f"/proc/{svc.pid}/fdinfo/2").read_text().splitlines() if ":\t" in line)
+        assert (int(fdinfo["flags"], 8) & os.O_NONBLOCK) == 0, fdinfo["flags"]
     finally:
         if gpid is not None:
             try: os.kill(gpid, signal.SIGCONT)

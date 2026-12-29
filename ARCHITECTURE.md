@@ -476,12 +476,17 @@ first and retries on later ticks if that write fails, so a replacement guard
 starts from a known unpaused state. Before answering `removed <id>`, the guard
 thaws the job and forgets it. When the owner starts cancel or teardown, it
 queues `remove <id>` at once and keeps any `memory_guard` hold active until
-`removed <id>` arrives, the guard dies, or cancel signaling finishes. Cancel,
+`removed <id>` arrives, the guard dies, or stop signaling finishes. Cancel,
 teardown, and final receipt collection wait up to 1 s for `removed <id>` off
 the owner thread, end the wait at once if the guard is dead, and thaw the scope
-again after the wait. If `removed <id>` does not arrive within 1 s, the service
-writes one notice with the job ID to stderr without blocking if stderr is a full
-pipe. When `removed <id>` times out or
+again after the wait. If the guard stalls for over 1 s right before writing
+`cgroup.kill` and resumes during cancellation, it may still stop that cancelling
+job without its 2 s cleanup grace, because Cede keeps a slow guard alive rather
+than dropping protection when memory is tightest. If `removed <id>` does not
+arrive within 1 s, the service queues one notice with the job ID for a
+background stderr writer and drops notices when that queue is full, so a full
+stderr pipe never blocks the service or changes fd 2 flags. When `removed <id>`
+times out or
 the guard dies without confirming removal, the saved receipt leaves out the
 `guard` field rather than claiming `stopped: false`. Final receipt collection
 decides `owner_cancel` from whether cancel was already requested when the
