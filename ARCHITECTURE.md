@@ -313,7 +313,7 @@ remain in its cgroup. By default, a client disconnect does not stop a running
 job, and stopping the service leaves running scopes intact. A stop that is under
 way is finished first, so that a job which ignores `SIGTERM` does not outlive its
 cancel. After 10 seconds the service leaves a job that still has a live process to
-the next service. If the command itself had ended, its exit code is then lost. Once
+the next service. Once
 the scope is empty, the service stays until the result is saved. When a client
 passes `--stop-on-disconnect` with `--service`, the existing connection thread
 watches the client Unix socket for `POLLHUP` or `POLLERR` with no heartbeat,
@@ -376,11 +376,12 @@ and `cancel` mark adopted jobs with `adopted: true` in JSON.
 Unfiltered `cancel` runs one `SIGTERM` round, grace period, and `cgroup.kill`,
 PID and start-time filters are refused, and requests from inside the scope run
 as its children. If the scope is empty or gone with cgroupfs mounted, Cede holds
-nothing and starts. Cede never writes a new outcome or replays a command. When an adopted job's
-scope empties, Cede records its peak memory in the receipt while leaving the
-outcome `uncollected`. For service jobs whose scope is empty or gone on this host, `status`, `inspect`,
-and `explain` report `confirmed_not_running: true` and say the job is no longer
-running and its exit status was lost when the earlier service stopped. Direct
+nothing and starts. Cede never replays a command. When an adopted job's scope
+empties, Cede saves its peak memory and the exit that the job's parent process recorded. If the job ended
+before the restart, the service saves that exit at startup. If there is no such
+record, the outcome stays `uncollected`. `status`, `inspect` and `explain` then
+report `confirmed_not_running: true` and say that the exit status was lost. While
+no service runs, they show a recorded exit without changing any file. Direct
 runs keep the unknown outcome text. If
 Cede cannot tell because of an unreadable cgroup, missing cgroupfs, non-scope
 boundary, wrong host or user, unsupported schema, non-regular entry,
@@ -391,6 +392,22 @@ adopted job does not stop jobs it submitted before the crash. Cancel those by
 their own ID. An adopted job has also lost its client socket, so Cede keeps it
 running even if it was started with `--stop-on-disconnect`. The lock does not
 reserve bytes across users.
+
+Each service job has a small Cede process as the parent of its command, inside the
+job's scope. The receipt names this parent as the job's first process. It waits for
+the command, writes the exit code or signal to `<id>.exit` in the state directory,
+and then ends in the same way. A running service collects that exit as before, saves
+the receipt and removes the file. The file matters only if the service has gone.
+
+- The parent outlives the `SIGTERM` of a cancel, so it can record how the command
+  ended. `cgroup.kill` ends both at once, and then the result can be lost.
+- Its `oom_score_adj` returns to the value it had before the job, so when memory
+  runs out Linux ends the command first.
+- It holds none of the caller's streams and stays in `/`.
+- Cede does not sync the file. A power cut can leave it empty, which counts as lost.
+- The memory guard pauses it with the rest of the job. If something kills the
+  command during a pause, Cede sees that when the job resumes.
+- Direct runs have no such parent. The `cede run` client collects their exit.
 
 When `NOTIFY_SOCKET` is set, `cede serve` sends `READY=1` over a Unix datagram
 socket only after recovery completes and `owner.sock` is listening, and sends

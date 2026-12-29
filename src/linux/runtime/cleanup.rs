@@ -28,27 +28,27 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Saves the peak of an adopted job. Only call it after reporting the empty
+/// Saves the exit and peak of an adopted job. Only call it after reporting the empty
 /// scope, because a slow disk must not hold the job's reservation.
-pub(super) struct AdoptedPeakSaver {
+pub(super) struct AdoptedSaver {
     state_dir: PathBuf,
     id: Uuid,
     done: Mutex<bool>,
 }
 
-impl AdoptedPeakSaver {
+impl AdoptedSaver {
     pub(super) fn save_if_needed(&self, peak: Option<PeakUsage>) {
         let mut done = self
             .done
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (false, Some(peak)) = (*done, peak) else {
+        if *done {
             return;
-        };
-        match crate::linux::save_peak(&self.state_dir, self.id, peak) {
+        }
+        match crate::linux::settle_adopted(&self.state_dir, self.id, peak) {
             Ok(()) => *done = true,
             Err(err) => crate::stderr::write_line(format_args!(
-                "cede: Could not save peak memory for adopted job {}: {err:#}",
+                "cede: Could not save the result of adopted job {}: {err:#}",
                 self.id
             )),
         }
@@ -58,11 +58,11 @@ impl AdoptedPeakSaver {
     fn save_in_background(self: &Arc<Self>, peak: Option<PeakUsage>) {
         let saver = Arc::clone(self);
         let spawned = thread::Builder::new()
-            .name("cede-peak".to_owned())
+            .name("cede-settle".to_owned())
             .spawn(move || saver.save_if_needed(peak));
         if let Err(err) = spawned {
             crate::stderr::write_line(format_args!(
-                "cede: Could not save peak memory for adopted job {}: {err}",
+                "cede: Could not save the result of adopted job {}: {err}",
                 self.id
             ));
         }
@@ -72,13 +72,13 @@ impl AdoptedPeakSaver {
 pub(super) fn prepare_adopted(
     state_dir: &Path,
     adopted: Vec<AdoptedJob>,
-) -> (Vec<(AdoptedJob, Arc<AdoptedPeakSaver>)>, Vec<AdoptedWatch>) {
+) -> (Vec<(AdoptedJob, Arc<AdoptedSaver>)>, Vec<AdoptedWatch>) {
     adopted
         .into_iter()
         .map(|job| {
             let id = JobId(job.receipt.id.as_u128());
             let (cg, proc) = (Arc::clone(&job.cgroup), job.receipt.process);
-            let saver = Arc::new(AdoptedPeakSaver {
+            let saver = Arc::new(AdoptedSaver {
                 state_dir: state_dir.to_owned(),
                 id: job.receipt.id,
                 done: Mutex::new(false),
@@ -87,7 +87,7 @@ pub(super) fn prepare_adopted(
                 id,
                 cgroup: cg,
                 main_process: proc,
-                peak_saver: Arc::clone(&saver),
+                saver: Arc::clone(&saver),
             };
             ((job, saver), watch)
         })
@@ -152,7 +152,7 @@ pub(super) fn spawn_detached_cleanup(
     stop_fd: Option<Arc<OwnedFd>>,
     guard: Option<GuardHandle>,
     sigterm: bool,
-    peak_saver: Option<Arc<AdoptedPeakSaver>>,
+    saver: Option<Arc<AdoptedSaver>>,
     #[cfg(test)] test_config: &CleanupTestConfig,
 ) -> std::result::Result<(), String> {
     let cleanup_path = scope_path.to_owned();
@@ -189,7 +189,7 @@ pub(super) fn spawn_detached_cleanup(
                         cgroup.as_deref(),
                         guard.as_ref(),
                         sigterm,
-                        peak_saver.as_deref(),
+                        saver.as_deref(),
                     );
                     drop(pidfd);
                     drop(stop_fd);
@@ -211,7 +211,7 @@ fn run_detached_cleanup(
     cgroup: Option<&JobCgroup>,
     guard: Option<&GuardHandle>,
     sigterm: bool,
-    peak_saver: Option<&AdoptedPeakSaver>,
+    saver: Option<&AdoptedSaver>,
 ) {
     let opened;
     let target = if let Some(existing) = cgroup {
@@ -232,6 +232,9 @@ fn run_detached_cleanup(
                     .unwrap_or(true);
                 if mount_alive && !dir_exists {
                     let _ = owner_tx.send(OwnerMessage::ScopeTornDown(id));
+                    if let Some(saver) = saver {
+                        saver.save_if_needed(None);
+                    }
                 } else {
                     crate::stderr::write_line(format_args!(
                         "cede: Detached cleanup could not open {scope_path}: {error:#}"
@@ -255,7 +258,7 @@ fn run_detached_cleanup(
         Ok(()) => {
             let peak = target.read_peak();
             let _ = owner_tx.send(OwnerMessage::ScopeTornDown(id));
-            if let Some(saver) = peak_saver {
+            if let Some(saver) = saver {
                 saver.save_if_needed(peak);
             }
         }
@@ -294,7 +297,7 @@ pub(super) struct AdoptedWatch {
     pub id: JobId,
     pub cgroup: Arc<JobCgroup>,
     pub main_process: Option<ProcessIdentity>,
-    pub peak_saver: Arc<AdoptedPeakSaver>,
+    pub saver: Arc<AdoptedSaver>,
 }
 
 enum AdoptedMainState {
@@ -413,7 +416,7 @@ pub(super) fn spawn_adopted_watcher(
                             {
                                 return;
                             }
-                            entry.watch.peak_saver.save_in_background(peak);
+                            entry.watch.saver.save_in_background(peak);
                             continue;
                         }
                         Ok(false) => {}

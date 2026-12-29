@@ -4760,7 +4760,7 @@ fn clear_messages_errors_escaping_and_scope() {
                 "svc={svc}"
             );
             assert_eq!(
-                et.contains("earlier service stopped"),
+                et.contains("exit status was lost"),
                 svc,
                 "svc={svc} text={et}"
             );

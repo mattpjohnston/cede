@@ -262,7 +262,8 @@ impl GuardHealth {
     }
 }
 
-const SCOPE_GONE_MSG: &str = "The job scope is empty or gone, so the job is no longer running. Its exit status was lost when the earlier service stopped.";
+const SCOPE_GONE_MSG: &str =
+    "The job scope is empty or gone, so the job is no longer running. Its exit status was lost.";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WorkloadFacts {
@@ -365,9 +366,9 @@ impl InspectOutput {
 
 fn adopted_inspect_line(state: WorkloadState) -> &'static str {
     if state == WorkloadState::Running {
-        "Adopted after a service restart. Something from this job is still running, and Cede cannot collect its exit status when it finishes. Check the work yourself."
+        "Adopted after a service restart. Something from this job is still running, and Cede records its exit status when it finishes, unless something kills the whole job."
     } else {
-        "Adopted after a service restart. Cede cannot collect its exit status when it finishes. Check the work yourself."
+        "Adopted after a service restart. Cede records its exit status when it finishes, unless something kills the whole job."
     }
 }
 
@@ -1324,7 +1325,7 @@ fn fmt_workload_view(
         };
         write!(
             f,
-            "\nAdopted after a service restart. {live}Cede cannot collect its exit status when it finishes."
+            "\nAdopted after a service restart. {live}Cede records its exit status when it finishes, unless something kills the whole job."
         )?;
     }
     if w.paused == Some(true) {
@@ -2196,23 +2197,21 @@ fn explain_live_uncollected(receipt: &Receipt, view: &LiveInfo) -> (String, Stri
         ),
         WorkloadState::Running if adopted => (
             format!(
-                "Something from this job is still running after a service restart with {req} requested.{pause_note} Cede cannot collect its exit status when it finishes."
+                "Something from this job is still running after a service restart with {req} requested.{pause_note} Cede records its exit status when it finishes, unless something kills the whole job."
             ),
             if can_cancel {
                 format!(
-                    "Wait or run cede cancel {} without --expect-pid or --expect-start-ticks. Check the work yourself.",
-                    receipt.id
+                    "Wait and run cede inspect {} to read the result, or run cede cancel {} without --expect-pid or --expect-start-ticks.",
+                    receipt.id, receipt.id
                 )
             } else {
-                "Wait for it to finish and check the work yourself, because Cede will not record a final result."
-                    .to_owned()
+                format!("Wait for it to finish and run cede inspect {} to read the result.", receipt.id)
             },
         ),
         WorkloadState::CancelPending if adopted => (
-            "Cancellation was requested for the adopted scope and Cede is waiting for it to empty. Cede cannot collect its exit status when it finishes."
+            "Cancellation was requested for the adopted scope and Cede is waiting for it to empty."
                 .to_owned(),
-            "Wait for it to finish and check the work yourself, because Cede will not record a final result."
-                .to_owned(),
+            format!("Wait for it to finish and run cede inspect {} to read the result.", receipt.id),
         ),
         WorkloadState::Running if paused => (
             format!("The command is running with {req} requested.{pause_note}"),

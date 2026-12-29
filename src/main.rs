@@ -263,7 +263,9 @@ fn with_scope_check(
         && live.is_none()
         && matches!(r.outcome, receipt::Outcome::Uncollected)
         && linux::is_scope_empty_for(r.id, &r.host, r.uid, r.boundary.as_ref())
+        && !linux::settle_in_memory(state, &mut r)
         && {
+            // A service that saves the final receipt then removes the recorded exit.
             if let Ok(Some(fresh)) = read_receipt_if_present(state, id) {
                 r = fresh;
             }

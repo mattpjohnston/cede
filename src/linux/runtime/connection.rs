@@ -9,7 +9,7 @@ use crate::{
         LaunchSpec, RunNotice,
         caller::Caller,
         cgroup::{JobCgroup, MemoryWatch, TEARDOWN_GRACE},
-        is_peer_disconnected,
+        is_peer_disconnected, job_exit,
         process::{ancestor_identities, process_identity},
         save, scope,
         work_group::WorkGroup,
@@ -180,7 +180,7 @@ fn prepare_scope_for_job(
         #[cfg(test)]
         on_drop: None,
     };
-    let launch_spec =
+    let mut launch_spec =
         spec.ok_or_else(|| PrepareFailure::Launch("Missing launch spec.".to_owned()))?;
     let admitted_cgroup = parent_cgroup.ok_or_else(|| {
         PrepareFailure::Launch(
@@ -192,6 +192,12 @@ fn prepare_scope_for_job(
         .transpose()
         .map_err(|error| PrepareFailure::Launch(format!("{error:#}")))?
         .map(|limits| limits.swap_max_bytes);
+    launch_spec.exit_file = Some(job_exit::exit_path(
+        &std::path::absolute(state_dir).map_err(|error| {
+            PrepareFailure::Launch(format!("Cannot resolve the state directory. {error}"))
+        })?,
+        uuid,
+    ));
     let prep = scope::prepare(
         state_dir,
         uuid,
