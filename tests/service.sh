@@ -2932,7 +2932,7 @@ for p in pathlib.Path("/proc").iterdir():
     if not p.name.isdigit():
         continue
     try:
-        stat = (p / "stat").read_text()
+        stat = (p / "stat").read_text(errors="replace")
         after = stat[stat.rfind(")") + 2:].split()
         if after[1] == ppid and b"__guard" in (p / "cmdline").read_bytes():
             print(p.name)
@@ -3591,7 +3591,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for p in pathlib.Path("/proc").iterdir():
             if p.name.isdigit():
                 try:
-                    s = (p / "stat").read_text()
+                    s = (p / "stat").read_text(errors="replace")
                     if s[s.rfind(")") + 2:].split()[1] == str(svc.pid) and b"__guard" in (p / "cmdline").read_bytes():
                         gpid = int(p.name); break
                 except OSError: pass
