@@ -1007,6 +1007,10 @@ pub struct PeakUsage {
     /// Cede missed the last reading, so the real peak can be higher.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub at_least: bool,
+    /// The most RAM that Cede saw the job hold without file cache. Swap is separate.
+    /// Linux keeps no peak for this, so a short spike between two readings is missed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_bytes: Option<u64>,
 }
 
 impl PeakUsage {
@@ -1023,6 +1027,7 @@ impl PeakUsage {
             memory_bytes: x.memory_bytes.max(y.memory_bytes),
             swap_bytes,
             at_least: !(exact(x) || exact(y)),
+            own_bytes: x.own_bytes.max(y.own_bytes),
         })
     }
 
@@ -1031,8 +1036,11 @@ impl PeakUsage {
             .swap_bytes
             .filter(|&b| b > 0)
             .map_or_default(|b| format!(" and {} of swap", format_bytes(b)));
+        let own = self.own_bytes.map_or_default(|b| {
+            format!(" Without file cache, it held at least {}.", format_bytes(b))
+        });
         format!(
-            "Asked for {req}, used {} {}{swap}.",
+            "Asked for {req}, used {} {}{swap}.{own}",
             if self.at_least { "at least" } else { "up to" },
             format_bytes(self.memory_bytes)
         )
