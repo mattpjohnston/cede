@@ -175,9 +175,10 @@ files while the job runs: after 50 ms, then less often, up to once a second. If
 it misses the last reading, it saves the one before with `at_least: true`.
 Adopted jobs get only the last reading. None of this delays the exit code.
 Linux keeps no peak without file cache, so the same readings also take `anon`,
-`shmem` and `kernel` less `slab_reclaimable` from `memory.stat`, and add
-`memory.swap.current`. The highest sum is saved as `own_bytes`. It is always a
-minimum. An adopted job has none, because its group is empty by then. `memory.peak` is the highest memory
+`shmem`, `sock` and `kernel` less `slab_reclaimable` from `memory.stat`. The
+highest sum is saved as `own_bytes`. It is always a minimum. It leaves swap out,
+because a page that moves between two reads would count twice. An adopted job has
+none, because its group is empty by then. `memory.peak` is the highest memory
 charged to that group, including private memory, file cache, shared memory, and
 kernel memory. Cede saves those byte counts in the optional `peak` field of
 schema 3 receipts so older builds ignore the unknown field and earlier schema 3

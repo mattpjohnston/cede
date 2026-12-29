@@ -1007,7 +1007,7 @@ pub struct PeakUsage {
     /// Cede missed the last reading, so the real peak can be higher.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub at_least: bool,
-    /// The most that Cede saw the job hold without file cache, including swap.
+    /// The most RAM that Cede saw the job hold without file cache. Swap is separate.
     /// Linux keeps no peak for this, so a short spike between two readings is missed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_bytes: Option<u64>,

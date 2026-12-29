@@ -194,8 +194,8 @@ For a finished job in its own scope, the receipt also records optional `peak`
 `memory.peak` and `memory.swap.peak`. `memory.peak` counts the highest memory
 charged to that group, including private memory, file cache, shared memory, and
 kernel memory. Linux can take file cache back, so `own_bytes` gives the most
-that Cede saw the job hold without it, including swap. It comes from readings up
-to a second apart and can miss a short spike. `cede inspect` shows both next to
+RAM that Cede saw the job hold without it. It leaves swap out, and it comes from
+readings up to a second apart, so it can miss a short spike. `cede inspect` shows both next to
 what was asked for.
 Cede reads it about once a second while the job runs, and once at the end. If it
 misses the last reading, or a background child outlives a direct run, it saves

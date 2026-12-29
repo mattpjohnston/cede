@@ -178,8 +178,7 @@ pub struct JobCgroup {
     memory_events: [Option<OwnedFd>; 2],
     // [0] = memory.peak, [1] = memory.swap.peak
     peak_fds: [Option<OwnedFd>; 2],
-    // [0] = memory.stat, [1] = memory.swap.current
-    now_fds: [Option<OwnedFd>; 2],
+    stat: Option<OwnedFd>,
     base_events: [MemoryEventCounts; 2],
     parent_events: Option<OwnedFd>,
     base_parent_events: MemoryEventCounts,
@@ -232,10 +231,7 @@ impl JobCgroup {
             open_ctl("memory.peak", OFlags::RDONLY).ok(),
             open_ctl("memory.swap.peak", OFlags::RDONLY).ok(),
         ];
-        let now_fds = [
-            open_ctl("memory.stat", OFlags::RDONLY).ok(),
-            open_ctl("memory.swap.current", OFlags::RDONLY).ok(),
-        ];
+        let stat = open_ctl("memory.stat", OFlags::RDONLY).ok();
         let base_events = memory_events
             .each_ref()
             .map(|file| read_memory_events_opt(file.as_ref()));
@@ -261,7 +257,7 @@ impl JobCgroup {
             freeze,
             memory_events,
             peak_fds,
-            now_fds,
+            stat,
             base_events,
             parent_events,
             base_parent_events,
@@ -291,14 +287,12 @@ impl JobCgroup {
         })
     }
 
-    /// What the job holds right now that Linux cannot simply drop: its memory
-    /// without file cache, and what it has in swap.
+    /// The RAM that the job holds right now without file cache. Swap is left out: it
+    /// is in another file, so a page that moves between two reads would count twice.
     fn read_own_bytes(&self) -> Option<u64> {
         let mut buf = [0u8; 16 * 1024];
-        let n = pread(self.now_fds[0].as_ref()?, &mut buf, 0).ok()?;
-        let held = own_bytes_in_stat(std::str::from_utf8(&buf[..n]).ok()?)?;
-        let swapped = self.now_fds[1].as_ref().and_then(read_u64_fd);
-        Some(held.saturating_add(swapped.unwrap_or(0)))
+        let n = pread(self.stat.as_ref()?, &mut buf, 0).ok()?;
+        own_bytes_in_stat(std::str::from_utf8(&buf[..n]).ok()?)
     }
 
     /// Best-effort thaw of this job's cgroup so SIGTERM or normal execution can proceed.
@@ -543,6 +537,7 @@ fn own_bytes_in_stat(stat: &str) -> Option<u64> {
     Some(
         field("anon")?
             .saturating_add(field("shmem")?)
+            .saturating_add(field("sock").unwrap_or(0))
             .saturating_add(kernel),
     )
 }
@@ -1135,9 +1130,8 @@ mod tests {
         put("cgroup.kill", "");
         put("cgroup.procs", "");
         put("memory.peak", "9000\n");
-        put("memory.swap.current", "7\n");
         let stat = |anon: u64| {
-            format!("anon {anon}\nfile 8000\nkernel 50\nshmem 200\nslab_reclaimable 30\n")
+            format!("anon {anon}\nfile 8000\nkernel 50\nsock 7\nshmem 200\nslab_reclaimable 30\n")
         };
         put("memory.stat", &stat(1000));
         let live = JobCgroup::open_at(root.path(), "/job.scope").unwrap();
