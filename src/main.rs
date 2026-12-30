@@ -433,19 +433,27 @@ fn follow_first_job(state: &Path, id: Uuid, key: &str) -> Result<u8> {
     })?;
     let End::Over(job) = end else {
         anyhow::bail!(
-            "Job {id} has no receipt, so its command never started. Run the same command again to start it."
+            "Cede found no receipt for job {id}. If it was waiting when the service stopped, it never started. Check what the command could have changed before you run it again."
         );
     };
     if !job.receipt.outcome.may_have_started() {
         say(&job.end_notice());
         return Ok(job.receipt.outcome.exit_code());
     }
-    match output::read(state, id)? {
-        Some(saved) => print_output(&saved, &job)?,
-        None => say("Cede kept no output from this job. It does so only with --keep-output."),
+    match output::read(state, id) {
+        Ok(None) => say("Cede kept no output from this job. It does so only with --keep-output."),
+        // The exit code still has to say how the job ended.
+        read => {
+            let printed = read.map(|saved| saved.map(|saved| print_output(&saved, &job)));
+            if let Err(error) = printed.and_then(Option::transpose) {
+                say(&format!(
+                    "Cede could not print the saved output. Run cede output {id} to read it. {error:#}"
+                ));
+            }
+        }
     }
-    say(&job.end_notice());
     say("To run the command again, use a new key.");
+    say(&job.end_notice());
     Ok(job.receipt.outcome.exit_code())
 }
 

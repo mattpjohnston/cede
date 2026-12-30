@@ -88,20 +88,74 @@ test "$rc" = 7
 test "$(runs slow)" = 1
 echo 'PASS: a new caller gets the whole output of a job whose caller died'
 
-# Many callers at once start one copy.
+# Many callers at once start one copy. The job ends only once the others wait for it.
+crowd=(sh -c 'echo run >>crowd; until test -e go-crowd; do sleep .02; done; exit 5')
 clients=()
 for n in $(seq 12); do
-  "$bin" run --service --need-mib 1 --key crowd -- sh -c 'echo run >>crowd; sleep .3; exit 5' >/dev/null 2>"crowd.$n" &
+  "$bin" run --service --need-mib 1 --key crowd -- "${crowd[@]}" >/dev/null 2>"crowd.$n" &
   clients+=("$!")
 done
+eleven_wait() { test "$(cat crowd.* | grep -c 'Waiting for job')" = 11; }
+wait_for eleven_wait
+touch go-crowd
 for client in "${clients[@]}"; do
   rc=0
   wait "$client" || rc=$?
   test "$rc" = 5
 done
 test "$(runs crowd)" = 1
-grep -q 'Cede kept no output from this job' crowd.*
+test "$(cat crowd.* | grep -c 'Cede kept no output from this job')" = 11
 echo 'PASS: 12 callers with one key start one job'
+
+# A key also finds a job that still waits, or whose result is not saved yet.
+"$bin" pause >/dev/null
+"$bin" run --service --need-mib 1 --wait 2m --key queued -- sh -c 'echo run >>queued; exit 6' 2>queued.1 &
+first=$!
+wait_for grep -qs 'queued until' queued.1
+"$bin" run --service --need-mib 1 --key queued -- sh -c 'echo run >>queued; exit 6' 2>queued.2 &
+client=$!
+wait_for grep -qs 'Waiting for job' queued.2
+test ! -e queued
+"$bin" resume >/dev/null
+for waiter in "$first" "$client"; do
+  rc=0
+  wait "$waiter" || rc=$?
+  test "$rc" = 6
+done
+test "$(runs queued)" = 1
+unsaved=(sh -c 'echo run >>unsaved; until test -e go-unsaved; do sleep .02; done; exit 8')
+"$bin" run --service --need-mib 1 --key unsaved -- "${unsaved[@]}" 2>unsaved.1 &
+first=$!
+wait_for test -e unsaved
+unsaved_id=$(id_in unsaved.1)
+exec 9<cede
+flock 9
+touch go-unsaved
+wait_for test -s "cede/$unsaved_id.exit"
+"$bin" run --service --need-mib 1 --key unsaved -- "${unsaved[@]}" 2>unsaved.2 9<&- &
+client=$!
+wait_for grep -qs 'Waiting for job' unsaved.2
+exec 9<&-
+for waiter in "$first" "$client"; do
+  rc=0
+  wait "$waiter" || rc=$?
+  test "$rc" = 8
+done
+test "$(runs unsaved)" = 1
+echo 'PASS: a key finds a waiting job and one whose result is not saved yet'
+
+# The first caller lets go of its stdout, so the reader sees the end when the job closes it.
+"$bin" run --service --need-mib 1 --key eof -- sh -c 'echo hi; exec >&-; until test -e go-eof; do sleep .02; done' 2>/dev/null |
+  { timeout 20 cat >eof && touch saw-end; touch go-eof; }
+test -e saw-end
+test "$(cat eof)" = hi
+# The exit code still arrives if the output cannot be printed.
+rc=0
+"$bin" run --service --need-mib 1 --key done-1 -- "${once[@]}" "$state/finished" >/dev/full 2>err || rc=$?
+test "$rc" = 42
+grep -q 'Cede could not print the saved output' err
+test "$(tail -1 err)" = 'cede: The command exited 42.'
+echo 'PASS: a key changes neither the end of stdout nor the exit code'
 
 # Another command or directory is refused, and so is a job that waits for itself.
 keyed done-1 "${once[@]}" "$state/other"
@@ -155,14 +209,14 @@ wait "$owner" 2>/dev/null || true
 wait "$client" 2>/dev/null || true
 grep -q 'Run the same command with the same key again' over.err
 start_service
-"$bin" run --service --need-mib 1 --keep-output --key over -- "${over[@]}" >again 2>again.err &
+"$bin" run --service --need-mib 1 --keep-output --key over -- "${over[@]}" >over.2 2>over.2.err &
 client=$!
-wait_for grep -qs 'Waiting for job' again.err
+wait_for grep -qs 'Waiting for job' over.2.err
 touch go-over
 rc=0
 wait "$client" || rc=$?
 test "$rc" = 9
-printf 'end\n' | cmp - again
+printf 'end\n' | cmp - over.2
 test "$(runs over)" = 1
 echo 'PASS: a key still finds its job after a kill and a service crash'
 

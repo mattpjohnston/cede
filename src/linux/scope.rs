@@ -941,8 +941,10 @@ impl PreparedScope {
         drop(env);
         let mut buf = vec![0u8; MAX_SCOPE_PACKET];
         let mut oom_warned = false;
+        // The command may start from here on. If contact is lost, the job counts as
+        // running, and how its process ends says the rest.
         let read = loop {
-            if !wait_for_launch(&sock, stop.as_deref_mut())? {
+            if !wait_for_launch(&sock, stop.as_deref_mut()).unwrap_or(false) {
                 break Ok(0);
             }
             let read = rustix::io::read(&sock, &mut buf[..]);
@@ -959,7 +961,7 @@ impl PreparedScope {
             break read;
         };
         match read {
-            Ok(0) => {
+            Ok(0) | Err(_) => {
                 // The CLOEXEC socket closed without an error packet: either exec
                 // replaced the helper or an external signal ended it before exec.
                 // Or the helper hangs and someone asked to stop the job.
@@ -983,14 +985,6 @@ impl PreparedScope {
                     message,
                     recheck_memory,
                 })
-            }
-            Err(error) => {
-                drop(sock);
-                drop(dir_pin);
-                let _ = child.into_inner().wait();
-                Err(error).context(
-                    "Cede lost contact with the scope launcher. Check the command before you retry.",
-                )
             }
         }
     }

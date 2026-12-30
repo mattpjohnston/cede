@@ -136,8 +136,9 @@ IDs.
   error while running.
 - `2`: Invalid CLI arguments, such as `--need-mib 0`, `--limit-mib 0`,
   `--max-running` outside `1` to `64`, `--wait` with a nonzero duration without
-  `--service`, `--stop-on-disconnect` without `--service`, `--recent 0`, or a
-  malformed ID or one shorter than 8 characters.
+  `--service`, `--stop-on-disconnect`, `--keep-output` or `--key` without
+  `--service`, `--key` with `--stop-on-disconnect`, `--recent 0`, or a malformed ID
+  or one shorter than 8 characters.
 - `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout` with
   nothing started, or the started command itself exited 75. In the second case,
   the last line on stderr says so. Owner pause, memory
@@ -385,7 +386,9 @@ of the first build.
 - A job that failed, was killed or ran out of memory has a result, so it keeps its key.
   If the result is lost, Cede says so and exits `1`. To run the command again, use a
   new key.
-- A key lasts as long as the job's receipt. Cede keeps the last 256 receipts.
+- A key lasts as long as the job's receipt. Cede keeps up to 256 receipts and deletes
+  the oldest finished ones first. A service older than this option drops the key of a
+  job that it takes over.
 - Without `--keep-output` on the first request, you get only the exit code.
 - A key has 1 to 100 ASCII letters, digits or symbols, and no spaces. The receipt shows
   it, so do not put a secret in it. You cannot combine it with `--stop-on-disconnect`.

@@ -229,7 +229,7 @@ fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>, after: AfterLoss
         "The Cede service closed the connection before receiving the request. Nothing started."
             .to_owned()
     } else if after == AfterLoss::SafeToRepeat {
-        "Cede lost contact with the service after sending the request. The outcome is unknown. Run the same command with the same key again once the service is back. Cede will not start a second copy.".to_owned()
+        "Cede lost contact with the service after sending the request. The outcome is unknown. Run the same command with the same key again once the service is back. While Cede keeps the receipt of this job, it starts no second copy.".to_owned()
     } else if after == AfterLoss::ShouldStop {
         match receipt_id {
             Some(id) => format!(
@@ -1306,10 +1306,11 @@ fn handle_run(
                 .context("The service request is missing a key.")
         })
         .transpose()?;
-    let command: Vec<_> = fields.map(OsStr::to_os_string).collect();
-    let (program, args) = command
-        .split_first()
-        .context("The service request is missing a command.")?;
+    let mut command: Vec<_> = fields.map(OsStr::to_os_string).collect();
+    ensure!(
+        !command.is_empty(),
+        "The service request is missing a command."
+    );
     let mut messages = control.drain();
     let Some(RecvAncillaryMessage::ScmRights(mut fds)) = messages.next() else {
         anyhow::bail!("The service request is missing command streams.");
@@ -1320,19 +1321,6 @@ fn handle_run(
         anyhow::bail!(
             "The service request must include three command streams and the caller environment. Nothing started."
         );
-    };
-    let spec = LaunchSpec {
-        dir: Some(dir.to_path_buf()),
-        dir_pin: Some(dir_pin),
-        program: program.clone(),
-        args: args.to_vec(),
-        env: Some(CallerEnv::from_fd(env)?),
-        exit_file: None,
-        keep_output: (flags & RUN_FLAG_KEEP_OUTPUT != 0).then_some(caller.identity),
-        stdio: Some((input, output, error)),
-        limit_bytes,
-        wait_ms,
-        stop_on_disconnect,
     };
     let key = match key_name {
         None => None,
@@ -1348,6 +1336,19 @@ fn handle_run(
                 }
             }
         }
+    };
+    let spec = LaunchSpec {
+        dir: Some(dir.to_path_buf()),
+        dir_pin: Some(dir_pin),
+        program: command.remove(0),
+        args: command,
+        env: Some(CallerEnv::from_fd(env)?),
+        exit_file: None,
+        keep_output: (flags & RUN_FLAG_KEEP_OUTPUT != 0).then_some(caller.identity),
+        stdio: Some((input, output, error)),
+        limit_bytes,
+        wait_ms,
+        stop_on_disconnect,
     };
     drop(packet);
     let client_conn = stop_on_disconnect.then_some(connection);

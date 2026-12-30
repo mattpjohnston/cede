@@ -46,13 +46,17 @@ pub enum Event {
 
 pub struct CtrlC {
     pub pressed: Arc<AtomicBool>,
+    end_now: Arc<AtomicBool>,
     pub events: Sender<Event>,
 }
 
 impl CtrlC {
     /// From now on Ctrl-C ends the client at once. True if it has already come.
     pub fn stop_handling(&self) -> bool {
-        self.pressed.swap(true, Ordering::SeqCst)
+        // The signal sets `pressed` before it looks at `end_now`, so one of the two
+        // sides always sees the other.
+        self.end_now.store(true, Ordering::SeqCst);
+        self.pressed.load(Ordering::SeqCst)
     }
 
     /// Say how the run ended, because Ctrl-C came before any answer.
@@ -72,6 +76,7 @@ pub fn watch(state: PathBuf, client: Arc<OwnedFd>) -> io::Result<CtrlC> {
     let (sender, events) = mpsc::channel();
     let ctrl_c = CtrlC {
         pressed: Arc::clone(&pressed),
+        end_now: Arc::default(),
         events: sender,
     };
     // A script's background client starts with Ctrl-C ignored. Keep it so.
@@ -90,6 +95,7 @@ pub fn watch(state: PathBuf, client: Arc<OwnedFd>) -> io::Result<CtrlC> {
     flag::register_conditional_default(SIGINT, Arc::clone(&pressed))?;
     flag::register(SIGINT, pressed)?;
     pipe::register(SIGINT, signal)?;
+    flag::register_conditional_default(SIGINT, Arc::clone(&ctrl_c.end_now))?;
     Ok(ctrl_c)
 }
 

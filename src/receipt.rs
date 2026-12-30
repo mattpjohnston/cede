@@ -549,7 +549,7 @@ pub fn find_key(state: &Path, name: &str) -> Result<Option<(Uuid, JobKey)>> {
     }
     if let Some((id, error)) = unreadable {
         return Err(error.context(format!(
-            "Cede cannot read receipt {id}, so it cannot tell whether that job has this key. Move the file out of the state directory before you retry. Nothing started."
+            "Cede cannot read receipt {id}, so it cannot tell whether that job has this key. Check that job, then move its receipt file out of the state directory. Nothing started."
         )));
     }
     Ok(None)

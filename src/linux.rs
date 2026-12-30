@@ -632,8 +632,14 @@ fn save_locked(directory: &File, state: &Path, receipt: &Receipt) -> Result<()> 
         }
     }
     tmp.as_file().sync_all()?;
-    tmp.persist(target)?;
-    directory.sync_all()?;
+    tmp.persist(&target)?;
+    if let Err(error) = directory.sync_all() {
+        if !target_exists {
+            // The caller gives up on this job, so its receipt must not keep a key.
+            let _ = fs::remove_file(&target);
+        }
+        return Err(error.into());
+    }
     if receipt.service && !matches!(receipt.outcome, Outcome::Uncollected) {
         // The receipt has the result now.
         let _ = fs::remove_file(job_exit::exit_path(state, receipt.id));
