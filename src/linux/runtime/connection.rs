@@ -1,6 +1,6 @@
 //! Connection-side job driver and scope preparation guards.
 use super::{
-    JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth,
+    ClaimedKey, JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth,
     cleanup::teardown_cgroup,
     guard::{GuardHandle, RemoveWait, remove_and_wait_opt},
     present::receipt_outcome_from_scheduler,
@@ -347,6 +347,7 @@ pub(super) fn run_job(
     connection_id: ConnId,
     requested_bytes: NonZeroU64,
     spec: LaunchSpec,
+    key: Option<ClaimedKey<'_>>,
     caller: &Caller,
     client_conn: Option<&OwnedFd>,
     announce: impl FnMut(RunNotice<'_>),
@@ -387,10 +388,13 @@ pub(super) fn run_job(
             ancestors,
             work_dir,
             stop_fd: Some(Arc::clone(&wake_fd)),
+            key: key.as_ref().map(|claimed| claimed.key.clone()),
             job_tx,
         })
         .map_err(|_| health.stopped_error())?;
     drop_guard.armed = true;
+    // The scheduler has the job, so the next request with this key will find it.
+    drop(key);
 
     let driver = JobDriverState {
         spec: Some(spec),

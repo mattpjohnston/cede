@@ -860,6 +860,7 @@ fn build_receipt_at(
         guard: None,
         stopped_on_disconnect: false,
         service: false,
+        key: None,
         process: None,
         peak: None,
     })

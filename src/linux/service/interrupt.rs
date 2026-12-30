@@ -22,7 +22,7 @@ use std::{
     process,
     sync::{
         Arc,
-        atomic::AtomicBool,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
@@ -50,6 +50,11 @@ pub struct CtrlC {
 }
 
 impl CtrlC {
+    /// From now on Ctrl-C ends the client at once. True if it has already come.
+    pub fn stop_handling(&self) -> bool {
+        self.pressed.swap(true, Ordering::SeqCst)
+    }
+
     /// Say how the run ended, because Ctrl-C came before any answer.
     pub fn leave(self, message: &str) -> ! {
         // The thread must not wait for news while this waits for the terminal.

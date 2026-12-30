@@ -1,3 +1,4 @@
+use crate::job_key::JobKey;
 use anyhow::{Result, ensure};
 use cede::{
     Budget, Decision, EffectiveLimits, GroupMemory, HeadroomBound, MemoryLimitKind, StaticBound,
@@ -517,6 +518,41 @@ pub fn scan_unresolved_ids(state: &Path) -> (Vec<Uuid>, Option<String>) {
     });
     keys.sort_unstable();
     (keys.into_iter().map(|(_, _, id)| id).collect(), error)
+}
+
+/// The job that has this key. A job that never started has given it back.
+#[cfg(target_os = "linux")]
+pub fn find_key(state: &Path, name: &str) -> Result<Option<(Uuid, JobKey)>> {
+    let listing = receipt_files(state)?;
+    let mut unreadable = listing
+        .errors
+        .into_iter()
+        .map(|bad| (bad.id, bad.error))
+        .next();
+    for (_, path, id) in listing.files {
+        match read_receipt_file_if_present(&path, id) {
+            Ok(Some(saved)) => {
+                if saved.outcome.may_have_started()
+                    && let Some(key) = saved.key.filter(|key| key.name == name)
+                {
+                    return Ok(Some((id, key)));
+                }
+            }
+            Ok(None) => {}
+            // Receipts were older than keys.
+            Err(error)
+                if error
+                    .downcast_ref::<UnsupportedSchema>()
+                    .is_some_and(|old| old.schema < u64::from(CURRENT_SCHEMA)) => {}
+            Err(error) => unreadable = Some((id, error)),
+        }
+    }
+    if let Some((id, error)) = unreadable {
+        return Err(error.context(format!(
+            "Cede cannot read receipt {id}, so it cannot tell whether that job has this key. Move the file out of the state directory before you retry. Nothing started."
+        )));
+    }
+    Ok(None)
 }
 
 fn scan_receipts(state: &Path, mut visit: impl FnMut(Receipt, usize)) -> Option<String> {
@@ -1075,6 +1111,8 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "is_false")]
     pub service: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<JobKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcessIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak: Option<PeakUsage>,
@@ -1435,6 +1473,16 @@ pub enum Outcome {
 
 #[cfg(target_os = "linux")]
 impl Outcome {
+    /// False only if the command certainly never ran.
+    pub fn may_have_started(&self) -> bool {
+        match self {
+            Self::Uncollected | Self::Exited { .. } | Self::Signaled { .. } => true,
+            Self::Queued { .. } | Self::Deferred { .. } | Self::Cancelled | Self::LaunchFailed => {
+                false
+            }
+        }
+    }
+
     /// The code that `cede run` and `cede wait` exit with.
     pub fn exit_code(&self) -> u8 {
         match *self {
@@ -2055,6 +2103,10 @@ impl Receipt {
         self.validate_termination()?;
         self.validate_guard()?;
         self.validate_stopped_on_disconnect()?;
+        if let Some(key) = &self.key {
+            ensure!(self.service, "The job key disagrees with the receipt.");
+            key.validate()?;
+        }
         if self.peak.is_some() {
             let own_scope = self.service
                 || self

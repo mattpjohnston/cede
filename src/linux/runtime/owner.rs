@@ -2,8 +2,8 @@
 #[cfg(test)]
 use super::cleanup::CleanupTestConfig;
 use super::{
-    AdoptedJob, CancelIf, ControlAction, DiskTarget, JobCommand, OwnerMessage, RuntimeHealth,
-    SamplerMessage, ScopeTarget, StartupAdoption, boottime_nanos,
+    ActiveKey, AdoptedJob, CancelIf, ControlAction, DiskTarget, JobCommand, OwnerMessage,
+    RuntimeHealth, SamplerMessage, ScopeTarget, StartupAdoption, boottime_nanos,
     cleanup::{AdoptedSaver, spawn_detached_cleanup},
     guard::{GuardCommand, GuardHandle},
     present::{
@@ -12,6 +12,7 @@ use super::{
     },
 };
 use crate::{
+    job_key::JobKey,
     linux::{
         MemorySample, PinnedDir, cgroup::JobCgroup, host::HostObservation,
         workload::QueueAnnouncement,
@@ -92,6 +93,7 @@ pub(super) struct OwnerJob {
     pub guard_pause_total_ms: u64,
     pub guard_outcome: GuardOutcome,
     pub peak: Option<PeakUsage>,
+    pub key: Option<JobKey>,
     pub adopted_saver: Option<Arc<AdoptedSaver>>,
 }
 
@@ -261,6 +263,7 @@ impl Owner {
                     guard_pause_total_ms: 0,
                     guard_outcome: GuardOutcome::Known,
                     peak: None,
+                    key: receipt.key,
                     adopted_saver: Some(saver),
                 },
             );
@@ -356,6 +359,32 @@ impl Owner {
         if let Some(guard) = self.guard.take() {
             guard.send(GuardCommand::Stop);
         }
+    }
+
+    fn find_key(
+        &self,
+        name: &str,
+        caller_cgroup: &str,
+        ancestors: &[(u32, u64)],
+    ) -> Option<ActiveKey> {
+        let (&job, uuid, key) = self.jobs.iter().find_map(|(job, meta)| {
+            let key = meta.key.as_ref().filter(|key| key.name == name)?;
+            Some((job, meta.uuid, key.clone()))
+        })?;
+        if matches!(self.state.jobs().get(&job)?.phase, JobPhase::Pending(_)) {
+            return Some(ActiveKey::Undecided);
+        }
+        let mut outer = self.resolve_parent(caller_cgroup, ancestors);
+        while outer.is_some_and(|id| id != job) {
+            outer = outer
+                .and_then(|id| self.state.jobs().get(&id))
+                .and_then(|job| job.req.parent);
+        }
+        Some(ActiveKey::Job {
+            id: uuid,
+            key,
+            caller_inside: outer.is_some(),
+        })
     }
 
     fn resolve_parent(&self, caller_cgroup: &str, ancestors: &[(u32, u64)]) -> Option<JobId> {
@@ -532,7 +561,7 @@ impl Owner {
                     }
                 }
                 Effect::SaveReceipt(id, phase, outcome, reserved) => {
-                    if let Some((receipt, refused_scoped_limit, started_job)) = build_receipt(
+                    if let Some((mut receipt, refused_scoped_limit, started_job)) = build_receipt(
                         &self.state,
                         self.latest_sample.as_ref(),
                         self.latest_host_obs.as_ref(),
@@ -545,6 +574,7 @@ impl Owner {
                         reserved,
                     ) && let Some(meta) = self.jobs.get(&id)
                     {
+                        receipt.key.clone_from(&meta.key);
                         Self::wake_job(
                             meta,
                             JobCommand::SaveReceipt {
@@ -801,6 +831,7 @@ impl Owner {
                 ancestors,
                 work_dir,
                 stop_fd,
+                key,
                 job_tx,
             } => {
                 let parent = self.resolve_parent(&caller_cgroup, &ancestors);
@@ -836,6 +867,7 @@ impl Owner {
                         guard_pause_total_ms: 0,
                         guard_outcome: GuardOutcome::Known,
                         peak: None,
+                        key,
                         adopted_saver: None,
                     },
                 );
@@ -851,6 +883,15 @@ impl Owner {
                         stop_on_disconnect,
                     },
                 ))
+            }
+            OwnerMessage::FindKey {
+                name,
+                caller_cgroup,
+                ancestors,
+                found_tx,
+            } => {
+                let _ = found_tx.send(self.find_key(&name, &caller_cgroup, &ancestors));
+                return;
             }
             OwnerMessage::ClientDisconnected(connection_id) => {
                 self.state.step(Event::ClientDisconnected(connection_id))

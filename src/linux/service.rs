@@ -6,12 +6,13 @@ use super::{
     caller::{Caller, CallerEnv},
     cgroup::{ScopeProbe, probe_scope_in_root},
     current_cgroup_path, hostname, is_scope_empty_for, observe_live_service_binding, prepare,
-    runtime::{AdoptedJob, CancelIf, Runtime, RuntimeStatus},
+    runtime::{AdoptedJob, CancelIf, KeyClaim, Runtime, RuntimeStatus},
     save_locked, scope, settle_from_recorded_exit, settle_if_ended,
     work_group::WorkGroup,
     workload::InspectReply,
 };
 use crate::{
+    job_key::JobKey,
     receipt::{
         BindingLimit, GroupLimit, MAX_RECEIPTS, MAX_STATUS_UNRESOLVED, NonRegularReceipt, Receipt,
         UnsupportedSchema, is_non_canonical_uuid_filename, now_unix_ms,
@@ -75,6 +76,9 @@ const VERSION_CONTROL: u8 = 6;
 const VERSION_RUN: u8 = 9;
 const RUN_FLAG_STOP_ON_DISCONNECT: u8 = 1 << 0;
 const RUN_FLAG_KEEP_OUTPUT: u8 = 1 << 1;
+const RUN_FLAG_KEY: u8 = 1 << 2;
+/// Starts the reply that names the job a key belongs to. No text starts with NUL.
+const REPLY_HELD_BY: u8 = 0;
 const UNSUPPORTED_VERSION_PREFIX: &str = "The service request version is unsupported.";
 const CONTROL_SLOTS: usize = 8;
 const EXTRA_RUN_HANDLERS: usize = 8;
@@ -211,11 +215,22 @@ fn parse_receipt_id(message: &str) -> Option<Uuid> {
     })
 }
 
-fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>, stop: bool) -> String {
+/// What a caller can count on after it loses contact with the service.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterLoss {
+    MayRun,
+    ShouldStop,
+    /// The request had a key.
+    SafeToRepeat,
+}
+
+fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>, after: AfterLoss) -> String {
     if pre_send {
         "The Cede service closed the connection before receiving the request. Nothing started."
             .to_owned()
-    } else if stop {
+    } else if after == AfterLoss::SafeToRepeat {
+        "Cede lost contact with the service after sending the request. The outcome is unknown. Run the same command with the same key again once the service is back. Cede will not start a second copy.".to_owned()
+    } else if after == AfterLoss::ShouldStop {
         match receipt_id {
             Some(id) => format!(
                 "Cede lost contact with the service after sending the request. Cede could not confirm that the job stopped on disconnect, and it may still be running. Run cede inspect {id} to check the receipt, or cede cancel {id} after the service restarts. Do not retry automatically."
@@ -232,25 +247,35 @@ fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>, stop: bool) -> S
     }
 }
 
+#[derive(Debug)]
+pub enum Submitted {
+    Ended(u8),
+    /// The key belongs to this job, which got the same request before.
+    KeyHeldBy(Uuid),
+}
+
 fn read_replies(
     client: &OwnedFd,
     pre_send: bool,
-    stop: bool,
+    after: AfterLoss,
     mut on_id: impl FnMut(Uuid),
     out: &mut impl Write,
-) -> Result<u8> {
+) -> Result<Submitted> {
     let mut reply = vec![0; MAX_PACKET];
     let mut receipt_id = None;
     loop {
         let count = match rustix::io::read(client, &mut reply[..]) {
             Ok(count) => count,
             Err(rustix::io::Errno::INTR) => continue,
-            Err(_) if pre_send => anyhow::bail!("{}", disconnect_message(true, None, stop)),
-            Err(error) => return Err(error).context(disconnect_message(false, receipt_id, stop)),
+            Err(_) if pre_send => anyhow::bail!("{}", disconnect_message(true, None, after)),
+            Err(error) => return Err(error).context(disconnect_message(false, receipt_id, after)),
         };
         match &reply[..count] {
-            [] => anyhow::bail!("{}", disconnect_message(pre_send, receipt_id, stop)),
-            [code] => return Ok(*code),
+            [] => anyhow::bail!("{}", disconnect_message(pre_send, receipt_id, after)),
+            [code] => return Ok(Submitted::Ended(*code)),
+            [REPLY_HELD_BY, id @ ..] if let Ok(id) = Uuid::from_slice(id) => {
+                return Ok(Submitted::KeyHeldBy(id));
+            }
             message => {
                 let text = String::from_utf8_lossy(message);
                 if !pre_send && receipt_id.is_none() {
@@ -265,15 +290,60 @@ fn read_replies(
 
 const NOTHING_SENT: &str = "Stopped before sending the request. Nothing started.";
 
-pub fn submit(
-    state: &Path,
-    bytes: NonZeroU64,
-    limit_bytes: Option<NonZeroU64>,
-    wait_ms: u64,
-    stop_on_disconnect: bool,
-    keep_output: bool,
-    args: &[OsString],
-) -> Result<u8> {
+pub struct RunRequest<'a> {
+    pub bytes: NonZeroU64,
+    pub limit_bytes: Option<NonZeroU64>,
+    pub wait_ms: u64,
+    pub stop_on_disconnect: bool,
+    pub keep_output: bool,
+    pub key: Option<&'a str>,
+    pub command: &'a [OsString],
+}
+
+impl RunRequest<'_> {
+    fn after_loss(&self) -> AfterLoss {
+        if self.key.is_some() {
+            AfterLoss::SafeToRepeat
+        } else if self.stop_on_disconnect {
+            AfterLoss::ShouldStop
+        } else {
+            AfterLoss::MayRun
+        }
+    }
+}
+
+fn run_packet(
+    request: &RunRequest<'_>,
+    cwd: &Path,
+    cgroup: &str,
+    start_ticks: u64,
+) -> Result<Vec<u8>> {
+    let flags = (u8::from(request.stop_on_disconnect) * RUN_FLAG_STOP_ON_DISCONNECT)
+        | (u8::from(request.keep_output) * RUN_FLAG_KEEP_OUTPUT)
+        | (u8::from(request.key.is_some()) * RUN_FLAG_KEY);
+    let limit = request.limit_bytes.map_or(0, NonZeroU64::get);
+    let mut packet = vec![VERSION_RUN, flags];
+    packet.extend_from_slice(&request.bytes.get().to_be_bytes());
+    packet.extend_from_slice(&limit.to_be_bytes());
+    packet.extend_from_slice(&request.wait_ms.to_be_bytes());
+    packet.extend_from_slice(&start_ticks.to_be_bytes());
+    // Unix paths and arguments can contain non-UTF-8 bytes, but never NUL.
+    packet.extend_from_slice(cwd.as_os_str().as_bytes());
+    packet.push(0);
+    packet.extend_from_slice(cgroup.as_bytes());
+    let command = request.command.iter().map(OsString::as_os_str);
+    for field in request.key.map(OsStr::new).into_iter().chain(command) {
+        packet.push(0);
+        packet.extend_from_slice(field.as_bytes());
+    }
+    ensure!(
+        packet.len() <= MAX_PACKET,
+        "The service request exceeds 64 KiB. Nothing started."
+    );
+    Ok(packet)
+}
+
+pub fn submit(state: &Path, request: &RunRequest<'_>) -> Result<Submitted> {
     let client = Arc::new(pre_delivery(socket())?);
     let ctrl_c = interrupt::watch(state.to_owned(), client.clone())
         .context("Cannot set up Ctrl-C handling. Nothing started.")?;
@@ -296,31 +366,19 @@ pub fn submit(
     let (cgroup, start_ticks) = pre_delivery(Caller::current())?;
     let env = pre_delivery(CallerEnv::capture())?;
     let cwd = pre_delivery(std::env::current_dir())?;
-    // Unix paths and arguments can contain non-UTF-8 bytes, but never NUL.
-    let flags = (u8::from(stop_on_disconnect) * RUN_FLAG_STOP_ON_DISCONNECT)
-        | (u8::from(keep_output) * RUN_FLAG_KEEP_OUTPUT);
-    let mut packet = vec![VERSION_RUN, flags];
-    packet.extend_from_slice(&bytes.get().to_be_bytes());
-    packet.extend_from_slice(&limit_bytes.map_or(0, NonZeroU64::get).to_be_bytes());
-    packet.extend_from_slice(&wait_ms.to_be_bytes());
-    packet.extend_from_slice(&start_ticks.to_be_bytes());
-    packet.extend_from_slice(cwd.as_os_str().as_bytes());
-    packet.push(0);
-    packet.extend_from_slice(cgroup.as_bytes());
-    for arg in args {
-        packet.push(0);
-        packet.extend_from_slice(arg.as_bytes());
-    }
-    ensure!(
-        packet.len() <= MAX_PACKET,
-        "The service request exceeds 64 KiB. Nothing started."
-    );
+    let packet = run_packet(request, &cwd, &cgroup, start_ticks)?;
     let null = File::options()
         .read(true)
         .write(true)
         .open("/dev/null")
         .context("Cannot open /dev/null for the Cede service. Nothing started.")?;
     let (input, output, error) = (io::stdin(), io::stdout(), io::stderr());
+    // If the key belongs to another job, this client still has to print its output.
+    let mut own_stdout = request
+        .key
+        .map(|_| output.as_fd().try_clone_to_owned())
+        .transpose()
+        .context("Cannot copy the stdout descriptor. Nothing started.")?;
     let fds = [input.as_fd(), output.as_fd(), error.as_fd(), env.as_fd()];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(RUN_FDS))];
     let mut control = SendAncillaryBuffer::new(&mut space);
@@ -337,14 +395,15 @@ pub fn submit(
         net::sendmsg(&client, &packet, &mut control, SendFlags::NOSIGNAL)
     });
     let _ = ctrl_c.events.send(interrupt::Event::SendEnded);
-    let (stop, err) = (stop_on_disconnect, &mut io::stderr());
+    let err = &mut io::stderr();
+    let after = request.after_loss();
     if let Err(error) = sent {
         if matches!(
             error,
             rustix::io::Errno::PIPE | rustix::io::Errno::CONNRESET
         ) {
             // The service rejected or closed the socket before reading the request.
-            let result = read_replies(&client, true, stop, |_| {}, err);
+            let result = read_replies(&client, true, after, |_| {}, err);
             if result.is_err() && pressed() {
                 ctrl_c.leave(NOTHING_SENT);
             }
@@ -370,10 +429,19 @@ pub fn submit(
     // the connection is lost after the request crossed the socket.
     let mut receipt_id = None;
     let on_id = |id| {
+        own_stdout = None;
         receipt_id = Some(id);
         let _ = ctrl_c.events.send(interrupt::Event::Id(id));
     };
-    let result = read_replies(&client, false, stop, on_id, err);
+    let result = read_replies(&client, false, after, on_id, err);
+    if let Ok(Submitted::KeyHeldBy(id)) = result {
+        if ctrl_c.stop_handling() {
+            ctrl_c.leave(&format!("Stopped. Cede left job {id} alone."));
+        }
+        if let Some(stdout) = own_stdout {
+            rustix::stdio::dup2_stdout(&stdout).context("Cannot print to stdout again.")?;
+        }
+    }
     if result.is_err() && pressed() {
         ctrl_c.leave(&receipt_id.map_or_else(
             || "Disconnected before a job ID arrived, so the command may still run. Run cede status to check.".to_owned(),
@@ -391,7 +459,7 @@ mod client_tests {
         pre_send: bool,
         msgs: &[&[u8]],
         leave_unread: bool,
-    ) -> (Result<u8>, String) {
+    ) -> (Result<Submitted>, String) {
         let (client, server) = net::socketpair(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
@@ -407,7 +475,7 @@ mod client_tests {
         }
         drop(server);
         let mut out = Vec::new();
-        let res = read_replies(&client, pre_send, false, |_| {}, &mut out);
+        let res = read_replies(&client, pre_send, AfterLoss::MayRun, |_| {}, &mut out);
         (res, String::from_utf8(out).unwrap())
     }
 
@@ -416,7 +484,7 @@ mod client_tests {
         let id = "11111111-1111-4111-8111-111111111111";
 
         let (res, out) = socketpair_reply(true, &[b"cede: busy", &[1]], false);
-        assert_eq!(res.unwrap(), 1);
+        assert!(matches!(res, Ok(Submitted::Ended(1))));
         assert_eq!(out, "cede: busy\n");
 
         for unread in [false, true] {
@@ -1192,7 +1260,7 @@ fn handle_run(
         .split_first()
         .context("The service request is missing run flags.")?;
     ensure!(
-        flags & !(RUN_FLAG_STOP_ON_DISCONNECT | RUN_FLAG_KEEP_OUTPUT) == 0,
+        flags & !(RUN_FLAG_STOP_ON_DISCONNECT | RUN_FLAG_KEEP_OUTPUT | RUN_FLAG_KEY) == 0,
         "The service request contains unsupported flags. Nothing started."
     );
     let stop_on_disconnect = flags & RUN_FLAG_STOP_ON_DISCONNECT != 0;
@@ -1230,8 +1298,17 @@ fn handle_run(
         .and_then(OsStr::to_str)
         .context("The service request is missing the caller cgroup.")?;
     let caller = Caller::verify(peer_pid, stated_cgroup, start_ticks)?;
-    let program = fields
-        .next()
+    let key_name = (flags & RUN_FLAG_KEY != 0)
+        .then(|| {
+            fields
+                .next()
+                .and_then(OsStr::to_str)
+                .context("The service request is missing a key.")
+        })
+        .transpose()?;
+    let command: Vec<_> = fields.map(OsStr::to_os_string).collect();
+    let (program, args) = command
+        .split_first()
         .context("The service request is missing a command.")?;
     let mut messages = control.drain();
     let Some(RecvAncillaryMessage::ScmRights(mut fds)) = messages.next() else {
@@ -1247,8 +1324,8 @@ fn handle_run(
     let spec = LaunchSpec {
         dir: Some(dir.to_path_buf()),
         dir_pin: Some(dir_pin),
-        program: program.to_os_string(),
-        args: fields.map(OsStr::to_os_string).collect(),
+        program: program.clone(),
+        args: args.to_vec(),
         env: Some(CallerEnv::from_fd(env)?),
         exit_file: None,
         keep_output: (flags & RUN_FLAG_KEEP_OUTPUT != 0).then_some(caller.identity),
@@ -1257,11 +1334,30 @@ fn handle_run(
         wait_ms,
         stop_on_disconnect,
     };
+    let key = match key_name {
+        None => None,
+        Some(name) => {
+            let key = JobKey::new(name, dir, &command)?;
+            match service.runtime.claim_key(key, &caller)? {
+                KeyClaim::Free(claimed) => Some(claimed),
+                KeyClaim::HeldBy(id) => {
+                    let mut message = vec![REPLY_HELD_BY];
+                    message.extend_from_slice(id.as_bytes());
+                    reply(connection, &message);
+                    return Ok(None);
+                }
+            }
+        }
+    };
     drop(packet);
     let client_conn = stop_on_disconnect.then_some(connection);
-    service
-        .runtime
-        .run_job(bytes, spec, &caller, client_conn, |notice| match notice {
+    service.runtime.run_job(
+        bytes,
+        spec,
+        key,
+        &caller,
+        client_conn,
+        |notice| match notice {
             RunNotice::Queued(info) => {
                 let message = format!("cede: receipt {}\n{}", info.id, info.format_queued_line());
                 reply(connection, message.as_bytes());
@@ -1312,7 +1408,8 @@ fn handle_run(
             RunNotice::Diagnostic(message) => {
                 reply(connection, message.as_bytes());
             }
-        })
+        },
+    )
 }
 
 fn handle(connection: &OwnedFd, service: &ServiceState) {

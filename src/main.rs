@@ -1,6 +1,7 @@
 #![deny(clippy::print_stderr)]
 
 mod ids;
+mod job_key;
 #[cfg(target_os = "linux")]
 mod linux;
 mod output;
@@ -145,6 +146,9 @@ struct RunArgs {
     /// Save what the command prints, for cede output. Keeps the last 7 to 8 MiB. Requires --service.
     #[arg(long)]
     keep_output: bool,
+    /// Name this request. The same key and command find the first job, and never start a second copy. Requires --service.
+    #[arg(long, value_parser = job_key::parse_name, conflicts_with = "stop_on_disconnect")]
+    key: Option<String>,
     /// Wait up to this duration for capacity before deferring (for example 0, 500ms, 5s, 2m).
     #[arg(long, value_name = "DURATION", value_parser = parse_wait_ms)]
     wait: Option<u64>,
@@ -383,12 +387,17 @@ fn execute_output(state: &Path, id: &JobId) -> Result<u8> {
     let id = id.resolve(state)?;
     // Ask first. If the job has ended by now, its output is complete.
     let job = load_inspect(state, id)?;
-    let say = |message: &str| stderr::write_line(format_args!("cede: {message}"));
     let Some(saved) = output::read(state, id)? else {
         anyhow::bail!(
             "Cede has no saved output for this job. It saves output only for a job started with --keep-output, and only once the command starts."
         );
     };
+    print_output(&saved, &job)?;
+    Ok(0)
+}
+
+fn print_output(saved: &output::Saved, job: &InspectOutput) -> Result<()> {
+    let say = |message: &str| stderr::write_line(format_args!("cede: {message}"));
     stdout::write_bytes(&saved.bytes)?;
     if saved.dropped > 0 {
         say(&format!(
@@ -397,7 +406,7 @@ fn execute_output(state: &Path, id: &JobId) -> Result<u8> {
         ));
     }
     if saved.complete {
-        return Ok(0);
+        return Ok(());
     }
     if job.has_ended() {
         say(
@@ -406,7 +415,38 @@ fn execute_output(state: &Path, id: &JobId) -> Result<u8> {
     } else {
         say("Cede has not seen the job end, so there may be more output later.");
     }
-    Ok(0)
+    Ok(())
+}
+
+/// Give a repeated request what the first one got, once that job is over.
+#[cfg(target_os = "linux")]
+fn follow_first_job(state: &Path, id: Uuid, key: &str) -> Result<u8> {
+    use linux::wait::{End, TimeLimit, until_over};
+    let say = |message: &str| stderr::write_line(format_args!("cede: {message}"));
+    say(&format!(
+        "Key {key} belongs to job {id}. Cede did not start the command again."
+    ));
+    let end = until_over(state, id, &TimeLimit::start(None), || {
+        say(&format!(
+            "Waiting for job {id} to end. Ctrl-C ends only the waiting."
+        ));
+    })?;
+    let End::Over(job) = end else {
+        anyhow::bail!(
+            "Job {id} has no receipt, so its command never started. Run the same command again to start it."
+        );
+    };
+    if !job.receipt.outcome.may_have_started() {
+        say(&job.end_notice());
+        return Ok(job.receipt.outcome.exit_code());
+    }
+    match output::read(state, id)? {
+        Some(saved) => print_output(&saved, &job)?,
+        None => say("Cede kept no output from this job. It does so only with --keep-output."),
+    }
+    say(&job.end_notice());
+    say("To run the command again, use a new key.");
+    Ok(job.receipt.outcome.exit_code())
 }
 
 fn execute_guard() -> Result<u8> {
@@ -536,25 +576,20 @@ fn execute_run(state: &Path, args: &RunArgs) -> Result<u8> {
         service,
         stop_on_disconnect,
         keep_output,
+        ref key,
         wait,
         ref command,
     } = args;
     let wait_ms = wait.unwrap_or(0);
-    if wait_ms > 0 && !service {
+    let for_service = [
+        (wait_ms > 0, "Waiting for capacity"),
+        (stop_on_disconnect, "Stopping on disconnect"),
+        (keep_output, "Keeping the output"),
+        (key.is_some(), "A key"),
+    ];
+    if !service && let Some((_, what)) = for_service.iter().find(|(used, _)| *used) {
         stderr::write_line(format_args!(
-            "cede: Waiting for capacity requires --service. Nothing started."
-        ));
-        return Ok(2);
-    }
-    if stop_on_disconnect && !service {
-        stderr::write_line(format_args!(
-            "cede: Stopping on disconnect requires --service. Nothing started."
-        ));
-        return Ok(2);
-    }
-    if keep_output && !service {
-        stderr::write_line(format_args!(
-            "cede: Keeping the output requires --service. Nothing started."
+            "cede: {what} requires --service. Nothing started."
         ));
         return Ok(2);
     }
@@ -573,15 +608,23 @@ fn execute_run(state: &Path, args: &RunArgs) -> Result<u8> {
             None => None,
         };
         if service {
-            linux::service::submit(
-                state,
+            use linux::service::{RunRequest, Submitted, submit};
+            let request = RunRequest {
                 bytes,
                 limit_bytes,
                 wait_ms,
                 stop_on_disconnect,
                 keep_output,
+                key: key.as_deref(),
                 command,
-            )
+            };
+            match (submit(state, &request)?, key) {
+                (Submitted::KeyHeldBy(id), Some(key)) => follow_first_job(state, id, key),
+                (Submitted::Ended(code), _) => Ok(code),
+                (Submitted::KeyHeldBy(_), None) => {
+                    anyhow::bail!("The service named a job for a request that has no key.")
+                }
+            }
         } else {
             if linux::service::is_listening(state) {
                 stderr::write_line(format_args!(
@@ -601,6 +644,7 @@ fn execute_run(state: &Path, args: &RunArgs) -> Result<u8> {
             service,
             stop_on_disconnect,
             keep_output,
+            key,
             wait_ms,
         );
         anyhow::bail!("Cede needs Linux and a bounded cgroup v2 to run commands. Nothing started.")
