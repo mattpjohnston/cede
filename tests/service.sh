@@ -2767,6 +2767,56 @@ export CEDE_TEST_HOST_READINGS="$quiet_host"
 kill_owner
 echo 'PASS: service holds, hysteresis, child hold, working-dir floor, and unreadable sensors'
 
+# Busy processors hold a third waiting job, but not a job that cannot wait or a child.
+quiet_disks='"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}'
+set_host "{$quiet_disks,\"idle_percent\":20}"
+export CEDE_TEST_HOST_READINGS="$host_json"
+start
+"$bin" run --service --need-mib 4 -- sh -c "
+  touch '$state/room-1-ready'
+  while ! test -f '$state/room-child-go'; do sleep .01; done
+  '$bin' run --service --need-mib 1 --wait 20s -- touch '$state/room-child-ran'
+  while ! test -f '$state/room-release'; do sleep .01; done
+" 2>room-1.err &
+r1=$!
+"$bin" run --service --need-mib 4 --wait 20s -- sh -c "
+  touch '$state/room-2-ready'
+  while ! test -f '$state/room-release'; do sleep .01; done
+" 2>room-2.err &
+r2=$!
+wait_for test -e "$state/room-1-ready"
+wait_for test -e "$state/room-2-ready"
+"$bin" run --service --need-mib 4 --wait 60s -- touch "$state/room-3-ran" 2>room-3.err &
+r3=$!
+wait_for grep -q '^cede: queued ' room-3.err
+grep -F 'waiting for free processors.' room-3.err >/dev/null
+"$bin" run --service --need-mib 4 -- true 2>room-now.err
+touch "$state/room-child-go"
+wait_for test -e "$state/room-child-ran"
+# Longer than the time that idle processors would need.
+sleep 4
+test ! -e "$state/room-3-ran"
+set_host "{$quiet_disks,\"idle_percent\":80}"
+wait "$r3"
+r3=''
+test -e "$state/room-3-ran"
+kill -0 "$r1"
+kill -0 "$r2"
+room_id=$(awk '/^cede: receipt / {print $3}' room-3.err)
+"$bin" inspect "$room_id" --json | jq -e '
+  .schema == 3 and .outcome == {kind:"exited", code:0}
+  and .wait.resolution == "admitted" and .hold == {kind:"processors"}
+' >/dev/null
+"$bin" explain "$room_id" | grep -F 'free processors' >/dev/null
+touch "$state/room-release"
+wait "$r1"
+r1=''
+wait "$r2"
+r2=''
+export CEDE_TEST_HOST_READINGS="$quiet_host"
+kill_owner
+echo 'PASS: busy processors held a third waiting job until they had room'
+
 # Owner pause and resume: idempotency, stopped status/doctor, direct run, child hold,
 # dual holds, crash survival, waiting resume, and unreadable pause file.
 rm -f cede/owner.sock

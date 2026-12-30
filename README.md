@@ -234,6 +234,14 @@ an authorised `cede cancel <id>` removes them. When 64 requests are already
 waiting, Cede refuses another request that would wait with exit code 1 without
 starting anything. When the PC itself lacks memory, Cede also names what holds the
 most of it now, such as agent sessions, virtual machines or files in `/tmp`.
+
+Builds that fight over the processors finish later than builds that take turns,
+and tests with time limits start to fail. So two jobs always run, and one that
+used `--wait` starts beside them only when half of the processor time has been
+idle for three seconds. After two minutes without a start, Cede starts one more
+anyway, so long jobs do not block the others. This never refuses a job. Jobs
+without `--wait` and jobs started by another job are not held.
+
 `cede serve --max-running N` sets the running bound from 1 to
 64 (default 16); memory still decides first. Early deferral from a tightened
 limit records `wait.resolution: "deferred"` instead of `"expired"`. Once the

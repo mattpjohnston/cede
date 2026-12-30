@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+pub mod cpu_room;
 pub mod guard;
 pub mod scheduler;
 
@@ -382,12 +383,19 @@ pub enum PauseReading {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveHold {
-    Paused { since_unix_ms: Option<u64> },
+    Paused {
+        since_unix_ms: Option<u64>,
+    },
     MemoryGuard,
     MemoryPressure(u16),
     DiskPressure(u16),
-    DiskSpace { target: DiskTarget, disk: DiskSpace },
+    DiskSpace {
+        target: DiskTarget,
+        disk: DiskSpace,
+    },
     Pacing,
+    /// The processors have no room. Only jobs that can wait are held.
+    Processors,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

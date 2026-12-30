@@ -582,6 +582,16 @@ check without a new control message. When pause and another hold are active at
 the same time, `status` lists both, and a receipt records `paused` because new
 work cannot start until the owner runs `cede resume` even if pressure clears.
 
+Busy processors also hold work, but only a request with `--wait` that is not a
+child of a running job, and only while two or more jobs run (`src/cpu_room.rs`).
+The next one starts when at least half of the time in `/proc/stat`, over three
+seconds or more since the last start, was idle. Waiting for a disk counts as
+idle. If no job has started for two minutes, one starts anyway. The receipt gets
+`hold.kind` set to `processors`. This rule is about speed, not safety, so it
+never refuses a request, does not use up a bypass, and lets work start when
+Cede cannot read processor time. It looks at the whole PC, so an idle dev server
+does not take the place of a build, and a busy virtual machine counts.
+
 Full swap alone never holds work. A request with `--wait` enters the queue with
 the hold detail. A request without `--wait` exits 75 with `outcome.reason` set
 to `busy` and the hold detail in the optional `hold` field so schema 3 stays

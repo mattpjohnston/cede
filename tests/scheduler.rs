@@ -7,7 +7,7 @@ use cede::scheduler::{
 use cede::{
     ActiveHold, DISK_FLOOR_BYTES, DISK_FLOOR_PCT, DiskReading, DiskSpace, DiskTarget, GroupMemory,
     HostReadings, IO_HOLD_BPS, IO_RESUME_BPS, MAX_QUEUE_BYPASSES, MEM_HOLD_BPS, MEM_RESUME_BPS,
-    PauseReading, WaitBlockReason,
+    PauseReading, WaitBlockReason, cpu_room::CpuTimes,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -43,6 +43,7 @@ fn pool(max: u64, cur: u64) -> Sample {
         },
         host_observed_ns: 0,
         job_disks: BTreeMap::new(),
+        cpu: None,
     }
 }
 fn ok_disk() -> DiskReading {
@@ -2633,6 +2634,55 @@ fn holds_hysteresis_child_and_paced_release() {
     d.step(Event::TimerFired(15 * sec));
     let fx = d.reply(unread, 15 * sec);
     assert!(prepared(&fx, 6));
+}
+
+#[test]
+fn waiting_jobs_share_busy_processors_two_at_a_time() {
+    let sec = 1_000_000_000u64;
+    let held = WaitBlockReason::Hold(ActiveHold::Processors);
+    // Ten processors. `idle` of them had nothing to do since the time before.
+    let mut times = CpuTimes::default();
+    let mut at = |d: &mut Driver, t: u64, idle: u64| {
+        times.idle += idle;
+        times.total += 10;
+        let mut s = pool(200 * MIB, 0);
+        s.cpu = Some(times);
+        d.step(Event::TimerFired(t * sec));
+        d.reply(s, t * sec)
+    };
+    let mut d = Driver::default();
+
+    // Two jobs always start. The next ones wait, however little is known yet.
+    for id in 1..=5 {
+        d.submit(id, req(id.into(), None, 10 * MIB, 600_000));
+    }
+    let fx = at(&mut d, 1, 0);
+    assert!(prepared(&fx, 1) && prepared(&fx, 2));
+    assert!(queued_as(&fx, 3, held) && queued_as(&fx, 4, held));
+
+    // A job that cannot wait is not refused, and neither is a child held.
+    d.submit(6, req(6, None, 10 * MIB, 0));
+    d.submit(7, req(7, Some(1), 10 * MIB, 600_000));
+    let fx = at(&mut d, 2, 0);
+    assert!(prepared(&fx, 6) && prepared(&fx, 7));
+
+    // Busy processors hold the queue. Half idle for 3 s lets one more job start.
+    for t in 3..=8 {
+        let fx = at(&mut d, t, 4);
+        assert!(!prepared(&fx, 3), "started at {t} s");
+    }
+    let started: Vec<u64> = (9..=16)
+        .filter(|&t| {
+            let fx = at(&mut d, t, 5);
+            prepared(&fx, 3) || prepared(&fx, 4)
+        })
+        .collect();
+    // Each start begins a new measurement: one reading later, then 3 s.
+    assert_eq!(started, [11, 15]);
+
+    // The last waiter starts two minutes after the last start, even so.
+    let first = (17..200).find(|&t| prepared(&at(&mut d, t, 0), 5));
+    assert_eq!(first, Some(135));
 }
 
 #[test]

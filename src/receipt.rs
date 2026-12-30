@@ -717,6 +717,7 @@ pub enum HoldRecord {
         floor_bytes: u64,
     },
     Pacing,
+    Processors,
 }
 
 impl From<cede::ActiveHold> for HoldRecord {
@@ -748,6 +749,7 @@ impl From<cede::ActiveHold> for HoldRecord {
                 floor_bytes: disk.floor_bytes(),
             },
             cede::ActiveHold::Pacing => Self::Pacing,
+            cede::ActiveHold::Processors => Self::Processors,
         }
     }
 }
@@ -790,6 +792,7 @@ impl HoldRecord {
                 ..
             } => "free disk space on the working directory filesystem",
             Self::Pacing => "its turn to start",
+            Self::Processors => "free processors",
         }
     }
     pub fn sentence(&self, live: bool) -> String {
@@ -852,6 +855,14 @@ impl HoldRecord {
                 "A host hold had just ended. Cede was starting waiting jobs two seconds apart."
                     .to_owned()
             }
+            Self::Processors if live => {
+                "Other jobs keep the processors busy. Cede starts the next job when half of the processor time is idle, or two minutes after the last start."
+                    .to_owned()
+            }
+            Self::Processors => {
+                "Other jobs kept the processors busy. Cede would have started the next job when half of the processor time was idle, or two minutes after the last start."
+                    .to_owned()
+            }
         }
     }
     pub fn queued_detail(&self) -> String {
@@ -889,6 +900,7 @@ impl HoldRecord {
                 ..
             } => "Free disk space on the working directory filesystem, then submit a new request.",
             Self::Pacing => "Wait a few seconds, then submit a new request.",
+            Self::Processors => "Submit a new request with a longer --wait.",
         }
     }
 }
@@ -2039,7 +2051,7 @@ impl Receipt {
                     && *available_bytes <= *total_bytes
                     && *floor_bytes <= *total_bytes
             }
-            HoldRecord::MemoryGuard | HoldRecord::Pacing => true,
+            HoldRecord::MemoryGuard | HoldRecord::Pacing | HoldRecord::Processors => true,
         };
         let outcome_ok = matches!(
             self.outcome,
