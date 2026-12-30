@@ -3499,3 +3499,31 @@ fn vm_held_memory_queues_waiter_and_promotes_when_vm_stops() {
     s.vm_held_bytes = 0;
     assert!(prepared(&d.reply(s, at), 1));
 }
+
+#[test]
+fn cancelling_a_waiter_cannot_leak_capacity_or_revive_it_after_a_hold() {
+    for guard in [false, true] {
+        let mut d = Driver::default();
+        let mut sample = pool(128 * MIB, 0);
+        sample.available_bytes = 120 * MIB;
+        if guard {
+            d.step(Event::GuardPauseChanged(true));
+        } else {
+            sample.vm_held_bytes = 80 * MIB;
+        }
+        d.submit(1, req(1, None, 60 * MIB, 5_000));
+        d.reply(sample.clone(), 1_000);
+        assert!(matches!(d.phase(1), JobPhase::Queued(_)));
+        assert!(saved(&d.cancel(1, 1, 1_100), 1, Outcome::Cancelled));
+        d.save_ok(1, SavePhase::Final);
+
+        if guard {
+            d.step(Event::GuardPauseChanged(false));
+        }
+        sample.vm_held_bytes = 0;
+        d.submit(2, req(2, None, 100 * MIB, 5_000));
+        let fx = d.reply(sample, 2_000);
+        assert!(!prepared(&fx, 1));
+        assert!(prepared(&fx, 2));
+    }
+}

@@ -2767,28 +2767,19 @@ set_host() {
 }
 set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 export CEDE_TEST_HOST_READINGS="$host_json"
-start
-set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"host_memory":{"available_bytes":4000000000,"total_bytes":100000000000}}'
-rc=0
-"$bin" run --service --need-mib 4 -- touch "$state/unexpected" 2>hold-lowmem.err || rc=$?
-test "$rc" = 75
-test ! -e "$state/unexpected"
-"$bin" inspect "$(awk '/^cede: receipt / {print $3}' hold-lowmem.err)" --json | jq -e '
-  .outcome == {kind:"deferred", reason:"memory"}
-  and .memory.total_memory_bytes == 100000000000
-  and .memory.available_bytes == 4000000000
-  and .memory.binding_limit.kind == "host_memory"
-' >/dev/null
 
-# With 20 MiB more than a third of the 15% reserve, a job starts while nothing runs.
+# Keep real VMs out of the 20 MiB left above the idle reserve of 50 MiB.
 # The next job needs the full reserve, so it waits until the first one ends.
+export CEDE_TEST_HOST_MEMORY_ROOT="$state/spare-host"
+mkdir -p "$CEDE_TEST_HOST_MEMORY_ROOT/proc"
+printf 'MemTotal: 1024000 kB\nMemAvailable: 71680 kB\n' >"$CEDE_TEST_HOST_MEMORY_ROOT/proc/meminfo"
+start
 host_reserve() {
   "$bin" status --json | jq -e --argjson jobs "$1" --argjson pct "$2" '
     .running_jobs == $jobs
     and .host_memory.reserve_bytes == (.host_memory.total_bytes / 100 | floor) * $pct
   ' >/dev/null
 }
-set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"host_memory":{"available_bytes":5020971520,"total_bytes":100000000000}}'
 host_reserve 0 5
 "$bin" run --service --need-mib 16 -- sh -c "
   touch '$state/spare-ready'
@@ -2813,12 +2804,26 @@ test -e "$state/spare-second-ran"
 for id in "$(awk '/^cede: receipt / {print $3}' spare-first.err)" "$spare_second_id"; do
   "$bin" inspect "$id" --json | jq -e '
     .outcome == {kind:"exited", code:0}
-    and .memory.reserve_bytes == 5000000000
+    and .memory.reserve_bytes == 52428800
     and .memory.headroom_bytes == 20971520
   ' >/dev/null
 done
+kill_owner
+unset CEDE_TEST_HOST_MEMORY_ROOT
 echo 'PASS: a job started in part of the host reserve only while nothing else ran'
 
+start
+set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"host_memory":{"available_bytes":4000000000,"total_bytes":100000000000}}'
+rc=0
+"$bin" run --service --need-mib 4 -- touch "$state/unexpected" 2>hold-lowmem.err || rc=$?
+test "$rc" = 75
+test ! -e "$state/unexpected"
+"$bin" inspect "$(awk '/^cede: receipt / {print $3}' hold-lowmem.err)" --json | jq -e '
+  .outcome == {kind:"deferred", reason:"memory"}
+  and .memory.total_memory_bytes == 100000000000
+  and .memory.available_bytes == 4000000000
+  and .memory.binding_limit.kind == "host_memory"
+' >/dev/null
 set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 "$bin" run --service --need-mib 4 -- true 2>hold-okmem.err
 "$bin" inspect "$(awk '/^cede: receipt / {print $3}' hold-okmem.err)" --json | jq -e '
