@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
@@ -3812,16 +3812,16 @@ fn wait_within(
     limit: Duration,
     label: &str,
 ) -> std::process::Output {
-    fn drain(
-        pipe: Option<impl std::io::Read + Send + 'static>,
-    ) -> std::thread::JoinHandle<Vec<u8>> {
+    fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+        let (send, receive) = mpsc::channel();
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
             if let Some(mut pipe) = pipe {
                 pipe.read_to_end(&mut bytes).unwrap();
             }
-            bytes
-        })
+            let _ = send.send(bytes);
+        });
+        receive
     }
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
@@ -3837,10 +3837,15 @@ fn wait_within(
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    // A child of the command can hold a pipe open after the command has ended.
+    let read = |pipe: mpsc::Receiver<Vec<u8>>| {
+        pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| panic!("output did not end within {limit:?}: {label}"))
+    };
     std::process::Output {
         status,
-        stdout: stdout.join().unwrap(),
-        stderr: stderr.join().unwrap(),
+        stdout: read(stdout),
+        stderr: read(stderr),
     }
 }
 
