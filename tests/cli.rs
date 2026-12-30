@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
@@ -3858,17 +3858,52 @@ fn inspect_and_explain_accept_service_created_scope_admission_receipt_without_le
     assert!(!bad_direct.status.success());
 }
 
-fn wait_bounded(mut child: std::process::Child, label: &str) -> std::process::Output {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while child.try_wait().unwrap().is_none() {
+fn wait_bounded(child: std::process::Child, label: &str) -> std::process::Output {
+    wait_within(child, Duration::from_secs(5), label)
+}
+
+/// Read while the command runs. Linux makes new pipes small once a user has many,
+/// and a command that fills its pipe would never exit.
+fn wait_within(
+    mut child: std::process::Child,
+    limit: Duration,
+    label: &str,
+) -> std::process::Output {
+    fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                pipe.read_to_end(&mut bytes).unwrap();
+            }
+            let _ = send.send(bytes);
+        });
+        receive
+    }
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("command did not exit within 5s: {label}");
+            panic!("command did not exit within {limit:?}: {label}");
         }
         std::thread::sleep(Duration::from_millis(10));
+    };
+    // A child of the command can hold a pipe open after the command has ended.
+    let read = |pipe: mpsc::Receiver<Vec<u8>>| {
+        pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| panic!("output did not end within {limit:?}: {label}"))
+    };
+    std::process::Output {
+        status,
+        stdout: read(stdout),
+        stderr: read(stderr),
     }
-    child.wait_with_output().unwrap()
 }
 
 fn run_with_closed_stderr(home: &Path, state: &Path, args: &[&str]) -> std::process::Output {
@@ -4026,23 +4061,14 @@ fn assert_linux_unwritable_stderr(
 }
 
 fn run_cede_with_timeout(state: &Path, args: &[&str], limit: Duration) -> std::process::Output {
-    let mut child = cede_cmd()
+    let child = cede_cmd()
         .env("XDG_STATE_HOME", state)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + limit;
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("cede {args:?} hung past {limit:?}");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    child.wait_with_output().unwrap()
+    wait_within(child, limit, &format!("cede {args:?}"))
 }
 
 #[test]
