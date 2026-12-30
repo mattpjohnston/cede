@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  echo 'Usage: scripts/test-fast [cargo-test-args...]' >&2
+  exit 0
+fi
+
+cargo fmt --check
+scripts/check-copy
+cargo test --locked --lib --test policy --test scheduler "$@"
