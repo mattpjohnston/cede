@@ -42,7 +42,7 @@ fn connection_handles_teardown_before_watch_pidfd_without_deadlock() {
     let child = Command::new("sh")
         .args([
             "-c",
-            "trap 'exit 0' TERM; touch \"$1\"; while :; do sleep 0.05; done",
+            "trap 'echo cede-exit-0 >/proc/$$/comm; exit 0' TERM; touch \"$1\"; while :; do sleep 0.05; done",
             "_",
         ])
         .arg(&ready)
@@ -389,7 +389,7 @@ fn signal_scope_once_signals_remaining_processes_when_target_already_exited() {
     let survivor = Command::new("sh")
         .args([
             "-c",
-            "trap 'touch \"$1\"; exit 0' TERM; touch \"$2\"; while :; do sleep 0.05; done",
+            "trap 'touch \"$1\"; echo cede-exit-0 >/proc/$$/comm; exit 0' TERM; touch \"$2\"; while :; do sleep 0.05; done",
             "_",
         ])
         .arg(&got_term)

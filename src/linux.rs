@@ -634,9 +634,10 @@ fn save_locked(directory: &File, state: &Path, receipt: &Receipt) -> Result<()> 
     tmp.as_file().sync_all()?;
     tmp.persist(&target)?;
     if let Err(error) = directory.sync_all() {
-        if !target_exists {
-            // The caller gives up on this job, so its receipt must not keep a key.
-            let _ = fs::remove_file(&target);
+        // The caller gives up on this job, so its receipt must not keep a key.
+        if !target_exists && let Err(left) = fs::remove_file(&target) {
+            return Err(error)
+                .context(format!("Cannot remove {} either. {left}", target.display()));
         }
         return Err(error.into());
     }

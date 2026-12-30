@@ -127,6 +127,7 @@ unsaved=(sh -c 'echo run >>unsaved; until test -e go-unsaved; do sleep .02; done
 "$bin" run --service --need-mib 1 --key unsaved -- "${unsaved[@]}" 2>unsaved.1 &
 first=$!
 wait_for test -e unsaved
+wait_for grep -qs '^cede: receipt ' unsaved.1
 unsaved_id=$(id_in unsaved.1)
 exec 9<cede
 flock 9

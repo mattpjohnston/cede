@@ -116,17 +116,11 @@ fn command_outcome(status: ExitStatus, ended: Option<&ReceiptOutcome>) -> ExitOu
     match ended {
         Some(ReceiptOutcome::Exited { code }) => ExitOutcome::Exited(*code),
         Some(ReceiptOutcome::Signaled { signal }) => ExitOutcome::Signaled(*signal),
-        _ => exit_outcome_from_status(status),
-    }
-}
-
-fn exit_outcome_from_status(status: ExitStatus) -> ExitOutcome {
-    if let Some(code) = status.code().and_then(|code| u8::try_from(code).ok()) {
-        ExitOutcome::Exited(code)
-    } else if let Some(signal) = status.signal() {
-        ExitOutcome::Signaled(signal)
-    } else {
-        ExitOutcome::Lost
+        // The parent notes how the command ended before it exits. Without that note, a
+        // code is the launcher's own, and nobody knows how the command ended.
+        _ => status
+            .signal()
+            .map_or(ExitOutcome::Lost, ExitOutcome::Signaled),
     }
 }
 
