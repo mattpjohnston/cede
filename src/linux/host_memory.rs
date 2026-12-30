@@ -46,7 +46,12 @@ fn budget(cfg: Option<&Value>) -> Duration {
     Duration::from_millis(ms.unwrap_or(200))
 }
 
-pub fn read_host_memory(workloads: &[WorkloadView]) -> HostMemoryReport {
+/// `running_jobs` comes from a live service. Without one, only a direct run can
+/// start, and that keeps the full reserve.
+pub fn read_host_memory(
+    workloads: &[WorkloadView],
+    running_jobs: Option<usize>,
+) -> HostMemoryReport {
     let scopes: HashSet<String> = workloads
         .iter()
         .filter_map(|w| match w.boundary.as_ref() {
@@ -72,6 +77,7 @@ pub fn read_host_memory(workloads: &[WorkloadView]) -> HostMemoryReport {
         let sc = Scanner {
             root: &root,
             scopes: &scopes,
+            running_jobs,
             cfg: cfg.as_ref(),
             deadline,
             trunc: false,
@@ -97,7 +103,7 @@ pub fn read_host_memory(workloads: &[WorkloadView]) -> HostMemoryReport {
 
 /// What holds the most memory now. Takes about 20 ms, and at most 200 ms.
 pub(super) fn holders_line() -> Option<String> {
-    read_host_memory(&[]).holders_line()
+    read_host_memory(&[], None).holders_line()
 }
 
 fn read_small_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
@@ -382,6 +388,7 @@ fn cmp_entry(a: &Leaf, b: &Leaf) -> Ordering {
 struct Scanner<'a> {
     root: &'a Path,
     scopes: &'a HashSet<String>,
+    running_jobs: Option<usize>,
     cfg: Option<&'a Value>,
     deadline: Option<Instant>,
     trunc: bool,
@@ -740,7 +747,11 @@ impl Scanner<'_> {
         }
         let total_bytes = mem.get("MemTotal").copied();
         let available_bytes = mem.get("MemAvailable").copied();
-        let reserve_bytes = total_bytes.map(cede::host_reserve_bytes);
+        let reserve_bytes = total_bytes.map(|total| {
+            let full = cede::host_reserve_bytes(total);
+            self.running_jobs
+                .map_or(full, |jobs| cede::admission_reserve_bytes(full, jobs))
+        });
         let in_use_bytes = sub_opt(total_bytes, available_bytes);
         let swap = self.read_swap(&mem, raw.is_ok());
         let files_in_memory = self.read_files(&mem);

@@ -296,6 +296,9 @@ impl TraceGen {
         let mut s = pool(max, cur);
         let host = if self.4 { 512 * MIB } else { 256 * MIB };
         (s.total_memory_bytes, s.available_bytes, s.reserve_bytes) = (host, host, 32 * MIB);
+        if self.range(4) == 0 {
+            s.available_bytes = (self.range(4) + 4) * 16 * MIB;
+        }
         s.groups[0].high_bytes =
             (self.range(3) == 0).then(|| max.saturating_sub(self.range(3) * 16 * MIB));
         s.groups[0].reclaimable_bytes = (self.range(2) * 4 * MIB).min(cur);
@@ -638,7 +641,9 @@ impl RefModel {
         let unused = tot_r - tot_u;
         let cap = u128::from(sm.total_memory_bytes).max(u128::from(sm.available_bytes));
         let avail = (u128::from(sm.available_bytes) + freed).min(cap);
-        let mut ok = static_ok(sm, r) && unused + u128::from(sm.reserve_bytes) <= avail;
+        // Waiting frees nothing when no job runs, so a third of the reserve is enough.
+        let reserve = u128::from(sm.reserve_bytes) / if ns.is_empty() { 3 } else { 1 };
+        let mut ok = static_ok(sm, r) && unused + reserve <= avail;
         for g in &sm.groups {
             let gu = u128::from(g.current_bytes)
                 .saturating_sub(u128::from(g.reclaimable_bytes))
@@ -1605,7 +1610,11 @@ fn parent_own_use_never_credits_child_share() {
     let (bytes, used_bytes) = (50 * MIB, 30 * MIB);
     let (out, res) = (
         Outcome::Deferred(WaitBlockReason::Memory),
-        Reserved { bytes, used_bytes },
+        Reserved {
+            bytes,
+            used_bytes,
+            host_reserve_bytes: 0,
+        },
     );
     let want = Effect::SaveReceipt(JobId(3), SavePhase::Final, out, res);
     assert!(!prepared(&fx, 3) && fx.contains(&want));
@@ -3365,7 +3374,8 @@ fn admitted_job_starts_when_late_reading_is_short_on_free_memory() {
                     Outcome::Uncollected,
                     Reserved {
                         bytes: 0,
-                        used_bytes: 0
+                        used_bytes: 0,
+                        ..
                     }
                 )
             )),
@@ -3398,10 +3408,79 @@ fn admitted_job_starts_when_late_reading_is_short_on_free_memory() {
             Outcome::Deferred(WaitBlockReason::Memory),
             Reserved {
                 bytes: 0,
-                used_bytes: 0
+                used_bytes: 0,
+                ..
             }
         )
     )));
+}
+
+#[test]
+fn waiting_job_starts_in_the_reserve_only_while_nothing_runs() {
+    // Like issue #117: 15% of RAM is 888 MiB, and the job is 15 MiB short of it.
+    let big = 2_400;
+    let mut s = pool(5_032 * MIB, 0);
+    (s.total_memory_bytes, s.reserve_bytes) = (5_920 * MIB, 888 * MIB);
+    let with_free = |mib: u64| Sample {
+        available_bytes: mib * MIB,
+        ..s.clone()
+    };
+    let short = with_free(888 + big - 15);
+
+    // Less than a third of the reserve would stay free, so both jobs wait.
+    let mut d = Driver::default();
+    let tight = with_free(296 + big - 1);
+    d.wait_as(1, big, 60_000, &tight, 1_000, WaitBlockReason::Memory);
+    d.wait_as(2, big, 60_000, &tight, 2_000, WaitBlockReason::Memory);
+
+    // There is room for both in the reserve, but only one may use it.
+    let short_for_two = with_free(888 + 2 * big - 15);
+    d.step(Event::TimerFired(3_000));
+    let fx = d.reply(short_for_two.clone(), 3_000);
+    assert!(prepared(&fx, 1) && !prepared(&fx, 2));
+    d.step(Event::TimerFired(4_000));
+    assert!(!prepared(&d.reply(short_for_two, 4_000), 2));
+    d.run_prepared(1, 10, &s, 5_000);
+    d.finish(1);
+    assert!(prepared(&d.reply(short.clone(), 6_000), 2));
+
+    // A request that can never fit is refused against the full reserve, and the
+    // receipt says so.
+    let fx = Driver::default().q(1, 5_100 * MIB, 60_000, s.clone(), 1_000);
+    let refused = Outcome::Deferred(WaitBlockReason::Memory);
+    let full = Reserved {
+        host_reserve_bytes: 888 * MIB,
+        ..Reserved::default()
+    };
+    assert!(fx.contains(&Effect::SaveReceipt(
+        JobId(1),
+        SavePhase::Final,
+        refused,
+        full
+    )));
+
+    // One small job, started or adopted, brings back the full reserve.
+    for adopted in [false, true] {
+        let mut d = Driver::default();
+        if adopted {
+            d.step(Event::JobAdopted {
+                id: JobId(1),
+                requested_bytes: NonZeroU64::new(MIB).expect("nz"),
+                scope: String::from("/pool/j-1.scope"),
+            });
+        } else {
+            d.start(1, None, MIB, 10, &short, 1_000);
+        }
+        // Room for the small job too, so only the reserve can stop the big one.
+        let roomier = with_free(888 + big - 14);
+        d.wait_as(2, big, 60_000, &roomier, 2_000, WaitBlockReason::Memory);
+        if adopted {
+            d.torn_down(1);
+        } else {
+            d.finish(1);
+        }
+        assert!(prepared(&d.reply(short.clone(), 3_000), 2));
+    }
 }
 
 #[test]

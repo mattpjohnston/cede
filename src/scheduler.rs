@@ -10,8 +10,9 @@ use core::num::NonZeroU64;
 use crate::{
     ActiveHold, AdmissionAction, Budget, Decision, DiskReading, DiskTarget, EffectiveLimits,
     GroupMemory, HoldState, HostReadings, MAX_QUEUE_BYPASSES, MAX_WAIT_MS, StaticLimits,
-    WaitBlockReason, competing_reserved_bytes, decide_with_hold, effective_cgroup_limits,
-    is_deadline_reached, subtree_reserved_bytes, subtree_used_bytes, target_identity_matches,
+    WaitBlockReason, admission_reserve_bytes, competing_reserved_bytes, decide_with_hold,
+    effective_cgroup_limits, is_deadline_reached, subtree_reserved_bytes, subtree_used_bytes,
+    target_identity_matches,
 };
 
 const NS_PER_MS: u128 = 1_000_000;
@@ -92,6 +93,8 @@ impl QueuedEval {
 pub struct Reserved {
     pub bytes: u64,
     pub used_bytes: u64,
+    /// Host memory that the decision kept free, for the receipt.
+    pub host_reserve_bytes: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunRequest {
@@ -786,7 +789,7 @@ impl SchedulerState {
             if matches!(&self.jobs[&id].phase, JobPhase::Queued(q) if q.cgroup != s.cgroup) {
                 self.end_queued(id, Outcome::Aborted, None, fx);
             } else if !static_limits(s, eff, r.limit_bytes).can_ever_fit(r.requested_bytes) {
-                self.jobs.get_mut(&id).expect("q").reserved = self.cand_info(r, &s.scope_usage).0;
+                self.jobs.get_mut(&id).expect("q").reserved = self.cand_info(r, s).0;
                 self.end_queued(id, Outcome::Deferred(WaitBlockReason::Memory), None, fx);
             }
         }
@@ -1376,6 +1379,8 @@ impl SchedulerState {
             return Vec::new();
         }
         let (a_ids, a_base, a_free, a_avail) = self.ancestor_budget(s, eff, cand);
+        let reserve = admission_reserve_bytes(s.reserve_bytes, running);
+        let a_reserve = admission_reserve_bytes(s.reserve_bytes, a_ids.len());
         let mut out = Vec::with_capacity(self.queue.len());
         let mut any_blk = false;
         for &id in &self.queue {
@@ -1383,7 +1388,7 @@ impl SchedulerState {
             let JobPhase::Queued(qi) = &job.phase else {
                 continue;
             };
-            let (comp, zd) = self.cand_info_at(job.req, &s.scope_usage, base, None);
+            let (comp, zd) = self.cand_info_at(job.req, &s.scope_usage, reserve, base, None);
             let mem = budget_for(s, eff, comp, None).decide(job.req.requested_bytes, true)
                 == Decision::Admit;
             let nested = self.has_reserving_ancestor(job.req);
@@ -1410,10 +1415,11 @@ impl SchedulerState {
                 bypasses: qi.bypasses,
             };
             if !ev.bypass_exempt() {
-                let (ac, _) = self.cand_info_at(job.req, &s.scope_usage, a_base, Some(&a_ids));
+                let (ac, _) =
+                    self.cand_info_at(job.req, &s.scope_usage, a_reserve, a_base, Some(&a_ids));
                 let ab = Budget {
                     available_bytes: a_avail,
-                    reserve_bytes: s.reserve_bytes,
+                    reserve_bytes: ac.host_reserve_bytes,
                     vm_held_bytes: s.vm_held_bytes,
                     cgroup_free_bytes: a_free,
                     shared_free_bytes: None,
@@ -1577,7 +1583,14 @@ impl SchedulerState {
             let base = self.subtree(None, (None, 0), None, Some(&s.scope_usage));
             let running = self.running_count();
             let evals = self.eval_queue(s, ef, base, running, t, Some(id));
-            let (comp, zd) = self.cand_info_at(req, &s.scope_usage, base, None);
+            let limits = static_limits(s, ef, req.limit_bytes);
+            // A request that can never fit is refused against the full reserve.
+            let reserve = if limits.can_ever_fit(req.requested_bytes) {
+                admission_reserve_bytes(s.reserve_bytes, running)
+            } else {
+                s.reserve_bytes
+            };
+            let (comp, zd) = self.cand_info_at(req, &s.scope_usage, reserve, base, None);
             let nested = self.has_reserving_ancestor(req);
             let q_ok = zd
                 || evals.iter().all(|q| {
@@ -1589,7 +1602,7 @@ impl SchedulerState {
             let action = apply_slot_cap(
                 decide_with_hold(
                     budget_for(s, ef, comp, None),
-                    static_limits(s, ef, req.limit_bytes),
+                    limits,
                     req.requested_bytes,
                     s.slot_free,
                     self.job_hold_for(disk, t),
@@ -1736,28 +1749,33 @@ impl SchedulerState {
             fx.push(Effect::ArmTimer(desired));
         }
     }
-    fn cand_info(&self, r: RunRequest, usage: &BTreeMap<JobId, u64>) -> (Reserved, bool) {
-        let base = self.subtree(None, (None, 0), None, Some(usage));
-        self.cand_info_at(r, usage, base, None)
+    fn cand_info(&self, r: RunRequest, s: &Sample) -> (Reserved, bool) {
+        let base = self.subtree(None, (None, 0), None, Some(&s.scope_usage));
+        self.cand_info_at(r, &s.scope_usage, s.reserve_bytes, base, None)
     }
     fn cand_info_at(
         &self,
         r: RunRequest,
         usage: &BTreeMap<JobId, u64>,
+        host_reserve_bytes: u64,
         base: (u128, u128),
         only: Option<&BTreeSet<JobId>>,
     ) -> (Reserved, bool) {
         let req = r.requested_bytes.get();
         let parent = r.parent.filter(|p| only.is_none_or(|set| set.contains(p)));
         if parent.is_none() {
+            let after = base.0.saturating_add(u128::from(req));
             return (
-                reserved_for(base.0, base.0.saturating_add(u128::from(req)), req, base.1),
+                reserved_for(base.0, after, req, base.1, host_reserve_bytes),
                 false,
             );
         }
         // Include the candidate so a parent's own use never credits its share.
         let (after, used) = self.subtree_in(None, (parent, req), None, Some(usage), only);
-        (reserved_for(base.0, after, req, used), after == base.0)
+        (
+            reserved_for(base.0, after, req, used, host_reserve_bytes),
+            after == base.0,
+        )
     }
     fn subtree(
         &self,
@@ -1830,11 +1848,21 @@ fn apply_slot_cap(action: AdmissionAction, slot_free: bool, wait: bool) -> Admis
     action
 }
 
-fn reserved_for(before: u128, after: u128, req: u64, used: u128) -> Reserved {
+fn reserved_for(
+    before: u128,
+    after: u128,
+    req: u64,
+    used: u128,
+    host_reserve_bytes: u64,
+) -> Reserved {
     let bytes = competing_reserved_bytes(before, req, after.saturating_sub(before));
     let rem = after.saturating_sub(u128::from(req)).saturating_sub(used);
     let used_bytes = bytes.saturating_sub(u64::try_from(rem).unwrap_or(u64::MAX));
-    Reserved { bytes, used_bytes }
+    Reserved {
+        bytes,
+        used_bytes,
+        host_reserve_bytes,
+    }
 }
 fn valid_limits(groups: &[GroupMemory]) -> Option<EffectiveLimits> {
     if groups.iter().any(|g| g.max_bytes.is_some()) {
@@ -1854,7 +1882,7 @@ fn static_limits(s: &Sample, eff: EffectiveLimits, limit: Option<NonZeroU64>) ->
 fn budget_for(s: &Sample, eff: EffectiveLimits, comp: Reserved, shared: Option<u64>) -> Budget {
     Budget {
         available_bytes: s.available_bytes,
-        reserve_bytes: s.reserve_bytes,
+        reserve_bytes: comp.host_reserve_bytes,
         vm_held_bytes: s.vm_held_bytes,
         cgroup_free_bytes: eff.free_bytes,
         shared_free_bytes: shared,

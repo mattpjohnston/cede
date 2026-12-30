@@ -1357,6 +1357,63 @@ fn inspect_rejects_invalid_queue_and_timeout_deferrals() {
 }
 
 #[test]
+fn receipts_are_checked_against_the_reserve_they_recorded() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let gib = 1024u64 * 1024 * 1024;
+    let (total, available) = (16 * gib, 8 * gib);
+    let full = cede::host_reserve_bytes(total);
+    // The service caps its work group at RAM minus the full reserve.
+    let work_group_max = total - full;
+    let receipt = |reserve: u64, headroom: u64| {
+        serde_json::json!({
+            "schema": 3, "id": ID, "host": "test-host", "uid": 1000, "service": true,
+            "sampled_at_unix_ms": 1_700_000_005_000u64,
+            "recorded_at_unix_ms": 1_700_000_005_100u64,
+            "requested_bytes": headroom,
+            "memory": {
+                "total_memory_bytes": total,
+                "available_bytes": available,
+                "reserve_bytes": reserve,
+                "ceiling_bytes": work_group_max,
+                "cgroup_free_bytes": work_group_max,
+                "headroom_bytes": headroom,
+                "binding_limit": {"kind": "host_memory", "limit_bytes": available - reserve},
+                "static_limit": {
+                    "kind": "memory_max", "path": "/pool", "limit_bytes": work_group_max
+                },
+                "limits": [{"path": "/pool", "max_bytes": work_group_max, "current_bytes": 0}]
+            },
+            "boundary": {
+                "kind": "inherited_cgroup", "cgroup": "/pool",
+                "covers": ["command", "ordinary_children", "same_cgroup_processes"],
+                "leaves_outside": ["sibling_scopes", "other_cgroups", "external_services"]
+            },
+            "outcome": {"kind": "exited", "code": 0}
+        })
+    };
+    // Receipts from before the lower idle reserve all recorded the full one.
+    for reserve in [full, cede::admission_reserve_bytes(full, 0)] {
+        let headroom = available - reserve;
+        std::fs::write(&file, receipt(reserve, headroom).to_string()).unwrap();
+        let out = run_cede(state.path(), &["inspect", ID, "--json"]);
+        assert!(out.status.success(), "{out:?}");
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["memory"]["reserve_bytes"], reserve);
+        let explain = run_cede(state.path(), &["explain", ID, "--json"]);
+        let parsed: serde_json::Value = serde_json::from_slice(&explain.stdout).unwrap();
+        assert_eq!(parsed["headroom_bytes"], headroom);
+        assert_eq!(parsed["static_limit"]["limit_bytes"], work_group_max);
+
+        std::fs::write(&file, receipt(reserve, headroom - 1).to_string()).unwrap();
+        let out = run_cede(state.path(), &["inspect", ID, "--json"]);
+        assert!(!out.status.success(), "wrong headroom was accepted");
+    }
+}
+
+#[test]
 fn explain_and_inspect_report_host_reserve_refusals() {
     let state = tempdir().unwrap();
     let dir = state.path().join("cede");

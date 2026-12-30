@@ -1067,6 +1067,7 @@ fn observe_live_status(
     let binding_limit = observe_live_service_binding(
         &enforced_limits,
         snap.total_reserved,
+        snap.running_jobs,
         service.runtime.vm_cache(),
     );
     Ok(LiveStatus {

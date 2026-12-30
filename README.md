@@ -91,8 +91,9 @@ receipts within the 2 MiB service reply limit. When Cede shortens the list,
 `omitted_unresolved_receipts` in JSON. The scan caps retained file data at
 4 MiB for unresolved receipts and 4 MiB for recent resolved receipts. On Linux,
 `status` also prints a read-only host memory summary after Cede's workloads and
-includes raw byte counts under `host_memory` in `status --json`. That pass shows Cede service
-jobs, notes that direct runs are counted in the group they run in, lists
+includes raw byte counts under `host_memory` in `status --json`. The reserve in
+it is what the next service job must leave free, or 15% of RAM when no service
+answers. That pass shows Cede service jobs, notes that direct runs are counted in the group they run in, lists
 running libvirt virtual machines under `/machine.slice` with their full size,
 use so far, and held-back memory, rolls other
 groups up by service or scope, and reports files in memory, swap, and
@@ -215,6 +216,14 @@ feasibility. It also lists the processes the boundary covers and those it
 leaves outside. You can still read these values after systemd removes the
 scope.
 
+Cede keeps 15% of RAM free for your other programs. While `cede serve` has no
+running job, it keeps only 5% free when it decides whether the next one fits.
+Waiting would free nothing then, because no Cede job can end and give memory back.
+As soon as one job is starting or running, every further job must leave the full
+15% free. Your other programs have less room while a job that needed this runs.
+The memory guard still watches for stalls. A direct `cede run` always keeps 15%
+free. The receipt records the reserve that Cede used as `memory.reserve_bytes`.
+
 Without `--wait` (or with `--wait 0`), deferred means **not queued**. With
 `--service --wait <duration>` (for example `500ms`, `5s`, or `2m`), Cede queues
 up to 64 feasible requests separately from running jobs until capacity returns,
@@ -228,7 +237,7 @@ most of it now, such as agent sessions, virtual machines or files in `/tmp`.
 limit records `wait.resolution: "deferred"` instead of `"expired"`. Once the
 service scheduler admits a job, Cede does not refuse it if free memory dips
 before launch, though it still checks the scope boundary and fixed limits. The
-reservation, the 15% memory reserve, and the memory guard cover small drops
+reservation, the host memory reserve, and the memory guard cover small drops
 before launch, while direct `cede run` without `--service` still runs the late
 memory check. Cede refuses requests upfront when they exceed the tightest
 `memory.high` throttle, `memory.max` hard limit, or host usable memory even when
