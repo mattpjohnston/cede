@@ -1251,7 +1251,7 @@ fn handle_run(
         args: fields.map(OsStr::to_os_string).collect(),
         env: Some(CallerEnv::from_fd(env)?),
         exit_file: None,
-        keep_output: flags & RUN_FLAG_KEEP_OUTPUT != 0,
+        keep_output: (flags & RUN_FLAG_KEEP_OUTPUT != 0).then_some(caller.identity),
         stdio: Some((input, output, error)),
         limit_bytes,
         wait_ms,

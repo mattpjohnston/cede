@@ -53,7 +53,7 @@ test ! -s notes
 test "$(wc -c <saved)" = 20
 grep -qa 'secret-word' saved
 grep -qa 'to out' saved
-test "$(stat -c %a "cede/$id.out")" = 600
+test "$(stat -c %a "cede/$id.out")" = 400
 if grep -q 'secret-word' "cede/$id.json"; then exit 1; fi
 
 # With 2>&1 the order stays.
@@ -65,14 +65,16 @@ echo 'PASS: a kept output is private, complete and in order'
 
 # The caller and its pipe go away in the middle. The job carries on.
 mkfifo pipe
+rm err
 "${keep[@]}" sh -c 'echo first; touch started; until test -e go; do sleep .02; done; seq 200000; exit 7' >pipe 2>err &
 client=$!
 head -1 pipe >/dev/null
 wait_for test -e started
+wait_for grep -qs '^cede: receipt ' err
 id=$(id_in err)
 "$bin" output "$id" >saved 2>notes
 printf 'first\n' | cmp - saved
-grep -q 'has not seen the job end' notes
+grep -q 'has not ended' notes
 kill -KILL "$client"
 wait "$client" 2>/dev/null || true
 touch go
@@ -106,22 +108,62 @@ for left in 'sleep 60' yes; do
   test "$SECONDS" -lt 20
 done
 
-# Nobody reads the caller's pipe. The command has ended, and a cancel cannot
-# change how.
+# Nobody reads the caller's pipe. The command has ended, and neither a cancel nor a
+# kill of the whole job can change how.
 mkfifo stuck
 exec {hold}<>stuck
 dd if=/dev/zero of=stuck bs=4096 count=1000 oflag=nonblock 2>/dev/null || true
-"${keep[@]}" sh -c 'echo last words; exit 9' >stuck 2>err &
+scope_of() { echo "/sys/fs/cgroup$("$bin" inspect "$1" --json | jq -r .boundary.cgroup)"; }
+for how in cancel kill; do
+  rm err
+  "${keep[@]}" sh -c 'echo last words; exit 9' >stuck 2>err &
+  client=$!
+  wait_for grep -qs '^cede: receipt ' err
+  id=$(id_in err)
+  wait_for test -s "cede/$id.exit"
+  if [[ $how == cancel ]]; then
+    "$bin" cancel "$id" >/dev/null
+  else
+    echo 1 >"$(scope_of "$id")/cgroup.kill"
+  fi
+  rc=0
+  wait "$client" || rc=$?
+  test "$rc" = 9
+  test "$("$bin" output "$id" 2>&1)" = 'last words'
+done
+
+# The client dies while another process still holds its pipe and never reads.
+rm err
+"${keep[@]}" sh -c 'touch held; until test -e go2; do sleep .02; done; seq 100000; exit 5' >stuck 2>err &
 client=$!
-wait_for grep -q '^cede: receipt ' err
+wait_for test -e held
+wait_for grep -qs '^cede: receipt ' err
 id=$(id_in err)
-wait_for test -s "cede/$id.exit"
-"$bin" cancel "$id" >/dev/null
+kill -KILL "$client"
+wait "$client" 2>/dev/null || true
+touch go2
 rc=0
-wait "$client" || rc=$?
+"$bin" wait "$id" --timeout 30s 2>/dev/null || rc=$?
 exec {hold}>&-
-test "$rc" = 9
-test "$("$bin" output "$id")" = 'last words'
+test "$rc" = 5
+"$bin" output "$id" >saved 2>notes
+test ! -s notes
+seq 100000 | cmp - saved
+
+# Killing the whole job at once can lose the end, and Cede says so.
+rm err
+"${keep[@]}" sh -c 'echo before; touch doomed; sleep 60' >/dev/null 2>err &
+client=$!
+wait_for test -e doomed
+wait_for grep -qs '^cede: receipt ' err
+id=$(id_in err)
+saved_line() { "$bin" output "$id" 2>/dev/null | grep -x before >/dev/null; }
+wait_for saved_line
+echo 1 >"$(scope_of "$id")/cgroup.kill"
+wait "$client" || true
+"$bin" output "$id" >saved 2>notes
+grep -qx before saved
+grep -q 'end of the output may be missing' notes
 echo 'PASS: leftover processes and a stuck caller do not lose the result'
 
 # Without the flag nothing is saved, and a command that never started leaves nothing.

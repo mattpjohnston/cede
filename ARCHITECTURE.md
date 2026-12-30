@@ -435,18 +435,18 @@ stdout and stderr are pipes, or one pipe if the caller sends both to the same
 place. The parent writes each piece first to `<id>.out`, mode `0600`, and then to
 the caller. If the caller goes away, only the second step stops.
 
-- The parent records the exit before it copies what is left in the pipes. A caller
-  that does not read can hold up the copy, but a cancel then still reports the
-  command's own exit.
+- A slow reader slows the command, as it does without Cede. Once the client has
+  exited, the parent gives up on a reader that takes nothing for a second.
 - After the command ends, the parent reads at most one more full pipe. A leftover
-  process cannot hold it up.
+  process cannot hold it up. It records the exit first, so a cancel or a guard stop
+  that comes while the caller still reads does not hide the command's own exit.
 - The file keeps its full length, and Cede frees the disk space of the old part with
   `fallocate`. An offset in the file is therefore an offset in the output, and the
   length alone says how much is gone. If the file system cannot free part of a file,
   the job does not start.
-- If a write fails, for example on a full disk, the job goes on without saving. The
-  parent removes the write permission from the file, and `cede output` then says that
-  the rest is missing.
+- Once the file has all the command printed, its mode becomes `0400`. If that never
+  happens, because a write failed or the whole job was killed at once, `cede output`
+  says that the end may be missing. A failed write does not stop the job.
 - Bit 1 of the run flags asks for this. An older service refuses the request.
 
 `cede wait` looks at the job four times a second and changes nothing. A final

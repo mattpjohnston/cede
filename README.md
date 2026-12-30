@@ -344,12 +344,13 @@ lost, `cede wait` says so and exits `1`. It cannot wait for a direct run.
 
 Add `--keep-output` with `--service` to save what a job prints. The caller still
 gets the output as usual. If the caller goes away, the job carries on and its
-output is still saved. Without the flag, a job usually ends the next time it
-prints after its caller has gone.
+output is still saved, unless you also asked for `--stop-on-disconnect`. Without
+`--keep-output`, a job usually ends the next time it prints after its caller has
+gone.
 
 `cede output <id>` prints the saved output to stdout, during the job or after it.
-Stdout and stderr of the job are in one stream there. If something is missing, a
-line on stderr says so. Pick up a job after a crash like this:
+Stdout and stderr of the job are in one stream there. A line on stderr says if the
+start is gone, if the end may be missing, or if the job has not ended. Pick up a job after a crash like this:
 
 ```sh
 cede wait <id>
@@ -362,7 +363,6 @@ cede output <id>
   colours or print in larger blocks.
 - The order of stdout and stderr is exact only if both go to the same place, such as
   with `2>&1`.
-- If the whole job is killed at once, the last moments of output can be missing.
 - Output that a leftover process prints after the command has ended may be lost.
 
 The client and `cede serve` must be the same build for Ctrl-C to remove a

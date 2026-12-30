@@ -5,7 +5,7 @@
 //! length alone says how much is gone.
 use anyhow::{Context, Result};
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
@@ -26,20 +26,17 @@ pub const fn kept_from(len: u64) -> u64 {
     len.saturating_sub(KEPT_BYTES).div_ceil(PIECE_BYTES) * PIECE_BYTES
 }
 
-pub struct Printed {
-    /// Bytes from before the kept part, or that went while this was printing.
+pub struct Saved {
+    pub bytes: Vec<u8>,
+    /// How much output came before these bytes.
     pub dropped: u64,
-    /// Saving failed before the command ended, for example on a full disk.
-    pub cut_short: bool,
+    /// Whether the file has everything the command printed.
+    pub complete: bool,
 }
 
-/// Pass the saved output of a job to `write` until it returns false, because nobody
-/// reads any more. `None` means that there is no saved output.
-pub fn print(
-    state: &Path,
-    id: Uuid,
-    write: impl Fn(&[u8]) -> Result<bool>,
-) -> Result<Option<Printed>> {
+/// What a job has printed until now. `None` means that there is no saved output.
+pub fn read(state: &Path, id: Uuid) -> Result<Option<Saved>> {
+    const FAILED: &str = "Cede cannot read the saved output.";
     let path = output_path(state, id);
     match path.symlink_metadata() {
         Ok(meta) => anyhow::ensure!(
@@ -48,38 +45,32 @@ pub fn print(
             path.display()
         ),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("Cede cannot read the saved output."),
+        Err(error) => return Err(error).context(FAILED),
     }
-    let mut file = File::open(&path).context("Cede cannot read the saved output.")?;
-    let mut printed = Printed {
-        dropped: 0,
-        cut_short: false,
-    };
-    let mut at = 0;
-    let mut buffer = vec![0; 64 * 1024];
+    let mut file = File::open(&path).context(FAILED)?;
     loop {
-        file.seek(SeekFrom::Start(at))?;
-        let count = file.read(&mut buffer)?;
-        // A running job may have dropped this part before or during the read.
-        let from = kept_from(file.metadata()?.len());
-        if from > at {
-            printed.dropped += from - at;
-            at = from;
-            continue;
+        let meta = file.metadata().context(FAILED)?;
+        // The job's parent process takes the write permission away at the end.
+        let complete = meta.permissions().readonly();
+        let from = kept_from(meta.len());
+        file.seek(SeekFrom::Start(from)).context(FAILED)?;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(meta.len() - from)
+            .read_to_end(&mut bytes)
+            .context(FAILED)?;
+        // A running job may have dropped the start of this in the meantime.
+        let dropped = kept_from(file.metadata().context(FAILED)?.len());
+        let gone = usize::try_from(dropped - from)?;
+        if gone == 0 || gone < bytes.len() {
+            bytes.drain(..gone);
+            return Ok(Some(Saved {
+                bytes,
+                dropped,
+                complete,
+            }));
         }
-        if count == 0 || !write(&buffer[..count])? {
-            break;
-        }
-        at += count as u64;
     }
-    printed.cut_short = is_cut_short(&file.metadata()?);
-    Ok(Some(printed))
-}
-
-/// The job's parent process takes away the write permission when it stops saving
-/// too early. That works on a full disk, where a note in a file may not.
-fn is_cut_short(meta: &fs::Metadata) -> bool {
-    meta.permissions().readonly()
 }
 
 #[cfg(test)]

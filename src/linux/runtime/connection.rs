@@ -22,7 +22,7 @@ use cede::scheduler::{
     ClientNotice, ConnId, ExitOutcome, JobId, Outcome as SchedOutcome, SavePhase, ScopeInfo,
 };
 use rustix::{
-    event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
+    event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll},
     process::{Pid, PidfdFlags, pidfd_open},
 };
 use std::{
@@ -86,6 +86,24 @@ impl Drop for PreparingScopeGuard {
             on_drop();
         }
     }
+}
+
+/// Collect the parent's exit if it has ended. Something can kill the parent after it
+/// recorded how the command ended. It keeps its name until this collects it.
+fn collect(
+    parent: &mut Child,
+    pidfd: &OwnedFd,
+    ended: &mut Option<ReceiptOutcome>,
+) -> std::io::Result<Option<ExitStatus>> {
+    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if ended.is_none() && matches!(poll(&mut fds, Some(&now)), Ok(1..)) {
+        *ended = job_exit::exit_from_name(parent.id());
+    }
+    parent.try_wait()
 }
 
 /// How the command ended, from the exit of its parent. A teardown can kill the
@@ -1040,7 +1058,7 @@ pub(super) fn watch_running_job(
             }
         }
         if !exit_sent {
-            match child.try_wait() {
+            match collect(&mut child, child_pidfd, &mut ended) {
                 Ok(Some(status)) => {
                     let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                     report(
@@ -1079,7 +1097,7 @@ pub(super) fn watch_running_job(
             // command that finished by itself before SIGTERM is never marked as
             // stopped on disconnect.
             if !exit_sent {
-                match child.try_wait() {
+                match collect(&mut child, child_pidfd, &mut ended) {
                     Ok(Some(status)) => {
                         let owner_cancelled = cancel_requested.load(Ordering::Acquire);
                         report(

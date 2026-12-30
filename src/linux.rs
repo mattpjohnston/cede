@@ -98,8 +98,9 @@ pub struct LaunchSpec {
     pub env: Option<CallerEnv>,
     // Where a parent process records how the command ended.
     pub exit_file: Option<PathBuf>,
-    // Save the output next to the exit file. Needs that parent process.
-    pub keep_output: bool,
+    // Save the output next to the exit file. Needs that parent process, and the
+    // process ID and start time of the client.
+    pub keep_output: Option<(u32, u64)>,
     pub stdio: Option<(OwnedFd, OwnedFd, OwnedFd)>,
     pub limit_bytes: Option<NonZeroU64>,
     pub wait_ms: u64,
@@ -752,7 +753,7 @@ pub fn run(
         args: rest.to_vec(),
         env: None,
         exit_file: None,
-        keep_output: false,
+        keep_output: None,
         stdio: None,
         limit_bytes,
         wait_ms: 0,

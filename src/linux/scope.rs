@@ -78,8 +78,8 @@ struct ScopeRequestHeader {
     /// Where to record how the command ended. The helper then stays as its parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit_file: Option<Vec<u8>>,
-    #[serde(default)]
-    keep_output: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keep_output: Option<(u32, u64)>,
 }
 
 struct ScopeRequest {
@@ -91,7 +91,7 @@ struct ScopeRequest {
     dir: Option<Vec<u8>>,
     dir_identity: Option<(u64, u64)>,
     exit_file: Option<Vec<u8>>,
-    keep_output: bool,
+    keep_output: Option<(u32, u64)>,
     program: Vec<u8>,
     args: Vec<Vec<u8>>,
 }
@@ -120,8 +120,8 @@ fn encode_scope_request(
         dir_identity: Option<(u64, u64)>,
         #[serde(skip_serializing_if = "Option::is_none")]
         exit_file: Option<&'a [u8]>,
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        keep_output: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        keep_output: Option<(u32, u64)>,
     }
 
     // Encode small metadata as JSON, then raw NUL-delimited Unix byte fields
@@ -618,7 +618,7 @@ pub fn verify_refused_scope(
         args: Vec::new(),
         env: None,
         exit_file: None,
-        keep_output: false,
+        keep_output: None,
         stdio: None,
         limit_bytes: Some(limit_bytes),
         wait_ms: 0,
@@ -1236,7 +1236,7 @@ fn run_command(
     mut command: Command,
     sock: &mut Option<OwnedFd>,
     exit_file: Option<&[u8]>,
-    keep_output: bool,
+    keep_output: Option<(u32, u64)>,
     oom_score_before: Option<i32>,
 ) -> std::io::Result<u8> {
     match exit_file {
@@ -1502,7 +1502,7 @@ mod tests {
                 .collect(),
             env: None,
             exit_file: None,
-            keep_output: false,
+            keep_output: None,
             stdio: None,
             limit_bytes: NonZeroU64::new(32 * 1024 * 1024),
             wait_ms: 0,
@@ -1566,7 +1566,7 @@ mod tests {
             args: empty_args,
             env: None,
             exit_file: None,
-            keep_output: false,
+            keep_output: None,
             stdio: None,
             limit_bytes: None,
             wait_ms: 0,
@@ -1614,7 +1614,7 @@ mod tests {
             has_dir: true,
             dir_identity: None,
             exit_file: None,
-            keep_output: false,
+            keep_output: None,
         })
         .unwrap();
         let mut only_dir = missing_cmd;

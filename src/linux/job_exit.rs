@@ -96,7 +96,7 @@ fn write_exit(path: &Path, outcome: &Outcome) -> Result<()> {
 pub fn run_as_parent(
     mut command: Command,
     exit_file: &Path,
-    keep_output: bool,
+    keep_output: Option<(u32, u64)>,
     oom_score_before: Option<i32>,
     started: impl FnOnce(),
 ) -> io::Result<u8> {
@@ -116,16 +116,15 @@ pub fn run_as_parent(
             early.push((signal, seen));
         }
     }
-    let output_file = keep_output.then(|| exit_file.with_extension(output::EXTENSION));
-    let copies = output_file
-        .as_ref()
-        .map(|path| Copies::start(&mut command, path))
+    let output_file = exit_file.with_extension(output::EXTENSION);
+    let copies = keep_output
+        .map(|client| Copies::start(&mut command, &output_file, client))
         .transpose()
         .map_err(|error| io::Error::other(format!("Cede cannot save the output. {error}")))?;
     let mut child = command.spawn().inspect_err(|_| {
         // Nothing ran, so there is no output to keep.
-        if let Some(path) = &output_file {
-            let _ = fs::remove_file(path);
+        if copies.is_some() {
+            let _ = fs::remove_file(&output_file);
         }
     })?;
     if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {

@@ -10,7 +10,7 @@ Service mode submits commands to `cede serve` over a private Linux Unix socket a
 - `service-caller-escape-refused` refuses a `--service` submission from a sibling bounded scope with exit `1` without starting the command.
 - `service-disconnect-collect` continues running an admitted workload after `SIGKILL` ends the client process and saves the child's exit code `42` once the workload finishes.
 - `service-wait` ends `cede wait --timeout` with exit `124` while the job runs, and returns the job's own exit code once it has ended.
-- `service-keep-output` prints a kept output with `cede output` after its client has gone, and keeps it out of the receipt.
+- `service-keep-output` prints a kept output again with `cede output`, and keeps it out of the receipt. `tests/keep-output.sh` covers a client that goes away.
 - `service-stop-on-disconnect` stops an admitted `--stop-on-disconnect` workload on client `SIGKILL`, releases its reservation, and writes `stopped_on_disconnect: true` without `termination`.
 - `service-stop-on-disconnect-queued` removes a queued `--stop-on-disconnect` request on client `SIGKILL` before it can start and writes `outcome.kind` as `cancelled` with `stopped_on_disconnect: true`.
 
