@@ -368,6 +368,7 @@ fn read_host_meminfo() -> Result<(u64, u64, u64)> {
 pub(super) fn observe_live_service_binding(
     limits: &[GroupLimit],
     active_reserved: Reserved,
+    running_jobs: usize,
     vm_cache: &std::sync::Mutex<host_memory::VmSizeCache>,
 ) -> Option<BindingLimit> {
     let eff = effective_limits(limits)?;
@@ -378,7 +379,7 @@ pub(super) fn observe_live_service_binding(
     let mut mem = Memory {
         total_memory_bytes: Some(total_memory_bytes),
         available_bytes,
-        reserve_bytes,
+        reserve_bytes: cede::admission_reserve_bytes(reserve_bytes, running_jobs),
         inherited_limit: eff.ceiling_bytes,
         cgroup_free_bytes: eff.free_bytes,
         reserved_bytes: 0,
@@ -1138,7 +1139,7 @@ fn supervise_direct(
 
 pub fn status(state: &Path, recent_limit: Option<usize>) -> Result<StatusReport> {
     let mut report = status_without_host_memory(state, recent_limit)?;
-    let mut host_memory = host_memory::read_host_memory(&report.workloads);
+    let mut host_memory = host_memory::read_host_memory(&report.workloads, report.running_jobs);
     host_memory.work_group.clone_from(&report.work_group);
     report.host_memory = Some(host_memory);
     Ok(report)

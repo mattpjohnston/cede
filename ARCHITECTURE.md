@@ -65,7 +65,20 @@ even when builds read it often. Dropping it costs a disk read, not data.
 Cede holds new work while host disk pressure is high. Cede uses the smallest
 remaining allowance across both `memory.max` and `memory.high` on every visible
 group, or the host's available memory after a 15% reserve, whichever is lower.
-The reserve is a starting estimate, not a guarantee. Cede records the binding
+The reserve is a starting estimate, not a guarantee.
+
+While the service has no job that is starting, running or adopted, it keeps a
+third of the reserve, 5% of RAM, when it decides whether one more job fits. No
+Cede job can end and free memory then, so a job that is slightly too big would
+wait until its time runs out. The scheduler applies the rule to one job at a
+time, so two waiting jobs cannot both start in the reserve. The cost is that
+other programs have less room while that job runs. The memory guard still
+compares `MemAvailable` with the full 15%. Direct runs, the work group limit and
+the check whether a request can ever fit also use the full 15%. A receipt's
+`memory.reserve_bytes` is the reserve that its decision used, so Cede can check
+older receipts, which recorded the full one, with the same arithmetic.
+
+Cede records the binding
 limit as `memory_high`, `memory_max`, or `host_memory` in the receipt and shows
 it in text and JSON output.
 
@@ -106,7 +119,7 @@ detached processes and anything Cede cannot read do not count as used, so their
 share stays held back. Once the scheduler admits a service job, the check before
 `exec` verifies the cgroup, enforced limits, caller limits, and fixed ceilings
 without refusing for free memory. The scheduler already holds the reservation,
-leaves 15% of host memory spare, and runs the memory guard for stalls, so a
+leaves part of host memory spare, and runs the memory guard for stalls, so a
 brief drop before launch must not undo admission. Direct `cede run` has no
 scheduler and still rechecks free memory before launch. Each measurement is a
 sample, and processes can start or exit while Cede takes it. Waiting requests
@@ -117,7 +130,7 @@ the group to its limit.
 Without `--wait` (or with `--wait 0`), competing requests that do not fit
 return immediately. With `--service --wait <duration>`, Cede first checks
 whether the request can ever fit the cgroup ceiling and host memory minus the
-15% reserve when idle. Requests that cannot fit even when idle are refused
+full 15% reserve when idle. Requests that cannot fit even when idle are refused
 immediately without queueing. Feasible requests enter an in-service wait queue
 with their request ID and deadline without reserving capacity while waiting.
 When a running workload releases its reservation, a queued workload is

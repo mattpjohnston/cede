@@ -27,7 +27,7 @@ cleanup() {
   cleaning=1
   set +e
   rm -f "$state/launch-hold"
-  touch "$state/disc-race-go" "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/adopt-after-release" "$state/adopt-before-release" "$state/adopt-nonascii-rel" "$state/adopt-mt-rel" "$state/adopt-reused-rel" "$state/adopt-reuse-normal-rel" "$state/adopt-reuse-tid-rel" "$state/adopt-cc-main-rel" "$state/adopt-cc-handler-rel" "$state/adopt-cc-work-rel" "$state/guard-adexit-rel" "$state/td-repeat-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/guard-above-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" "$state/store-final-rel" "$state/peak-adopt-rel" 2>/dev/null || true
+  touch "$state/disc-race-go" "$state/release" "$state/trap-release" "$state/race-release" "$state/four-release" "$state/mr-release" "$state/nc-release" "$state/fin-release" "$state/fin-lock-release" "$state/direct-busy-release" "$state/q-release-a" "$state/qc-release" "$state/qe-release" "$state/ext-release" "$state/fair-r1-release" "$state/qd-release" "$state/sib-release" "$state/cq-release" "$state/use-release" "$state/alone-release" "$state/adopt-after-release" "$state/adopt-before-release" "$state/adopt-nonascii-rel" "$state/adopt-mt-rel" "$state/adopt-reused-rel" "$state/adopt-reuse-normal-rel" "$state/adopt-reuse-tid-rel" "$state/adopt-cc-main-rel" "$state/adopt-cc-handler-rel" "$state/adopt-cc-work-rel" "$state/guard-adexit-rel" "$state/td-repeat-release" "$state/spare-release" "$state/hold-p-release" "$state/hold-child-go" "$state/pause-p-release" "$state/pause-child-go" "$state/ns/run-release" "$state/guard-pr-release" "$state/guard-old-release" "$state/guard-new-release" "$state/guard-kill-rel-1" "$state/guard-kill-rel-2" "$state/guard-km-old-rel" "$state/guard-km-new-rel" "$state/guard-sk-rel-1" "$state/guard-sk-rel-2" "$state/guard-adopt-rel" "$state/guard-adsvc-rel" "$state/guard-addir-rel" "$state/guard-int-rel" "$state/guard-psi-rel" "$state/guard-term-rel" "$state/guard-to-rel" "$state/guard-above-rel" "$state/disc-q-hold-rel" "$state/disc-noflag-rel" "$state/disc-guard-rel" "$state/disc-nest-p-rel" "$state/disc-adopt-rel" "$state/store-hold-rel" "$state/store-final-rel" "$state/peak-adopt-rel" 2>/dev/null || true
   if [[ -n ${to_gpid:-} ]]; then
     kill -CONT "$to_gpid" 2>/dev/null || true
   fi
@@ -2768,7 +2768,7 @@ set_host() {
 set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 export CEDE_TEST_HOST_READINGS="$host_json"
 start
-set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"host_memory":{"available_bytes":10000000000,"total_bytes":100000000000}}'
+set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"host_memory":{"available_bytes":4000000000,"total_bytes":100000000000}}'
 rc=0
 "$bin" run --service --need-mib 4 -- touch "$state/unexpected" 2>hold-lowmem.err || rc=$?
 test "$rc" = 75
@@ -2776,9 +2776,49 @@ test ! -e "$state/unexpected"
 "$bin" inspect "$(awk '/^cede: receipt / {print $3}' hold-lowmem.err)" --json | jq -e '
   .outcome == {kind:"deferred", reason:"memory"}
   and .memory.total_memory_bytes == 100000000000
-  and .memory.available_bytes == 10000000000
+  and .memory.available_bytes == 4000000000
   and .memory.binding_limit.kind == "host_memory"
 ' >/dev/null
+
+# With 20 MiB more than a third of the 15% reserve, a job starts while nothing runs.
+# The next job needs the full reserve, so it waits until the first one ends.
+host_reserve() {
+  "$bin" status --json | jq -e --argjson jobs "$1" --argjson pct "$2" '
+    .running_jobs == $jobs
+    and .host_memory.reserve_bytes == (.host_memory.total_bytes / 100 | floor) * $pct
+  ' >/dev/null
+}
+set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"host_memory":{"available_bytes":5020971520,"total_bytes":100000000000}}'
+host_reserve 0 5
+"$bin" run --service --need-mib 16 -- sh -c "
+  touch '$state/spare-ready'
+  while ! test -f '$state/spare-release'; do sleep .01; done
+" 2>spare-first.err &
+r1=$!
+wait_for test -e "$state/spare-ready"
+host_reserve 1 15
+"$bin" run --service --need-mib 4 --wait 20s -- touch "$state/spare-second-ran" 2>spare-second.err &
+r2=$!
+wait_for grep -q '^cede: queued ' spare-second.err
+grep -F 'The binding limit is host memory' spare-second.err >/dev/null
+spare_second_id=$(awk '/^cede: receipt / {print $3}' spare-second.err)
+"$bin" explain "$spare_second_id" --json | jq -e '.state == "queued" and .headroom_bytes == 0' >/dev/null
+test ! -e "$state/spare-second-ran"
+touch "$state/spare-release"
+wait "$r1"
+r1=''
+wait "$r2"
+r2=''
+test -e "$state/spare-second-ran"
+for id in "$(awk '/^cede: receipt / {print $3}' spare-first.err)" "$spare_second_id"; do
+  "$bin" inspect "$id" --json | jq -e '
+    .outcome == {kind:"exited", code:0}
+    and .memory.reserve_bytes == 5000000000
+    and .memory.headroom_bytes == 20971520
+  ' >/dev/null
+done
+echo 'PASS: a job started in part of the host reserve only while nothing else ran'
+
 set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 "$bin" run --service --need-mib 4 -- true 2>hold-okmem.err
 "$bin" inspect "$(awk '/^cede: receipt / {print $3}' hold-okmem.err)" --json | jq -e '
@@ -4934,7 +4974,8 @@ kill_owner
 echo 'PASS: service jobs keep temporary files on disk when /tmp is in memory'
 
 # Service --wait queues a job that fits MemAvailable when a VM holds back memory,
-# explains why, and promotes it once the VM stops.
+# explains why, and promotes it once the VM stops. Nothing else runs, so Cede keeps
+# 10 MiB free. The job has 110 MiB without the VM and 56 MiB with it.
 vm_fake="$state/svc-vm-fake"
 vm_scope="$vm_fake/sys/fs/cgroup/machine.slice/machine-qemu-1-win.scope"
 mkdir -p "$vm_fake/proc/self" "$vm_fake/proc/7702" "$vm_scope/libvirt/emulator"
@@ -4948,7 +4989,7 @@ printf '%s\0' /usr/bin/qemu-system-x86_64 -m 64M >"$vm_fake/proc/7702/cmdline"
 owner=$!
 wait_for grep -q 'ready' owner.log
 rm -f vm-wait.err vm-wait.ran
-"$bin" run --service --need-mib 50 --wait 5s -- touch "$state/vm-wait.ran" 2>vm-wait.err &
+"$bin" run --service --need-mib 60 --wait 5s -- touch "$state/vm-wait.ran" 2>vm-wait.err &
 client=$!
 wait_for grep -q '^cede: queued ' vm-wait.err
 grep -F 'A running virtual machine may still use 54 MiB' vm-wait.err >/dev/null
@@ -4959,7 +5000,7 @@ test ! -e "$state/vm-wait.ran"
 # Service caches VM size by name and inode so removing cmdline keeps holding 54 MiB.
 rm -f "$vm_fake/proc/7702/cmdline"
 rc=0
-"$bin" run --service --need-mib 50 -- true 2>vm-cached.err || rc=$?
+"$bin" run --service --need-mib 60 -- true 2>vm-cached.err || rc=$?
 test "$rc" = 75
 grep -F 'A running virtual machine may still use 54 MiB' vm-cached.err >/dev/null
 rm -rf "$vm_scope"
@@ -4975,7 +5016,7 @@ printf '7702\n' >"$vm_scope/libvirt/emulator/cgroup.procs"
 grep -F 'Cede could not count virtual machine win.' vm-miss.err >/dev/null
 printf '%s\0' /usr/bin/qemu-system-x86_64 -m 64M >"$vm_fake/proc/7702/cmdline"
 rc=0
-"$bin" run --service --need-mib 50 -- true 2>vm-retry.err || rc=$?
+"$bin" run --service --need-mib 60 -- true 2>vm-retry.err || rc=$?
 test "$rc" = 75
 wait_for service_idle
 kill_owner

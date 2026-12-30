@@ -2,11 +2,11 @@ use cede::{
     ActiveHold, AdmissionAction, Budget, DISK_FLOOR_BYTES, Decision, DiskSpace, DiskTarget,
     GroupMemory, HeadroomBound, HoldState, HostReadings, IO_HOLD_BPS, IO_RESUME_BPS, MAX_WAIT_MS,
     MEM_HOLD_BPS, MEM_RESUME_BPS, MemoryLimitKind, PauseReading, StaticBound, StaticLimits,
-    WaitBlockReason, competing_reserved_bytes, constant_time_eq, decide_with_hold,
-    decide_with_wait, effective_cgroup_limits, is_deadline_reached, is_same_or_descendant,
-    is_same_or_descendant_limit, is_valid_cgroup_path, is_valid_limit_path, next_pressure_hold,
-    parse_duration_ms, preserves_all_limits, subtree_reserved_bytes, subtree_used_bytes,
-    target_identity_matches,
+    WaitBlockReason, admission_reserve_bytes, competing_reserved_bytes, constant_time_eq,
+    decide_with_hold, decide_with_wait, effective_cgroup_limits, host_reserve_bytes,
+    is_deadline_reached, is_same_or_descendant, is_same_or_descendant_limit, is_valid_cgroup_path,
+    is_valid_limit_path, next_pressure_hold, parse_duration_ms, preserves_all_limits,
+    subtree_reserved_bytes, subtree_used_bytes, target_identity_matches,
 };
 use std::num::NonZeroU64;
 
@@ -249,6 +249,19 @@ fn check_wait_policy_state(
             }
             (true, Decision::Admit, true) => assert_eq!(action, AdmissionAction::Admit),
             (true, Decision::Busy, _) => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn only_the_first_job_may_use_part_of_the_host_reserve() {
+    let gib = 1024u64 * 1024 * 1024;
+    for total in [0, 99, 16 * gib, 33_554_432_001, u64::MAX] {
+        let full = host_reserve_bytes(total);
+        assert_eq!(full, total / 100 * 15);
+        assert_eq!(admission_reserve_bytes(full, 0), total / 100 * 5);
+        for running in [1, 2, usize::MAX] {
+            assert_eq!(admission_reserve_bytes(full, running), full);
         }
     }
 }

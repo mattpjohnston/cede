@@ -97,6 +97,8 @@ pub(super) fn sample_reading(
     let boundary =
         Boundary::inherited_with_requested_limit(sample.cgroup.clone(), leaf_limited, limit_bytes);
     let mut memory = sample.memory.clone();
+    // Record the reserve that this decision used, not the one from the sample.
+    memory.reserve_bytes = reserved.host_reserve_bytes;
     memory.apply_reservation(to_receipt_reserved(reserved), Some(&boundary));
     JobReading {
         memory,

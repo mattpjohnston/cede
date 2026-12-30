@@ -326,6 +326,22 @@ pub const fn host_reserve_bytes(total_memory_bytes: u64) -> u64 {
     total_memory_bytes / 100 * HOST_RESERVE_PCT
 }
 
+/// Part of the host reserve kept while no service job runs.
+const IDLE_RESERVE_DIVISOR: u64 = 3;
+
+/// Host memory to keep free when the service decides if one more job fits.
+///
+/// Waiting frees nothing when no service job runs, so the first job may use most
+/// of the reserve. Every further job must leave all of it free.
+#[must_use]
+pub const fn admission_reserve_bytes(host_reserve_bytes: u64, running_jobs: usize) -> u64 {
+    if running_jobs == 0 {
+        host_reserve_bytes / IDLE_RESERVE_DIVISOR
+    } else {
+        host_reserve_bytes
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiskSpace {
     pub available_bytes: u64,
