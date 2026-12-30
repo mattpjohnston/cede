@@ -78,6 +78,8 @@ struct ScopeRequestHeader {
     /// Where to record how the command ended. The helper then stays as its parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit_file: Option<Vec<u8>>,
+    #[serde(default)]
+    keep_output: bool,
 }
 
 struct ScopeRequest {
@@ -89,6 +91,7 @@ struct ScopeRequest {
     dir: Option<Vec<u8>>,
     dir_identity: Option<(u64, u64)>,
     exit_file: Option<Vec<u8>>,
+    keep_output: bool,
     program: Vec<u8>,
     args: Vec<Vec<u8>>,
 }
@@ -117,6 +120,8 @@ fn encode_scope_request(
         dir_identity: Option<(u64, u64)>,
         #[serde(skip_serializing_if = "Option::is_none")]
         exit_file: Option<&'a [u8]>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        keep_output: bool,
     }
 
     // Encode small metadata as JSON, then raw NUL-delimited Unix byte fields
@@ -131,6 +136,7 @@ fn encode_scope_request(
         has_dir: spec.dir.is_some(),
         dir_identity: spec.dir_pin.as_ref().map(|p| (p.dev, p.ino)),
         exit_file: spec.exit_file.as_ref().map(|p| p.as_os_str().as_bytes()),
+        keep_output: spec.keep_output,
     };
     let mut packet = serde_json::to_vec(&header)?;
     ensure!(
@@ -202,6 +208,7 @@ fn decode_scope_request(packet: &[u8]) -> Result<ScopeRequest> {
         dir,
         dir_identity: header.dir_identity,
         exit_file: header.exit_file,
+        keep_output: header.keep_output,
         program,
         args,
     })
@@ -611,6 +618,7 @@ pub fn verify_refused_scope(
         args: Vec::new(),
         env: None,
         exit_file: None,
+        keep_output: false,
         stdio: None,
         limit_bytes: Some(limit_bytes),
         wait_ms: 0,
@@ -1228,12 +1236,14 @@ fn run_command(
     mut command: Command,
     sock: &mut Option<OwnedFd>,
     exit_file: Option<&[u8]>,
+    keep_output: bool,
     oom_score_before: Option<i32>,
 ) -> std::io::Result<u8> {
     match exit_file {
         Some(path) => job_exit::run_as_parent(
             command,
             Path::new(OsStr::from_bytes(path)),
+            keep_output,
             oom_score_before,
             || drop(sock.take()),
         ),
@@ -1410,6 +1420,7 @@ fn start_command(sock: OwnedFd, req: &ScopeRequest, env: Option<CallerEnv>) -> R
             command,
             &mut sock,
             req.exit_file.as_deref(),
+            req.keep_output,
             raised.ok().flatten(),
         )
         .map_err(Into::into)
@@ -1491,6 +1502,7 @@ mod tests {
                 .collect(),
             env: None,
             exit_file: None,
+            keep_output: false,
             stdio: None,
             limit_bytes: NonZeroU64::new(32 * 1024 * 1024),
             wait_ms: 0,
@@ -1554,6 +1566,7 @@ mod tests {
             args: empty_args,
             env: None,
             exit_file: None,
+            keep_output: false,
             stdio: None,
             limit_bytes: None,
             wait_ms: 0,
@@ -1601,6 +1614,7 @@ mod tests {
             has_dir: true,
             dir_identity: None,
             exit_file: None,
+            keep_output: false,
         })
         .unwrap();
         let mut only_dir = missing_cmd;

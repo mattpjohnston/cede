@@ -74,6 +74,7 @@ const RUN_FDS: usize = 4;
 const VERSION_CONTROL: u8 = 6;
 const VERSION_RUN: u8 = 9;
 const RUN_FLAG_STOP_ON_DISCONNECT: u8 = 1 << 0;
+const RUN_FLAG_KEEP_OUTPUT: u8 = 1 << 1;
 const UNSUPPORTED_VERSION_PREFIX: &str = "The service request version is unsupported.";
 const CONTROL_SLOTS: usize = 8;
 const EXTRA_RUN_HANDLERS: usize = 8;
@@ -270,6 +271,7 @@ pub fn submit(
     limit_bytes: Option<NonZeroU64>,
     wait_ms: u64,
     stop_on_disconnect: bool,
+    keep_output: bool,
     args: &[OsString],
 ) -> Result<u8> {
     let client = Arc::new(pre_delivery(socket())?);
@@ -295,7 +297,8 @@ pub fn submit(
     let env = pre_delivery(CallerEnv::capture())?;
     let cwd = pre_delivery(std::env::current_dir())?;
     // Unix paths and arguments can contain non-UTF-8 bytes, but never NUL.
-    let flags = u8::from(stop_on_disconnect) * RUN_FLAG_STOP_ON_DISCONNECT;
+    let flags = (u8::from(stop_on_disconnect) * RUN_FLAG_STOP_ON_DISCONNECT)
+        | (u8::from(keep_output) * RUN_FLAG_KEEP_OUTPUT);
     let mut packet = vec![VERSION_RUN, flags];
     packet.extend_from_slice(&bytes.get().to_be_bytes());
     packet.extend_from_slice(&limit_bytes.map_or(0, NonZeroU64::get).to_be_bytes());
@@ -1189,7 +1192,7 @@ fn handle_run(
         .split_first()
         .context("The service request is missing run flags.")?;
     ensure!(
-        flags & !RUN_FLAG_STOP_ON_DISCONNECT == 0,
+        flags & !(RUN_FLAG_STOP_ON_DISCONNECT | RUN_FLAG_KEEP_OUTPUT) == 0,
         "The service request contains unsupported flags. Nothing started."
     );
     let stop_on_disconnect = flags & RUN_FLAG_STOP_ON_DISCONNECT != 0;
@@ -1248,6 +1251,7 @@ fn handle_run(
         args: fields.map(OsStr::to_os_string).collect(),
         env: Some(CallerEnv::from_fd(env)?),
         exit_file: None,
+        keep_output: flags & RUN_FLAG_KEEP_OUTPUT != 0,
         stdio: Some((input, output, error)),
         limit_bytes,
         wait_ms,

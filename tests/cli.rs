@@ -593,6 +593,29 @@ fn write_offline_receipt(
 }
 
 #[test]
+fn output_says_when_saving_stopped_early_or_never_happened() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let ended = serde_json::json!({"kind": "exited", "code": 0});
+    write_offline_receipt(&dir, ID, 1_700_000_000_000, 1024, &ended);
+    let out = run_cede(state.path(), &["output", ID]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--keep-output"));
+
+    let file = dir.join(format!("{ID}.out"));
+    std::fs::write(&file, b"half\xff").unwrap();
+    let mut mode = file.metadata().unwrap().permissions();
+    mode.set_readonly(true);
+    std::fs::set_permissions(&file, mode).unwrap();
+    let out = run_cede(state.path(), &["output", ID]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, b"half\xff");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not save the rest"));
+}
+
+#[test]
 fn status_reports_real_timestamp_when_stopped_and_empty() {
     let state = tempdir().unwrap();
 
