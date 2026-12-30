@@ -322,6 +322,15 @@ impl InspectOutput {
         Self::build(receipt, Some(live), false)
     }
 
+    /// Whether nothing of the job can still run.
+    pub const fn has_ended(&self) -> bool {
+        self.view.facts.confirmed_not_running
+            || !matches!(
+                self.receipt.outcome,
+                Outcome::Uncollected | Outcome::Queued { .. }
+            )
+    }
+
     /// Only how the job ended, for stderr.
     #[cfg(target_os = "linux")]
     pub fn end_notice(&self) -> String {

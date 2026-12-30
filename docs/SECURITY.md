@@ -39,6 +39,10 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
   environment, including its search path and any credentials in it. Cede passes
   that environment in memory and does not save it. Like any process environment,
   other processes in your account can read it while the request waits or runs.
+- Kept output. `cede run --service --keep-output` saves what a command prints, which
+  can include secrets. It is off by default. The file has mode `0600` or `0400` inside the mode
+  `0700` state directory, and other processes in your account can read it. Cede deletes
+  it together with the job's receipt and never copies it into the receipt.
 - Memory-limit enforcement. Cede refuses to start a command when it cannot
   verify a finite `memory.max` hard limit or preserved ancestor ceilings. That
   covers the finite memory limits on the client's own cgroups, not its CPU, I/O,

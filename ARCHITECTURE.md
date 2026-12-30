@@ -423,11 +423,31 @@ the receipt and removes the file. The file matters only if the service has gone.
   reads the result there and does not blame the stop. `cgroup.kill` ends both at once, and then the result can be lost.
 - Its `oom_score_adj` returns to the value it had before the job, so when memory
   runs out Linux ends the command first.
-- It holds none of the caller's streams and stays in `/`.
+- It holds none of the caller's streams, except to pass on kept output, and stays
+  in `/`.
 - Cede does not sync the file. A power cut can leave it empty, which counts as lost.
 - The memory guard pauses it with the rest of the job. If something kills the
   command during a pause, Cede sees that when the job resumes.
 - Direct runs have no such parent. The `cede run` client collects their exit.
+
+With `--keep-output`, this parent also reads what the command prints. The command's
+stdout and stderr are pipes, or one pipe if the caller sends both to the same
+place. The parent writes each piece first to `<id>.out`, mode `0600`, and then to
+the caller. If the caller goes away, only the second step stops.
+
+- A slow reader slows the command, as it does without Cede. Once the client has
+  exited, the parent gives up on a reader that takes nothing for a second.
+- After the command ends, the parent reads at most one more full pipe. A leftover
+  process cannot hold it up. It records the exit first, so a cancel or a guard stop
+  that comes while the caller still reads does not hide the command's own exit.
+- The file keeps its full length, and Cede frees the disk space of the old part with
+  `fallocate`. An offset in the file is therefore an offset in the output, and the
+  length alone says how much is gone. If the file system cannot free part of a file,
+  the job does not start.
+- Once the file has all the command printed, its mode becomes `0400`. If that never
+  happens, because a write failed or the whole job was killed at once, `cede output`
+  says that the end may be missing. A failed write does not stop the job.
+- Bit 1 of the run flags asks for this. An older service refuses the request.
 
 `cede wait` looks at the job four times a second and changes nothing. A final
 receipt ends the wait. While the job's scope has a live process, the job is

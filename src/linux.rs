@@ -4,6 +4,7 @@ pub mod guard_proc;
 pub mod host;
 mod host_memory;
 mod job_exit;
+mod keep_output;
 mod process;
 mod runtime;
 pub mod scope;
@@ -14,6 +15,7 @@ mod work_group;
 pub mod workload;
 
 use crate::{
+    output::output_path,
     receipt::{
         BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, HoldRecord, MAX_RECEIPT_BYTES,
         MAX_RECEIPTS, MAX_STATUS_UNRESOLVED, Memory, NonRegularReceipt, Outcome, PAUSE_FILE,
@@ -96,6 +98,9 @@ pub struct LaunchSpec {
     pub env: Option<CallerEnv>,
     // Where a parent process records how the command ended.
     pub exit_file: Option<PathBuf>,
+    // Save the output next to the exit file. Needs that parent process, and the
+    // process ID and start time of the client.
+    pub keep_output: Option<(u32, u64)>,
     pub stdio: Option<(OwnedFd, OwnedFd, OwnedFd)>,
     pub limit_bytes: Option<NonZeroU64>,
     pub wait_ms: u64,
@@ -586,6 +591,7 @@ fn save_locked(directory: &File, state: &Path, receipt: &Receipt) -> Result<()> 
             match read_receipt_file_if_present(&path, id) {
                 Ok(Some(old)) if !matches!(old.outcome, Outcome::Uncollected) => {
                     fs::remove_file(path)?;
+                    let _ = fs::remove_file(output_path(state, id));
                     remaining -= 1;
                 }
                 Ok(Some(_)) => {}
@@ -747,6 +753,7 @@ pub fn run(
         args: rest.to_vec(),
         env: None,
         exit_file: None,
+        keep_output: None,
         stdio: None,
         limit_bytes,
         wait_ms: 0,

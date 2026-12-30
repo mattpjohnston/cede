@@ -44,6 +44,7 @@ receipts from a fresh terminal with `cede status --recent`:
 ./target/debug/cede inspect <id>
 ./target/debug/cede explain <id>
 ./target/debug/cede wait <id>
+./target/debug/cede output <id>
 ./target/debug/cede cancel <id>
 ./target/debug/cede pause
 ./target/debug/cede resume
@@ -52,7 +53,7 @@ receipts from a fresh terminal with `cede status --recent`:
 You can shorten `<id>` to its first 8 or more characters. If several jobs match,
 Cede lists them and stops.
 
-Add `--json` to any of those commands for machine-readable output. When a
+Add `--json` to any of those commands except `cede output` for machine-readable output. When a
 command with `--json` fails with an error before producing its report (for
 example a missing or invalid receipt, a bad state directory, or an unreachable
 service on `cancel`), Cede writes `{"ok":false,"error":"..."}` to stdout
@@ -340,6 +341,29 @@ stderr says how the job ended, which tells a job's own exit 1, 75 or 124 from
 Cede's. With `--json`, stdout has the same report as `cede inspect --json`
 instead, or `"ok": false` with an error if the time ran out. If the result is
 lost, `cede wait` says so and exits `1`. It cannot wait for a direct run.
+
+Add `--keep-output` with `--service` to save what a job prints. The caller still
+gets the output as usual. If the caller goes away, the job carries on and its
+output is still saved, unless you also asked for `--stop-on-disconnect`. Without
+`--keep-output`, a job usually ends the next time it prints after its caller has
+gone.
+
+`cede output <id>` prints the saved output to stdout, during the job or after it.
+Stdout and stderr of the job are in one stream there. A line on stderr says if the
+start is gone, if the end may be missing, or if Cede has not seen the job end. Pick up a job after a crash like this:
+
+```sh
+cede wait <id>
+cede output <id>
+```
+
+- Cede keeps the last 7 to 8 MiB of each job. The file is private to you, and Cede
+  deletes it together with the receipt.
+- The command prints to a pipe, not to your terminal. Some programs then leave out
+  colours or print in larger blocks.
+- The order of stdout and stderr is exact only if both go to the same place, such as
+  with `2>&1`.
+- Output that a leftover process prints after the command has ended may be lost.
 
 The client and `cede serve` must be the same build for Ctrl-C to remove a
 waiting job, and for the last line that explains a command's own exit 75. After

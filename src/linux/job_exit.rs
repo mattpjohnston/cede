@@ -2,8 +2,8 @@
 //!
 //! The service collects the exit of this parent as it would the command's own. If
 //! the service has gone by then, the file written here still says how it ended.
-use super::{process::signal_ignored, scope::write_oom_score_adj};
-use crate::receipt::Outcome;
+use super::{keep_output::Copies, process::signal_ignored, scope::write_oom_score_adj};
+use crate::{output, receipt::Outcome};
 use anyhow::Result;
 use rustix::{
     fs::OFlags,
@@ -96,6 +96,7 @@ fn write_exit(path: &Path, outcome: &Outcome) -> Result<()> {
 pub fn run_as_parent(
     mut command: Command,
     exit_file: &Path,
+    keep_output: Option<(u32, u64)>,
     oom_score_before: Option<i32>,
     started: impl FnOnce(),
 ) -> io::Result<u8> {
@@ -115,7 +116,17 @@ pub fn run_as_parent(
             early.push((signal, seen));
         }
     }
-    let mut child = command.spawn()?;
+    let output_file = exit_file.with_extension(output::EXTENSION);
+    let copies = keep_output
+        .map(|client| Copies::start(&mut command, &output_file, client))
+        .transpose()
+        .map_err(|error| io::Error::other(format!("Cede cannot save the output. {error}")))?;
+    let mut child = command.spawn().inspect_err(|_| {
+        // Nothing ran, so there is no output to keep.
+        if copies.is_some() {
+            let _ = fs::remove_file(&output_file);
+        }
+    })?;
     if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
         // Pass on what came before the command existed.
         for (signal, seen) in early {
@@ -124,7 +135,7 @@ pub fn run_as_parent(
             }
         }
     }
-    // Frees the copy of the caller's environment.
+    // Frees the copy of the caller's environment, and this end of the output pipes.
     drop(command);
     let_go_of_caller();
     // When memory runs out, Linux should end the command first.
@@ -150,6 +161,10 @@ pub fn run_as_parent(
     if let Some(outcome) = outcome {
         let _ = write_exit(exit_file, &outcome);
     }
+    // A slow caller can hold this up, so the exit is on record first.
+    if let Some(copies) = copies {
+        copies.finish();
+    }
     if let Some(code) = status.code() {
         return Ok(u8::try_from(code).unwrap_or(u8::MAX));
     }
@@ -162,7 +177,8 @@ pub fn run_as_parent(
     Ok(u8::try_from(128 + signal).unwrap_or(u8::MAX))
 }
 
-/// Only the command should hold the caller's streams and the working directory.
+/// Only the command should hold the caller's streams and the working directory. To
+/// keep the output, `Copies` has its own handles for stdout and stderr.
 fn let_go_of_caller() {
     if let Ok(null) = File::options().read(true).write(true).open("/dev/null") {
         let _ = dup2_stdin(&null);

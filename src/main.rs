@@ -3,11 +3,12 @@
 mod ids;
 #[cfg(target_os = "linux")]
 mod linux;
+mod output;
 mod receipt;
 mod view;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use ids::JobId;
 use receipt::Receipt;
 use std::{
@@ -62,6 +63,11 @@ mod stdout {
             None => writeln!(out, "{value}"),
         };
         finish(result.and_then(|()| out.flush()))
+    }
+
+    pub(super) fn write_bytes(bytes: &[u8]) -> Result<()> {
+        let mut out = io::stdout().lock();
+        finish(out.write_all(bytes).and_then(|()| out.flush()))
     }
 
     pub(super) fn write_json_error(message: &str) {
@@ -121,6 +127,31 @@ struct Cli {
     action: Action,
 }
 
+#[derive(Args)]
+struct RunArgs {
+    /// Estimate how much memory the command needs in MiB. This sets no limit.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    need_mib: u64,
+    /// Create and verify a Linux systemd memory scope with this limit in MiB.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    limit_mib: Option<u64>,
+    /// Let a running Cede service collect the exit even if this client disconnects.
+    /// Ctrl-C removes a waiting job. Once the job starts, Ctrl-C only disconnects.
+    #[arg(long)]
+    service: bool,
+    /// Stop the job or remove it from the queue if this client disconnects. Requires --service.
+    #[arg(long)]
+    stop_on_disconnect: bool,
+    /// Save what the command prints, for cede output. Keeps the last 7 to 8 MiB. Requires --service.
+    #[arg(long)]
+    keep_output: bool,
+    /// Wait up to this duration for capacity before deferring (for example 0, 500ms, 5s, 2m).
+    #[arg(long, value_name = "DURATION", value_parser = parse_wait_ms)]
+    wait: Option<u64>,
+    #[arg(last = true, required = true, num_args=1..)]
+    command: Vec<OsString>,
+}
+
 #[derive(Subcommand)]
 enum Action {
     /// Run commands for clients in any of your sessions, inside this service's memory budget.
@@ -157,26 +188,7 @@ enum Action {
         recent: Option<u64>,
     },
     /// Run a command if it fits in the Linux memory budget.
-    Run {
-        /// Estimate how much memory the command needs in MiB. This sets no limit.
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-        need_mib: u64,
-        /// Create and verify a Linux systemd memory scope with this limit in MiB.
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-        limit_mib: Option<u64>,
-        /// Let a running Cede service collect the exit even if this client disconnects.
-        /// Ctrl-C removes a waiting job. Once the job starts, Ctrl-C only disconnects.
-        #[arg(long)]
-        service: bool,
-        /// Stop the job or remove it from the queue if this client disconnects. Requires --service.
-        #[arg(long)]
-        stop_on_disconnect: bool,
-        /// Wait up to this duration for capacity before deferring (for example 0, 500ms, 5s, 2m).
-        #[arg(long, value_name = "DURATION", value_parser = parse_wait_ms)]
-        wait: Option<u64>,
-        #[arg(last = true, required = true, num_args=1..)]
-        command: Vec<OsString>,
-    },
+    Run(RunArgs),
     /// Inspect a saved receipt and live status if the service is reachable.
     Inspect {
         /// Job ID, or at least its first 8 characters.
@@ -202,6 +214,13 @@ enum Action {
         /// Stop waiting after this long and exit 124 (for example 0, 30s, 10m).
         #[arg(long, value_name = "DURATION", value_parser = parse_wait_ms)]
         timeout: Option<u64>,
+    },
+    /// Print what a job started with --keep-output has printed so far.
+    ///
+    /// Stdout and stderr of the job both go to stdout.
+    Output {
+        /// Job ID, or at least its first 8 characters.
+        id: JobId,
     },
     /// Ask the live service to stop a running job or remove a waiting one.
     Cancel {
@@ -360,6 +379,36 @@ fn execute_wait(state: &Path, id: &JobId, timeout_ms: Option<u64>, json: bool) -
     }
 }
 
+fn execute_output(state: &Path, id: &JobId) -> Result<u8> {
+    let id = id.resolve(state)?;
+    // Ask first. If the job has ended by now, its output is complete.
+    let job = load_inspect(state, id)?;
+    let say = |message: &str| stderr::write_line(format_args!("cede: {message}"));
+    let Some(saved) = output::read(state, id)? else {
+        anyhow::bail!(
+            "Cede has no saved output for this job. It saves output only for a job started with --keep-output, and only once the command starts."
+        );
+    };
+    stdout::write_bytes(&saved.bytes)?;
+    if saved.dropped > 0 {
+        say(&format!(
+            "The first {} bytes are gone. Cede keeps the last 7 to 8 MiB.",
+            saved.dropped
+        ));
+    }
+    if saved.complete {
+        return Ok(0);
+    }
+    if job.has_ended() {
+        say(
+            "The end of the output may be missing. Cede could not save it, for example because the disk was full or the whole job was killed at once.",
+        );
+    } else {
+        say("Cede has not seen the job end, so there may be more output later.");
+    }
+    Ok(0)
+}
+
 fn execute_guard() -> Result<u8> {
     #[cfg(target_os = "linux")]
     {
@@ -454,6 +503,7 @@ fn execute(json_out: &mut bool) -> Result<u8> {
             Ok(0)
         }
         Action::Wait { id, json, timeout } => execute_wait(&state, &id, timeout, json),
+        Action::Output { id } => execute_output(&state, &id),
         Action::Cancel {
             id,
             json,
@@ -464,22 +514,7 @@ fn execute(json_out: &mut bool) -> Result<u8> {
             max_running,
             max_memory_mib,
         } => execute_serve(&state, max_running, max_memory_mib),
-        Action::Run {
-            need_mib,
-            limit_mib,
-            command,
-            service,
-            stop_on_disconnect,
-            wait,
-        } => execute_run(
-            &state,
-            need_mib,
-            limit_mib,
-            &command,
-            service,
-            stop_on_disconnect,
-            wait.unwrap_or(0),
-        ),
+        Action::Run(args) => execute_run(&state, &args),
         Action::Pause { json } => execute_pause(&state, true, json),
         Action::Resume { json } => execute_pause(&state, false, json),
         Action::EnterScope => {
@@ -494,15 +529,17 @@ fn execute(json_out: &mut bool) -> Result<u8> {
     }
 }
 
-fn execute_run(
-    state: &Path,
-    need_mib: u64,
-    limit_mib: Option<u64>,
-    command: &[OsString],
-    service: bool,
-    stop_on_disconnect: bool,
-    wait_ms: u64,
-) -> Result<u8> {
+fn execute_run(state: &Path, args: &RunArgs) -> Result<u8> {
+    let &RunArgs {
+        need_mib,
+        limit_mib,
+        service,
+        stop_on_disconnect,
+        keep_output,
+        wait,
+        ref command,
+    } = args;
+    let wait_ms = wait.unwrap_or(0);
     if wait_ms > 0 && !service {
         stderr::write_line(format_args!(
             "cede: Waiting for capacity requires --service. Nothing started."
@@ -512,6 +549,12 @@ fn execute_run(
     if stop_on_disconnect && !service {
         stderr::write_line(format_args!(
             "cede: Stopping on disconnect requires --service. Nothing started."
+        ));
+        return Ok(2);
+    }
+    if keep_output && !service {
+        stderr::write_line(format_args!(
+            "cede: Keeping the output requires --service. Nothing started."
         ));
         return Ok(2);
     }
@@ -536,6 +579,7 @@ fn execute_run(
                 limit_bytes,
                 wait_ms,
                 stop_on_disconnect,
+                keep_output,
                 command,
             )
         } else {
@@ -556,6 +600,7 @@ fn execute_run(
             command,
             service,
             stop_on_disconnect,
+            keep_output,
             wait_ms,
         );
         anyhow::bail!("Cede needs Linux and a bounded cgroup v2 to run commands. Nothing started.")
