@@ -3475,7 +3475,10 @@ fn hold_receipts_validate_and_render_across_views() {
             "working directory filesystem",
         ),
         (r#"{"kind":"pacing"}"#, "two seconds apart"),
-        (r#"{"kind":"processors"}"#, "free processors"),
+        (
+            r#"{"kind":"processors"}"#,
+            "Other jobs kept the processors busy",
+        ),
     ] {
         let mut r = base.clone();
         r["hold"] = serde_json::from_str(hold_json).unwrap();
