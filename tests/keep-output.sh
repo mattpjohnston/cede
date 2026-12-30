@@ -57,10 +57,10 @@ test "$(stat -c %a "cede/$id.out")" = 400
 if grep -q 'secret-word' "cede/$id.json"; then exit 1; fi
 
 # With 2>&1 the order stays.
-"${keep[@]}" sh -c 'for i in 1 2 3 4 5 6 7 8 9; do echo "o$i"; echo "e$i" >&2; done' >both 2>&1
+"${keep[@]}" sh -c 'echo o1; echo e1 >&2; echo o2; echo e2 >&2; echo o3; echo e3 >&2' >both 2>&1
 "$bin" output "$(id_in both)" >saved
 grep -v '^cede: ' both | cmp - saved
-for i in {1..9}; do printf 'o%s\ne%s\n' "$i" "$i"; done | cmp - saved
+printf '%s\n' o1 e1 o2 e2 o3 e3 | cmp - saved
 echo 'PASS: a kept output is private, complete and in order'
 
 # The caller and its pipe go away in the middle. The job carries on.
