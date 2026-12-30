@@ -8,11 +8,11 @@ use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{
         FallocateFlags, FileType, Mode, OFlags, fallocate, fchmod, fcntl_getfl, fstat, major,
-        minor, open,
+        minor, open, tell,
     },
     io::Errno,
     net::{SendFlags, send},
-    pipe::{PipeFlags, fcntl_getpipe_size, pipe_with},
+    pipe::{PIPE_BUF, PipeFlags, fcntl_getpipe_size, pipe_with},
     process::{Pid, PidfdFlags, pidfd_open},
 };
 use std::{
@@ -26,6 +26,7 @@ use std::{
     process::Command,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 const BUFFER_BYTES: usize = 64 * 1024;
@@ -35,10 +36,7 @@ const NO_WAIT: Timespec = Timespec {
 };
 /// How long a reader may take nothing once the client has gone. While the client
 /// lives, a slow reader slows the command, as it does without Cede.
-const STUCK_READER: Timespec = Timespec {
-    tv_sec: 1,
-    tv_nsec: 0,
-};
+const STUCK_READER: Duration = Duration::from_secs(1);
 
 struct Saved {
     /// `None` once saving failed.
@@ -108,7 +106,10 @@ impl Copies {
     /// the process ID and start time of the `cede run` that asked for the job.
     pub fn start(command: &mut Command, path: &Path, client: (u32, u64)) -> io::Result<Self> {
         let started = Self::start_with(command, path, client);
-        if started.is_err() {
+        // Leave a file alone that something else made.
+        if let Err(error) = &started
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
             let _ = fs::remove_file(path);
         }
         started
@@ -138,6 +139,7 @@ impl Copies {
                 from: from.into(),
                 reader: Some(reader),
                 unread: Vec::new(),
+                taken_at: Instant::now(),
                 buffer: vec![0; BUFFER_BYTES],
                 client: open_client(client),
                 ended: ended.try_clone()?,
@@ -170,56 +172,58 @@ fn open_client((pid, start_ticks): (u32, u64)) -> Option<OwnedFd> {
     (process_identity(pid) == Some((pid, start_ticks))).then_some(handle)
 }
 
-/// Every terminal's controlling side shows the same file, and opening it again
-/// makes a new terminal.
-fn is_terminal_master(rdev: u64) -> bool {
-    (major(rdev), minor(rdev)) == (5, 2)
-}
-
 /// Whether both streams go to one place, so that one pipe can serve both.
 fn same_destination(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> io::Result<bool> {
     let (a_stat, b_stat) = (fstat(a)?, fstat(b)?);
     if (a_stat.st_dev, a_stat.st_ino) != (b_stat.st_dev, b_stat.st_ino) {
         return Ok(false);
     }
-    Ok(match FileType::from_raw_mode(a_stat.st_mode) {
-        FileType::Fifo | FileType::Socket => true,
-        FileType::CharacterDevice => !is_terminal_master(a_stat.st_rdev),
-        // One may append while the other writes from the start.
-        _ => fcntl_getfl(a)? == fcntl_getfl(b)?,
-    })
+    // Two handles of one file can write at different places in it.
+    Ok(
+        FileType::from_raw_mode(a_stat.st_mode) != FileType::RegularFile
+            || (fcntl_getfl(a)? == fcntl_getfl(b)? && tell(a)? == tell(b)?),
+    )
 }
 
 /// Where the caller wants a stream. Writes to a pipe, terminal or socket do not wait.
 struct Reader {
     to: File,
     socket: bool,
+    /// The most to write at once.
+    piece: usize,
 }
 
 impl Reader {
     fn open(stream: BorrowedFd<'_>) -> io::Result<Self> {
         let stat = fstat(stream)?;
         let kind = FileType::from_raw_mode(stat.st_mode);
-        // The caller shares the flags of its own handle, so leave that one alone.
-        let own = (kind == FileType::Fifo
-            || stream.is_terminal() && !is_terminal_master(stat.st_rdev))
-        .then(|| {
-            open(
+        // The controlling side of any terminal is this one device, so Cede cannot tell
+        // two of them apart, and opening it again makes a new terminal.
+        if kind == FileType::CharacterDevice && (major(stat.st_rdev), minor(stat.st_rdev)) == (5, 2)
+        {
+            return Err(io::Error::other(
+                "It goes to the controlling side of a terminal.",
+            ));
+        }
+        let mut reader = Self {
+            to: stream.try_clone_to_owned()?.into(),
+            socket: kind == FileType::Socket,
+            piece: usize::MAX,
+        };
+        if kind == FileType::Fifo || stream.is_terminal() {
+            // The caller shares the flags of its own handle, so leave that one alone.
+            let own = open(
                 format!("/proc/self/fd/{}", stream.as_raw_fd()),
                 OFlags::WRONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
                 Mode::empty(),
-            )
-            .ok()
-        })
-        .flatten();
-        Ok(Self {
-            to: match own {
-                Some(own) => own,
-                None => stream.try_clone_to_owned()?,
+            );
+            match own {
+                Ok(own) => reader.to = own.into(),
+                // A pipe with any room at all takes this much without waiting.
+                Err(_) => reader.piece = PIPE_BUF,
             }
-            .into(),
-            socket: kind == FileType::Socket,
-        })
+        }
+        Ok(reader)
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -227,7 +231,7 @@ impl Reader {
             let flags = SendFlags::DONTWAIT | SendFlags::NOSIGNAL;
             return Ok(send(&self.to, bytes, flags)?);
         }
-        self.to.write(bytes)
+        self.to.write(&bytes[..bytes.len().min(self.piece)])
     }
 }
 
@@ -238,6 +242,8 @@ struct Copy {
     reader: Option<Reader>,
     /// Saved, but not yet passed on.
     unread: Vec<u8>,
+    /// When the reader last took something, or had nothing to take.
+    taken_at: Instant,
     buffer: Vec<u8>,
     /// `None` once the client has exited.
     client: Option<OwnedFd>,
@@ -268,7 +274,10 @@ impl Copy {
                 Err(Errno::INTR) => continue,
                 Err(_) => return,
             };
-            if ready.is_empty() {
+            if self.client.is_none()
+                && !ready.contains(&Ready::Reader)
+                && self.taken_at.elapsed() >= STUCK_READER
+            {
                 self.reader = None;
             }
             for event in ready {
@@ -279,7 +288,10 @@ impl Copy {
                         open = false;
                     }
                     Ready::Reader => self.pass_on(),
-                    Ready::ClientGone => self.client = None,
+                    Ready::ClientGone => {
+                        self.client = None;
+                        self.taken_at = Instant::now();
+                    }
                 }
                 if !open && matches!(event, Ready::Input | Ready::Ended) {
                     self.saved().close_pipe();
@@ -290,7 +302,7 @@ impl Copy {
         }
     }
 
-    /// Nothing at all means that the client has gone and the reader is stuck.
+    /// What happened first. Once the client has gone, this can also be nothing.
     fn wait(&self, open: bool) -> rustix::io::Result<Vec<Ready>> {
         let mut fds = Vec::with_capacity(4);
         let mut events = Vec::with_capacity(4);
@@ -311,10 +323,10 @@ impl Copy {
             watch(reader.to.as_fd(), PollFlags::OUT, Ready::Reader);
             match &self.client {
                 Some(client) => watch(client.as_fd(), PollFlags::IN, Ready::ClientGone),
-                None => limit = Some(&STUCK_READER),
+                None => limit = Timespec::try_from(STUCK_READER).ok(),
             }
         }
-        poll(&mut fds, limit)?;
+        poll(&mut fds, limit.as_ref())?;
         let seen = fds.iter().map(|fd| !fd.revents().is_empty());
         Ok(events
             .into_iter()
@@ -339,6 +351,9 @@ impl Copy {
         let bytes = &self.buffer[..count];
         self.saved().add(bytes);
         if self.reader.is_some() {
+            if self.unread.is_empty() {
+                self.taken_at = Instant::now();
+            }
             self.unread.extend_from_slice(bytes);
         }
         count
@@ -369,6 +384,7 @@ impl Copy {
         match reader.write(&self.unread) {
             Ok(count) if count > 0 => {
                 self.unread.drain(..count);
+                self.taken_at = Instant::now();
             }
             Err(error)
                 if matches!(
@@ -408,13 +424,17 @@ mod tests {
     }
 
     #[test]
-    fn two_terminals_are_two_destinations() {
-        let master = || File::options().read(true).write(true).open("/dev/ptmx");
-        let (Ok(a), Ok(b)) = (master(), master()) else {
-            return;
-        };
-        assert!(!same_destination(a.as_fd(), b.as_fd()).unwrap());
-        let null = File::open("/dev/null").unwrap();
-        assert!(same_destination(null.as_fd(), null.as_fd()).unwrap());
+    fn only_streams_that_write_at_one_place_share_a_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let open = || File::options().create(true).append(true).open(&path);
+        let mut log = open().unwrap();
+        log.write_all(b"some").unwrap();
+        let same = |a: &File, b: &File| same_destination(a.as_fd(), b.as_fd()).unwrap();
+        assert!(same(&log, &log.try_clone().unwrap()));
+        assert!(!same(&log, &open().unwrap()));
+        if let Ok(master) = File::options().write(true).open("/dev/ptmx") {
+            assert!(Reader::open(master.as_fd()).is_err());
+        }
     }
 }

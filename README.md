@@ -350,7 +350,7 @@ gone.
 
 `cede output <id>` prints the saved output to stdout, during the job or after it.
 Stdout and stderr of the job are in one stream there. A line on stderr says if the
-start is gone, if the end may be missing, or if the job has not ended. Pick up a job after a crash like this:
+start is gone, if the end may be missing, or if Cede has not seen the job end. Pick up a job after a crash like this:
 
 ```sh
 cede wait <id>

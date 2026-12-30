@@ -74,7 +74,7 @@ wait_for grep -qs '^cede: receipt ' err
 id=$(id_in err)
 "$bin" output "$id" >saved 2>notes
 printf 'first\n' | cmp - saved
-grep -q 'has not ended' notes
+grep -q 'has not seen the job end' notes
 kill -KILL "$client"
 wait "$client" 2>/dev/null || true
 touch go
@@ -113,6 +113,7 @@ done
 mkfifo stuck
 exec {hold}<>stuck
 dd if=/dev/zero of=stuck bs=4096 count=1000 oflag=nonblock 2>/dev/null || true
+complete() { [[ $(stat -c %a "cede/$1.out" 2>/dev/null) == 400 ]]; }
 scope_of() { echo "/sys/fs/cgroup$("$bin" inspect "$1" --json | jq -r .boundary.cgroup)"; }
 for how in cancel kill; do
   rm err
@@ -120,7 +121,7 @@ for how in cancel kill; do
   client=$!
   wait_for grep -qs '^cede: receipt ' err
   id=$(id_in err)
-  wait_for test -s "cede/$id.exit"
+  wait_for complete "$id"
   if [[ $how == cancel ]]; then
     "$bin" cancel "$id" >/dev/null
   else

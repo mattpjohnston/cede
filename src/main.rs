@@ -404,7 +404,7 @@ fn execute_output(state: &Path, id: &JobId) -> Result<u8> {
             "The end of the output may be missing. Cede could not save it, for example because the disk was full or the whole job was killed at once.",
         );
     } else {
-        say("The job has not ended, so there may be more output later.");
+        say("Cede has not seen the job end, so there may be more output later.");
     }
     Ok(0)
 }

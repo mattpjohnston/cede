@@ -100,7 +100,11 @@ fn collect(
         tv_sec: 0,
         tv_nsec: 0,
     };
-    if ended.is_none() && matches!(poll(&mut fds, Some(&now)), Ok(1..)) {
+    // It can also end just after this look. Then the next look collects it.
+    if matches!(poll(&mut fds, Some(&now)), Ok(0)) {
+        return Ok(None);
+    }
+    if ended.is_none() {
         *ended = job_exit::exit_from_name(parent.id());
     }
     parent.try_wait()
