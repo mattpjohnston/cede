@@ -3801,17 +3801,47 @@ fn inspect_and_explain_accept_service_created_scope_admission_receipt_without_le
     assert!(!bad_direct.status.success());
 }
 
-fn wait_bounded(mut child: std::process::Child, label: &str) -> std::process::Output {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while child.try_wait().unwrap().is_none() {
+fn wait_bounded(child: std::process::Child, label: &str) -> std::process::Output {
+    wait_within(child, Duration::from_secs(5), label)
+}
+
+/// Read while the command runs. Linux makes new pipes small once a user has many,
+/// and a command that fills its pipe would never exit.
+fn wait_within(
+    mut child: std::process::Child,
+    limit: Duration,
+    label: &str,
+) -> std::process::Output {
+    fn drain(
+        pipe: Option<impl std::io::Read + Send + 'static>,
+    ) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                pipe.read_to_end(&mut bytes).unwrap();
+            }
+            bytes
+        })
+    }
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("command did not exit within 5s: {label}");
+            panic!("command did not exit within {limit:?}: {label}");
         }
         std::thread::sleep(Duration::from_millis(10));
+    };
+    std::process::Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
     }
-    child.wait_with_output().unwrap()
 }
 
 fn run_with_closed_stderr(home: &Path, state: &Path, args: &[&str]) -> std::process::Output {
@@ -3969,23 +3999,14 @@ fn assert_linux_unwritable_stderr(
 }
 
 fn run_cede_with_timeout(state: &Path, args: &[&str], limit: Duration) -> std::process::Output {
-    let mut child = cede_cmd()
+    let child = cede_cmd()
         .env("XDG_STATE_HOME", state)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + limit;
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("cede {args:?} hung past {limit:?}");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    child.wait_with_output().unwrap()
+    wait_within(child, limit, &format!("cede {args:?}"))
 }
 
 #[test]
