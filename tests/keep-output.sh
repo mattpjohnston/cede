@@ -122,6 +122,7 @@ for how in cancel kill; do
   wait_for grep -qs '^cede: receipt ' err
   id=$(id_in err)
   wait_for complete "$id"
+  wait_for test -s "cede/$id.exit"
   if [[ $how == cancel ]]; then
     "$bin" cancel "$id" >/dev/null
   else
@@ -150,6 +151,19 @@ test "$rc" = 5
 "$bin" output "$id" >saved 2>notes
 test ! -s notes
 seq 100000 | cmp - saved
+
+# A reader that is only waiting is not stuck.
+rm err
+"${keep[@]}" sh -c 'touch quiet; until test -e go3; do sleep .02; done; echo first; sleep 1.5; echo last' >out 2>err &
+client=$!
+wait_for test -e quiet
+wait_for grep -qs '^cede: receipt ' err
+id=$(id_in err)
+kill -KILL "$client"
+wait "$client" 2>/dev/null || true
+touch go3
+"$bin" wait "$id" --timeout 30s 2>/dev/null
+printf 'first\nlast\n' | cmp - out
 
 # Killing the whole job at once can lose the end, and Cede says so.
 rm err

@@ -275,6 +275,7 @@ impl Copy {
                 Err(_) => return,
             };
             if self.client.is_none()
+                && !self.unread.is_empty()
                 && !ready.contains(&Ready::Reader)
                 && self.taken_at.elapsed() >= STUCK_READER
             {
@@ -321,9 +322,11 @@ impl Copy {
             && !self.unread.is_empty()
         {
             watch(reader.to.as_fd(), PollFlags::OUT, Ready::Reader);
-            match &self.client {
-                Some(client) => watch(client.as_fd(), PollFlags::IN, Ready::ClientGone),
-                None => limit = Timespec::try_from(STUCK_READER).ok(),
+            if let Some(client) = &self.client {
+                watch(client.as_fd(), PollFlags::IN, Ready::ClientGone);
+            } else {
+                let left = STUCK_READER.saturating_sub(self.taken_at.elapsed());
+                limit = Timespec::try_from(left).ok();
             }
         }
         poll(&mut fds, limit.as_ref())?;
