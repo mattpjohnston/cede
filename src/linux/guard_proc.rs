@@ -174,6 +174,8 @@ struct JobGroup {
 struct GuardHandles {
     jobs: Vec<JobHandles>,
     room_bytes: u64,
+    /// It is here from the start, so that the guard needs no new memory during a stall.
+    stat_buf: [u8; 4096],
     /// The group of the job that came last.
     group: Option<JobGroup>,
     #[cfg(debug_assertions)]
@@ -189,6 +191,7 @@ impl GuardHandles {
         Self {
             jobs: Vec::with_capacity(MAX_GUARD_JOBS),
             room_bytes: 0,
+            stat_buf: [0u8; 4096],
             group: None,
             #[cfg(debug_assertions)]
             jobs_stall: None,
@@ -325,15 +328,23 @@ impl GuardOps for GuardHandles {
         read_bytes(self.find(id).map(|job| &job.mem_current))
     }
     fn swapped_bytes(&mut self, id: JobId) -> u64 {
-        let job = self.find(id);
-        let swap = read_bytes(job.and_then(|job| job.swap_current.as_ref()));
+        let Some(job) = self.jobs.iter().find(|job| job.id == id) else {
+            return 0;
+        };
+        let swap = || read_bytes(job.swap_current.as_ref());
+        let before = swap();
+        if before == 0 {
+            return 0;
+        }
         // Linux keeps a copy in swap of much that a job has read back. Only the rest can
         // still come back to RAM.
-        let mut buf = [0u8; 4096];
-        let in_both = job
-            .and_then(|job| pread(job.stat.as_ref()?, &mut buf, 0).ok())
-            .and_then(|n| parse_kv_u64(std::str::from_utf8(&buf[..n]).ok()?, "swapcached"));
-        swap.saturating_sub(in_both.unwrap_or(0))
+        let in_both = (job.stat.as_ref())
+            .and_then(|file| pread(file, &mut self.stat_buf, 0).ok())
+            .and_then(|n| std::str::from_utf8(&self.stat_buf[..n]).ok())
+            .and_then(|stat| parse_kv_u64(stat, "swapcached"));
+        // More can go to swap between the reads. A figure that is too low would let a job
+        // resume that does not fit.
+        before.max(swap()).saturating_sub(in_both.unwrap_or(0))
     }
     fn room_bytes(&mut self) -> u64 {
         self.room_bytes

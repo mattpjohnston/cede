@@ -65,10 +65,10 @@ print("ready", flush=True)
 while not os.path.exists("go"):
     time.sleep(0.02)
 more = b"x" * (60 << 20)
-time.sleep(1.2) # Cede reads the use about once a second.
+time.sleep(2.5) # Cede reads the use once a second, or a little later on a busy PC.
 del more
 print(hashlib.sha256(data).digest() == digest)
-time.sleep(1.2)
+time.sleep(2.5)
 ' >out 2>err &
 client=$!
 wait_for grep -qx ready out

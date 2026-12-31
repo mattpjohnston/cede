@@ -189,15 +189,17 @@ removes an empty scope at once and often wins that race, so Cede also reads the
 files while the job runs: after 50 ms, then less often, up to once a second. If
 it misses the last reading, it saves the one before with `at_least: true`.
 Adopted jobs get only the last reading. None of this delays the exit code.
-Linux keeps no peak without file cache, so the same readings also take `anon`,
-`shmem`, `sock` and `kernel` less `slab_reclaimable` from `memory.stat`. The
-highest sum is saved as `own_bytes`. It is always a minimum. Swap is part of it:
+Linux keeps no peak without file cache, so the same readings also add up what the
+job holds itself, and the highest sum is saved as `own_bytes`. It is a minimum,
+because a short spike can fall between two readings. In RAM that is `anon` plus
+`shmem` from `memory.stat`, or `active_anon` plus `inactive_anon` if that is more,
+and then `sock` and `kernel` less `slab_reclaimable`. In swap it is
 `memory.swap.current` less `swapcached`, because a page can be in RAM and in swap
 at once. Linux keeps the copy in swap when a job reads a page back, and it can keep
-a page in RAM after it wrote it to swap. `anon` leaves the second kind out, so Cede
-takes `active_anon` plus `inactive_anon` if that is more. It reads the swap before
-and after and uses the lower figure, so a page that moves in between never counts
-twice. An adopted job has none, because its group is empty by then. `memory.peak` is the highest memory
+a page in RAM after it wrote it to swap. Only the two page lists count the second
+kind. Cede reads the swap before and after and uses the lower figure, so a page that
+comes back in between does not count twice. An adopted job has no `own_bytes`,
+because its group is empty by then. `memory.peak` is the highest memory
 charged to that group, including private memory, file cache, shared memory, and
 kernel memory. Cede saves those byte counts in the optional `peak` field of
 schema 3 receipts so older builds ignore the unknown field and earlier schema 3

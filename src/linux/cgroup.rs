@@ -563,7 +563,8 @@ impl JobCgroup {
 fn own_bytes(stat: &str, swap: u64) -> Option<u64> {
     let field = |name| parse_kv_u64(stat, name);
     // A page can be in RAM and in swap: Linux has just written it and not dropped it yet, or
-    // the job has read it back. `anon` misses the first kind, but the page lists have both.
+    // the job has read it back. `anon` misses the first kind. The page lists have both kinds,
+    // and shared memory too.
     let used = field("anon")?.saturating_add(field("shmem")?);
     let lists = ["active_anon", "inactive_anon"].map(|name| field(name).unwrap_or(0));
     let in_ram = used.max(lists[0].saturating_add(lists[1]));
