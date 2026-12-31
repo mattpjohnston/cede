@@ -797,14 +797,16 @@ thaw write succeeds.
   line and resumes even if it does not fit. The next such turn comes 2 minutes later at the
   earliest.
 - Memory of paused jobs: when `MemAvailable` is below the reserve, the service moves the
-  memory of paused jobs to swap, the last in line first, until a quarter of RAM is available.
-  It writes to `memory.reclaim` in their scopes, 64 MiB at a time. Otherwise the jobs that
-  run on would have to push that memory out themselves and stall meanwhile, and Linux would
-  take memory from agent sessions as well. The guard does not do this itself, because such a
-  write can take long. The service stops as soon as the job resumes, when nothing more can be
-  moved, or when only a fifth of swap is left. A virtual machine resumes first, so it keeps
-  its memory. A job with `--limit-mib` has no swap and keeps its memory too. File cache
-  stays, unless the kernel is too old to move only the other memory.
+  memory of paused jobs to swap, the newest job first, until a quarter of RAM is available.
+  Otherwise the jobs that run on would have to push that memory out themselves and stall
+  meanwhile, and Linux would take memory from agent sessions as well. The service writes to
+  `memory.reclaim` in the scope of a job and asks for 16 MiB at a time. Before each step it
+  reads `cgroup.events`, so it leaves a job alone once that has resumed. One step takes a
+  few milliseconds, but on a slow disk it can take 10 s or more, because Linux writes much
+  of the job's memory at once. So the guard does not do this itself. The service stops when
+  only a fifth of swap is left. A virtual machine resumes first, so it keeps its memory. A
+  job with `--limit-mib` has no swap and keeps its memory too. File cache stays, but older
+  kernels take a little of it. Still older ones cannot do this, and nothing moves.
 - Relapse backoff: a pause within 10 s of a thaw never stops a job straight
   away. Instead, each relapse doubles the calm wait before the next thaw from
   3 s to 6 s and up to 12 s. Once no job has been paused for 60 s, the calm

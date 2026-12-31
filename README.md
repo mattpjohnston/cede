@@ -272,8 +272,8 @@ See [Security and recovery](docs/SECURITY.md).
 
 Start `cede serve` in a user session. It creates a work group for jobs inside
 its parent slice. The service and guard run outside the work group. Cede sets a
-hard limit of total RAM minus its host reserve and lets jobs use at most half
-the machine's swap. Free memory and any tighter parent limit still govern
+hard limit of total RAM minus its host reserve and lets jobs use at most four
+fifths of the machine's swap. Free memory and any tighter parent limit still govern
 admission. Use `cede serve --max-memory-mib N` to lower the RAM cap. If jobs from
 an earlier service still use more than a lower cap, Linux may stop them.
 

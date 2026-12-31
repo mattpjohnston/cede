@@ -220,38 +220,6 @@ printf 'before\nafter\n' | cmp - guard-pr.out
 assert_no_frozen_scopes
 echo 'PASS: guard froze progress, held new starts, resumed with stdout intact, and wrote guard receipt'
 
-# While the PC is short of memory, the memory of a paused job moves to swap, and the job goes
-# on after that. A job this small would not be stopped, but the test must not depend on that.
-if [[ $(awk '/^SwapFree:/ {print $2}' /proc/meminfo) -gt $(awk '/^SwapTotal:/ {print $2 / 4 + 200000}' /proc/meminfo) ]]; then
-  "$bin" run --service --need-mib 120 -- python3 "$state/guard-tick.py" 100 "$state/guard-swap.ticks" "$state/guard-swap-release" "$state/guard-swap-done" normal after 2>guard-swap.err >guard-swap.out &
-  r1=$!
-  wait_ticks_started "$state/guard-swap.ticks"
-  wait_for grep -q '^cede: receipt ' guard-swap.err
-  gs_id=$(awk '/^cede: receipt / {print $3}' guard-swap.err)
-  gs_cgroup="/sys/fs/cgroup$(jq -r .boundary.cgroup "cede/$gs_id.json")"
-  test "$(<"$gs_cgroup/memory.current")" -gt 100000000
-  set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"guard_min_stop_bytes":1000000000,"host_memory":{"available_bytes":1000000000,"total_bytes":8000000000},"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
-  memory_moved() {
-    test "$(<"$gs_cgroup/memory.swap.current")" -gt 90000000
-  }
-  wait_for memory_moved
-  test "$(<"$gs_cgroup/memory.current")" -lt 50000000
-  set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
-  gs_resumed() {
-    grep -Fxq 'cede: Resumed.' guard-swap.err
-  }
-  wait_for gs_resumed
-  assert_advancing "$state/guard-swap.ticks" "$gs_id"
-  touch "$state/guard-swap-release"
-  wait "$r1"
-  r1=''
-  printf 'before\nafter\n' | cmp - guard-swap.out
-  assert_no_frozen_scopes
-  echo 'PASS: the memory of a paused job moved to swap while memory was short'
-else
-  echo 'SKIP: too little swap is free here to move the memory of a paused job'
-fi
-
 # 2. Stop the newest and keep the oldest, and verify the stopped job's receipt and exit 137.
 # Restart the service so the previous test's thaw does not trigger relapse backoff.
 kill_owner

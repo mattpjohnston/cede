@@ -11,11 +11,11 @@ use std::{
     time::Duration,
 };
 
-/// Linux moves this much in about 0.1 s, so a job that resumes meanwhile loses little.
-const STEP_BYTES: u64 = 64 << 20;
+/// Small, so that a job that resumes meanwhile loses little.
+const STEP_BYTES: u64 = 16 << 20;
 const TICK: Duration = Duration::from_millis(100);
 
-/// The jobs that are paused now. The last one is moved first.
+/// The jobs that are paused, the newest last. Its memory moves first.
 pub(super) type PausedJobs = Vec<Arc<JobCgroup>>;
 
 /// Start the thread that moves the memory. Each list sent to it replaces the one before.
@@ -33,17 +33,17 @@ pub(super) fn start(
 fn run(lists: &mpsc::Receiver<PausedJobs>, memory_is_short: impl Fn(bool) -> bool) {
     while let Ok(mut jobs) = lists.recv() {
         let mut moving = false;
-        while let Some(job) = jobs.last() {
+        while !jobs.is_empty() {
             moving = memory_is_short(moving);
-            let wait = if moving {
-                if !job.move_to_swap(STEP_BYTES) {
-                    jobs.pop();
-                }
-                Duration::ZERO
-            } else {
-                TICK
-            };
-            // A job that resumed needs its memory, so look for a new list after each step.
+            // The guard resumes a job a moment before the list says so. Linux knows at once.
+            let paused = jobs.iter().rposition(|job| moving && job.is_frozen());
+            if let Some(at) = paused
+                && !jobs[at].move_to_swap(STEP_BYTES)
+            {
+                // The rest of its memory cannot move.
+                jobs.remove(at);
+            }
+            let wait = paused.map_or(TICK, |_| Duration::ZERO);
             match lists.recv_timeout(wait) {
                 Ok(list) => jobs = lists.try_iter().last().unwrap_or(list),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -53,23 +53,34 @@ fn run(lists: &mpsc::Receiver<PausedJobs>, memory_is_short: impl Fn(bool) -> boo
     }
 }
 
+pub(super) fn memory_is_short(moving: bool) -> bool {
+    let read = || {
+        let memory = read_host_meminfo()?;
+        let info = fs::read_to_string("/proc/meminfo")?;
+        let swap = |key| meminfo_bytes(&info, key);
+        anyhow::Ok(is_short(
+            moving,
+            memory,
+            (swap("SwapFree:")?, swap("SwapTotal:")?),
+        ))
+    };
+    read().unwrap_or(false)
+}
+
 /// Whether to move memory. That begins when less than Cede's reserve is available, and goes on
 /// until a quarter of the RAM is, so that a paused job finds enough room to resume. A fifth of
 /// swap stays free, because systemd-oomd may kill whoever uses the most once it is 90% full.
-pub(super) fn memory_is_short(moving: bool) -> bool {
-    let read = || {
-        let (available_bytes, total_bytes, reserve_bytes) = read_host_meminfo()?;
-        let enough = if moving {
-            total_bytes / 4
-        } else {
-            reserve_bytes
-        };
-        let info = fs::read_to_string("/proc/meminfo")?;
-        let swap_free_bytes = meminfo_bytes(&info, "SwapFree:")?;
-        let swap_total_bytes = meminfo_bytes(&info, "SwapTotal:")?;
-        anyhow::Ok(available_bytes < enough && swap_free_bytes > swap_total_bytes / 5)
+fn is_short(
+    moving: bool,
+    (available_bytes, total_bytes, reserve_bytes): (u64, u64, u64),
+    (swap_free_bytes, swap_total_bytes): (u64, u64),
+) -> bool {
+    let enough = if moving {
+        total_bytes / 4
+    } else {
+        reserve_bytes
     };
-    read().unwrap_or(false)
+    available_bytes < enough && swap_free_bytes > swap_total_bytes / 5
 }
 
 #[cfg(test)]
@@ -89,22 +100,25 @@ mod tests {
     }
 
     #[test]
-    fn moves_the_last_paused_job_first_and_only_while_memory_is_short() {
+    fn moves_the_newest_paused_job_first_and_only_while_memory_is_short() {
         let root = tempfile::tempdir().unwrap();
-        let file = |name: &str| root.path().join(name).join("memory.reclaim");
+        let file = |name: &str, control: &str| root.path().join(name).join(control);
+        let set = |name: &str, control: &str, text: &str| {
+            fs::write(file(name, control), text).unwrap();
+        };
         let job = |name: &str| {
-            let dir = root.path().join(name);
-            fs::create_dir(&dir).unwrap();
-            fs::write(dir.join("cgroup.events"), "populated 1\nfrozen 1\n").unwrap();
+            fs::create_dir(root.path().join(name)).unwrap();
+            set(name, "cgroup.events", "populated 1\nfrozen 1\n");
             for control in ["cgroup.kill", "cgroup.procs", "memory.reclaim"] {
-                fs::write(dir.join(control), "").unwrap();
+                set(name, control, "");
             }
+            set(name, "memory.swap.max", "max\n");
             Arc::new(JobCgroup::open_at(root.path(), &format!("/{name}")).unwrap())
         };
-        let moved = |name: &str| fs::read_to_string(file(name)).unwrap();
-        let (first, second, empty) = (job("first"), job("second"), job("empty"));
-        // Nothing can be moved out of this one, like when all of its memory is in swap.
-        fs::remove_file(file("empty")).unwrap();
+        let moved = |name: &str| fs::read_to_string(file(name, "memory.reclaim")).unwrap();
+        let jobs = ["first", "second", "resumed", "no-swap"].map(job);
+        set("resumed", "cgroup.events", "populated 1\nfrozen 0\n");
+        set("no-swap", "memory.swap.max", "0\n");
 
         let short = Arc::new(AtomicBool::new(false));
         let checks = Arc::new(AtomicU32::new(0));
@@ -115,21 +129,53 @@ mod tests {
                 short.load(SeqCst)
             }
         });
-        lists.send(vec![Arc::clone(&first), second, empty]).unwrap();
-        wait_for("two checks", || checks.load(SeqCst) >= 2);
+        let two_more_checks = || {
+            let before = checks.load(SeqCst);
+            wait_for("two more checks", || checks.load(SeqCst) >= before + 2);
+        };
+        lists.send(jobs.to_vec()).unwrap();
+        two_more_checks();
         assert_eq!(moved("second"), "", "moved while enough memory was left");
 
         short.store(true, SeqCst);
         wait_for("the second job", || {
-            moved("second") == "67108864 swappiness=max"
+            moved("second") == "16777216 swappiness=max"
         });
-        assert_eq!(moved("first"), "", "the last job in line comes first");
+        for other in ["first", "resumed", "no-swap"] {
+            assert_eq!(moved(other), "", "{other}");
+        }
 
-        lists.send(vec![first]).unwrap();
+        // The second job resumes before a new list arrives.
+        set("second", "cgroup.events", "populated 1\nfrozen 0\n");
         wait_for("the first job", || !moved("first").is_empty());
-        fs::write(file("second"), "").unwrap();
-        let before = checks.load(SeqCst);
-        wait_for("two more checks", || checks.load(SeqCst) >= before + 2);
+        set("second", "memory.reclaim", "");
+        two_more_checks();
         assert_eq!(moved("second"), "", "a job that resumed keeps its memory");
+
+        lists.send(Vec::new()).unwrap();
+        wait_for("an empty list", || {
+            set("first", "memory.reclaim", "");
+            thread::sleep(Duration::from_millis(20));
+            moved("first").is_empty()
+        });
+    }
+
+    #[test]
+    fn memory_is_short_below_the_reserve_and_then_until_a_quarter_is_available() {
+        for (moving, available, swap_free, short) in [
+            (false, 14, 100, true),
+            (false, 15, 100, false),
+            (true, 24, 100, true),
+            (true, 25, 100, false),
+            (true, 1, 21, true),
+            (true, 1, 20, false),
+        ] {
+            assert_eq!(
+                is_short(moving, (available, 100, 15), (swap_free, 100)),
+                short,
+                "{moving} {available} {swap_free}"
+            );
+        }
+        assert!(!is_short(true, (1, 100, 15), (0, 0)), "no swap");
     }
 }

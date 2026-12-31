@@ -295,20 +295,36 @@ impl JobCgroup {
         own_bytes_in_stat(std::str::from_utf8(&buf[..n]).ok()?)
     }
 
+    /// Whether Linux has stopped every process of the job.
+    pub fn is_frozen(&self) -> bool {
+        let mut buf = [0u8; 512];
+        let text = pread(&self.events, &mut buf, 0).map(|n| std::str::from_utf8(&buf[..n]));
+        matches!(text, Ok(Ok(text)) if parse_kv_u64(text, "frozen") == Some(1))
+    }
+
     /// Ask Linux to move this much of the job's memory to swap. Returns false when less than
-    /// that could be moved, or when this kernel cannot do it.
+    /// that could be moved, for example because the job may not use swap.
     pub fn move_to_swap(&self, bytes: u64) -> bool {
-        let flags = OFlags::WRONLY | OFlags::CLOEXEC;
-        let Ok(reclaim) = openat(&self.dir, "memory.reclaim", flags, Mode::empty()) else {
+        let open = |file: &str, flags: OFlags| {
+            openat(&self.dir, file, flags | OFlags::CLOEXEC, Mode::empty()).ok()
+        };
+        let swap_max = open("memory.swap.max", OFlags::RDONLY);
+        if swap_max.is_some_and(|max| read_u64_fd(&max) == Some(0)) {
+            return false;
+        }
+        let Some(reclaim) = open("memory.reclaim", OFlags::WRONLY) else {
             return false;
         };
         // File cache counts as available memory, so it can stay. Older kernels do not know
-        // this option and take some of the cache too.
-        let only_swap = format!("{bytes} swappiness=max");
-        match write(&reclaim, only_swap.as_bytes()) {
-            Err(Errno::INVAL) => write(&reclaim, bytes.to_string().as_bytes()).is_ok(),
-            result => result.is_ok(),
+        // "max", and take a little of the cache with 200. Still older ones refuse both.
+        for swappiness in ["max", "200"] {
+            let request = format!("{bytes} swappiness={swappiness}");
+            match write(&reclaim, request.as_bytes()) {
+                Err(Errno::INVAL) => {}
+                result => return result.is_ok(),
+            }
         }
+        false
     }
 
     /// Best-effort thaw of this job's cgroup so SIGTERM or normal execution can proceed.

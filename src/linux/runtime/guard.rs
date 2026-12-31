@@ -524,6 +524,7 @@ fn supervisor_loop(
     );
     let (mut disabled, mut restart_at, mut next_seq) = (false, None::<Instant>, 0u64);
     let parking_tx = parking::start(parking::memory_is_short);
+    let mut parked = Vec::new();
     let mut health = GuardHealth {
         running: false,
         locked: false,
@@ -655,12 +656,16 @@ fn supervisor_loop(
             }
         }
 
-        // The last job in line resumes last. A virtual machine resumes first and keeps its memory.
+        // The newest job mostly resumes last. A virtual machine resumes first and keeps its memory.
         let mut paused: Vec<&TrackedJob> = (tracked.values())
             .filter(|job| job.paused && job.kind != JobKind::Vm)
             .collect();
         paused.sort_by_key(|job| job.added_seq);
-        let _ = parking_tx.send(paused.iter().map(|job| Arc::clone(&job.cgroup)).collect());
+        let order: Vec<u64> = paused.iter().map(|job| job.added_seq).collect();
+        if order != parked {
+            let _ = parking_tx.send(paused.iter().map(|job| Arc::clone(&job.cgroup)).collect());
+            parked = order;
+        }
 
         let mut child_dead = child
             .as_mut()
