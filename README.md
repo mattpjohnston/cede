@@ -412,10 +412,9 @@ cede run --service --need-mib 8192 --vm -- qemu-system-x86_64 -m 7680 disk.qcow2
 ```
 
 If the memory guard stopped it, that would be like pulling its power plug. So when the
-PC stalls, the guard tries to pause all other jobs first, then to stop them one at a
-time. If the PC still stalls 3 s after the last of these steps, and no other job can be
-stopped, it pauses the virtual machine too. If a stop could still help, but the stall
-comes and goes too fast for one, the virtual machine is paused after 10 s. The guard
+PC stalls, the guard pauses all other jobs first. If the PC is also short of memory, it
+then stops them one at a time. If the PC still stalls 3 s after the last of these steps,
+and the guard has no other job to stop, it pauses the virtual machine too. The guard
 never stops a virtual machine, and resumes it before all other jobs.
 
 - All limits still apply, and so does `cede cancel`. If memory runs out completely, Linux
@@ -464,10 +463,11 @@ service jobs at 20% memory stall, measured over 1 s when `MemAvailable` is
 below the 15% host reserve or unreadable, and over 5 s when `MemAvailable` is
 at or above that reserve. While jobs are paused, Cede holds new starts until
 they resume and notifies waiting clients on stderr while keeping command
-stdout intact. If the 1 s stall stays at 20% or more for 3 s after every job
-except virtual machines is paused, it stops the newest eligible paused job holding at least 64 MiB
-(exit `137` with `guard.stopped` set to `true` in the receipt) and resumes
-jobs in growing batches once pressure drops. Repeated pauses soon after a thaw
+stdout intact. If `MemAvailable` is below that reserve, or unreadable, and the 1 s stall
+stays at 20% or more for 3 s after every job except virtual machines is paused, it stops
+the newest eligible paused job holding at least 64 MiB (exit `137` with `guard.stopped`
+set to `true` in the receipt). With more memory left, it stops nothing, and jobs stay
+paused until the stall ends. It resumes jobs in growing batches once pressure drops. Repeated pauses soon after a thaw
 back off the calm wait up to 12 s instead of stopping a job straight away.
 With normal 100 ms readings, 10 paused jobs resume within 18 s once calm,
 though late readings can lengthen recovery. Adopted service

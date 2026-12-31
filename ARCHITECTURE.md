@@ -695,6 +695,8 @@ thaw write succeeds.
   20% threshold over the last 5 s. A short 1 s refault burst from Cede jobs
   averages below 20% over 5 s. A sustained 20% or higher stall still pauses
   within 5 s, and a 100% stall reaches 20% of the 5 s window in about 1 s.
+  Memory counts as short until every reading of the last second was at or above the
+  reserve, so a value that goes back and forth does not change the rule each time.
   Before 5 s of history exist after startup or a late gap, the guard spreads
   observed stall over 5 s so a 100% stall still pauses in 1 s while a short
   burst stays quiet. A late reading itself uses the stall share over the whole
@@ -704,19 +706,22 @@ thaw write succeeds.
   others are already paused is frozen at once when registered, and the 3 s
   stop timer waits for 3 s of high 1 s stall after every job is paused. Virtual
   machines do not count here, and below.
-- Stop: 3 s after every job is paused, if the 1 s stall reading stays at 20%
-  or more, the guard picks the newest eligible paused job holding at least
-  64 MiB. It writes `cgroup.kill` first and sends `stopped <id>` only if that
+- Stop: the guard stops a job only while memory is short in this sense. Linux also
+  counts a program that waits at its own memory limit as a stall of the whole PC.
+  Stopping another job does not help that program, and a paused job cannot cause a
+  stall. So with enough memory left, jobs stay paused until the stall ends. When memory is short and the 1 s stall reading stays at 20%
+  or more for 3 s after every job is paused, the guard picks the newest eligible
+  paused job holding at least 64 MiB. It writes `cgroup.kill` first and sends `stopped <id>` only if that
   write succeeds, repeating every 3 s while the 1 s reading stays at 20% or
   more. It never stops a job that was not paused first, never stops a parent
   job before its tracked children, and never stops an adopted job with unknown
   parentage. Order of `add` sets age.
 - Virtual machines: a job started with `--vm` has its turn when the stall that pauses
-  jobs is still there 3 s after the last other step, and no other job can be stopped. A
-  step is a pause, a stop, or a paused job that left and gave its memory back. If a job
-  could be stopped, but the stall comes in bursts too short for that, the guard pauses
-  virtual machines after 10 s. A failed reading starts the wait again. With only virtual
-  machines, the guard pauses them at once, but still 3 s after such a step. It never stops one, and thaws them before all other jobs. A parent job is not stopped
+  jobs is still there 3 s after the last other step, and the guard has no other job to
+  stop. A step is a pause, a stop, or a paused job that left and gave its memory back. A
+  failed reading starts the wait again. With only virtual machines, the guard pauses them
+  at once, but still 3 s after such a step. It never stops one, and thaws them before all
+  other jobs. A parent job is not stopped
   while its virtual machine runs. The receipt keeps the mark (`vm`), so it survives a
   restart of the service.
 - Resume: while either the active pause window or the 1 s reading stays at 20%
