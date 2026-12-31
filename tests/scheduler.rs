@@ -2686,6 +2686,30 @@ fn waiting_jobs_share_busy_processors_two_at_a_time() {
 }
 
 #[test]
+fn jobs_from_before_a_restart_hold_a_waiting_job_for_two_minutes_at_most() {
+    let sec = 1_000_000_000u64;
+    let mut d = Driver::default();
+    for id in [1, 2] {
+        d.step(Event::JobAdopted {
+            id: JobId(id),
+            requested_bytes: NonZeroU64::new(10 * MIB).unwrap(),
+            scope: format!("/pool/cede-{id}.scope"),
+        });
+    }
+    d.submit(3, req(3, None, 10 * MIB, 600_000));
+    let first = (1..200).find(|&t| {
+        let mut s = pool(200 * MIB, 0);
+        s.cpu = Some(CpuTimes {
+            idle: 0,
+            total: 10 * t,
+        });
+        d.step(Event::TimerFired(t * sec));
+        prepared(&d.reply(s, t * sec), 3)
+    });
+    assert_eq!(first, Some(121));
+}
+
+#[test]
 fn work_dir_disk_hold_does_not_block_other_jobs_or_pace() {
     let sec = 1_000_000_000u64;
     let (mut d, ok) = (Driver::default(), pool(300 * MIB, 0));

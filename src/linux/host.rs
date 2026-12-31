@@ -106,20 +106,14 @@ fn parse_cpu_times(text: &str) -> Option<CpuTimes> {
         .collect::<Option<_>>()?;
     Some(CpuTimes {
         idle: times.get(3)?.saturating_add(*times.get(4)?),
-        total: times.iter().sum(),
+        total: times.iter().fold(0, |sum: u64, t| sum.saturating_add(*t)),
     })
 }
 
 pub fn read_cpu_times() -> Option<CpuTimes> {
     #[cfg(debug_assertions)]
     if let Some(overrides) = test_override::load() {
-        return overrides.ok()?.idle_percent.map(|idle| {
-            let now = next_observed_ns() / 1_000_000;
-            CpuTimes {
-                idle: now * u64::from(idle),
-                total: now * 100,
-            }
-        });
+        return overrides.ok()?.idle_percent.map(test_override::cpu_times);
     }
     parse_cpu_times(&fs::read_to_string("/proc/stat").ok()?)
 }
@@ -268,9 +262,9 @@ impl DiskProber {
 
 #[cfg(debug_assertions)]
 mod test_override {
-    use cede::DiskSpace;
+    use cede::{DiskSpace, cpu_room::CpuTimes};
     use serde::Deserialize;
-    use std::{collections::BTreeMap, env, fs, path::Path};
+    use std::{collections::BTreeMap, env, fs, path::Path, sync::Mutex};
 
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -300,6 +294,17 @@ mod test_override {
         Some(raw.and_then(|s| {
             serde_json::from_str(&s).map_err(|e| format!("Invalid test readings file: {e}."))
         }))
+    }
+    /// Counts that grow with the clock and never step back, like the real ones.
+    pub fn cpu_times(idle_percent: u8) -> CpuTimes {
+        static LAST: Mutex<(u64, CpuTimes)> = Mutex::new((0, CpuTimes { idle: 0, total: 0 }));
+        let now = super::next_observed_ns() / 1_000_000;
+        let mut last = super::lock(&LAST);
+        let passed = now.saturating_sub(last.0);
+        last.0 = now;
+        last.1.idle += passed * u64::from(idle_percent.min(100));
+        last.1.total += passed * 100;
+        last.1
     }
     pub fn psi(v: &Val<f64>) -> Result<u16, String> {
         match v {

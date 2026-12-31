@@ -34,6 +34,8 @@ impl CpuRoom {
     /// Add a reading. `None` means that processor time cannot be read here.
     pub fn note(&mut self, now_ns: u64, times: Option<CpuTimes>) {
         self.unreadable = times.is_none();
+        // After a restart, jobs may run that this process did not start.
+        self.last_start_ns.get_or_insert(now_ns);
         // Cede reads only while a job waits, so an old reading says nothing about now.
         let stale = self
             .seen
@@ -73,6 +75,48 @@ impl CpuRoom {
         let idle = u128::from(last.idle.saturating_sub(first.idle));
         let total = u128::from(last.total.saturating_sub(first.total));
         to.saturating_sub(*from) >= CPU_ROOM_WINDOW_NS
+            // The counts can stand still or step back. That is not idle time.
+            && total > 0
             && idle * 100 >= total * u128::from(CPU_ROOM_IDLE_PCT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEC: u64 = 1_000_000_000;
+
+    /// Feed one reading per second and return the first second with room.
+    fn first_room(readings: impl IntoIterator<Item = Option<(u64, u64)>>) -> Option<u64> {
+        let mut room = CpuRoom::default();
+        (1..).zip(readings).find_map(|(at, reading)| {
+            let times = reading.map(|(idle, total)| CpuTimes { idle, total });
+            room.note(at * SEC, times);
+            room.has_room(at * SEC).then_some(at)
+        })
+    }
+
+    #[test]
+    fn needs_three_seconds_of_half_idle_processors() {
+        assert_eq!(first_room((1..9).map(|t| Some((5 * t, 10 * t)))), Some(4));
+        assert_eq!(first_room((1..99).map(|t| Some((4 * t, 10 * t)))), None);
+        // Processor time cannot be read here.
+        assert_eq!(first_room([None]), Some(1));
+    }
+
+    #[test]
+    fn counts_that_stand_still_or_step_back_are_not_idle_time() {
+        assert_eq!(first_room((1..99).map(|_| Some((5, 10)))), None);
+        // Busy processors, and the idle count loses 500 in the third second.
+        let idle = [600, 600, 100, 100, 100, 100, 100];
+        let busy = (1..).map(|t| 100 * t);
+        let readings = idle.into_iter().zip(busy).map(|(i, b)| Some((i, i + b)));
+        assert_eq!(first_room(readings), None);
+        // The busy count steps back, so three new seconds are needed.
+        let busy = [900, 900, 100, 100, 100, 100, 100];
+        let idle = (1..).map(|t| 100 * t);
+        let readings = idle.zip(busy).map(|(i, b)| Some((i, i + b)));
+        assert_eq!(first_room(readings), Some(6));
     }
 }

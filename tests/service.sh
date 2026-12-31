@@ -2790,6 +2790,8 @@ wait_for test -e "$state/room-2-ready"
 r3=$!
 wait_for grep -q '^cede: queued ' room-3.err
 grep -F 'waiting for free processors.' room-3.err >/dev/null
+"$bin" status >room-status.txt
+grep -F 'The processors are busy.' room-status.txt >/dev/null
 "$bin" run --service --need-mib 4 -- true 2>room-now.err
 touch "$state/room-child-go"
 wait_for test -e "$state/room-child-ran"

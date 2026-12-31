@@ -856,11 +856,11 @@ impl HoldRecord {
                     .to_owned()
             }
             Self::Processors if live => {
-                "Other jobs keep the processors busy. Cede starts the next job when half of the processor time is idle, or two minutes after the last start."
+                "The processors are busy. Cede starts the next job when half of their time has been idle for 3 seconds, or two minutes after the last start."
                     .to_owned()
             }
             Self::Processors => {
-                "Other jobs kept the processors busy. Cede would have started the next job when half of the processor time was idle, or two minutes after the last start."
+                "The processors were busy. Cede would have started the next job when half of their time had been idle for 3 seconds, or two minutes after the last start."
                     .to_owned()
             }
         }

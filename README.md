@@ -144,7 +144,7 @@ IDs.
   the last line on stderr says so. Owner pause, memory
   guard pauses, host memory pressure, host disk pressure, and low free disk
   space also defer with reason `busy` and record the hold details in the
-  optional `hold` field. This happens immediately, when a `--wait` deadline
+  optional `hold` field, and so do busy processors when `--wait` ends. This happens immediately, when a `--wait` deadline
   expires, or when a tightened limit makes a queued request unable to fit even
   when idle. Check `outcome.kind` in the receipt to tell which happened.
 - `78`: `cede serve` refused to start for a reason that a restart cannot fix,
@@ -239,8 +239,8 @@ Builds that fight over the processors finish later than builds that take turns,
 and tests with time limits start to fail. So two jobs always run, and one that
 used `--wait` starts beside them only when half of the processor time has been
 idle for three seconds. After two minutes without a start, Cede starts one more
-anyway, so long jobs do not block the others. This never refuses a job. Jobs
-without `--wait` and jobs started by another job are not held.
+anyway, so long jobs do not block the others. Jobs without `--wait` and jobs
+started by another job are not held. If `--wait` ends first, the job does not run.
 
 `cede serve --max-running N` sets the running bound from 1 to
 64 (default 16); memory still decides first. Early deferral from a tightened
