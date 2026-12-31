@@ -344,9 +344,9 @@ echo 'PASS: the command used the umask, nice value and limits of the caller'
 # so the same key can try again.
 starter_of() { # ID
   local pid
-  for pid in $(cat "/sys/fs/cgroup$(jq -r .boundary.cgroup "cede/$1.json")/cgroup.procs"); do
+  while read -r pid; do
     if [[ $(tr '\0' ' ' <"/proc/$pid/cmdline") == *' __start '* ]]; then echo "$pid"; fi
-  done
+  done <"/sys/fs/cgroup$(jq -r .boundary.cgroup "cede/$1.json")/cgroup.procs"
 }
 has_starter() { [[ -n $(starter_of "$1" 2>/dev/null) ]]; }
 for how in dies cancel; do
