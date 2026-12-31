@@ -1112,6 +1112,9 @@ pub struct Receipt {
     pub service: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<JobKey>,
+    /// The caller marked the command as a virtual machine.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vm: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcessIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2107,6 +2110,10 @@ impl Receipt {
             ensure!(self.service, "The job key disagrees with the receipt.");
             key.validate()?;
         }
+        ensure!(
+            self.service || !self.vm,
+            "The virtual machine mark disagrees with the receipt."
+        );
         if self.peak.is_some() {
             let own_scope = self.service
                 || self

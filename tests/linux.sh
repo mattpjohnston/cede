@@ -1041,6 +1041,7 @@ echo 'PASS: verified scope obeyed tighter parent slice, covered ordinary childre
 bash "$(dirname "$0")/work-group.sh" "$bin"
 bash "$(dirname "$0")/keep-output.sh" "$bin"
 bash "$(dirname "$0")/job-key.sh" "$bin"
+bash "$(dirname "$0")/vm-jobs.sh" "$bin"
 
 # A limit that changes on the parent after admission must refuse launch before exec.
 systemd-run --user --quiet --collect --scope --slice="$parent_slice" \

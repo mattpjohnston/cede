@@ -423,6 +423,7 @@ pub(super) fn submit_job_with_disconnect(
             work_dir: None,
             stop_fd: None,
             key: None,
+            vm: false,
             job_tx,
         })
         .expect("submit");
@@ -628,6 +629,7 @@ fn worker_died_on_panic_and_early_return_runs_detached_cleanup_on_third_thread()
                 work_dir: None,
                 stop_fd: None,
                 key: None,
+                vm: false,
                 job_tx: late_tx,
             })
             .expect("submit from survivor");
@@ -2379,6 +2381,7 @@ fn prepare_and_verify_admission_receipt(
             work_dir: None,
             stop_fd: None,
             key: None,
+            vm: false,
             job_tx,
         })
         .unwrap();

@@ -630,14 +630,16 @@ The service and guard speak a non-blocking line protocol over stdin and stdout.
 The guard writes a single ordered FIFO output queue so pipe order matches the
 order events happened. On overflow, it drops the oldest non-critical notice and
 never drops `ready`, `stopped`, or `removed`. Once a job's command has been
-released and is running, the service sends `add <id> <cgroup_path>` with an
-optional parent job ID, or `adopted` for an adopted service job. The service
+released and is running, the service sends `add <id> <cgroup_path>`, then
+`adopted` for an adopted service job or `vm` for a job started with `--vm`, then
+the parent job ID if there is one. The service
 never registers a job while the scope helper still waits for `GO`. When a job
 cancels, tears down, or exits, the worker or cancel thread sends `remove <id>`.
 The guard accepts only verified `cede-<id>.scope` paths under the user's slice
 tree and opens `cgroup.freeze`, `cgroup.kill`, and `memory.current` once per
 scope. It skips a scope that already ended without logging an error. It never
-touches agent sessions, virtual machines, or anything outside those scopes. When
+touches agent sessions, virtual machines that Cede did not start, or anything
+else outside those scopes. When
 a job is added and should not be paused, the guard writes `0` to `cgroup.freeze`
 first and retries on later ticks if that write fails, so a replacement guard
 starts from a known unpaused state. Before answering `removed <id>`, the guard
@@ -683,7 +685,8 @@ thaw write succeeds.
 
 - Pause: the guard pauses at 20% in all cases, using two windows. When
   `MemAvailable` is below Cede's 15% host reserve or cannot be read, a 20% or
-  higher stall over the last 1 s freezes every tracked job at once. When
+  higher stall over the last 1 s freezes every tracked job except virtual machines
+  at once. When
   `MemAvailable` is at or above that 15% reserve, the guard measures the same
   20% threshold over the last 5 s. A short 1 s refault burst from Cede jobs
   averages below 20% over 5 s. A sustained 20% or higher stall still pauses
@@ -703,6 +706,13 @@ thaw write succeeds.
   more. It never stops a job that was not paused first, never stops a parent
   job before its tracked children, and never stops an adopted job with unknown
   parentage. Order of `add` sets age.
+- Virtual machines: a job started with `--vm` is paused only when nothing else is left
+  to do. That is so when 3 s have passed since the other jobs were paused, or since the
+  guard last stopped one, and none of them can be stopped. With no other job, the guard
+  pauses virtual machines at once, but waits 3 s after a paused job left, because the
+  memory of that job may end the stall. It never stops a virtual machine, and thaws them
+  before all other jobs. A parent job is not stopped while its virtual machine runs. The
+  receipt keeps the mark (`vm`), so it survives a restart of the service.
 - Resume: while either the active pause window or the 1 s reading stays at 20%
   or more, the guard keeps resume timers cleared so a 1 s dip between bursts
   cannot resume a job paused by the 5 s window early. Once the larger of the

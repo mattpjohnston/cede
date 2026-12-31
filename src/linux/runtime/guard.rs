@@ -2,7 +2,10 @@
 use super::{OwnerMessage, boottime_nanos};
 use crate::{linux::cgroup::JobCgroup, view::GuardHealth};
 use anyhow::{Context, Result};
-use cede::{guard::RestartLimiter, scheduler::JobId};
+use cede::{
+    guard::{JobKind, RestartLimiter},
+    scheduler::JobId,
+};
 use rustix::{
     event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
@@ -92,7 +95,7 @@ pub(super) enum GuardCommand {
         uuid: Uuid,
         scope: String,
         parent: Option<Uuid>,
-        can_stop: bool,
+        kind: JobKind,
         cgroup: Arc<JobCgroup>,
     },
     Remove {
@@ -185,7 +188,7 @@ struct TrackedJob {
     uuid: Uuid,
     scope: String,
     parent: Option<Uuid>,
-    can_stop: bool,
+    kind: JobKind,
     stopped: bool,
     cgroup: Arc<JobCgroup>,
 }
@@ -233,13 +236,13 @@ impl GuardChild {
     }
 
     fn queue_add(&mut self, job: &TrackedJob) {
-        let line = if !job.can_stop {
-            format!("add {} {} adopted\n", job.uuid, job.scope)
-        } else if let Some(p) = job.parent {
-            format!("add {} {} {p}\n", job.uuid, job.scope)
-        } else {
-            format!("add {} {}\n", job.uuid, job.scope)
+        let kind = match job.kind {
+            JobKind::Ordinary => "",
+            JobKind::Adopted => " adopted",
+            JobKind::Vm => " vm",
         };
+        let parent = job.parent.map_or_else(String::new, |id| format!(" {id}"));
+        let line = format!("add {} {}{kind}{parent}\n", job.uuid, job.scope);
         self.write_buf.extend(line.as_bytes());
     }
 
@@ -547,7 +550,7 @@ fn supervisor_loop(
                     uuid,
                     scope,
                     parent,
-                    can_stop,
+                    kind,
                     cgroup,
                 }) => {
                     let added_seq = next_seq;
@@ -557,7 +560,7 @@ fn supervisor_loop(
                         uuid,
                         scope,
                         parent,
-                        can_stop,
+                        kind,
                         stopped: false,
                         cgroup,
                     };
@@ -803,7 +806,7 @@ done"#
             uuid,
             scope: "/fake/job1".to_owned(),
             parent: None,
-            can_stop: true,
+            kind: JobKind::Ordinary,
             cgroup: Arc::clone(&cgroup),
         });
         let started = Instant::now();
@@ -858,7 +861,7 @@ done"#,
             uuid,
             scope: "/fake/dead1".to_owned(),
             parent: None,
-            can_stop: true,
+            kind: JobKind::Ordinary,
             cgroup: Arc::clone(&cgroup),
         });
         let started = Instant::now();
@@ -917,17 +920,17 @@ fi"#,
         );
         let (owner_tx, _owner_rx) = mpsc::channel();
         let (handle, _, done_rx) = start_guard_supervisor(script, owner_tx).unwrap();
-        for (u, scope, cg, can_stop) in [
-            (u_first, "/fake/j1", Arc::clone(&cg1), true),
-            (u_stopped, "/fake/j2", Arc::clone(&cg2), true),
-            (u_last, "/fake/j3", Arc::clone(&cg3), false),
+        for (u, scope, cg, kind) in [
+            (u_first, "/fake/j1", Arc::clone(&cg1), JobKind::Ordinary),
+            (u_stopped, "/fake/j2", Arc::clone(&cg2), JobKind::Ordinary),
+            (u_last, "/fake/j3", Arc::clone(&cg3), JobKind::Adopted),
         ] {
             handle.send(GuardCommand::Add {
                 id: JobId(u.as_u128()),
                 uuid: u,
                 scope: scope.to_owned(),
                 parent: None,
-                can_stop,
+                kind,
                 cgroup: cg,
             });
         }
@@ -987,7 +990,7 @@ done"#,
             uuid,
             scope: "/fake/hung1".to_owned(),
             parent: None,
-            can_stop: true,
+            kind: JobKind::Ordinary,
             cgroup: Arc::clone(&cgroup),
         });
         let started = Instant::now();
