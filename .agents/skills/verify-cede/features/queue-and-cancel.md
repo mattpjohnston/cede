@@ -36,5 +36,5 @@ Preconditions:
 
 - `cede cancel` on a queued workload rejects `--expect-pid` and `--expect-start-ticks` because no child process exists yet. Pass identity flags only for running workloads.
 - Unauthorised cancel using a fabricated raw Unix socket packet with a wrong `owner.token` is covered in `tests/service.sh`. The CLI always reads `owner.token` from `$XDG_STATE_HOME/cede/owner.token`, so raw wrong-token protocol injection is not covered here.
-- Ctrl-C on a waiting or running client, and short IDs that match several jobs, are covered in `tests/service.sh` and `tests/ids_and_errors.rs`.
+- Ctrl-C on a waiting or running client, and short IDs that match several jobs, are covered in `tests/service.sh`, `tests/service-guard.sh` and `tests/ids_and_errors.rs`.
 - Dynamic `memory.high` tightening while a request waits is covered in `tests/linux.sh` and is not mutated on the shared run service here.

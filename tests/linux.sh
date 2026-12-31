@@ -23,12 +23,9 @@ cleanup() {
   cleaning=1
   set +e
   local pid part slice jobs_slice
-  for pid in "$service_pid" "$guard_pid"; do
-    if [[ -n $pid ]]; then
-      kill "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-    fi
-  done
+  # Tell both to stop before waiting for either, so they clean up at the same time.
+  for pid in $service_pid $guard_pid; do kill "$pid" 2>/dev/null || true; done
+  for pid in $service_pid $guard_pid; do wait "$pid" 2>/dev/null || true; done
   for part in service guard; do
     systemctl --user kill --signal=SIGKILL "$unit-$part.scope" 2>/dev/null || true
     systemctl --user stop "$unit-$part.scope" 2>/dev/null || true
@@ -83,15 +80,6 @@ if [[ -z ${CEDE_TEST_SLICE:-} ]]; then
   "${guard_checks[@]}" >"$state/guard.log" 2>&1 &
   guard_pid=$!
 fi
-finish_checks() {
-  local rc=0
-  wait "$1" || rc=$?
-  cat "$2"
-  if [[ $rc != 0 ]]; then
-    echo "The service checks exited $rc. Code 143 means they were stopped, for example at their 300 s time limit." >&2
-    exit "$rc"
-  fi
-}
 
 run75() {
   local rc=0
@@ -1396,10 +1384,16 @@ test "${#full_old_files[@]}" = 256
 echo 'PASS: full store of finished schema 2 receipts named schema and file without deleting them'
 
 if [[ -n $service_pid ]]; then
-  finish_checks "$service_pid" "$state/service.log"
+  service_rc=0 guard_rc=0
+  wait "$service_pid" || service_rc=$?
   service_pid=''
-  finish_checks "$guard_pid" "$state/guard.log"
+  wait "$guard_pid" || guard_rc=$?
   guard_pid=''
+  cat "$state/service.log" "$state/guard.log"
+  if [[ $service_rc != 0 || $guard_rc != 0 ]]; then
+    echo "tests/service.sh exited $service_rc and tests/service-guard.sh exited $guard_rc. Code 143 means that one was stopped, for example at its 300 s time limit." >&2
+    exit 1
+  fi
 else
   "${service_checks[@]}"
   "${guard_checks[@]}"
