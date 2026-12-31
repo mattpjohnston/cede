@@ -281,13 +281,19 @@ finite `memory.max` or `memory.high` must also be above the command.
 Otherwise the command would escape a limit, so Cede refuses it. Cede checks
 again just before launch, because a limit can change while a request waits.
 If the client's cgroup has gone, Cede checks the ancestors that remain. Cede
-does not carry over the client's CPU, I/O, process count or swap limits.
+does not carry over the CPU, I/O, process count or swap limits of a cgroup.
 
 The client sends its environment in a sealed memory file, which nothing can
 change afterwards. The command gets exactly that environment and none of the
 service's own. For a new scope, Cede passes the file to the helper inside the
 scope, not to `systemd-run`. Cede never puts the environment in a receipt, a
 log or an error.
+
+The same file holds the client's umask, nice value and soft resource limits, the ones
+from `ulimit`. The helper takes them on to start the command. Then it takes its own
+umask and limits back, because it still has to save the output and the exit. It could
+not raise a hard limit again, so the command keeps the hard limits of the service. It
+also gets no higher priority or limit than the service can give.
 
 There is one addition. If `/tmp` is a `tmpfs`, `/var/tmp` is writable and not a
 `tmpfs`, and the caller set no `TMPDIR`, the job gets `TMPDIR=/var/tmp`. Files

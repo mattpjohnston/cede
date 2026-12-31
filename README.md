@@ -308,8 +308,9 @@ systemctl --user revert "$jobs_slice"
 ```
 
 You can submit from any of your terminals or background jobs. Set the same
-`XDG_STATE_HOME` there first. Each job runs with the client's environment,
-working directory, and streams inside its own scope under the work group. On many
+`XDG_STATE_HOME` there first. Each job runs inside its own scope under the work group,
+with the client's environment, working directory, streams, umask, nice value and soft
+limits from `ulimit`. On many
 PCs `/tmp` is held in memory. There, Cede sets `TMPDIR=/var/tmp` for a job, so
 that its temporary files go to disk. It does so only if `/var/tmp` is on disk and
 the job may write there. If you set `TMPDIR` yourself, Cede keeps your choice.

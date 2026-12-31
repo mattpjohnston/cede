@@ -327,6 +327,18 @@ test "$rc" = 1
 if grep -rF "$secret" cede owner.log env-err tool-err env-fail-err; then exit 1; fi
 echo 'PASS: the command used the caller environment, directory and streams without recording them'
 
+# The command also gets the caller's umask, nice value and soft limits. The parent of the
+# job must not keep them, because it still has to save more than 64 KiB of output here.
+cat >show-settings <<'EOF'
+umask; nice; ulimit -Sa; head -c 100000 /dev/zero | tr '\0' x
+EOF
+with_settings() { (umask 0027; ulimit -Sn 777; ulimit -Sc 0; ulimit -Sf 64; exec nice -n 3 "$@"); }
+with_settings bash show-settings | cat >settings-expected
+with_settings "$bin" run --service --need-mib 1 --keep-output -- bash show-settings 2>settings-err | cat >settings-actual
+cmp settings-expected settings-actual || diff <(head -c 2000 settings-expected) <(head -c 2000 settings-actual)
+"$bin" output "$(sed -n 's/^cede: receipt //p' settings-err)" | cmp - settings-expected
+echo 'PASS: the command used the umask, nice value and soft limits of the caller'
+
 # A caller with a tighter limit of its own must not escape it.
 rc=0
 caller_scope -p MemoryMax=64M -p MemorySwapMax=0 -- "${run[@]}" touch unexpected 2>sibling || rc=$?
@@ -367,7 +379,7 @@ def unsealed_env():
     os.write(fd, b"PATH=/usr/bin:/bin\0")
     return fd
 
-def submit(s, cgroup, start, fds, expected, version=9, flags=0):
+def submit(s, cgroup, start, fds, expected, version=10, flags=0):
     header = bytes([version, flags]) if version >= 9 else bytes([version])
     packet = header + struct.pack(">QQQQ", 1024 * 1024, 0, 0, start) + b"\0".join(
         [workdir.encode(), cgroup.encode(), b"touch", b"unexpected"]

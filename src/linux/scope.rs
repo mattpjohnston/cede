@@ -1,7 +1,7 @@
 //! Create and verify a transient Linux systemd scope before executing a command.
 use super::{
     LaunchSpec, PinnedDir,
-    caller::{CallerEnv, disk_temp_dir},
+    caller::{CallerEnv, Settings, disk_temp_dir},
     current_cgroup_path, ensure_limits_preserved, format_recheck_refusal, is_peer_disconnected,
     job_exit, memory_with_cgroup, parse_cgroup_limit_file, read_cgroup_limits,
     read_limits_for_cgroup_path,
@@ -1243,22 +1243,29 @@ fn recheck_before_exec(req: &ScopeRequest) -> std::result::Result<(), Vec<u8>> {
     Ok(())
 }
 
-fn build_command(program: &OsStr, args: &[OsString], env: Option<&CallerEnv>) -> Result<Command> {
+fn build_command(
+    program: &OsStr,
+    args: &[OsString],
+    env: Option<&CallerEnv>,
+) -> Result<(Command, Option<Settings>)> {
     let mut command = Command::new(program);
     // Unpack the environment only now, so the copy does not count against the
     // memory check before it.
-    match env.map(CallerEnv::vars).transpose()? {
-        Some(vars) => command.env_clear().envs(vars),
-        None => command.envs(disk_temp_dir()),
+    let settings = if let Some((settings, vars)) = env.map(CallerEnv::unpack).transpose()? {
+        command.env_clear().envs(vars);
+        Some(settings)
+    } else {
+        command.envs(disk_temp_dir());
+        None
     };
     command.env_remove(SCOPE_SOCK_ENV).args(args);
-    Ok(command)
+    Ok((command, settings))
 }
 
 /// Become the command, or stay as its parent if its exit must be recorded.
 /// Dropping `sock` tells the service that the command has started.
 fn run_command(
-    mut command: Command,
+    (mut command, settings): (Command, Option<Settings>),
     sock: &mut Option<OwnedFd>,
     exit_file: Option<&[u8]>,
     keep_output: Option<(u32, u64)>,
@@ -1267,6 +1274,7 @@ fn run_command(
     match exit_file {
         Some(path) => job_exit::run_as_parent(
             command,
+            settings.as_ref(),
             Path::new(OsStr::from_bytes(path)),
             keep_output,
             oom_score_before,
