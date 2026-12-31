@@ -41,6 +41,8 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
   environment, including its search path and any credentials in it. Cede passes
   that environment in memory and does not save it. Like any process environment,
   other processes in your account can read it while the request waits or runs.
+  The command gets the client's umask too, so its files are as private as they
+  would be without Cede.
 - Kept output. `cede run --service --keep-output` saves what a command prints, which
   can include secrets. It is off by default. The file has mode `0600` or `0400` inside the mode
   `0700` state directory, and other processes in your account can read it. Cede deletes

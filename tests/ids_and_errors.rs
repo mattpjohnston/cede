@@ -90,6 +90,7 @@ mod linux {
     use rustix::fs::{FlockOperation, Mode, OFlags, fcntl_getfl, fcntl_lock, fcntl_setfl};
     use rustix::net::sockopt::{Timeout, set_socket_timeout};
     use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    use rustix::process::Signal;
     use std::{
         io::{PipeReader, Read, Write, pipe},
         os::{fd::OwnedFd, unix::process::ExitStatusExt},
@@ -385,20 +386,30 @@ mod linux {
     /// test depends on how fast this machine is.
     const NO_LIMIT: &str = "600000";
 
-    fn client(state: &Path, sigint: &str, limit_ms: &str, stderr: impl Into<Stdio>) -> Child {
+    fn client(
+        state: &Path,
+        sigint: &str,
+        limit_ms: &str,
+        options: &[&str],
+        stderr: impl Into<Stdio>,
+    ) -> Child {
         Command::new("env")
             .env("XDG_STATE_HOME", state)
             .env("CEDE_TEST_CTRL_C_MS", limit_ms)
             .args([sigint, BIN, "run", "--service", "--need-mib", "1"])
+            .args(options)
             .args(["--", "true"])
             .stderr(stderr)
             .spawn()
             .unwrap()
     }
 
+    fn send_signal(child: &Child, signal: Signal) {
+        rustix::process::kill_process(rustix::process::Pid::from_child(child), signal).unwrap();
+    }
+
     fn interrupt(child: &Child) {
-        let pid = rustix::process::Pid::from_child(child);
-        rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+        send_signal(child, Signal::INT);
     }
 
     /// Whether SIGINT is in this mask in the child's /proc status.
@@ -434,6 +445,10 @@ mod linux {
 
     impl Waiting {
         fn start(limit_ms: &str, full_pipe: bool) -> Self {
+            Self::with(&[], limit_ms, full_pipe)
+        }
+
+        fn with(options: &[&str], limit_ms: &str, full_pipe: bool) -> Self {
             let state = tempfile::tempdir().unwrap();
             let listener = listen(state.path());
             let (stderr, mut writer) = pipe().unwrap();
@@ -443,7 +458,8 @@ mod linux {
                 while writer.write(b"x").is_ok() {}
                 fcntl_setfl(&writer, flags).unwrap();
             }
-            let child = client(state.path(), "--default-signal=INT", limit_ms, writer);
+            let sigint = "--default-signal=INT";
+            let child = client(state.path(), sigint, limit_ms, options, writer);
             let (run, _) = take_request(&listener);
             Self {
                 state,
@@ -454,15 +470,19 @@ mod linux {
             }
         }
 
-        /// Press Ctrl-C once, and return when the client has acted on it and
-        /// waits again, or has ended.
         fn press_ctrl_c(&self) {
+            self.signal(Signal::INT);
+        }
+
+        /// Send one signal, and return when the client has acted on it and waits
+        /// again, or has ended.
+        fn signal(&self, signal: Signal) {
             let mut before = None;
             wait_until(|| {
                 before = sleeps(&self.child);
                 before.is_some()
             });
-            interrupt(&self.child);
+            send_signal(&self.child, signal);
             wait_until(|| sleeps(&self.child) > before);
         }
 
@@ -503,7 +523,7 @@ mod linux {
             queued.push(socket);
         }
         let (mut stderr, writer) = pipe().unwrap();
-        let mut child = client(state.path(), "--default-signal=INT", NO_LIMIT, writer);
+        let mut child = client(state.path(), "--default-signal=INT", NO_LIMIT, &[], writer);
         wait_until(|| has_sigint(&child, "SigCgt:"));
         interrupt(&child);
         let text = read_up_to(&mut stderr, usize::MAX);
@@ -583,7 +603,7 @@ mod linux {
             let state = tempfile::tempdir().unwrap();
             let listener = listen(state.path());
             let (mut stderr, writer) = pipe().unwrap();
-            let mut child = client(state.path(), "--default-signal=INT", "0", writer);
+            let mut child = client(state.path(), "--default-signal=INT", "0", &[], writer);
             let conn = net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
             net::shutdown(&conn, net::Shutdown::Read).unwrap();
             let sent = net::recv(&conn, &mut [0u8; 8][..], net::RecvFlags::DONTWAIT);
@@ -628,6 +648,80 @@ mod linux {
         assert_eq!((status.signal(), text.as_str()), (Some(2), ""));
     }
 
+    /// The job of such a client stops with it, so the client must show how it ended.
+    const STOPS_JOB: [&str; 1] = ["--stop-on-disconnect"];
+
+    #[test]
+    fn a_client_that_stops_its_job_ends_as_the_job_did() {
+        let killed = |signal| json!({"kind": "signaled", "signal": signal});
+        for signal in [Signal::INT, Signal::TERM] {
+            let own = Some(signal.as_raw());
+            for (outcome, for_client, answer, code, from_signal) in [
+                (json!({"kind": "exited", "code": 5}), true, 5, Some(5), None),
+                (killed(15), true, 143, None, own),
+                (killed(9), true, 137, None, own),
+                // Something else ended these, such as a memory limit or a crash.
+                (killed(9), false, 137, Some(137), None),
+                (killed(6), true, 134, Some(134), None),
+            ] {
+                let client = Waiting::with(&STOPS_JOB, NO_LIMIT, false);
+                save(client.state.path(), LOST, &outcome, &Value::Null);
+                if for_client {
+                    let path = client.state.path().join(format!("cede/{LOST}.json"));
+                    let mut receipt: Value =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    receipt["stopped_on_disconnect"] = json!(true);
+                    std::fs::write(path, receipt.to_string()).unwrap();
+                }
+                let id_line = format!("cede: receipt {LOST}");
+                client.send(id_line.as_bytes());
+                client.signal(signal);
+                // Nothing more comes from the client, but it still reads.
+                let left = net::recv(&client.run, &mut [0u8; 8][..], net::RecvFlags::empty());
+                assert_eq!(left.unwrap().1, 0);
+                client.send(b"cede: One last message.");
+                client.send(&[answer]);
+                let (status, text) = client.end();
+                assert_eq!(text, format!("{id_line}\ncede: One last message.\n"));
+                assert_eq!((status.code(), status.signal()), (code, from_signal));
+            }
+        }
+    }
+
+    #[test]
+    fn a_client_that_stops_its_job_does_not_wait_forever() {
+        for signal in [Signal::INT, Signal::TERM] {
+            let client = Waiting::with(&STOPS_JOB, "0", false);
+            client.send(format!("cede: receipt {LOST}").as_bytes());
+            client.signal(signal);
+            let (status, text) = client.end();
+            assert_eq!(text.matches("may still run").count(), 1, "{text}");
+            assert_eq!(status.signal(), Some(signal.as_raw()));
+
+            for second in [Signal::INT, Signal::TERM] {
+                let client = Waiting::with(&STOPS_JOB, NO_LIMIT, false);
+                client.signal(signal);
+                send_signal(&client.child, second);
+                let (status, text) = client.end();
+                assert_eq!(status.signal(), Some(second.as_raw()));
+                assert_eq!(text, "");
+            }
+        }
+    }
+
+    #[test]
+    fn a_client_that_stops_its_job_ends_with_it_while_nothing_reads_the_terminal() {
+        let mut client = Waiting::with(&STOPS_JOB, NO_LIMIT, true);
+        // The client is stuck as soon as it prints this.
+        client.send(format!("cede: receipt {LOST}").as_bytes());
+        send_signal(&client.child, Signal::TERM);
+        client.send(&[143]);
+        // The service closes the connection after its answer.
+        drop(client.run);
+        wait_until(|| client.child.try_wait().unwrap().is_some());
+        assert_eq!(client.child.wait().unwrap().signal(), Some(15));
+    }
+
     #[test]
     fn ctrl_c_ends_the_client_while_nothing_reads_the_terminal() {
         let mut client = Waiting::start(NO_LIMIT, true);
@@ -662,7 +756,7 @@ mod linux {
     fn a_background_client_that_ignores_sigint_keeps_waiting() {
         let state = tempfile::tempdir().unwrap();
         let listener = listen(state.path());
-        let mut child = client(state.path(), "--ignore-signal=INT", "0", Stdio::null());
+        let mut child = client(state.path(), "--ignore-signal=INT", "0", &[], Stdio::null());
         let run = answer(&listener, &format!("cede: receipt {LOST}"));
         assert!(has_sigint(&child, "SigIgn:"));
         interrupt(&child);

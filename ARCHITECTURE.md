@@ -281,13 +281,23 @@ finite `memory.max` or `memory.high` must also be above the command.
 Otherwise the command would escape a limit, so Cede refuses it. Cede checks
 again just before launch, because a limit can change while a request waits.
 If the client's cgroup has gone, Cede checks the ancestors that remain. Cede
-does not carry over the client's CPU, I/O, process count or swap limits.
+does not carry over the CPU, I/O, process count or swap limits of a cgroup.
 
 The client sends its environment in a sealed memory file, which nothing can
 change afterwards. The command gets exactly that environment and none of the
 service's own. For a new scope, Cede passes the file to the helper inside the
 scope, not to `systemd-run`. Cede never puts the environment in a receipt, a
 log or an error.
+
+The same file holds the client's umask, nice value and `ulimit` limits. The parent
+process of a job does not take them on, because a low limit could stop it from saving
+the output or the exit. It starts `cede __start`, which reads the file, takes them on and
+then becomes the command. That process says when it is ready. If it fails before that,
+the job counts as not started, unless something was already stopping the job. Its own
+environment is empty, because every program acts on variables such as `LD_PRELOAD` as it
+starts, and here only the command may do so. If the service may not give a high limit,
+the command gets the highest that it may give. If it may not give a high priority, the
+command keeps the priority of the service.
 
 There is one addition. If `/tmp` is a `tmpfs`, `/var/tmp` is writable and not a
 `tmpfs`, and the caller set no `TMPDIR`, the job gets `TMPDIR=/var/tmp`. Files
@@ -335,8 +345,8 @@ cancel. After 10 seconds the service leaves a job that still has a live process 
 the next service. Once
 the scope is empty, the service stays until the result is saved. When a client
 passes `--stop-on-disconnect` with `--service`, the existing connection thread
-watches the client Unix socket for `POLLHUP` or `POLLERR` with no heartbeat,
-signal protocol, or extra thread. If the socket closes while the job is queued,
+watches the client Unix socket for `POLLRDHUP`, `POLLHUP` or `POLLERR` with no
+heartbeat, signal protocol, or extra thread. If the socket closes while the job is queued,
 Cede removes it from the queue and writes a final `cancelled` receipt with
 `stopped_on_disconnect: true`. If the socket closes while the job is preparing
 or starting before launch, Cede aborts the scope without starting the command
@@ -375,8 +385,15 @@ once the job ID is known, and closes the connection if the job has started or no
 final answer comes in a few seconds. If nothing reads stderr, the main thread
 can be stuck, so the Ctrl-C thread ends the client.
 
-The service accepts only run protocol version 9 and control protocol version 6.
-Run version 9 carries a 1 byte flags field after the version byte. Bit 0
+With `--stop-on-disconnect`, that thread handles `SIGTERM` too, and closes only the
+sending half of the connection. The service takes that for a lost client and stops
+the job, but its answer still arrives. If the receipt then says that the job died from
+`SIGTERM` or `SIGKILL` because its client left, the client ends from the signal that it
+got itself, as the command would have. In every other case it exits with the code that
+the service sent. After 10 seconds without an answer it says that the job may still run.
+
+The service accepts only run protocol version 10 and control protocol version 6.
+Run version 10 carries a 1 byte flags field after the version byte. Bit 0
 selects `--stop-on-disconnect`, and the service refuses unknown flag bits. Any
 other version receives a version mismatch error from either endpoint.
 

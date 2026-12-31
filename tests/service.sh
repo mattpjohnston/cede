@@ -324,8 +324,74 @@ grep -Fx 'tool-error' tool-err >/dev/null
 rc=0
 caller_scope -- env -i "${caller_env[@]}" "$bin" run --service --need-mib 1 -- ./missing-command 2>env-fail-err || rc=$?
 test "$rc" = 1
+grep -Fx 'cede: Cede could not launch the command. No such file or directory (os error 2)' env-fail-err >/dev/null
 if grep -rF "$secret" cede owner.log env-err tool-err env-fail-err; then exit 1; fi
 echo 'PASS: the command used the caller environment, directory and streams without recording them'
+
+# The command also gets the caller's umask, nice value and limits. They must not reach the
+# parent of the job. It needs more memory and files, and saves more than 64 KiB here.
+cat >show-settings <<'EOF'
+umask; nice; ulimit -Sa; ulimit -Ha; head -c 100000 /dev/zero | tr '\0' x
+EOF
+with_settings() { (umask 0027; ulimit -n 16; ulimit -c 0; ulimit -f 64; ulimit -v 98304; exec nice -n 3 "$@"); }
+with_settings bash show-settings | cat >settings-expected
+with_settings "$bin" run --service --need-mib 1 --keep-output -- bash show-settings 2>settings-err | cat >settings-actual
+cmp settings-expected settings-actual || diff <(head -c 2000 settings-expected) <(head -c 2000 settings-actual)
+"$bin" output "$(sed -n 's/^cede: receipt //p' settings-err)" | cmp - settings-expected
+# Every program acts on LD_ variables as it starts. Of the job, only the command may do so.
+LD_SHOW_AUXV=1 "$bin" run --service --need-mib 1 --keep-output -- /usr/bin/env >/dev/null 2>linker-err
+"$bin" output "$(sed -n 's/^cede: receipt //p' linker-err)" >linker-out
+test "$(grep -c '^AT_EXECFN:' linker-out)" = 1
+grep -Fx 'LD_SHOW_AUXV=1' linker-out >/dev/null
+test "$(grep -c LD_SHOW_AUXV linker-out)" = 1
+# Linux allows an environment of 3 MB if the limit of the stack is high enough.
+printf -v big '%0100000d' 0
+(
+  ulimit -s 65536
+  for part in {1..30}; do export "BIG_$part=$big"; done
+  # shellcheck disable=SC2016 # The job expands these.
+  "$bin" run --service --need-mib 1 -- sh -c 'echo "${#BIG_1} ${#BIG_30}"'
+) >big-env-out
+grep -Fx '100000 100000' big-env-out >/dev/null
+echo 'PASS: the command used the umask, nice value and limits of the caller'
+
+# The process that starts the command can end before it gets there. Then nothing started,
+# so the same key can try again.
+starter_of() { # ID
+  local pid
+  while read -r pid; do
+    if [[ $(tr '\0' ' ' <"/proc/$pid/cmdline") == *' __start '* ]]; then echo "$pid"; fi
+  done <"/sys/fs/cgroup$(jq -r .boundary.cgroup "cede/$1.json")/cgroup.procs"
+}
+has_starter() { [[ -n $(starter_of "$1" 2>/dev/null) ]]; }
+for how in dies cancel; do
+  err="start-$how-err" # Each its own file, or the next round could still read the last one.
+  touch start-hold
+  CEDE_TEST_START_HOLD="$state/start-hold" "$bin" run --service --need-mib 1 --key "start-$how" -- \
+    touch "started-$how" 2>"$err" &
+  client=$!
+  wait_for grep -q '^cede: receipt ' "$err"
+  start_id=$(awk '/^cede: receipt / {print $3}' "$err")
+  wait_for has_starter "$start_id"
+  if [[ $how == dies ]]; then kill -KILL "$(starter_of "$start_id")"; else "$bin" cancel "$start_id" >/dev/null; fi
+  rc=0
+  wait "$client" || rc=$?
+  client=''
+  rm start-hold
+  test ! -e "started-$how"
+  if [[ $how == dies ]]; then
+    test "$rc" = 1
+    grep -F 'The process that starts the command ended too early. signal: 9 (SIGKILL)' "$err" >/dev/null
+    "$bin" inspect "$start_id" --json | jq -e '.outcome.kind == "launch_failed"' >/dev/null
+    "$bin" run --service --need-mib 1 --key start-dies -- touch started-dies 2>"$err"
+    test -e started-dies
+  else
+    test "$rc" = 143
+    "$bin" inspect "$start_id" --json | jq -e '
+      .outcome == {kind:"signaled", signal:15} and .termination.cause == "owner_cancel"' >/dev/null
+  fi
+done
+echo 'PASS: a job whose start was cut short did not count as a command that ran'
 
 # A caller with a tighter limit of its own must not escape it.
 rc=0
@@ -367,7 +433,7 @@ def unsealed_env():
     os.write(fd, b"PATH=/usr/bin:/bin\0")
     return fd
 
-def submit(s, cgroup, start, fds, expected, version=9, flags=0):
+def submit(s, cgroup, start, fds, expected, version=10, flags=0):
     header = bytes([version, flags]) if version >= 9 else bytes([version])
     packet = header + struct.pack(">QQQQ", 1024 * 1024, 0, 0, start) + b"\0".join(
         [workdir.encode(), cgroup.encode(), b"touch", b"unexpected"]
@@ -431,10 +497,10 @@ read_end, write_end = os.pipe()
 submit(connect(), own_cgroup(), own_start(), streams + [read_end], "sealed")
 submit(connect(), own_cgroup(), own_start(), streams + [unsealed_env()], "sealed")
 # Older run protocol versions and unknown flags are refused clearly.
-for old_version in (2, 4, 7, 8):
+for old_version in (2, 4, 7, 8, 9):
     submit(connect(), own_cgroup(), own_start(), streams, f"version {old_version}", version=old_version)
-    submit(connect(), own_cgroup(), own_start(), streams, "run version 9", version=old_version)
-submit(connect(), own_cgroup(), own_start(), streams + [env], "unsupported flags", version=9, flags=1 << 7)
+    submit(connect(), own_cgroup(), own_start(), streams, "run version 10", version=old_version)
+submit(connect(), own_cgroup(), own_start(), streams + [env], "unsupported flags", flags=1 << 7)
 PYEOF
 test ! -e unexpected
 echo 'PASS: refused callers that were bounded elsewhere, exited, moved or sent no environment'

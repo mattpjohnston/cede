@@ -143,10 +143,12 @@ struct RunArgs {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     limit_mib: Option<u64>,
     /// Let a running Cede service collect the exit even if this client disconnects.
-    /// Ctrl-C removes a waiting job. Once the job starts, Ctrl-C only disconnects.
+    /// Ctrl-C removes a waiting job. Once the job starts, Ctrl-C only disconnects, unless
+    /// you add --stop-on-disconnect.
     #[arg(long)]
     service: bool,
     /// Stop the job or remove it from the queue if this client disconnects. Requires --service.
+    /// On Ctrl-C or SIGTERM, the client then stays until the job has ended.
     #[arg(long)]
     stop_on_disconnect: bool,
     /// Save what the command prints, for cede output. Keeps the last 7 to 8 MiB. Requires --service.
@@ -265,6 +267,11 @@ enum Action {
     EnterScope,
     #[command(name = "__guard", hide = true)]
     Guard,
+    #[command(name = "__start", hide = true)]
+    Start {
+        #[arg(last = true, required = true)]
+        command: Vec<OsString>,
+    },
 }
 
 fn read_receipt_if_present(state: &Path, id: Uuid) -> Result<Option<Receipt>> {
@@ -541,8 +548,11 @@ fn execute(json_out: &mut bool) -> Result<u8> {
         }
     };
     *json_out = wants_json(&cli.action);
-    if matches!(cli.action, Action::Guard) {
-        return execute_guard();
+    match &cli.action {
+        Action::Guard => return execute_guard(),
+        #[cfg(target_os = "linux")]
+        Action::Start { command } => return linux::starter::become_command(command),
+        _ => {}
     }
     let state = match state_dir() {
         Ok(state) => state,
@@ -593,6 +603,7 @@ fn execute(json_out: &mut bool) -> Result<u8> {
             #[cfg(not(target_os = "linux"))]
             anyhow::bail!("The Linux scope helper requires Linux.")
         }
+        Action::Start { .. } => anyhow::bail!("Starting a job requires Linux."),
         Action::Guard => unreachable!(),
     }
 }

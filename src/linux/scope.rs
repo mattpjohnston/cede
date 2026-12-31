@@ -1,10 +1,11 @@
 //! Create and verify a transient Linux systemd scope before executing a command.
 use super::{
-    LaunchSpec, PinnedDir,
+    CLIENT_LEFT, LaunchSpec, PinnedDir,
     caller::{CallerEnv, disk_temp_dir},
-    current_cgroup_path, ensure_limits_preserved, format_recheck_refusal, is_peer_disconnected,
-    job_exit, memory_with_cgroup, parse_cgroup_limit_file, read_cgroup_limits,
-    read_limits_for_cgroup_path,
+    current_cgroup_path, disconnect_poll_fd, ensure_limits_preserved, format_recheck_refusal,
+    has_disconnected, is_peer_disconnected, job_exit, memory_with_cgroup, parse_cgroup_limit_file,
+    read_cgroup_limits, read_limits_for_cgroup_path,
+    starter::Starter,
     work_group::WorkGroup,
 };
 use crate::receipt::{Boundary, GroupLimit, Memory, Reserved};
@@ -430,15 +431,12 @@ fn poll_for_fd_or_disconnect(
     let mut fds = Vec::with_capacity(2);
     fds.push(PollFd::new(fd, PollFlags::IN));
     if let Some(cancel) = cancel_conn {
-        fds.push(PollFd::new(cancel, PollFlags::empty()));
+        fds.push(disconnect_poll_fd(cancel));
     }
     match poll(&mut fds, Some(&ts)) {
         Ok(_) => {
-            if fds.get(1).is_some_and(|p| {
-                p.revents()
-                    .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
-            }) {
-                anyhow::bail!("The client disconnected before launch. Nothing started.");
+            if fds.get(1).is_some_and(has_disconnected) {
+                anyhow::bail!("{CLIENT_LEFT}");
             }
             Ok(fds[0]
                 .revents()
@@ -461,7 +459,7 @@ fn accept_helper(
     let owner_uid = getuid();
     let conn = loop {
         if cancel_conn.is_some_and(is_peer_disconnected) {
-            anyhow::bail!("The client disconnected before launch. Nothing started.");
+            anyhow::bail!("{CLIENT_LEFT}");
         }
         if child.try_wait()?.is_some() {
             anyhow::bail!("Cede could not create a verified Linux memory scope. Nothing started.");
@@ -505,7 +503,7 @@ fn accept_helper(
     let read_deadline = Instant::now() + remaining.max(Duration::from_secs(1));
     loop {
         if cancel_conn.is_some_and(is_peer_disconnected) {
-            anyhow::bail!("The client disconnected before launch. Nothing started.");
+            anyhow::bail!("{CLIENT_LEFT}");
         }
         let left = read_deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -891,7 +889,7 @@ fn wait_for_launch(sock: &OwnedFd, stop: Option<&mut LaunchStop<'_>>) -> rustix:
             fds.push(PollFd::new(stop.wake, PollFlags::IN));
         }
         if let Some(client) = stop.client {
-            fds.push(PollFd::new(client, PollFlags::empty()));
+            fds.push(disconnect_poll_fd(client));
         }
         match poll(&mut fds, timeout.as_ref()) {
             Ok(_) if !fds[0].revents().is_empty() => return Ok(true),
@@ -1247,39 +1245,6 @@ fn recheck_before_exec(req: &ScopeRequest) -> std::result::Result<(), Vec<u8>> {
     Ok(())
 }
 
-fn build_command(program: &OsStr, args: &[OsString], env: Option<&CallerEnv>) -> Result<Command> {
-    let mut command = Command::new(program);
-    // Unpack the environment only now, so the copy does not count against the
-    // memory check before it.
-    match env.map(CallerEnv::vars).transpose()? {
-        Some(vars) => command.env_clear().envs(vars),
-        None => command.envs(disk_temp_dir()),
-    };
-    command.env_remove(SCOPE_SOCK_ENV).args(args);
-    Ok(command)
-}
-
-/// Become the command, or stay as its parent if its exit must be recorded.
-/// Dropping `sock` tells the service that the command has started.
-fn run_command(
-    mut command: Command,
-    sock: &mut Option<OwnedFd>,
-    exit_file: Option<&[u8]>,
-    keep_output: Option<(u32, u64)>,
-    oom_score_before: Option<i32>,
-) -> std::io::Result<u8> {
-    match exit_file {
-        Some(path) => job_exit::run_as_parent(
-            command,
-            Path::new(OsStr::from_bytes(path)),
-            keep_output,
-            oom_score_before,
-            || drop(sock.take()),
-        ),
-        None => Err(command.exec()),
-    }
-}
-
 fn oom_score_adj_path() -> PathBuf {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("CEDE_TEST_OOM_SCORE_ADJ_PATH") {
@@ -1443,20 +1408,27 @@ fn start_command(sock: OwnedFd, req: &ScopeRequest, env: Option<CallerEnv>) -> R
         }
     }
     let mut sock = Some(sock);
-    let run = build_command(&program, &args, env.as_ref()).and_then(|command| {
-        drop(env);
-        run_command(
-            command,
-            &mut sock,
-            req.exit_file.as_deref(),
+    let run = match (&req.exit_file, env) {
+        (Some(path), Some(env)) => job_exit::run_as_parent(
+            Starter::new(&program, &args, env),
+            Path::new(OsStr::from_bytes(path)),
             req.keep_output,
             raised.ok().flatten(),
-        )
-        .map_err(Into::into)
-    });
+            || drop(sock.take()),
+        ),
+        // This process is a child of the caller and has all that the caller has.
+        _ => Err(Command::new(&program)
+            .args(&args)
+            .envs(disk_temp_dir())
+            .env_remove(SCOPE_SOCK_ENV)
+            .exec()
+            .into()),
+    };
     run.or_else(|error| {
         // Without the socket the command has started, so this is no launch failure.
-        let Some(sock) = sock else { return Err(error) };
+        let Some(sock) = sock else {
+            return Err(error);
+        };
         let _ = net::send(&sock, format!("{error:#}").as_bytes(), SendFlags::NOSIGNAL);
         Ok(1)
     })

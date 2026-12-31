@@ -7,10 +7,10 @@ use super::{
 };
 use crate::{
     linux::{
-        LaunchSpec, RunNotice,
+        CLIENT_LEFT, LaunchSpec, RunNotice,
         caller::Caller,
         cgroup::{JobCgroup, MemoryWatch, TEARDOWN_GRACE},
-        is_peer_disconnected, job_exit,
+        disconnect_poll_fd, is_peer_disconnected, job_exit,
         process::{ancestor_identities, process_identity},
         save, scope,
         work_group::WorkGroup,
@@ -329,7 +329,7 @@ fn recv_job_command(
         let mut poll_fds = Vec::with_capacity(2);
         poll_fds.push(PollFd::new(fd, PollFlags::IN));
         if !*disconnect_sent && let Some(conn) = client_conn {
-            poll_fds.push(PollFd::new(conn, PollFlags::empty()));
+            poll_fds.push(disconnect_poll_fd(conn));
         }
         if matches!(poll(&mut poll_fds, None), Err(error) if error != rustix::io::Errno::INTR) {
             thread::sleep(Duration::from_millis(10));
@@ -356,7 +356,7 @@ pub(super) fn run_job(
         scope::check_can_create_scope(requested_bytes, spec.limit_bytes, &spec, work_group)?;
     caller.check_placement(&target_cgroup)?;
     if client_conn.is_some_and(is_peer_disconnected) {
-        return Ok(None);
+        anyhow::bail!("{CLIENT_LEFT}");
     }
     let ancestors = ancestor_identities(caller.identity);
     let uuid = Uuid::new_v4();
@@ -504,8 +504,7 @@ pub(super) fn drive_job_commands(
                         connection_id,
                         &mut disconnect_sent,
                     )?;
-                    let message =
-                        "The client disconnected before launch. Nothing started.".to_owned();
+                    let message = CLIENT_LEFT.to_owned();
                     last_error = Some(message.clone());
                     send_launch_failed(owner_tx, health, drop_guard, job_id, None, message)?;
                     continue;
@@ -533,8 +532,7 @@ pub(super) fn drive_job_commands(
                                 connection_id,
                                 &mut disconnect_sent,
                             )?;
-                            let message = "The client disconnected before launch. Nothing started."
-                                .to_owned();
+                            let message = CLIENT_LEFT.to_owned();
                             last_error = Some(message.clone());
                             send_launch_failed(
                                 owner_tx, health, drop_guard, job_id, None, message,
@@ -678,8 +676,7 @@ pub(super) fn drive_job_commands(
                         connection_id,
                         &mut disconnect_sent,
                     )?;
-                    let message =
-                        "The client disconnected before launch. Nothing started.".to_owned();
+                    let message = CLIENT_LEFT.to_owned();
                     last_error = Some(message.clone());
                     send_launch_failed(
                         owner_tx,
@@ -735,9 +732,7 @@ pub(super) fn drive_job_commands(
                         }
                     }
                     Ok(scope::ScopeOutcome::LaunchFailed { message, .. }) => {
-                        last_error = Some(format!(
-                            "Cede could not launch the command.\n\nCaused by:\n    {message}"
-                        ));
+                        last_error = Some(format!("Cede could not launch the command. {message}"));
                         send_launch_failed(
                             owner_tx,
                             health,
@@ -884,6 +879,7 @@ fn finish_job(
             }
             "parent exited" => "The parent workload is no longer active. Nothing started.",
             "stopping" => "The service is stopping. Nothing started.",
+            "client disconnected" => CLIENT_LEFT,
             other => other,
         };
         anyhow::bail!("{message}");
@@ -918,7 +914,12 @@ fn finish_job(
                     already_announced_id: announced_id,
                 });
             }
-            let message = last_error.unwrap_or("Cede could not launch the command.");
+            let client_left = last_saved_receipt.is_some_and(|r| r.stopped_on_disconnect);
+            let message = last_error.unwrap_or(if client_left {
+                CLIENT_LEFT
+            } else {
+                "Cede could not launch the command."
+            });
             anyhow::bail!("{message}");
         }
         SchedOutcome::Aborted => {
@@ -1213,7 +1214,7 @@ pub(super) fn watch_running_job(
         memory_watch.push_poll_fds(cgroup, &mut poll_fds);
         poll_fds.push(PollFd::new(stop_fd, PollFlags::IN));
         if !*disconnect_sent && let Some(conn) = client_conn {
-            poll_fds.push(PollFd::new(conn, PollFlags::empty()));
+            poll_fds.push(disconnect_poll_fd(conn));
         }
         if teardown_deadline.is_some() && !torn_down_sent {
             poll_fds.push(PollFd::new(
