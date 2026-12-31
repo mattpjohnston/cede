@@ -157,7 +157,7 @@ IDs.
   left the job alone. A command can also exit 124 itself, and stderr tells which
   happened.
 - `126` or `127`: A link to `cede` could not start the real program, or found none in
-  `PATH`.
+  `PATH`. A program that cannot start as a job gives `1`, as with `cede run`.
 - `130`: Ctrl-C ended `run --service` before the service gave a final answer.
   The job may still run, unless Cede says that nothing started. If an answer
   arrives first, its own code applies, such as `1` for a job that Ctrl-C removed
@@ -491,9 +491,9 @@ Use `scripts/check --linux` for a repeatable test without timing the disconnect.
 
 ## Let agents use Cede without telling them
 
-An agent has to remember to type `cede run`. A link does that for it. Make links to
-`cede` with the names of the build and test programs that you have, in a folder of their
-own:
+An agent has to remember to type `cede run`. A link does that for it. This works on
+Linux, and needs `cede` in your `PATH` and a running `cede serve`. Make links to `cede`
+with the names of the build and test programs that you have, in a folder of their own:
 
 ```sh
 mkdir -p ~/.local/share/cede/links
@@ -535,12 +535,19 @@ still match, because the command did not change. Links also work inside scripts.
 - A link inside a job starts no second job. So to ask for more memory, type
   `cede run --service --need-mib 4096 -- cargo test` as before.
 - If the agent runs commands in a sandbox, as Claude Code and Codex can, or has a memory
-  limit of its own, the program stays inside it and Cede does not manage it.
-- If the service is not running, a heavy use fails and nothing starts. The message names
+  limit of its own, the program stays inside it and Cede does not manage it. The service
+  refuses some other sandboxes.
+- If the service refuses a heavy use or is not running, nothing starts. The message names
   the real program, so the agent can choose to run it without Cede.
+- While Cede holds new jobs back, such as after `cede pause`, a heavy use waits for up to
+  an hour and then exits `75`.
 
-A program that is started by its path does not go through a link, such as `./gradlew` or
-`.venv/bin/pytest`.
+These do not go through a link:
+
+- A program that is started by its path, such as `./gradlew` or `.venv/bin/pytest`.
+- A program from a folder that comes earlier in `PATH`, such as that of a virtual
+  environment that the agent activates later.
+- A link with a name that starts with `cede`. That is Cede itself.
 
 ## Measure responsiveness
 

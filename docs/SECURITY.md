@@ -52,7 +52,8 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
   argument in one. A link to `cede` uses its own name and words from a fixed list.
 - Links. A link to `cede`, such as `cargo`, runs the real program itself instead of a job
   if the caller has `no_new_privs` or a memory limit that a job would leave. So an agent
-  in a sandbox stays in it. The link finds the real program in the caller's own `PATH`,
+  in a sandbox stays in it. If the service refuses the caller because of another kind of
+  sandbox, the link starts nothing. It finds the real program in the caller's own `PATH`,
   as the caller's shell would.
 - Memory-limit enforcement. Cede refuses to start a command when it cannot
   verify a finite `memory.max` hard limit or preserved ancestor ceilings. That

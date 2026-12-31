@@ -40,14 +40,15 @@ exit 7
 EOF
 chmod +x real/cargo
 cp real/cargo real/render
-for name in cargo missing python3 render; do ln -s "$bin" "links/$name"; done
-export PATH="$state/links:$state/real:$PATH"
+for name in cargo make missing python3 render; do ln -s "$bin" "links/$name"; done
+others=$PATH
+export PATH="$state/links:$state/real:$others"
 jobs() { "$bin" status --recent 50 --json | jq '.recent | length'; }
 # use WHERE LINE COMMAND... runs a command and checks where the real program ran, and what it got.
 use() {
   local where=$1 name=$2 args=$3 rc=0
   shift 3
-  "$@" >out 2>err <<<'from stdin' || rc=$?
+  timeout 20 "$@" >out 2>err <<<'from stdin' || rc=$?
   test "$rc" = 7
   printf '%s in %s:%s\nfrom stdin\n' "$name" "$where" "$args" | diff - out
   test ! -s err
@@ -66,6 +67,40 @@ test ! -s out
 grep -F 'Nothing started.' err >/dev/null
 grep -F "$state/real/cargo" err >/dev/null
 echo 'PASS: a link without a service ran light uses, and named the real program for a heavy one'
+
+# Whatever the caller lacks, a link must not be the thing that breaks a light use.
+use caller cargo ' <fmt>' env -i PATH="$PATH" cargo fmt
+# A caller in a bounded scope keeps the program there, with or without a service.
+in_scope=(systemd-run --user --scope --quiet --collect --slice="$slice"
+  -p RuntimeMaxSec=20s -p MemoryMax=64M -p MemorySwapMax=0 --)
+use caller cargo ' <test>' "${in_scope[@]}" cargo test
+echo 'PASS: a link needed no home folder for a light use, and no service inside a bounded scope'
+
+# Other programs in PATH can start the link again, or have the same name but cannot run.
+mkdir after before closed here
+printf '#!/bin/sh\nexec "%s/links/cargo" "$@"\n' "$state" >before/cargo
+printf '#!/bin/sh\nexec cargo "$@"\n' >after/cargo
+# This one has a shell in between.
+printf '#!/bin/sh\nrender "$@"\nexit $?\n' >after/render
+chmod +x before/cargo after/cargo after/render
+cp real/cargo here
+cp real/cargo closed
+chmod 0601 closed/cargo
+PATH="$state/before:$PATH" use caller cargo ' <fmt>' cargo fmt
+PATH="$state/links:$state/after:$state/real:$others" use caller cargo ' <fmt>' cargo fmt
+PATH="$state/links:$state/after:$state/real:$others" use caller render ' <--watch>' render --watch
+PATH="$state/links:$state/closed:$state/real:$others" use caller cargo ' <fmt>' cargo fmt
+(
+  cd here
+  # An empty entry is the working directory.
+  PATH="$state/links::$others" use caller cargo ' <fmt>' cargo fmt
+)
+# No program but the one that starts the link again.
+rc=0
+PATH="$state/links:$state/after:/usr/bin" timeout 20 cargo fmt 2>err || rc=$?
+test "$rc" = 126
+grep -F "It and $state/after/cargo start each other without end" err >/dev/null
+echo 'PASS: a link got past wrappers, empty entries and files that cannot run, and never went in circles'
 
 "$bin" serve 2>owner.log &
 owner=$!
@@ -97,17 +132,25 @@ echo 'PASS: a link inside a job made no second job'
 
 # A job would leave the caller's own sandbox or memory limit, so the program stays there.
 use caller cargo ' <test>' setpriv --no-new-privs cargo test
-use caller cargo ' <test>' systemd-run --user --scope --quiet --collect --slice="$slice" \
-  -p RuntimeMaxSec=20s -p MemoryMax=64M -p MemorySwapMax=0 -- cargo test
+use caller cargo ' <test>' "${in_scope[@]}" cargo test
+# The service could not open the file that Bash makes for this.
+# shellcheck disable=SC2016 # The program expands this, not the test.
+printf '#!/bin/sh\ncat "$2"\n' >real/make
+chmod +x real/make
+test "$(make -f <(echo from a pipe))" = 'from a pipe'
 test "$(jobs)" = 3
 echo 'PASS: a link kept a program inside the limits of its caller'
 
 # A second folder of links, or a hard link, must not send one link to another forever.
-mkdir more
+mkdir more other
 ln -s "$bin" more/cargo
 ln "$bin" more/render 2>/dev/null || ln -s "$bin" more/render
 PATH="$state/more:$PATH" use job cargo ' <build>' cargo build
 PATH="$state/more:$PATH" use job render ' <again>' render again
+# Another build of Cede.
+cp "$bin" other/cargo
+PATH="$state/other:$PATH" use caller cargo ' <fmt>' cargo fmt
+PATH="$state/links:$state/other:$state/real:$others" use job cargo ' <build>' cargo build
 rc=0
 missing one 2>err || rc=$?
 test "$rc" = 127

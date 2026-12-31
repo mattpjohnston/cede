@@ -527,7 +527,7 @@ fn state_dir() -> Result<PathBuf> {
 fn execute(json_out: &mut bool) -> Result<u8> {
     #[cfg(target_os = "linux")]
     if let Some(link) = linux::link::Link::used() {
-        return Ok(link.run(&state_dir()?));
+        return link.run(state_dir);
     }
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
