@@ -2699,9 +2699,10 @@ echo 'PASS: serve refused an unresolved old receipt without modifying or deletin
 # Host pressure and disk holds: idle status, hysteresis, child hold, per-job working dir, and unreadable sensors.
 host_json="$state/host-readings.json"
 set_host() {
-  # Without its own reading, a working directory gets a roomy one, never this PC's disk,
-  # and the memory guard stays quiet so real host stalls do not alter hold tests.
-  jq -c '{guard_stall_pct: 0, host_memory: {available_bytes: 50000000000, total_bytes: 100000000000}, working_dir_disk: {available_bytes: 50000000000, total_bytes: 100000000000}} + .' <<<"$1" >"$host_json.tmp"
+  # Without its own reading, a working directory gets a roomy one, never this PC's disk, the
+  # jobs stall as much as the PC, and the memory guard stays quiet so real host stalls do
+  # not alter hold tests.
+  jq -c '{guard_stall_pct: 0, jobs_memory_pressure: .memory_pressure, host_memory: {available_bytes: 50000000000, total_bytes: 100000000000}, working_dir_disk: {available_bytes: 50000000000, total_bytes: 100000000000}} + .' <<<"$1" >"$host_json.tmp"
   mv "$host_json.tmp" "$host_json"
 }
 set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
@@ -2776,6 +2777,30 @@ grep -F 'New work is held. Running jobs carry on.' hold-idle.out >/dev/null
 grep -F '25.00%' hold-idle.out >/dev/null
 grep -F 'above 20.00%' hold-idle.out >/dev/null
 "$bin" status --json | jq -e '.holds | length == 1 and .[0].kind == "memory_pressure"' >/dev/null
+# A direct run has no other job beside it, so only a PC that is short of memory holds it.
+set_host '{"memory_pressure":77.0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+XDG_STATE_HOME="$state/direct" "$bin" run --need-mib 4 -- true 2>hold-direct.err
+# Another program stalls and the jobs do not. That holds nothing while memory is free. The
+# pressure of the jobs is a real reading here.
+set_host '{"memory_pressure":77.0,"jobs_memory_pressure":null,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+"$bin" doctor >hold-other.out
+grep -E "Host memory pressure is 77.00% full avg10. Only the [0-9.]+% of Cede's jobs counts" hold-other.out >/dev/null
+"$bin" status --json | jq -e '
+  (.holds // []) == []
+  and .host_checks.memory_pressure_avg10 == 77
+  and .host_checks.jobs_memory_pressure_avg10 < 10
+' >/dev/null
+"$bin" run --service --need-mib 4 -- true 2>hold-other.err
+# Without a service there is no group to read.
+XDG_STATE_HOME="$state/direct" "$bin" doctor >hold-no-service.out
+grep -F 'Host memory pressure is 77.00% full avg10. Hold starts' hold-no-service.out >/dev/null
+set_host '{"memory_pressure":77.0,"jobs_memory_pressure":0.5,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"host_memory":{"available_bytes":14000000000,"total_bytes":100000000000}}'
+"$bin" status --json | jq -e '.holds | length == 1 and .[0].avg10_percent == 77' >/dev/null
+rc=0
+"$bin" run --service --need-mib 4 -- touch "$state/unexpected" 2>hold-short.err || rc=$?
+test "$rc" = 75
+test ! -e "$state/unexpected"
+"$bin" explain "$(awk '/^cede: receipt / {print $3}' hold-short.err)" | grep -F '77.00%' >/dev/null
 set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 "$bin" run --service --need-mib 12 -- sh -c "
   touch '$state/hold-p-ready'
@@ -2806,7 +2831,7 @@ r2=$!
 r3=$!
 wait_for grep -q '^cede: queued ' hold-w1.err
 wait_for grep -q '^cede: queued ' hold-w2.err
-grep -F 'host memory pressure to fall' hold-w1.err >/dev/null
+grep -F ' memory pressure to fall' hold-w1.err >/dev/null
 set_host '{"memory_pressure":15.0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 "$bin" status --json | jq -e '.holds | length == 1 and .[0].avg10_percent == 15.0' >/dev/null
 test ! -e "$state/hold-w1-ran"
@@ -2821,7 +2846,7 @@ test -e "$state/hold-w2-ran"
 hold_w1_id=$(awk '/^cede: receipt / {print $3}' hold-w1.err)
 "$bin" inspect "$hold_w1_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .wait.resolution == "admitted" and .hold.kind == "memory_pressure"' >/dev/null
 "$bin" explain "$hold_w1_id" >hold-w1-exp.out
-grep -F 'host memory pressure to fall' hold-w1-exp.out >/dev/null
+grep -F ' memory pressure to fall' hold-w1-exp.out >/dev/null
 if grep -F 'a free place to run' hold-w1-exp.out; then exit 1; fi
 touch "$state/hold-p-release"
 wait "$r1"

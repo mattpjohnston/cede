@@ -779,7 +779,7 @@ impl HoldRecord {
         match self {
             Self::Paused { .. } => "new jobs to resume",
             Self::MemoryGuard => "paused jobs to resume",
-            Self::MemoryPressure(_) => "host memory pressure to fall",
+            Self::MemoryPressure(_) => "memory pressure to fall",
             Self::DiskPressure(_) => "host disk pressure to fall",
             Self::DiskSpace {
                 target: DiskTarget::StateDir,
@@ -822,13 +822,14 @@ impl HoldRecord {
                     .to_owned()
             }
             Self::MemoryPressure(r) | Self::DiskPressure(r) => {
+                // The figure for memory can be that of the jobs, see `MemoryLevel::stall`.
                 let kind = if matches!(self, Self::MemoryPressure(_)) {
-                    "memory"
+                    "Memory"
                 } else {
-                    "disk"
+                    "Host disk"
                 };
                 format!(
-                    "Host {kind} pressure {verb} {} full avg10. Cede holds new work above {} and resumes below {}.",
+                    "{kind} pressure {verb} {} full avg10. Cede holds new work above {} and resumes below {}.",
                     r.avg10, r.hold_above, r.resume_below
                 )
             }
@@ -875,7 +876,7 @@ impl HoldRecord {
             }
             Self::MemoryGuard => "Wait for paused jobs to resume, then submit a new request.",
             Self::MemoryPressure(_) => {
-                "Wait for host memory pressure to fall, then submit a new request."
+                "Wait for memory pressure to fall, then submit a new request."
             }
             Self::DiskPressure(_) => {
                 "Wait for host disk pressure to fall, then submit a new request."
