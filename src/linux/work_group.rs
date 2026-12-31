@@ -72,7 +72,8 @@ impl WorkGroup {
         let max = total.saturating_sub(cede::host_reserve_bytes(total));
         let max = self.owner_max.map_or(max, |limit| max.min(limit.get()));
         let page = rustix::param::page_size() as u64;
-        let limits = (max / page * page, (swap / 2) / page * page);
+        // Paused jobs wait in swap, but other programs need some of it too.
+        let limits = (max / page * page, (swap / 5 * 4) / page * page);
         ensure!(limits.0 > 0, "The Cede work group has no memory budget.");
         Ok(limits)
     }

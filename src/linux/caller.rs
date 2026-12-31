@@ -6,15 +6,20 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use rustix::{
     fs::{
-        Access, FsWord, MemfdFlags, SealFlags, access, fcntl_add_seals, fcntl_get_seals,
+        Access, FsWord, MemfdFlags, Mode, SealFlags, access, fcntl_add_seals, fcntl_get_seals,
         memfd_create, statfs,
     },
-    process::getpid,
+    io::Errno,
+    process::{
+        Resource, Rlimit, getpid, getpriority_process, getrlimit, setpriority_process, setrlimit,
+        umask,
+    },
 };
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
-    io::Write,
+    io::{self, Write},
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::FileExt},
@@ -105,15 +110,79 @@ pub fn disk_temp_dir() -> Option<(&'static str, &'static str)> {
     use_disk.then_some(("TMPDIR", DISK))
 }
 
+/// Everything that `ulimit` can set.
+const LIMITS: [Resource; 16] = [
+    Resource::As,
+    Resource::Core,
+    Resource::Cpu,
+    Resource::Data,
+    Resource::Fsize,
+    Resource::Locks,
+    Resource::Memlock,
+    Resource::Msgqueue,
+    Resource::Nice,
+    Resource::Nofile,
+    Resource::Nproc,
+    Resource::Rss,
+    Resource::Rtprio,
+    Resource::Rttime,
+    Resource::Sigpending,
+    Resource::Stack,
+];
+
+/// What a command gets from the process that starts it, besides its environment, its
+/// directory and its streams.
+#[derive(Serialize, Deserialize)]
+pub struct Settings {
+    umask: u32,
+    nice: i32,
+    /// The soft and the hard value of each of `LIMITS`. `None` is no limit.
+    limits: [(Option<u64>, Option<u64>); LIMITS.len()],
+}
+
+impl Settings {
+    fn current() -> Result<Self> {
+        // The only way to read the mask is to set one.
+        let mask = umask(Mode::RWXG | Mode::RWXO);
+        umask(mask);
+        Ok(Self {
+            umask: mask.bits(),
+            nice: getpriority_process(None)?,
+            limits: LIMITS.map(|which| {
+                let limit = getrlimit(which);
+                (limit.current, limit.maximum)
+            }),
+        })
+    }
+
+    /// Give this process these settings, as far as the service may.
+    pub fn apply(&self) -> io::Result<()> {
+        umask(Mode::from_bits_truncate(self.umask));
+        match setpriority_process(None, self.nice) {
+            // Most users may not raise a priority again.
+            Err(Errno::ACCESS | Errno::PERM) => {}
+            result => result?,
+        }
+        for (which, (soft, hard)) in LIMITS.into_iter().zip(self.limits) {
+            let own = getrlimit(which).maximum;
+            let up_to_own = |limit| [limit, own].into_iter().flatten().min();
+            let (current, maximum) = (up_to_own(soft), up_to_own(hard));
+            setrlimit(which, Rlimit { current, maximum })?;
+        }
+        Ok(())
+    }
+}
+
 const MAX_ENV: u64 = 4 * 1024 * 1024;
 
-/// The caller's environment in a sealed memory file. It never touches disk, and
-/// nobody can change it after the service accepts it.
+/// The caller's settings and environment in a sealed memory file. It never touches disk,
+/// and nobody can change it after the service accepts it.
 pub struct CallerEnv(File);
 
 impl CallerEnv {
     pub fn capture() -> Result<Self> {
-        let mut bytes = Vec::new();
+        let mut bytes = serde_json::to_vec(&Settings::current()?)?;
+        bytes.push(0);
         let temp = disk_temp_dir().map(|(key, value)| (key.into(), value.into()));
         for (key, value) in std::env::vars_os().chain(temp) {
             bytes.extend_from_slice(key.as_bytes());
@@ -149,13 +218,15 @@ impl CallerEnv {
         Ok(Self(file))
     }
 
-    pub fn vars(&self) -> Result<Vec<(OsString, OsString)>> {
+    pub fn unpack(self) -> Result<(Settings, Vec<(OsString, OsString)>)> {
         let mut bytes = vec![0; usize::try_from(self.0.metadata()?.len())?];
         self.0
             .read_exact_at(&mut bytes, 0)
             .context("Cede cannot read the caller environment. Nothing started.")?;
-        Ok(bytes
-            .split(|&b| b == 0)
+        let mut entries = bytes.split(|&b| b == 0);
+        let settings = serde_json::from_slice(entries.next().unwrap_or_default())
+            .context("Cede cannot read the caller's umask and limits. Nothing started.")?;
+        let vars = entries
             .filter_map(|entry| {
                 // Like the standard library, allow a name that starts with '='.
                 let split = entry.iter().skip(1).position(|&b| b == b'=')? + 1;
@@ -164,7 +235,8 @@ impl CallerEnv {
                     OsStr::from_bytes(&entry[split + 1..]).to_owned(),
                 ))
             })
-            .collect())
+            .collect();
+        Ok((settings, vars))
     }
 }
 

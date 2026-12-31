@@ -12,8 +12,9 @@ outside the work group. A limit on the service's own scope bounds those
 processes. Limits on the work group's ancestors also bound the jobs.
 
 Cede sets runtime `MemoryMax` to total RAM minus the host reserve and
-`MemorySwapMax` to half of total swap. Linux limits are rounded down to whole
-pages. `cede serve --max-memory-mib N` can lower the RAM cap. On the next
+`MemorySwapMax` to four fifths of total swap, because the memory of paused jobs goes
+there. Linux limits are rounded down to whole pages. `cede serve --max-memory-mib N`
+can lower the RAM cap. On the next
 admission sample after a change in total RAM or swap, Cede updates the caps.
 It verifies the settings in cgroupfs and refuses to launch if it cannot verify
 them. If someone stops the group or loosens its limits, `status` and `doctor` say
@@ -281,13 +282,23 @@ finite `memory.max` or `memory.high` must also be above the command.
 Otherwise the command would escape a limit, so Cede refuses it. Cede checks
 again just before launch, because a limit can change while a request waits.
 If the client's cgroup has gone, Cede checks the ancestors that remain. Cede
-does not carry over the client's CPU, I/O, process count or swap limits.
+does not carry over the CPU, I/O, process count or swap limits of a cgroup.
 
 The client sends its environment in a sealed memory file, which nothing can
 change afterwards. The command gets exactly that environment and none of the
 service's own. For a new scope, Cede passes the file to the helper inside the
 scope, not to `systemd-run`. Cede never puts the environment in a receipt, a
 log or an error.
+
+The same file holds the client's umask, nice value and `ulimit` limits. The parent
+process of a job does not take them on, because a low limit could stop it from saving
+the output or the exit. It starts `cede __start`, which reads the file, takes them on and
+then becomes the command. That process says when it is ready. If it fails before that,
+the job counts as not started, unless something was already stopping the job. Its own
+environment is empty, because every program acts on variables such as `LD_PRELOAD` as it
+starts, and here only the command may do so. If the service may not give a high limit,
+the command gets the highest that it may give. If it may not give a high priority, the
+command keeps the priority of the service.
 
 There is one addition. If `/tmp` is a `tmpfs`, `/var/tmp` is writable and not a
 `tmpfs`, and the caller set no `TMPDIR`, the job gets `TMPDIR=/var/tmp`. Files
@@ -335,8 +346,8 @@ cancel. After 10 seconds the service leaves a job that still has a live process 
 the next service. Once
 the scope is empty, the service stays until the result is saved. When a client
 passes `--stop-on-disconnect` with `--service`, the existing connection thread
-watches the client Unix socket for `POLLHUP` or `POLLERR` with no heartbeat,
-signal protocol, or extra thread. If the socket closes while the job is queued,
+watches the client Unix socket for `POLLRDHUP`, `POLLHUP` or `POLLERR` with no
+heartbeat, signal protocol, or extra thread. If the socket closes while the job is queued,
 Cede removes it from the queue and writes a final `cancelled` receipt with
 `stopped_on_disconnect: true`. If the socket closes while the job is preparing
 or starting before launch, Cede aborts the scope without starting the command
@@ -373,10 +384,19 @@ ended the wait, the client ends from SIGINT itself, so a shell loop stops too.
 The Ctrl-C thread prints nothing. It waits for the send to finish, sends `CancelWaiting`
 once the job ID is known, and closes the connection if the job has started or no
 final answer comes in a few seconds. If nothing reads stderr, the main thread
-can be stuck, so the Ctrl-C thread ends the client.
+can be stuck, so the Ctrl-C thread ends the client. Signals within one second are one
+request to stop, because `timeout` sends two and npm passes on a Ctrl-C that the terminal
+has already sent to every program. A later one ends the client at once.
 
-The service accepts only run protocol version 9 and control protocol version 6.
-Run version 9 carries a 1 byte flags field after the version byte. Bit 0
+With `--stop-on-disconnect`, that thread handles `SIGTERM` too, and closes only the
+sending half of the connection. The service takes that for a lost client and stops
+the job, but its answer still arrives. If the receipt then says that the job died from
+`SIGTERM` or `SIGKILL` because its client left, the client ends from the signal that it
+got itself, as the command would have. In every other case it exits with the code that
+the service sent. After 10 seconds without an answer it says that the job may still run.
+
+The service accepts only run protocol version 10 and control protocol version 6.
+Run version 10 carries a 1 byte flags field after the version byte. Bit 0
 selects `--stop-on-disconnect`, and the service refuses unknown flag bits. Any
 other version receives a version mismatch error from either endpoint.
 
@@ -526,7 +546,9 @@ holds a reservation. Stale samples from an earlier generation never admit work.
 One guard supervisor thread spawns and watches the hidden `cede __guard` child
 process off the owner thread, forwards job additions and removals over
 non-blocking pipes, thaws tracked job scopes if the guard dies, and restarts
-the guard under the per-minute cap.
+the guard under the per-minute cap. It also tells one parking thread which jobs are paused.
+That thread moves their memory to swap while RAM is short, which can take long on a slow
+disk and must not hold up the supervisor.
 
 Each socket connection runs on its own thread and carries out the I/O work that
 the owner thread requests: scope preparation, receipt saves, launch release,
@@ -563,8 +585,13 @@ starting carry on.
   atomically like a receipt. `cede resume` removes that file.
 - The emergency memory guard has paused at least one running job. New work
   stays held with `hold.kind` set to `memory_guard` until no job is paused.
-- Host memory pressure in `/proc/pressure/memory` (`full avg10`) rises above
-  20.00%, and stays held until it falls below 10.00%.
+- Memory pressure (`full avg10`) rises above 20.00%, and stays held until it falls
+  below 10.00%. This is the pressure of the whole PC in `/proc/pressure/memory`. Linux
+  counts a program that waits at its own memory limit there too, although the PC may
+  have plenty left. So while `MemAvailable` is at or above the 15% host reserve, Cede
+  uses the pressure of the work group around its jobs instead, if that is lower. If it
+  cannot read that, the pressure of the PC counts. Beside a direct run there is no other
+  job, so pressure holds one only when memory is below the reserve.
 - Host disk pressure in `/proc/pressure/io` (`full avg10`) rises above 60.00%,
   and stays held until it falls below 30.00%.
 - Free disk space on the state directory filesystem or the job's working
@@ -653,8 +680,8 @@ the parent job ID if there is one. The service
 never registers a job while the scope helper still waits for `GO`. When a job
 cancels, tears down, or exits, the worker or cancel thread sends `remove <id>`.
 The guard accepts only verified `cede-<id>.scope` paths under the user's slice
-tree and opens `cgroup.freeze`, `cgroup.kill`, and `memory.current` once per
-scope. It skips a scope that already ended without logging an error. It never
+tree and opens `cgroup.freeze`, `cgroup.kill`, `memory.current`,
+`memory.swap.current`, and `cpu.stat` once per scope. It skips a scope that already ended without logging an error. It never
 touches agent sessions, virtual machines that Cede did not start, or anything
 else outside those scopes. When
 a job is added and should not be paused, the guard writes `0` to `cgroup.freeze`
@@ -680,15 +707,15 @@ command was reaped, so a cancel arriving during the `removed` wait never marks
 an already exited command as cancelled.
 
 Every 100 ms on Linux `CLOCK_BOOTTIME`, the guard reads the `full` `total`
-counter from an already open `/proc/pressure/memory` file and `MemTotal` and
-`MemAvailable` from an already open `/proc/meminfo` file, then runs the pure
-state machine in `src/guard.rs`. If `/proc/meminfo` cannot be opened, read, or
-parsed, the guard treats memory as below reserve so protection never weakens.
-If the gap since the previous sample is more
+counter from an already open `/proc/pressure/memory` file, the same counter of the
+work group around the jobs, and `MemTotal` and `MemAvailable` from an already open
+`/proc/meminfo` file, then runs the pure state machine in `src/guard.rs`. If
+`/proc/meminfo` cannot be opened, read, or parsed, the guard treats memory as below
+reserve so protection never weakens. If the gap since the previous sample is more
 than 1.5 s, the guard computes the stall share over the whole gap and restarts
-the 1 s window for later normal ticks. A high late reading pauses jobs as
-normal. One late reading alone never stops a job, and a second high late
-reading in a row may stop one once 3 s have passed. A calm late reading starts
+the 1 s window for later normal ticks. A high late reading pauses all jobs but
+virtual machines at once, because the guard itself was held up. One late reading alone never stops
+a job, and a second high late reading in a row may stop one once 3 s have passed. A calm late reading starts
 the calm timer from now. After system sleep, the stall share over the gap is
 close to zero, so nothing is paused or stopped. A filling window stays distinct
 from a failed read. After 1 s of continuous failed reads, the guard thaws every
@@ -700,13 +727,23 @@ freeze leaves the job unpaused and ineligible to be stopped. A failed thaw
 keeps the job paused, retries on every tick, and sends `resumed` only after a
 thaw write succeeds.
 
+- Line: the guard keeps the jobs in a line. A new job joins at the end, or right behind
+  the job it runs in and that job's other children. The first job is paused last and
+  resumes first. If all jobs paused and resumed together, they would stall together again
+  each time, and none of them would get far.
 - Pause: the guard pauses at 20% in all cases, using two windows. When
-  `MemAvailable` is below Cede's 15% host reserve or cannot be read, a 20% or
-  higher stall over the last 1 s freezes every tracked job except virtual machines
-  at once. When
+  `MemAvailable` is below Cede's 15% host reserve or cannot be read, the stall over the
+  last 1 s counts. When
   `MemAvailable` is at or above that 15% reserve, the guard measures the same
-  20% threshold over the last 5 s. A short 1 s refault burst from Cede jobs
-  averages below 20% over 5 s. A sustained 20% or higher stall still pauses
+  20% threshold over the last 5 s, and uses the stall of the work group if that is lower
+  than that of the PC. So a program at its own memory limit pauses nothing. A paused job
+  cannot stall, so jobs do not wait for such a program either. Only another try can show
+  whether a job still stalls, and each try soon after the last comes later (see "Resume").
+  For up to 1 s after the first job of a group, the guard does not know its stall yet and
+  changes nothing, unless a late reading shows that the guard itself was held up. If it
+  cannot read the stall of the group, that of the PC counts. The same goes while jobs are
+  in two groups, as after `cede serve` moved to another slice. A short 1 s refault burst
+  from Cede jobs averages below 20% over 5 s. A sustained 20% or higher stall still pauses
   within 5 s, and a 100% stall reaches 20% of the 5 s window in about 1 s.
   Memory counts as short until every reading of the last second was at or above the
   reserve, so a value that goes back and forth does not change the rule each time.
@@ -719,16 +756,28 @@ thaw write succeeds.
   others are already paused is frozen at once when registered, and the 3 s
   stop timer waits for 3 s of high 1 s stall after every job is paused. Virtual
   machines do not count here, and below.
-- Stop: the guard stops a job only while memory is short in this sense. Linux also
-  counts a program that waits at its own memory limit as a stall of the whole PC.
-  Stopping another job does not help that program, and a paused job cannot cause a
-  stall. So with enough memory left, jobs stay paused until the stall ends. When memory is short and the 1 s stall reading stays at 20%
-  or more for 3 s after every job is paused, the guard picks the newest eligible
-  paused job holding at least 64 MiB. It writes `cgroup.kill` first and sends `stopped <id>` only if that
-  write succeeds, repeating every 3 s while the 1 s reading stays at 20% or
-  more. It never stops a job that was not paused first, never stops a parent
-  job before its tracked children, and never stops an adopted job with unknown
-  parentage. Order of `add` sets age.
+- Idle jobs: a job is idle when it uses less than 2% of one processor for 5 s. A development
+  server that waits for a request is one, and so is a job that waits for another job it
+  started. The guard only looks at time without a memory stall, because a job that waits for
+  its memory uses little processor time too. The job works again as soon as it has used more
+  than that. Other jobs do not wait for an idle one, and it does not pause before them.
+- Which jobs pause: the last ones in line that hold up to half of the memory of all jobs
+  that work, in RAM and swap. That is at least one job, but never the first one that works.
+  A job that has just ended leaves its turn to the one before it.
+  If the stall is still there after another whole window, the guard pauses more jobs in the
+  same way. The last job that works goes on until the stall over 5 s is at 20% too, and for
+  at least 5 s after the last pause or resume, because no work gets done once it is paused.
+  Idle jobs pause together with it. After a late reading, the guard pauses all jobs at once.
+  Virtual machines do not count here. They have their own rule below.
+- Stop: the guard stops a job only while memory is short in this sense. With memory to
+  spare, a stall is a reason to pause jobs, but not to lose the work of one. When memory
+  is short and the 1 s stall reading stays at 20% or more for 3 s after every job is
+  paused, the guard picks the newest eligible paused job holding at least 64 MiB. Jobs that
+  hold a tenth of the RAM of all such jobs come first, because stopping a job whose memory
+  is in swap frees little. It writes `cgroup.kill` first and sends `stopped <id>`
+  only if that write succeeds, repeating every 3 s while the 1 s reading stays at 20% or
+  more. It never stops a job that was not paused first, never stops a parent job before its
+  tracked children, and never stops an adopted job with unknown parentage. Order of `add` sets age.
 - Virtual machines: a job started with `--vm` has its turn when the stall that pauses
   jobs is still there 3 s after the last other step, and the guard has no other job to
   stop. A step is a pause, a stop, or a paused job that left and gave its memory back. A
@@ -741,16 +790,36 @@ thaw write succeeds.
   or more, the guard keeps resume timers cleared so a 1 s dip between bursts
   cannot resume a job paused by the 5 s window early. Once the larger of the
   1 s reading and the active pause window stays below 5% for 3 s, or the
-  current relapse backoff if longer, the guard thaws the oldest paused job.
+  current relapse backoff if longer, the guard thaws the next paused job.
   While it stays below 5%, the guard thaws again every 2 s and doubles the
   batch to 2, 4, 8, and so on. With normal 100 ms readings, that resumes 10
-  paused jobs in at most 18 s once calm, however many relapses came before.
+  paused jobs in at most 18 s once calm, however many relapses came before,
+  as long as their memory fits.
   If that reading stays between 5% and 20% for 6 s, or the current relapse
-  backoff if longer, the guard thaws the oldest paused job anyway. With normal
+  backoff if longer, the guard thaws the next paused job anyway. With normal
   100 ms readings, after relapses that waits at most 12 s per job, or 120 s in
-  the worst case for 10 jobs. Late readings can lengthen either recovery bound.
+  the worst case for 10 jobs, again as long as their memory fits. Late readings
+  can lengthen either recovery bound.
   A calm tick also honors that elapsed below-20% timer so brief blips above 5%
   cannot delay a due thaw.
+- Which job resumes next: the first paused one in line if no other job works. Otherwise it
+  is the first one that fits. Its memory in swap and that of all jobs that work must fit into
+  `MemAvailable` minus half of the reserve, because all of it could come back to RAM. If
+  no paused job fits, they wait until a job ends, needs less, or is idle. So that they never
+  wait forever for a long job, one that was paused for 2 minutes moves to the front of the
+  line and resumes even if it does not fit. The next such turn comes 2 minutes later at the
+  earliest.
+- Memory of paused jobs: when `MemAvailable` is below the reserve, the service moves the
+  memory of paused jobs to swap, the newest job first, until a quarter of RAM is available.
+  Otherwise the jobs that run on would have to push that memory out themselves and stall
+  meanwhile, and Linux would take memory from agent sessions as well. The service writes to
+  `memory.reclaim` in the scope of a job and asks for 16 MiB at a time. Before each step it
+  reads `cgroup.events`, so it leaves a job alone once that has resumed. One step takes a
+  few milliseconds, but on a slow disk it can take 10 s or more, because Linux writes much
+  of the job's memory at once. So the guard does not do this itself. The service stops when
+  only a fifth of swap is left. A virtual machine resumes first, so it keeps its memory. A
+  job with `--limit-mib` has no swap and keeps its memory too. File cache stays, but older
+  kernels take a little of it. Still older ones cannot do this, and nothing moves.
 - Relapse backoff: a pause within 10 s of a thaw never stops a job straight
   away. Instead, each relapse doubles the calm wait before the next thaw from
   3 s to 6 s and up to 12 s. Once no job has been paused for 60 s, the calm

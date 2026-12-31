@@ -73,7 +73,7 @@ const OWNER_LOCK: &str = "owner.lock";
 const MAX_PACKET: usize = 64 * 1024;
 const RUN_FDS: usize = 4;
 const VERSION_CONTROL: u8 = 6;
-const VERSION_RUN: u8 = 9;
+const VERSION_RUN: u8 = 10;
 const RUN_FLAG_STOP_ON_DISCONNECT: u8 = 1 << 0;
 const RUN_FLAG_KEEP_OUTPUT: u8 = 1 << 1;
 const RUN_FLAG_KEY: u8 = 1 << 2;
@@ -352,7 +352,7 @@ fn run_packet(
 
 pub fn submit(state: &Path, request: &RunRequest<'_>) -> Result<Submitted> {
     let client = Arc::new(pre_delivery(socket())?);
-    let ctrl_c = interrupt::watch(state.to_owned(), client.clone())
+    let ctrl_c = interrupt::watch(state.to_owned(), client.clone(), request.stop_on_disconnect)
         .context("Cannot set up Ctrl-C handling. Nothing started.")?;
     let pressed = Arc::clone(&ctrl_c.pressed);
     let pressed = || pressed.load(Ordering::SeqCst);
@@ -449,11 +449,8 @@ pub fn submit(state: &Path, request: &RunRequest<'_>) -> Result<Submitted> {
             rustix::stdio::dup2_stdout(&stdout).context("Cannot print to stdout again.")?;
         }
     }
-    if result.is_err() && pressed() {
-        ctrl_c.leave(&receipt_id.map_or_else(
-            || "Disconnected before a job ID arrived, so the command may still run. Run cede status to check.".to_owned(),
-            |id| format!("Disconnected from job {id}. The service did not confirm that it was removed, so it may still run. Run cede inspect {id} to check, or cede cancel {id} to stop it."),
-        ));
+    if pressed() {
+        return ctrl_c.finish(state, receipt_id, result);
     }
     result
 }
@@ -534,9 +531,27 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 // The service confirms the cancel of a waiting job only after it has saved the
 // receipt, and a busy disk can take many seconds to do that.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(30);
-// Nobody should wait long after pressing Ctrl-C. The service still acts on a
-// request it has received.
-const CTRL_C_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Make a call on this socket before the deadline. A signal ends such a call early, even
+/// if a handler takes it. Then try again with the time that is left.
+fn call_before<T>(
+    deadline: Instant,
+    socket: &OwnedFd,
+    direction: Timeout,
+    mut call: impl FnMut() -> rustix::io::Result<T>,
+) -> rustix::io::Result<T> {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(rustix::io::Errno::AGAIN);
+        }
+        set_socket_timeout(socket, direction, Some(left))?;
+        match call() {
+            Err(rustix::io::Errno::INTR) => {}
+            result => return result,
+        }
+    }
+}
 
 fn connect_control(state: &Path, limit: Duration) -> Result<Option<OwnedFd>> {
     let sock_path = state.join(SOCKET);
@@ -556,10 +571,10 @@ fn connect_control(state: &Path, limit: Duration) -> Result<Option<OwnedFd>> {
         }
     };
     let client = socket()?;
-    // Bound both connect() on a full listener backlog (SO_SNDTIMEO) and
-    // subsequent send/recv calls so an unresponsive service cannot hang status.
-    set_socket_timeout(&client, Timeout::Send, Some(CONNECT_TIMEOUT.min(limit)))?;
-    match net::connect(&client, &addr) {
+    // A service that does not answer can have a full queue of connections.
+    let deadline = Instant::now() + CONNECT_TIMEOUT.min(limit);
+    let connect = || net::connect(&client, &addr);
+    match call_before(deadline, &client, Timeout::Send, connect) {
         Ok(()) => Ok(Some(client)),
         Err(rustix::io::Errno::NOENT) => Ok(None),
         Err(error) => Err(error).context("Cannot reach the Cede service."),
@@ -580,7 +595,7 @@ fn send_control_within(
 ) -> Result<Option<ControlReply>> {
     let limit = limit.min(match request {
         ControlRequest::Cancel { .. } => CANCEL_TIMEOUT,
-        ControlRequest::CancelWaiting { .. } => CTRL_C_TIMEOUT,
+        ControlRequest::CancelWaiting { .. } => interrupt::ctrl_c_timeout(),
         _ => CONTROL_TIMEOUT,
     });
     let deadline = Instant::now() + limit;
@@ -604,15 +619,14 @@ fn send_control_within(
         packet.len() <= MAX_PACKET,
         "The control request exceeds 64 KiB."
     );
-    net::send(&client, &packet, SendFlags::NOSIGNAL)
+    let send = || net::send(&client, &packet, SendFlags::NOSIGNAL);
+    call_before(deadline, &client, Timeout::Send, send)
         .context("Cannot send the control request to the Cede service.")?;
     let mut response = Vec::new();
     let mut chunk = vec![0u8; MAX_PACKET];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        ensure!(!remaining.is_zero(), Unanswered(no_answer()));
-        set_socket_timeout(&client, Timeout::Recv, Some(remaining))?;
-        let count = match rustix::io::read(&client, &mut chunk[..]) {
+        let read = || rustix::io::read(&client, &mut chunk[..]);
+        let count = match call_before(deadline, &client, Timeout::Recv, read) {
             Ok(count) => count,
             Err(rustix::io::Errno::AGAIN) => anyhow::bail!(Unanswered(no_answer())),
             Err(error) => return Err(error).context("Cede lost contact with the service."),

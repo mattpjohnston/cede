@@ -90,6 +90,7 @@ mod linux {
     use rustix::fs::{FlockOperation, Mode, OFlags, fcntl_getfl, fcntl_lock, fcntl_setfl};
     use rustix::net::sockopt::{Timeout, set_socket_timeout};
     use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    use rustix::process::{Pid, Resource, Rlimit, Signal, kill_process, prlimit};
     use std::{
         io::{PipeReader, Read, Write, pipe},
         os::{fd::OwnedFd, unix::process::ExitStatusExt},
@@ -366,6 +367,26 @@ mod linux {
     }
 
     #[test]
+    fn signals_do_not_give_a_question_more_time() {
+        let state = seeded();
+        let _listener = listen(state.path());
+        let _queued = fill_queue(state.path());
+        let mut child = Command::new(BIN)
+            .env("XDG_STATE_HOME", state.path())
+            .args(["wait", LOST, "--timeout", "300ms"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_until(|| {
+            // Each stop interrupts the client while it waits to connect.
+            send_signal(&child, Signal::STOP);
+            send_signal(&child, Signal::CONT);
+            child.try_wait().unwrap().is_some()
+        });
+        assert_eq!(child.wait().unwrap().code(), Some(124));
+    }
+
+    #[test]
     fn a_result_is_not_lost_while_a_service_process_remains() {
         let state = seeded();
         // A service that starts or stops has this lock but no socket.
@@ -381,24 +402,39 @@ mod linux {
         assert!(stderr.contains("no final result"), "{stderr}");
     }
 
-    /// The debug build takes the client's own time limit from here, so that no
-    /// test depends on how fast this machine is.
-    const NO_LIMIT: &str = "600000";
+    /// The debug build takes the client's own time limits from here, so that no test
+    /// depends on how fast this machine is. The first is for the service's answer. The
+    /// second says how close together signals are one request to stop.
+    type Limits = [&'static str; 2];
+    const NO_LIMIT: Limits = ["600000", "600000"];
+    const NO_TIME_TO_ANSWER: Limits = ["0", "600000"];
+    const EACH_SIGNAL_COUNTS: Limits = ["600000", "0"];
 
-    fn client(state: &Path, sigint: &str, limit_ms: &str, stderr: impl Into<Stdio>) -> Child {
+    fn client(
+        state: &Path,
+        sigint: &str,
+        limits: Limits,
+        options: &[&str],
+        stderr: impl Into<Stdio>,
+    ) -> Child {
         Command::new("env")
             .env("XDG_STATE_HOME", state)
-            .env("CEDE_TEST_CTRL_C_MS", limit_ms)
+            .env("CEDE_TEST_CTRL_C_MS", limits[0])
+            .env("CEDE_TEST_ONE_REQUEST_MS", limits[1])
             .args([sigint, BIN, "run", "--service", "--need-mib", "1"])
+            .args(options)
             .args(["--", "true"])
             .stderr(stderr)
             .spawn()
             .unwrap()
     }
 
+    fn send_signal(child: &Child, signal: Signal) {
+        kill_process(Pid::from_child(child), signal).unwrap();
+    }
+
     fn interrupt(child: &Child) {
-        let pid = rustix::process::Pid::from_child(child);
-        rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+        send_signal(child, Signal::INT);
     }
 
     /// Whether SIGINT is in this mask in the child's /proc status.
@@ -408,13 +444,21 @@ mod linux {
         u64::from_str_radix(&bits, 16).unwrap() & 2 != 0
     }
 
+    /// The ID of the client's Ctrl-C thread. None once it is gone.
+    fn ctrl_c_thread(child: &Child) -> Option<Pid> {
+        let tasks = std::fs::read_dir(format!("/proc/{}/task", child.id())).unwrap();
+        let ids = tasks.filter_map(|task| task.ok()?.file_name().to_str()?.parse().ok());
+        ids.filter_map(Pid::from_raw)
+            .find(|id| *id != Pid::from_child(child))
+    }
+
     /// How often the client's Ctrl-C thread has gone to sleep. None while it is
     /// awake, and `u64::MAX` once it is gone.
     fn sleeps(child: &Child) -> Option<u64> {
-        let main = child.id().to_string();
-        let mut tasks = std::fs::read_dir(format!("/proc/{main}/task")).unwrap();
-        let task = tasks.find_map(|task| task.ok().filter(|task| *task.file_name() != *main));
-        let status = task.and_then(|t| std::fs::read_to_string(t.path().join("status")).ok());
+        let status = ctrl_c_thread(child).and_then(|thread| {
+            let path = format!("/proc/{}/task/{thread}/status", child.id());
+            std::fs::read_to_string(path).ok()
+        });
         let Some(status) = status else {
             return Some(u64::MAX);
         };
@@ -433,7 +477,11 @@ mod linux {
     }
 
     impl Waiting {
-        fn start(limit_ms: &str, full_pipe: bool) -> Self {
+        fn start(limits: Limits, full_pipe: bool) -> Self {
+            Self::with(&[], limits, full_pipe)
+        }
+
+        fn with(options: &[&str], limits: Limits, full_pipe: bool) -> Self {
             let state = tempfile::tempdir().unwrap();
             let listener = listen(state.path());
             let (stderr, mut writer) = pipe().unwrap();
@@ -443,7 +491,8 @@ mod linux {
                 while writer.write(b"x").is_ok() {}
                 fcntl_setfl(&writer, flags).unwrap();
             }
-            let child = client(state.path(), "--default-signal=INT", limit_ms, writer);
+            let sigint = "--default-signal=INT";
+            let child = client(state.path(), sigint, limits, options, writer);
             let (run, _) = take_request(&listener);
             Self {
                 state,
@@ -454,16 +503,34 @@ mod linux {
             }
         }
 
-        /// Press Ctrl-C once, and return when the client has acted on it and
-        /// waits again, or has ended.
+        /// The terminal sends this to every program, and npm passes it on once more.
         fn press_ctrl_c(&self) {
+            self.signal(Signal::INT);
+            interrupt(&self.child);
+        }
+
+        /// Send one signal, and return when the client has acted on it and waits
+        /// again, or has ended.
+        fn signal(&self, signal: Signal) {
+            self.signal_to(Pid::from_child(&self.child), signal);
+        }
+
+        /// With the ID of a thread, Linux interrupts that thread.
+        fn signal_to(&self, id: Pid, signal: Signal) {
             let mut before = None;
             wait_until(|| {
                 before = sleeps(&self.child);
                 before.is_some()
             });
-            interrupt(&self.child);
+            kill_process(id, signal).unwrap();
             wait_until(|| sleeps(&self.child) > before);
+        }
+
+        fn signal_until_it_ends(&mut self, signal: Signal) {
+            wait_until(|| {
+                send_signal(&self.child, signal);
+                self.child.try_wait().unwrap().is_some()
+            });
         }
 
         fn send(&self, reply: &[u8]) {
@@ -486,24 +553,28 @@ mod linux {
         }
     }
 
-    #[test]
-    fn ctrl_c_before_the_request_is_sent_starts_nothing() {
-        let state = tempfile::tempdir().unwrap();
-        let listener = listen(state.path());
-        let address = SocketAddrUnix::new(state.path().join("cede/owner.sock")).unwrap();
-        // Fill the queue of connections, so the client waits to connect.
+    /// Fill the service's queue of connections, so the next client waits to connect.
+    fn fill_queue(state: &Path) -> Vec<OwnedFd> {
+        let address = SocketAddrUnix::new(state.join("cede/owner.sock")).unwrap();
         let mut queued = Vec::new();
         loop {
             let (unix, packets) = (AddressFamily::UNIX, SocketType::SEQPACKET);
             let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
             let socket = net::socket_with(unix, packets, flags, None).unwrap();
             if net::connect(&socket, &address).is_err() {
-                break;
+                return queued;
             }
             queued.push(socket);
         }
+    }
+
+    #[test]
+    fn ctrl_c_before_the_request_is_sent_starts_nothing() {
+        let state = tempfile::tempdir().unwrap();
+        let listener = listen(state.path());
+        let queued = fill_queue(state.path());
         let (mut stderr, writer) = pipe().unwrap();
-        let mut child = client(state.path(), "--default-signal=INT", NO_LIMIT, writer);
+        let mut child = client(state.path(), "--default-signal=INT", NO_LIMIT, &[], writer);
         wait_until(|| has_sigint(&child, "SigCgt:"));
         interrupt(&child);
         let text = read_up_to(&mut stderr, usize::MAX);
@@ -553,6 +624,24 @@ mod linux {
     }
 
     #[test]
+    fn a_second_signal_does_not_cut_off_the_question_to_the_service() {
+        let client = Waiting::start(NO_LIMIT, false);
+        let id_line = format!("cede: receipt {LOST}");
+        client.send(id_line.as_bytes());
+        client.signal(Signal::INT);
+        let (question, _) = take_request(&client.listener);
+        client.signal_to(ctrl_c_thread(&client.child).unwrap(), Signal::INT);
+        let removed = br#"{"Inspect":null}"#;
+        net::send(&question, removed, net::SendFlags::NOSIGNAL).unwrap();
+        drop(question);
+        client.send(b"The command did not start.");
+        client.send(&[1]);
+        let (status, text) = client.end();
+        assert_eq!(text, format!("{id_line}\nThe command did not start.\n"));
+        assert_eq!(status.code(), Some(1));
+    }
+
+    #[test]
     fn ctrl_c_leaves_a_started_job_without_waiting() {
         let client = Waiting::start(NO_LIMIT, false);
         client.send(format!("cede: receipt {LOST}").as_bytes());
@@ -583,7 +672,13 @@ mod linux {
             let state = tempfile::tempdir().unwrap();
             let listener = listen(state.path());
             let (mut stderr, writer) = pipe().unwrap();
-            let mut child = client(state.path(), "--default-signal=INT", "0", writer);
+            let mut child = client(
+                state.path(),
+                "--default-signal=INT",
+                NO_TIME_TO_ANSWER,
+                &[],
+                writer,
+            );
             let conn = net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
             net::shutdown(&conn, net::Shutdown::Read).unwrap();
             let sent = net::recv(&conn, &mut [0u8; 8][..], net::RecvFlags::DONTWAIT);
@@ -610,7 +705,7 @@ mod linux {
 
     #[test]
     fn ctrl_c_says_how_to_check_when_no_job_id_arrives() {
-        let client = Waiting::start("0", false);
+        let client = Waiting::start(NO_TIME_TO_ANSWER, false);
         client.press_ctrl_c();
         let (status, text) = client.end();
         assert_eq!(text.matches("may still run").count(), 1, "{text}");
@@ -619,13 +714,103 @@ mod linux {
     }
 
     #[test]
-    fn a_second_ctrl_c_ends_the_client_with_no_message() {
-        let mut client = Waiting::start(NO_LIMIT, false);
-        client.press_ctrl_c();
+    fn a_later_ctrl_c_ends_the_client_with_no_message() {
+        let mut client = Waiting::start(EACH_SIGNAL_COUNTS, false);
+        client.signal(Signal::INT);
         assert_eq!(client.child.try_wait().unwrap(), None);
-        interrupt(&client.child);
+        client.signal_until_it_ends(Signal::INT);
         let (status, text) = client.end();
         assert_eq!((status.signal(), text.as_str()), (Some(2), ""));
+    }
+
+    #[test]
+    fn a_later_ctrl_c_ends_a_client_that_can_start_no_thread() {
+        let mut client = Waiting::start(NO_LIMIT, false);
+        let none = Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        };
+        prlimit(Some(Pid::from_child(&client.child)), Resource::Nproc, none).unwrap();
+        client.signal(Signal::INT);
+        client.signal_until_it_ends(Signal::INT);
+        let (status, text) = client.end();
+        assert_eq!((status.signal(), text.as_str()), (Some(2), ""));
+    }
+
+    /// The job of such a client stops with it, so the client must show how it ended.
+    const STOPS_JOB: [&str; 1] = ["--stop-on-disconnect"];
+
+    #[test]
+    fn a_client_that_stops_its_job_ends_as_the_job_did() {
+        let killed = |signal| json!({"kind": "signaled", "signal": signal});
+        for signal in [Signal::INT, Signal::TERM] {
+            let own = Some(signal.as_raw());
+            for (outcome, for_client, answer, code, from_signal) in [
+                (json!({"kind": "exited", "code": 5}), true, 5, Some(5), None),
+                (killed(15), true, 143, None, own),
+                (killed(9), true, 137, None, own),
+                // Something else ended these, such as a memory limit or a crash.
+                (killed(9), false, 137, Some(137), None),
+                (killed(6), true, 134, Some(134), None),
+            ] {
+                let client = Waiting::with(&STOPS_JOB, NO_LIMIT, false);
+                save(client.state.path(), LOST, &outcome, &Value::Null);
+                if for_client {
+                    let path = client.state.path().join(format!("cede/{LOST}.json"));
+                    let mut receipt: Value =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    receipt["stopped_on_disconnect"] = json!(true);
+                    std::fs::write(path, receipt.to_string()).unwrap();
+                }
+                let id_line = format!("cede: receipt {LOST}");
+                client.send(id_line.as_bytes());
+                // As `timeout` does, once to its child and once to its whole group.
+                client.signal(signal);
+                send_signal(&client.child, signal);
+                // Nothing more comes from the client, but it still reads.
+                let left = net::recv(&client.run, &mut [0u8; 8][..], net::RecvFlags::empty());
+                assert_eq!(left.unwrap().1, 0);
+                client.send(b"cede: One last message.");
+                client.send(&[answer]);
+                let (status, text) = client.end();
+                assert_eq!(text, format!("{id_line}\ncede: One last message.\n"));
+                assert_eq!((status.code(), status.signal()), (code, from_signal));
+            }
+        }
+    }
+
+    #[test]
+    fn a_client_that_stops_its_job_does_not_wait_forever() {
+        for signal in [Signal::INT, Signal::TERM] {
+            let client = Waiting::with(&STOPS_JOB, NO_TIME_TO_ANSWER, false);
+            client.send(format!("cede: receipt {LOST}").as_bytes());
+            client.signal(signal);
+            let (status, text) = client.end();
+            assert_eq!(text.matches("may still run").count(), 1, "{text}");
+            assert_eq!(status.signal(), Some(signal.as_raw()));
+
+            for later in [Signal::INT, Signal::TERM] {
+                let mut client = Waiting::with(&STOPS_JOB, EACH_SIGNAL_COUNTS, false);
+                client.signal(signal);
+                client.signal_until_it_ends(later);
+                let (status, text) = client.end();
+                assert_eq!(status.signal(), Some(later.as_raw()));
+                assert_eq!(text, "");
+            }
+        }
+    }
+
+    #[test]
+    fn a_client_that_stops_its_job_ends_with_it_while_nothing_reads_the_terminal() {
+        let mut client = Waiting::with(&STOPS_JOB, NO_LIMIT, true);
+        // The client is stuck as soon as it prints this.
+        client.send(format!("cede: receipt {LOST}").as_bytes());
+        send_signal(&client.child, Signal::TERM);
+        client.send(&[143]);
+        // The service closes the connection after its answer.
+        drop(client.run);
+        wait_until(|| client.child.try_wait().unwrap().is_some());
+        assert_eq!(client.child.wait().unwrap().signal(), Some(15));
     }
 
     #[test]
@@ -662,7 +847,13 @@ mod linux {
     fn a_background_client_that_ignores_sigint_keeps_waiting() {
         let state = tempfile::tempdir().unwrap();
         let listener = listen(state.path());
-        let mut child = client(state.path(), "--ignore-signal=INT", "0", Stdio::null());
+        let mut child = client(
+            state.path(),
+            "--ignore-signal=INT",
+            NO_TIME_TO_ANSWER,
+            &[],
+            Stdio::null(),
+        );
         let run = answer(&listener, &format!("cede: receipt {LOST}"));
         assert!(has_sigint(&child, "SigIgn:"));
         interrupt(&child);

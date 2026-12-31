@@ -46,7 +46,8 @@ total=$((total * 1024))
 page=$(getconf PAGESIZE)
 hundredth=$((total / 100))
 max=$(((total - hundredth * 15) / page * page))
-swap=$((swap * 512 / page * page))
+fifth=$((swap * 1024 / 5))
+swap=$((fifth * 4 / page * page))
 test "$(<"/sys/fs/cgroup$group/memory.max")" = "$max"
 test "$(<"/sys/fs/cgroup$group/memory.swap.max")" = "$swap"
 "$bin" status --json >"$state/status.json"

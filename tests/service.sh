@@ -324,8 +324,74 @@ grep -Fx 'tool-error' tool-err >/dev/null
 rc=0
 caller_scope -- env -i "${caller_env[@]}" "$bin" run --service --need-mib 1 -- ./missing-command 2>env-fail-err || rc=$?
 test "$rc" = 1
+grep -Fx 'cede: Cede could not launch the command. No such file or directory (os error 2)' env-fail-err >/dev/null
 if grep -rF "$secret" cede owner.log env-err tool-err env-fail-err; then exit 1; fi
 echo 'PASS: the command used the caller environment, directory and streams without recording them'
+
+# The command also gets the caller's umask, nice value and limits. They must not reach the
+# parent of the job. It needs more memory and files, and saves more than 64 KiB here.
+cat >show-settings <<'EOF'
+umask; nice; ulimit -Sa; ulimit -Ha; head -c 100000 /dev/zero | tr '\0' x
+EOF
+with_settings() { (umask 0027; ulimit -n 16; ulimit -c 0; ulimit -f 64; ulimit -v 98304; exec nice -n 3 "$@"); }
+with_settings bash show-settings | cat >settings-expected
+with_settings "$bin" run --service --need-mib 1 --keep-output -- bash show-settings 2>settings-err | cat >settings-actual
+cmp settings-expected settings-actual || diff <(head -c 2000 settings-expected) <(head -c 2000 settings-actual)
+"$bin" output "$(sed -n 's/^cede: receipt //p' settings-err)" | cmp - settings-expected
+# Every program acts on LD_ variables as it starts. Of the job, only the command may do so.
+LD_SHOW_AUXV=1 "$bin" run --service --need-mib 1 --keep-output -- /usr/bin/env >/dev/null 2>linker-err
+"$bin" output "$(sed -n 's/^cede: receipt //p' linker-err)" >linker-out
+test "$(grep -c '^AT_EXECFN:' linker-out)" = 1
+grep -Fx 'LD_SHOW_AUXV=1' linker-out >/dev/null
+test "$(grep -c LD_SHOW_AUXV linker-out)" = 1
+# Linux allows an environment of 3 MB if the limit of the stack is high enough.
+printf -v big '%0100000d' 0
+(
+  ulimit -s 65536
+  for part in {1..30}; do export "BIG_$part=$big"; done
+  # shellcheck disable=SC2016 # The job expands these.
+  "$bin" run --service --need-mib 1 -- sh -c 'echo "${#BIG_1} ${#BIG_30}"'
+) >big-env-out
+grep -Fx '100000 100000' big-env-out >/dev/null
+echo 'PASS: the command used the umask, nice value and limits of the caller'
+
+# The process that starts the command can end before it gets there. Then nothing started,
+# so the same key can try again.
+starter_of() { # ID
+  local pid
+  while read -r pid; do
+    if [[ $(tr '\0' ' ' <"/proc/$pid/cmdline") == *' __start '* ]]; then echo "$pid"; fi
+  done <"/sys/fs/cgroup$(jq -r .boundary.cgroup "cede/$1.json")/cgroup.procs"
+}
+has_starter() { [[ -n $(starter_of "$1" 2>/dev/null) ]]; }
+for how in dies cancel; do
+  err="start-$how-err" # Each its own file, or the next round could still read the last one.
+  touch start-hold
+  CEDE_TEST_START_HOLD="$state/start-hold" "$bin" run --service --need-mib 1 --key "start-$how" -- \
+    touch "started-$how" 2>"$err" &
+  client=$!
+  wait_for grep -q '^cede: receipt ' "$err"
+  start_id=$(awk '/^cede: receipt / {print $3}' "$err")
+  wait_for has_starter "$start_id"
+  if [[ $how == dies ]]; then kill -KILL "$(starter_of "$start_id")"; else "$bin" cancel "$start_id" >/dev/null; fi
+  rc=0
+  wait "$client" || rc=$?
+  client=''
+  rm start-hold
+  test ! -e "started-$how"
+  if [[ $how == dies ]]; then
+    test "$rc" = 1
+    grep -F 'The process that starts the command ended too early. signal: 9 (SIGKILL)' "$err" >/dev/null
+    "$bin" inspect "$start_id" --json | jq -e '.outcome.kind == "launch_failed"' >/dev/null
+    "$bin" run --service --need-mib 1 --key start-dies -- touch started-dies 2>"$err"
+    test -e started-dies
+  else
+    test "$rc" = 143
+    "$bin" inspect "$start_id" --json | jq -e '
+      .outcome == {kind:"signaled", signal:15} and .termination.cause == "owner_cancel"' >/dev/null
+  fi
+done
+echo 'PASS: a job whose start was cut short did not count as a command that ran'
 
 # A caller with a tighter limit of its own must not escape it.
 rc=0
@@ -367,7 +433,7 @@ def unsealed_env():
     os.write(fd, b"PATH=/usr/bin:/bin\0")
     return fd
 
-def submit(s, cgroup, start, fds, expected, version=9, flags=0):
+def submit(s, cgroup, start, fds, expected, version=10, flags=0):
     header = bytes([version, flags]) if version >= 9 else bytes([version])
     packet = header + struct.pack(">QQQQ", 1024 * 1024, 0, 0, start) + b"\0".join(
         [workdir.encode(), cgroup.encode(), b"touch", b"unexpected"]
@@ -431,10 +497,10 @@ read_end, write_end = os.pipe()
 submit(connect(), own_cgroup(), own_start(), streams + [read_end], "sealed")
 submit(connect(), own_cgroup(), own_start(), streams + [unsealed_env()], "sealed")
 # Older run protocol versions and unknown flags are refused clearly.
-for old_version in (2, 4, 7, 8):
+for old_version in (2, 4, 7, 8, 9):
     submit(connect(), own_cgroup(), own_start(), streams, f"version {old_version}", version=old_version)
-    submit(connect(), own_cgroup(), own_start(), streams, "run version 9", version=old_version)
-submit(connect(), own_cgroup(), own_start(), streams + [env], "unsupported flags", version=9, flags=1 << 7)
+    submit(connect(), own_cgroup(), own_start(), streams, "run version 10", version=old_version)
+submit(connect(), own_cgroup(), own_start(), streams + [env], "unsupported flags", flags=1 << 7)
 PYEOF
 test ! -e unexpected
 echo 'PASS: refused callers that were bounded elsewhere, exited, moved or sent no environment'
@@ -1811,8 +1877,8 @@ socks = []
 try:
     deadline = time.monotonic() + 5.0
     # Wait for prior control handlers to exit so thread count reflects only the
-    # accept thread, cede-owner, cede-sampler, cede-guard, and our sockets.
-    while len(os.listdir(task_dir)) != 4:
+    # accept thread, cede-owner, cede-sampler, cede-guard, cede-park, and our sockets.
+    while len(os.listdir(task_dir)) != 5:
         assert time.monotonic() < deadline, "timed out waiting for idle service threads"
         time.sleep(0.005)
     while True:
@@ -1825,7 +1891,7 @@ try:
             for s in ready:
                 socks.remove(s)
                 s.close()
-        elif len(os.listdir(task_dir)) >= 132:
+        elif len(os.listdir(task_dir)) >= 5 + 128:
             break
         assert time.monotonic() < deadline, "timed out holding 128 handler slots"
     proc = subprocess.run(
@@ -2582,9 +2648,10 @@ echo 'PASS: serve refused an unresolved old receipt without modifying or deletin
 # Host pressure and disk holds: idle status, hysteresis, child hold, per-job working dir, and unreadable sensors.
 host_json="$state/host-readings.json"
 set_host() {
-  # Without its own reading, a working directory gets a roomy one, never this PC's disk,
-  # and the memory guard stays quiet so real host stalls do not alter hold tests.
-  jq -c '{guard_stall_pct: 0, host_memory: {available_bytes: 50000000000, total_bytes: 100000000000}, working_dir_disk: {available_bytes: 50000000000, total_bytes: 100000000000}} + .' <<<"$1" >"$host_json.tmp"
+  # Without its own reading, a working directory gets a roomy one, never this PC's disk, the
+  # jobs stall as much as the PC, and the memory guard stays quiet so real host stalls do
+  # not alter hold tests.
+  jq -c '{guard_stall_pct: 0, jobs_memory_pressure: .memory_pressure, host_memory: {available_bytes: 50000000000, total_bytes: 100000000000}, working_dir_disk: {available_bytes: 50000000000, total_bytes: 100000000000}} + .' <<<"$1" >"$host_json.tmp"
   mv "$host_json.tmp" "$host_json"
 }
 set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
@@ -2659,6 +2726,30 @@ grep -F 'New work is held. Running jobs carry on.' hold-idle.out >/dev/null
 grep -F '25.00%' hold-idle.out >/dev/null
 grep -F 'above 20.00%' hold-idle.out >/dev/null
 "$bin" status --json | jq -e '.holds | length == 1 and .[0].kind == "memory_pressure"' >/dev/null
+# A direct run has no other job beside it, so only a PC that is short of memory holds it.
+set_host '{"memory_pressure":77.0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+XDG_STATE_HOME="$state/direct" "$bin" run --need-mib 4 -- true 2>hold-direct.err
+# Another program stalls and the jobs do not. That holds nothing while memory is free. The
+# pressure of the jobs is a real reading here.
+set_host '{"memory_pressure":77.0,"jobs_memory_pressure":null,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+"$bin" doctor >hold-other.out
+grep -E "Host memory pressure is 77.00% full avg10. Only the [0-9.]+% of Cede's jobs counts" hold-other.out >/dev/null
+"$bin" status --json | jq -e '
+  (.holds // []) == []
+  and .host_checks.memory_pressure_avg10 == 77
+  and .host_checks.jobs_memory_pressure_avg10 < 10
+' >/dev/null
+"$bin" run --service --need-mib 4 -- true 2>hold-other.err
+# Without a service there is no group to read.
+XDG_STATE_HOME="$state/direct" "$bin" doctor >hold-no-service.out
+grep -F 'Host memory pressure is 77.00% full avg10. Hold starts' hold-no-service.out >/dev/null
+set_host '{"memory_pressure":77.0,"jobs_memory_pressure":0.5,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"host_memory":{"available_bytes":14000000000,"total_bytes":100000000000}}'
+"$bin" status --json | jq -e '.holds | length == 1 and .[0].avg10_percent == 77' >/dev/null
+rc=0
+"$bin" run --service --need-mib 4 -- touch "$state/unexpected" 2>hold-short.err || rc=$?
+test "$rc" = 75
+test ! -e "$state/unexpected"
+"$bin" explain "$(awk '/^cede: receipt / {print $3}' hold-short.err)" | grep -F '77.00%' >/dev/null
 set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 "$bin" run --service --need-mib 12 -- sh -c "
   touch '$state/hold-p-ready'
@@ -2689,7 +2780,7 @@ r2=$!
 r3=$!
 wait_for grep -q '^cede: queued ' hold-w1.err
 wait_for grep -q '^cede: queued ' hold-w2.err
-grep -F 'host memory pressure to fall' hold-w1.err >/dev/null
+grep -F ' memory pressure to fall' hold-w1.err >/dev/null
 set_host '{"memory_pressure":15.0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 "$bin" status --json | jq -e '.holds | length == 1 and .[0].avg10_percent == 15.0' >/dev/null
 test ! -e "$state/hold-w1-ran"
@@ -2704,7 +2795,7 @@ test -e "$state/hold-w2-ran"
 hold_w1_id=$(awk '/^cede: receipt / {print $3}' hold-w1.err)
 "$bin" inspect "$hold_w1_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .wait.resolution == "admitted" and .hold.kind == "memory_pressure"' >/dev/null
 "$bin" explain "$hold_w1_id" >hold-w1-exp.out
-grep -F 'host memory pressure to fall' hold-w1-exp.out >/dev/null
+grep -F ' memory pressure to fall' hold-w1-exp.out >/dev/null
 if grep -F 'a free place to run' hold-w1-exp.out; then exit 1; fi
 touch "$state/hold-p-release"
 wait "$r1"

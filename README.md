@@ -142,7 +142,7 @@ IDs.
 - `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout` with
   nothing started, or the started command itself exited 75. In the second case,
   the last line on stderr says so. Owner pause, memory
-  guard pauses, host memory pressure, host disk pressure, and low free disk
+  guard pauses, memory pressure, host disk pressure, and low free disk
   space also defer with reason `busy` and record the hold details in the
   optional `hold` field, and so do busy processors when `--wait` ends. This happens immediately, when a `--wait` deadline
   expires, or when a tightened limit makes a queued request unable to fit even
@@ -160,6 +160,10 @@ IDs.
   The job may still run, unless Cede says that nothing started. If an answer
   arrives first, its own code applies, such as `1` for a job that Ctrl-C removed
   from the queue. Ctrl-C during `cede wait` ends only the waiting.
+- `130` or `143` with `--stop-on-disconnect`: Ctrl-C or `SIGTERM` ended the job, or
+  Cede says that nothing started. If Cede says that the job may still run, or if you
+  sent another signal a second or more after the first, the client left before the job
+  had ended.
 - Child exit code (`0` to `255`) or `128 + signal`: The command started and
   finished with that status or signal. `cede wait` exits with the same code as
   `cede run`. Retry with a higher `--limit-mib` only when `termination.cause` is `job_limit`.
@@ -276,8 +280,8 @@ See [Security and recovery](docs/SECURITY.md).
 
 Start `cede serve` in a user session. It creates a work group for jobs inside
 its parent slice. The service and guard run outside the work group. Cede sets a
-hard limit of total RAM minus its host reserve and lets jobs use at most half
-the machine's swap. Free memory and any tighter parent limit still govern
+hard limit of total RAM minus its host reserve and lets jobs use at most four
+fifths of the machine's swap. Free memory and any tighter parent limit still govern
 admission. Use `cede serve --max-memory-mib N` to lower the RAM cap. If jobs from
 an earlier service still use more than a lower cap, Linux may stop them.
 
@@ -316,11 +320,12 @@ systemctl --user revert "$jobs_slice"
 ```
 
 You can submit from any of your terminals or background jobs. Set the same
-`XDG_STATE_HOME` there first. Each job runs with the client's environment,
-working directory, and streams inside its own scope under the work group. On many
-PCs `/tmp` is held in memory. There, Cede sets `TMPDIR=/var/tmp` for a job, so
-that its temporary files go to disk. It does so only if `/var/tmp` is on disk and
-the job may write there. If you set `TMPDIR` yourself, Cede keeps your choice.
+`XDG_STATE_HOME` there first. Each job runs inside its own scope under the work group,
+with the client's environment, working directory, streams, umask, nice value and
+`ulimit` limits. On many PCs `/tmp` is held in memory. There, Cede sets
+`TMPDIR=/var/tmp` for a job, so that its temporary files go to disk. It does so only
+if `/var/tmp` is on disk and the job may write there. If you set `TMPDIR` yourself,
+Cede keeps your choice.
 `cede status` and `cede doctor` show its RAM and swap limits.
 With `--limit-mib`, that job scope also sets its own `MemoryMax` and
 `MemorySwapMax=0`. If the client's own cgroup has a memory limit that would no
@@ -335,11 +340,21 @@ a queued request from the queue so it never starts. Receipts record
 never records a job that finishes on its own as stopped on disconnect. Without
 `--stop-on-disconnect`, a client disconnect leaves the job running.
 
+With `--stop-on-disconnect`, Ctrl-C or a `SIGTERM` to the client stops the job in
+the same way, and the client stays until the job has ended. So you see its last
+output and get its exit code, and `timeout 60 cede run` returns only when the
+command is gone. The job gets `SIGTERM` in both cases. If the service has not said
+within 10 seconds how the job ended, the client leaves and tells you so.
+
 Ctrl-C while a job waits removes it from the queue, because it never started.
-A job that has started keeps running, and the client leaves without waiting for
-it. After Ctrl-C the client waits a few seconds for the service's answer. If
-none arrives, it says that the job may still run and how to check. A second
-Ctrl-C ends the client at once.
+Without `--stop-on-disconnect`, a job that has started keeps running, and the
+client leaves without waiting for it. After Ctrl-C the client waits a few seconds
+for the service's answer. If none arrives, it says that the job may still run and
+how to check.
+
+Signals to the client that come within one second are one request, because `timeout`
+and npm can send theirs twice. Another one a second or more later ends the client at
+once.
 
 `cede wait <id>` waits until a service job has ended, then exits with the code
 that `cede run` uses for it. Use it from any terminal after a client has gone, or
@@ -435,8 +450,9 @@ never stops a virtual machine, and resumes it before all other jobs.
   `status --json` and under `view` in `inspect --json`. Add that time to your limit.
 
 The client and `cede serve` must be the same build for Ctrl-C to remove a
-waiting job, and for the last line that explains a command's own exit 75. After
-you replace the binary, restart `cede serve`.
+waiting job, for a client with `--stop-on-disconnect` to see its job end, and for
+the last line that explains a command's own exit 75. After you replace the
+binary, restart `cede serve`.
 
 When `NOTIFY_SOCKET` is set, `cede serve` sends `READY=1` only after startup
 recovery finishes and `owner.sock` accepts requests, and sends `STOPPING=1`
@@ -465,19 +481,29 @@ cut, Cede says that the result is lost. It never guesses.
 If a job's scope is already empty or gone, `cede serve` holds nothing for it and starts. If `cede serve` cannot verify an
 uncollected or unreadable receipt, it exits `1` without changing any receipt.
 
-`cede serve` also runs an emergency memory guard child process that watches
-`/proc/pressure/memory` and `/proc/meminfo` every 100 ms. It pauses running
-service jobs at 20% memory stall, measured over 1 s when `MemAvailable` is
-below the 15% host reserve or unreadable, and over 5 s when `MemAvailable` is
-at or above that reserve. While jobs are paused, Cede holds new starts until
-they resume and notifies waiting clients on stderr while keeping command
+`cede serve` also runs an emergency memory guard child process. Every 100 ms it reads how
+much the PC and Cede's jobs stall on memory, and how much is available. It pauses the
+newest service jobs at 20% memory stall, and more of them while the stall goes on, so
+the oldest job gets on with its work for as long as possible. The stall is measured over
+1 s when `MemAvailable` is below the 15% host reserve or unreadable, and over 5 s when
+`MemAvailable` is at or above that reserve. The last job that works is paused only when the
+stall over 5 s is at 20% too, and not within 5 s of the last pause or resume. With memory
+above the reserve, a stall counts only as far as the jobs feel
+it too, so a program that waits at its own memory limit does not pause them. The same
+goes for the memory pressure that holds new work. While jobs are paused, Cede holds new
+starts until they resume and notifies waiting clients on stderr while keeping command
 stdout intact. If `MemAvailable` is below that reserve, or unreadable, and the 1 s stall
 stays at 20% or more for 3 s after every job except virtual machines is paused, it stops
 the newest eligible paused job holding at least 64 MiB (exit `137` with `guard.stopped`
-set to `true` in the receipt). With more memory left, it stops nothing, and jobs stay
-paused until the stall ends. It resumes jobs in growing batches once pressure drops. Repeated pauses soon after a thaw
+set to `true` in the receipt). Jobs that hold a tenth of the RAM of all such jobs come
+first. With more memory left, it stops nothing, and jobs stay paused until the stall ends. It resumes jobs in growing batches once pressure drops, the oldest first. While another
+job works, each one waits until the memory that it would bring back from swap fits. No job
+waits for one that hardly uses the processor, like a development server. A job that was
+paused for 2 minutes goes first and resumes even if it does not fit, so a job that works
+for hours does not block the others. While memory is short, Cede moves the memory of
+paused jobs to swap, so that the others get the RAM. Repeated pauses soon after a thaw
 back off the calm wait up to 12 s instead of stopping a job straight away.
-With normal 100 ms readings, 10 paused jobs resume within 18 s once calm,
+With normal 100 ms readings, 10 paused jobs that fit resume within 18 s once calm,
 though late readings can lengthen recovery. Adopted service
 jobs may be paused and resumed, never stopped. A job started with `--vm` is
 never stopped either, and its turn to be paused comes after the other jobs. If pressure readings fail for
