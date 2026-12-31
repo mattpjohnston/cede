@@ -477,10 +477,11 @@ heavy ones inside scripts. We did not use a hook that rewrites the agent's comma
 a hook has to parse shell code, breaks the permission rules that match the command, does
 not know whether the agent's shell is in a sandbox, and differs for each agent.
 
-- `src/linux/link/uses.rs` lists the heavy uses of common programs. A use that Cede is not
-  sure about is light. Missing a heavy one changes nothing, but a quick question must not
-  wait for a long build. A link with any other name is heavy, except with `--help`,
-  `--version` or `--watch`, so people can add a program without a change to Cede.
+- `src/linux/link/uses.rs` lists the heavy uses of programs that agents often use for light
+  work too. A use that Cede is not sure about is light. Missing a heavy one changes nothing,
+  but a quick question must not wait for a long build. The list is short on purpose. A link
+  with any other name is heavy, except with `--help`, `--version` or `--watch`, so people
+  can add a program without a change to Cede.
 - The label comes from that list and the name of the link, never from other arguments.
 - A light use replaces the process with the real program, about 1 ms later than without
   the link.

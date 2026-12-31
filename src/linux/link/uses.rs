@@ -2,7 +2,8 @@
 //!
 //! A use is heavy only if Cede understands the command. If not, it is light, and the program
 //! runs as it would without Cede. A heavy use that Cede misses changes nothing. A light one
-//! that becomes a job may have to wait for a long build.
+//! that becomes a job may have to wait for a long build. So the list is short, and a program
+//! belongs in it only if agents often use it for light work too.
 
 /// Names that projects often give to their build, test and lint scripts.
 const SCRIPTS: &str = "build check check-types coverage e2e lint test type-check typecheck verify";
@@ -14,11 +15,8 @@ enum Reads {
     Always,
     /// The first word says what to do, as in `cargo test`. These do something heavy.
     Command(&'static str),
-    /// This option does something heavy, as in `cmake --build`.
-    Option(&'static str),
-    /// Each word is a target, as in `make clean test`. The first list is heavy, and the
-    /// second can come with it. Any other target could be a server that never ends.
-    Targets(&'static str, &'static str),
+    /// Each word is a target, as in `make clean test`.
+    Make,
     /// The first word, or the one after `run`, is a script of the project or a program.
     Scripts,
     /// The first word, or the one after these, is another program, as in `uv run pytest`.
@@ -53,11 +51,9 @@ const fn known(
 }
 
 const KNOWN: &[Known] = {
-    use Reads::{Always, Command, Python, Runs, Scripts, Targets};
+    use Reads::{Always, Command, Make, Python, Runs, Scripts};
     &[
-        known("bazel", Command("build test"), "", ""),
         known("bun", Scripts, "-F -p --cwd --filter --package", ""),
-        known("bundle", Runs("exec"), "", ""),
         known(
             "bunx npx",
             Runs(""),
@@ -66,30 +62,18 @@ const KNOWN: &[Known] = {
         ),
         known(
             "cargo",
-            Command(
-                "b bench build c check clippy d doc fix install llvm-cov miri nextest rustc t test",
-            ),
+            Command("b bench build c check clippy d doc fix install nextest/run rustc t test"),
             "-C -Z --color --config",
             "--list",
         ),
-        known("cmake", Reads::Option("--build"), "", ""),
-        known("ctest", Always, "", "-N --print-labels --show-only"),
-        known("cypress golangci-lint", Command("run"), "", ""),
-        known("deno", Command("bench check compile test"), "", ""),
-        known("dotnet", Command("build publish test"), "", ""),
         known(
             "eslint",
             Always,
             "",
             "-v --env-info --init --inspect-config --print-config",
         ),
-        known("go", Command("build install test vet"), "-C", ""),
-        known(
-            "gradle",
-            Targets("assemble build check test", "clean"),
-            "-I -b -c -g -p -x --exclude-task --init-script --project-dir",
-            "-m -t -v --continuous --dry-run --status --stop",
-        ),
+        known("go", Command("build install test vet"), "-C", "-n"),
+        known("golangci-lint", Command("run"), "", ""),
         known(
             "jest",
             Always,
@@ -98,24 +82,12 @@ const KNOWN: &[Known] = {
         ),
         known(
             "make",
-            Targets(
-                "all build check coverage lint test typecheck verify",
-                "clean deps generate install",
-            ),
+            Make,
             "-C -I -W -f -o --directory --file --makefile",
             "--dry-run --just-print --print-data-base --question --recon",
         ),
-        known("mocha", Always, "", "-V -w init"),
-        known(
-            "mvn",
-            Targets("compile install package test verify", "clean validate"),
-            "-P -T -f -pl -rf -s --activate-profiles --file --projects --settings --threads",
-            "-v",
-        ),
-        known("mypy", Always, "", "-V"),
+        known("mypy", Always, "", ""),
         known("next vite", Command("build"), "", "-w"),
-        known("ninja", Always, "-C -f -j -k -l", "-n -t clean"),
-        known("nox", Always, "", "-l --list --list-sessions"),
         known(
             "npm",
             Scripts,
@@ -126,7 +98,7 @@ const KNOWN: &[Known] = {
             "playwright",
             Command("test"),
             "-c --config",
-            "--debug --list --ui",
+            "--debug --list --ui --ui-host --ui-port",
         ),
         known("pnpm", Scripts, "-C -F --dir --filter --package", ""),
         known("poetry", Runs("run"), "-C -P --directory --project", ""),
@@ -135,35 +107,21 @@ const KNOWN: &[Known] = {
             "pytest",
             Always,
             "",
-            "-V -f --co --collect-only --fixtures --fixtures-per-test --looponfail --markers \
+            "-f --co --collect-only --fixtures --fixtures-per-test --looponfail --markers \
              --setup-plan",
         ),
         known("python", Python, "-W -X", ""),
-        known("rspec", Always, "", "-v --dry-run --init"),
-        known("swift", Command("build test"), "", "--show-bin-path"),
-        known(
-            "tox",
-            Always,
-            "",
-            "-a -l --listenvs --listenvs-all c config d depends devenv l list quickstart",
-        ),
         known(
             "tsc vue-tsc",
             Always,
             "",
             "-v -w --all --clean --dry --init --listFilesOnly --showConfig",
         ),
-        known(
-            "turbo",
-            Targets(SCRIPTS, "codegen generate run"),
-            "-F --cwd --filter",
-            "--dry --dry-run --graph",
-        ),
         known("unittest", Always, "", ""),
         known("uv", Runs("run tool"), UV_VALUES, ""),
         known("uvx", Runs(""), UV_VALUES, ""),
         known("vitest", Always, "", "-v -w --ui dev init list watch"),
-        known("yarn", Scripts, "workspace --cwd", ""),
+        known("yarn", Scripts, "-p workspace --cwd --package", ""),
     ]
 };
 
@@ -178,7 +136,8 @@ pub fn heavy_use(program: &str, args: &[&str], terminal: bool) -> Option<String>
     let program = plain_name(program);
     let Some(known) = find(program) else {
         // Somebody made a link for this program, so it is worth a job.
-        return (!is_light(args, "")).then(|| program.to_owned());
+        let light = args.iter().any(|arg| has("--help --version --watch", arg));
+        return (!light).then(|| program.to_owned());
     };
     // After `cargo test --` come the options of the tests, which it builds in any case.
     let own = match known.reads {
@@ -199,13 +158,12 @@ pub fn heavy_use(program: &str, args: &[&str], terminal: bool) -> Option<String>
             (!light).then(|| program.to_owned())
         }
         Reads::Command(heavy) => {
-            let (word, _) = first?;
-            has(heavy, word).then(|| kind(word))
+            let (word, rest) = first?;
+            let second = next_word(rest, known.values);
+            let is_pair = second.is_some_and(|(next, _)| has(heavy, &format!("{word}/{next}")));
+            (is_pair || has(heavy, word)).then(|| kind(word))
         }
-        Reads::Option(heavy) => {
-            (args.first() == Some(&heavy)).then(|| kind(heavy.trim_start_matches('-')))
-        }
-        Reads::Targets(heavy, other) => match heavy_target(program, args, known, heavy, other)? {
+        Reads::Make => match heavy_target(args, known.values)? {
             "" => Some(program.to_owned()),
             target => Some(kind(target)),
         },
@@ -236,13 +194,11 @@ pub fn heavy_use(program: &str, args: &[&str], terminal: bool) -> Option<String>
         Reads::Python => {
             let next = first?;
             let options = &args[..args.len() - next.1.len() - 1];
-            let has_option = |letter| {
-                let mut short = options.iter().filter(|word| !word.starts_with("--"));
-                short.any(|word| word.starts_with('-') && word.ends_with(letter))
-            };
+            let short = || options.iter().filter(|word| is_short(word));
             // The word after `-c` is code. A name alone is a file in the working directory.
-            let is_program = !has_option('c') && (has_option('m') || next.0.contains('/'));
-            if is_program {
+            let is_module = short().any(|word| word.ends_with('m'));
+            let is_code = short().any(|word| word.contains('c'));
+            if !is_code && (is_module || next.0.contains('/')) {
                 other_program(next, terminal)
             } else {
                 None
@@ -251,51 +207,30 @@ pub fn heavy_use(program: &str, args: &[&str], terminal: bool) -> Option<String>
     }
 }
 
-/// The first heavy target, or "" for `make` with `-j` and no target. `None` if there is one
-/// that Cede does not know.
-fn heavy_target<'a>(
-    program: &str,
-    args: &[&'a str],
-    known: &Known,
-    heavy: &str,
-    other: &str,
-) -> Option<&'a str> {
-    let is_make = program == "make";
-    let short = |arg: &&str| arg.starts_with('-') && !arg.starts_with("--");
-    // `-ns` is `-n -s` for it, and these letters ask something.
-    if is_make
-        && args
-            .iter()
-            .any(|arg| short(arg) && arg.contains(['n', 'p', 'q', 'v']))
-    {
+/// The first heavy target of `make`, or "" for a build of whatever it builds by default.
+/// `None` if there is a target that Cede does not know. It could be a server that never ends.
+fn heavy_target<'a>(args: &[&'a str], values: &str) -> Option<&'a str> {
+    // `-ns` is `-n -s`, and these letters ask something.
+    if (args.iter()).any(|arg| is_short(arg) && arg.contains(['n', 'p', 'q', 'v'])) {
         return None;
     }
     let (mut found, mut any, mut rest) = (None, false, args);
-    while let Some((word, after)) = next_word(rest, known.values) {
+    while let Some((word, after)) = next_word(rest, values) {
         rest = after;
-        // The value of `-j 8`, or a variable for `make`.
-        if word.bytes().all(|b| b.is_ascii_digit() || b == b'.') || is_make && word.contains('=') {
+        // A variable, or the value of `-j 8`.
+        if word.contains('=') || word.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
             continue;
         }
         any = true;
-        let target = match program {
-            // `:app:test` and `web#test` are for one part of the project.
-            "gradle" => word.rsplit(':').next()?,
-            "turbo" => word
-                .rsplit('#')
-                .next()
-                .map(|task| script(task).unwrap_or(task))?,
-            _ => word,
-        };
-        if has(heavy, target) {
-            found = found.or(Some(target));
-        } else if !has(other, target) {
+        if has("all build check coverage lint test typecheck verify", word) {
+            found = found.or(Some(word));
+        } else if !has("clean deps generate install", word) {
             return None;
         }
     }
     // Nobody can tell what `make` alone does, but `-j` is for a build.
     let jobs = |arg: &&str| arg.starts_with("-j") || arg.starts_with("--jobs");
-    found.or((is_make && !any && args.iter().any(jobs)).then_some(""))
+    found.or((!any && args.iter().any(jobs)).then_some(""))
 }
 
 /// The first word that is not an option or the value of one, and what comes after it.
@@ -331,12 +266,17 @@ fn script(name: &str) -> Option<&str> {
 /// Whether an option makes any use light.
 fn is_light(args: &[&str], light: &str) -> bool {
     args.iter().enumerate().any(|(at, &arg)| match arg {
-        "-h" | "--help" => true,
+        "-h" | "--help" | "-V" => true,
         // `cargo install tool --version 1.2` is something else.
         "--version" => args.get(at + 1).is_none_or(|next| next.starts_with('-')),
         _ if arg.starts_with("--watch") => !arg.ends_with("=false"),
         _ => arg.starts_with('-') && arg.split('=').next().is_some_and(|name| has(light, name)),
     })
+}
+
+/// `-ns`, but not `--silent`.
+fn is_short(arg: &str) -> bool {
+    arg.starts_with('-') && !arg.starts_with("--")
 }
 
 fn find(program: &str) -> Option<&'static Known> {
@@ -377,17 +317,13 @@ mod tests {
             ("cargo test watch", "cargo-test"),
             ("cargo test -- --help", "cargo-test"),
             ("cargo install tool --version 1.2 --locked", "cargo-install"),
+            ("cargo nextest run", "cargo-nextest"),
             ("go test -run watch ./...", "go-test"),
             ("go -C sub build", "go-build"),
             ("golangci-lint run", "golangci-lint-run"),
-            ("cmake --build build", "cmake-build"),
             ("make -j 8", "make"),
             ("make -w -C src CC=clang check", "make-check"),
             ("make clean test", "make-test"),
-            ("mvn -q -DskipTests clean package", "mvn-package"),
-            ("gradle clean :app:test", "gradle-test"),
-            ("turbo run codegen test:unit --filter=web", "turbo-test"),
-            ("turbo web#build", "turbo-build"),
             ("npm test", "npm-test"),
             ("npm run build:css", "npm-build"),
             ("npm --prefix web run lint", "npm-lint"),
@@ -411,7 +347,9 @@ mod tests {
             ("python3 -W ignore -Im pytest -c secret.ini", "pytest"),
             ("python3 .venv/bin/pytest", "pytest"),
             ("pytest -k watch", "pytest"),
+            // Every use of a program that is not in the list.
             ("render secret.blend", "render"),
+            ("ninja -C build", "ninja"),
         ] {
             check(line, false, Some(kind));
         }
@@ -426,12 +364,12 @@ mod tests {
             "cargo run -- test",
             "cargo test --help",
             "cargo install --list",
+            "cargo clippy -V",
+            "cargo nextest show-config",
             "cargo watch -x test",
             "go env",
             "go run . test",
-            "cmake -S . -B ninja",
-            "ctest -N",
-            "ninja -n",
+            "go build -n ./...",
             "make",
             "make deploy",
             "make test run",
@@ -442,15 +380,6 @@ mod tests {
             "make --recon",
             "make --version -s",
             "make PATH=/usr/bin:test clean",
-            "gradle",
-            "gradle --stop",
-            "gradle :test:clean",
-            "gradle build :app:bootRun",
-            "gradle test --continuous",
-            "mvn clean",
-            "mvn install:help",
-            "turbo watch build",
-            "turbo run build web#dev",
             "npm install",
             "npm run",
             "npm run dev",
@@ -463,8 +392,11 @@ mod tests {
             "npx eslint --version",
             "npx jest --watchAll",
             "npx playwright test --ui",
+            "npx playwright test --ui-port=8080",
+            "npx turbo watch build",
             "pnpm vitest --watch",
             "pnpm add -D vitest",
+            "yarn dlx -p eslint echo",
             "vite",
             "vite build -w",
             "vite make",
@@ -479,8 +411,10 @@ mod tests {
             "python3 script.py -m pytest",
             "python3 -c make",
             "python3 -Ic x=1 .venv/bin/pytest",
+            "python3 -cpass .venv/bin/pytest",
             "python3 . make",
             "render --help",
+            "render --version",
             "render --watch",
         ] {
             check(line, false, None);
