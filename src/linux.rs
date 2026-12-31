@@ -1229,7 +1229,8 @@ pub fn doctor(state: &Path) -> Result<DoctorReport> {
             .output()
             .is_ok_and(|out| out.status.success());
     let (service_state, cancel_authorized, guard, work_group) = service::ping_service(state)?;
-    let obs = host::read_host_observation(state, &host::DiskProber::new(None));
+    let jobs_pressure = || host::read_jobs_pressure(&work_group.as_ref()?.cgroup);
+    let obs = host::read_host_observation(state, &host::DiskProber::new(None), jobs_pressure);
     let host_checks = HostChecks::from_observation(&obs);
     let (unresolved_receipts, receipt_scan_error) = scan_unresolved_ids(state);
     let mut permissions = vec![

@@ -142,7 +142,7 @@ IDs.
 - `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout` with
   nothing started, or the started command itself exited 75. In the second case,
   the last line on stderr says so. Owner pause, memory
-  guard pauses, host memory pressure, host disk pressure, and low free disk
+  guard pauses, memory pressure, host disk pressure, and low free disk
   space also defer with reason `busy` and record the hold details in the
   optional `hold` field. This happens immediately, when a `--wait` deadline
   expires, or when a tightened limit makes a queued request unable to fit even
@@ -475,12 +475,14 @@ cut, Cede says that the result is lost. It never guesses.
 If a job's scope is already empty or gone, `cede serve` holds nothing for it and starts. If `cede serve` cannot verify an
 uncollected or unreadable receipt, it exits `1` without changing any receipt.
 
-`cede serve` also runs an emergency memory guard child process that watches
-`/proc/pressure/memory` and `/proc/meminfo` every 100 ms. It pauses running
+`cede serve` also runs an emergency memory guard child process. Every 100 ms it reads how
+much the PC and Cede's jobs stall on memory, and how much is available. It pauses running
 service jobs at 20% memory stall, measured over 1 s when `MemAvailable` is
 below the 15% host reserve or unreadable, and over 5 s when `MemAvailable` is
-at or above that reserve. While jobs are paused, Cede holds new starts until
-they resume and notifies waiting clients on stderr while keeping command
+at or above that reserve. In the second case a stall counts only as far as the jobs feel
+it too, so a program that waits at its own memory limit does not pause them. The same
+goes for the memory pressure that holds new work. While jobs are paused, Cede holds new
+starts until they resume and notifies waiting clients on stderr while keeping command
 stdout intact. If `MemAvailable` is below that reserve, or unreadable, and the 1 s stall
 stays at 20% or more for 3 s after every job except virtual machines is paused, it stops
 the newest eligible paused job holding at least 64 MiB (exit `137` with `guard.stopped`
