@@ -107,7 +107,10 @@ bin=$1 disk=$2 kind=$3
 # Linux charges cache to the group that first reads or writes the file.
 write_blob() { rm -f "$disk/blob"; head -c 80M /dev/zero >"$disk/blob"; sync "$disk/blob"; }
 case $kind in
-  clean) write_blob ;;
+  clean)
+    write_blob
+    # Linux may have dropped some of it already if the PC is short of memory.
+    cat "$disk/blob" >/dev/null ;;
   mapped)
     write_blob
     python3 -c '
@@ -1928,7 +1931,7 @@ echo 'PASS: direct scoped runs record 5 MiB and 40 MiB peak memory and inherited
 # memory would be neither, so keep this one on disk.
 cache_file=$(mktemp "$(dirname "$bin")/cede-cache.XXXXXX")
 # shellcheck disable=SC2016 # The job shell expands this.
-XDG_STATE_HOME="$peak_state" "$bin" run --need-mib 16 --limit-mib 256 -- sh -c 'dd if=/dev/zero of="$1" bs=1M count=64 conv=fsync 2>/dev/null; exec python3 -S -c "$2" 40' sh "$cache_file" "$alloc_py" 2>"$peak_state/cache.err"
+XDG_STATE_HOME="$peak_state" "$bin" run --need-mib 16 --limit-mib 256 -- sh -c 'dd if=/dev/zero of="$1" bs=1M count=64 conv=fsync 2>/dev/null; cat "$1" >/dev/null; exec python3 -S -c "$2" 40' sh "$cache_file" "$alloc_py" 2>"$peak_state/cache.err"
 rm "$cache_file"
 cache_id=$(awk '/^cede: receipt / {print $3}' "$peak_state/cache.err")
 XDG_STATE_HOME="$peak_state" "$bin" inspect "$cache_id" --json | jq -e '.peak | .memory_bytes >= 104857600 and .own_bytes >= 41943040 and .own_bytes <= 73400320' >/dev/null
