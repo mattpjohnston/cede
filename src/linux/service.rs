@@ -77,6 +77,7 @@ const VERSION_RUN: u8 = 9;
 const RUN_FLAG_STOP_ON_DISCONNECT: u8 = 1 << 0;
 const RUN_FLAG_KEEP_OUTPUT: u8 = 1 << 1;
 const RUN_FLAG_KEY: u8 = 1 << 2;
+const RUN_FLAG_VM: u8 = 1 << 3;
 /// Starts the reply that names the job a key belongs to. No text starts with NUL.
 const REPLY_HELD_BY: u8 = 0;
 const UNSUPPORTED_VERSION_PREFIX: &str = "The service request version is unsupported.";
@@ -297,6 +298,7 @@ pub struct RunRequest<'a> {
     pub stop_on_disconnect: bool,
     pub keep_output: bool,
     pub key: Option<&'a str>,
+    pub vm: bool,
     pub command: &'a [OsString],
 }
 
@@ -320,7 +322,8 @@ fn run_packet(
 ) -> Result<Vec<u8>> {
     let flags = (u8::from(request.stop_on_disconnect) * RUN_FLAG_STOP_ON_DISCONNECT)
         | (u8::from(request.keep_output) * RUN_FLAG_KEEP_OUTPUT)
-        | (u8::from(request.key.is_some()) * RUN_FLAG_KEY);
+        | (u8::from(request.key.is_some()) * RUN_FLAG_KEY)
+        | (u8::from(request.vm) * RUN_FLAG_VM);
     let limit = request.limit_bytes.map_or(0, NonZeroU64::get);
     let mut packet = vec![VERSION_RUN, flags];
     packet.extend_from_slice(&request.bytes.get().to_be_bytes());
@@ -1260,7 +1263,8 @@ fn handle_run(
         .split_first()
         .context("The service request is missing run flags.")?;
     ensure!(
-        flags & !(RUN_FLAG_STOP_ON_DISCONNECT | RUN_FLAG_KEEP_OUTPUT | RUN_FLAG_KEY) == 0,
+        flags & !(RUN_FLAG_STOP_ON_DISCONNECT | RUN_FLAG_KEEP_OUTPUT | RUN_FLAG_KEY | RUN_FLAG_VM)
+            == 0,
         "The service request contains unsupported flags. Nothing started."
     );
     let stop_on_disconnect = flags & RUN_FLAG_STOP_ON_DISCONNECT != 0;
@@ -1349,6 +1353,7 @@ fn handle_run(
         limit_bytes,
         wait_ms,
         stop_on_disconnect,
+        vm: flags & RUN_FLAG_VM != 0,
     };
     drop(packet);
     let client_conn = stop_on_disconnect.then_some(connection);

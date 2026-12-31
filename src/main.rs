@@ -129,6 +129,8 @@ struct Cli {
 }
 
 #[derive(Args)]
+// 2026-12-31: each bool is one switch that the caller can type, so there is no state to model.
+#[allow(clippy::struct_excessive_bools)]
 struct RunArgs {
     /// Estimate how much memory the command needs in MiB. This sets no limit.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
@@ -149,6 +151,9 @@ struct RunArgs {
     /// Name this request. The same key and command find the first job, and never start a second copy. Requires --service.
     #[arg(long, value_parser = job_key::parse_name, conflicts_with = "stop_on_disconnect")]
     key: Option<String>,
+    /// Mark the command as a virtual machine. The memory guard pauses it last and never stops it. Requires --service.
+    #[arg(long)]
+    vm: bool,
     /// Wait up to this duration for capacity before deferring (for example 0, 500ms, 5s, 2m).
     #[arg(long, value_name = "DURATION", value_parser = parse_wait_ms)]
     wait: Option<u64>,
@@ -585,6 +590,7 @@ fn execute_run(state: &Path, args: &RunArgs) -> Result<u8> {
         stop_on_disconnect,
         keep_output,
         ref key,
+        vm,
         wait,
         ref command,
     } = args;
@@ -594,6 +600,7 @@ fn execute_run(state: &Path, args: &RunArgs) -> Result<u8> {
         (stop_on_disconnect, "Stopping on disconnect"),
         (keep_output, "Keeping the output"),
         (key.is_some(), "A key"),
+        (vm, "Marking a virtual machine"),
     ];
     if !service && let Some((_, what)) = for_service.iter().find(|(used, _)| *used) {
         stderr::write_line(format_args!(
@@ -624,6 +631,7 @@ fn execute_run(state: &Path, args: &RunArgs) -> Result<u8> {
                 stop_on_disconnect,
                 keep_output,
                 key: key.as_deref(),
+                vm,
                 command,
             };
             match (submit(state, &request)?, key) {
@@ -653,6 +661,7 @@ fn execute_run(state: &Path, args: &RunArgs) -> Result<u8> {
             stop_on_disconnect,
             keep_output,
             key,
+            vm,
             wait_ms,
         );
         anyhow::bail!("Cede needs Linux and a bounded cgroup v2 to run commands. Nothing started.")

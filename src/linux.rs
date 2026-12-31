@@ -105,6 +105,8 @@ pub struct LaunchSpec {
     pub limit_bytes: Option<NonZeroU64>,
     pub wait_ms: u64,
     pub stop_on_disconnect: bool,
+    // The command is a virtual machine, which the memory guard spares.
+    pub vm: bool,
 }
 
 pub(super) fn is_peer_disconnected(fd: &OwnedFd) -> bool {
@@ -765,6 +767,7 @@ pub fn run(
         limit_bytes,
         wait_ms: 0,
         stop_on_disconnect: false,
+        vm: false,
     };
     let lacked_memory = std::cell::Cell::new(false);
     let code = supervise_direct(state, requested_bytes, spec, |receipt| {
@@ -868,6 +871,7 @@ fn build_receipt_at(
         stopped_on_disconnect: false,
         service: false,
         key: None,
+        vm: false,
         process: None,
         peak: None,
     })

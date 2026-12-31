@@ -3378,6 +3378,19 @@ fn termination_receipts_reject_inconsistent_fields() {
                 .success()
         );
     }
+
+    // The guard may pause a virtual machine, but never stops one.
+    for (stopped, valid) in [(false, true), (true, false)] {
+        let mut receipt = base.clone();
+        receipt["outcome"] = serde_json::from_str(sig9).unwrap();
+        receipt["service"] = true.into();
+        receipt["vm"] = true.into();
+        receipt["guard"] =
+            serde_json::json!({"stopped": stopped, "pause_count": 1, "pause_total_ms": 100});
+        std::fs::write(&file, receipt.to_string()).unwrap();
+        let output = run_cede(state.path(), &["inspect", ID, "--json"]);
+        assert_eq!(output.status.success(), valid, "{output:?}");
+    }
 }
 
 #[cfg(target_os = "linux")]

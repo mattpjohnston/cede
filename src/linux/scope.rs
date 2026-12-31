@@ -623,6 +623,7 @@ pub fn verify_refused_scope(
         limit_bytes: Some(limit_bytes),
         wait_ms: 0,
         stop_on_disconnect: false,
+        vm: false,
     };
     let prepared =
         prepare_with_request(state, id, None, Some(limit_bytes), dummy, None, None, false)?;
@@ -1530,6 +1531,7 @@ mod tests {
             limit_bytes: NonZeroU64::new(32 * 1024 * 1024),
             wait_ms: 0,
             stop_on_disconnect: false,
+            vm: false,
         }
     }
 
@@ -1594,6 +1596,7 @@ mod tests {
             limit_bytes: None,
             wait_ms: 0,
             stop_on_disconnect: false,
+            vm: false,
         };
         let encoded_empty = encode_scope_request(
             cgroup,

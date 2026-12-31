@@ -17,8 +17,10 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
   review receipts before sharing them. To count running libvirt virtual
   machines on Linux, Cede reads only the `-m` size from a QEMU process's
   command line under `/machine.slice` and never stores or prints any other part
-  of that command line. Cede never uses `sudo` and never pauses, stops, or
-  starts virtual machines.
+  of that command line. Cede never uses `sudo`, and never pauses, stops, or
+  starts these virtual machines. A job started with `--vm` is different: the memory
+  guard may pause it. Any program that can submit a job can use `--vm` to keep that job
+  from being stopped by the guard. Limits and `cede cancel` still apply to it.
 - Service access and authorization. Use `cede serve` only with trusted clients
   in the same account. Launch requests over the private Unix socket require a
   matching peer user ID, and the client's cgroup and start time must match what

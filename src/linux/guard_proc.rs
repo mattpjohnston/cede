@@ -5,8 +5,8 @@ use super::scope;
 use anyhow::Result;
 use cede::{
     guard::{
-        GuardAction, GuardOps, GuardState, MIN_STOP_BYTES, MemoryLevel, PsiWindow, StallReading,
-        TICK_MS, parse_meminfo_level, parse_psi_full_total_us,
+        GuardAction, GuardOps, GuardState, JobKind, MIN_STOP_BYTES, MemoryLevel, PsiWindow,
+        StallReading, TICK_MS, parse_meminfo_level, parse_psi_full_total_us,
     },
     scheduler::JobId,
 };
@@ -574,21 +574,25 @@ fn handle_cmd(
             let (Some(id_s), Some(path)) = (parts.next(), parts.next()) else {
                 return out.push_normal("error Invalid add command.");
             };
-            let third = parts.next();
+            let mut rest = parts.next();
+            let kind = match rest {
+                Some("vm") => JobKind::Vm,
+                Some("adopted") => JobKind::Adopted,
+                _ => JobKind::Ordinary,
+            };
+            if kind != JobKind::Ordinary {
+                rest = parts.next();
+            }
             if parts.next().is_some() {
                 return out.push_normal("error Invalid add command.");
             }
             let Ok(uuid) = Uuid::parse_str(id_s) else {
                 return out.push_normal("error Invalid job ID.");
             };
-            let (parent, can_stop) = match third {
-                None => (None, true),
-                Some("adopted") => (None, false),
-                Some(ps) => match Uuid::parse_str(ps) {
-                    Ok(pu) => (Some(JobId(pu.as_u128())), true),
-                    Err(_) => return out.push_normal("error Invalid parent job ID."),
-                },
+            let Ok(parent) = rest.map(Uuid::parse_str).transpose() else {
+                return out.push_normal("error Invalid parent job ID.");
             };
+            let parent = parent.map(|parent| JobId(parent.as_u128()));
             if !scope::is_job_scope_cgroup(path, owner_uid, uuid) {
                 return out.push_normal("error Rejected non-job cgroup path.");
             }
@@ -602,7 +606,7 @@ fn handle_cmd(
                     return out.push_normal(buf);
                 }
             }
-            if let Some(GuardAction::Pause(pid)) = state.add_job(id, parent, can_stop, handles) {
+            if let Some(GuardAction::Pause(pid)) = state.add_job(id, parent, kind, handles) {
                 fmt_id(buf, "paused", pid);
                 out.push_normal(buf);
             }
@@ -615,7 +619,7 @@ fn handle_cmd(
                 return out.push_normal("error Invalid job ID.");
             };
             let id = JobId(uuid.as_u128());
-            let _ = state.remove_job(id);
+            let _ = state.remove_job(id, now_ms());
             handles.remove_and_thaw(id);
             fmt_id(buf, "removed", id);
             out.push_critical(buf);

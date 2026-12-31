@@ -24,6 +24,7 @@ use crate::{
     view::GuardHealth,
 };
 use cede::{
+    guard::JobKind,
     is_same_or_descendant,
     scheduler::{
         CancelSource, ClientNotice, ConnId, Effect, Event, ExitOutcome, JobId, JobPhase, PoolId,
@@ -94,10 +95,27 @@ pub(super) struct OwnerJob {
     pub guard_outcome: GuardOutcome,
     pub peak: Option<PeakUsage>,
     pub key: Option<JobKey>,
+    pub vm: bool,
     pub adopted_saver: Option<Arc<AdoptedSaver>>,
 }
 
 impl OwnerJob {
+    /// Write down what the caller said about this job.
+    pub fn label(&self, receipt: &mut Receipt) {
+        receipt.key.clone_from(&self.key);
+        receipt.vm = self.vm;
+    }
+
+    const fn kind(&self) -> JobKind {
+        if self.vm {
+            JobKind::Vm
+        } else if self.adopted_saver.is_some() {
+            JobKind::Adopted
+        } else {
+            JobKind::Ordinary
+        }
+    }
+
     pub fn guard_record(&self, now_ms: u64) -> Option<GuardRecord> {
         let stopped = match self.guard_outcome {
             GuardOutcome::Unknown => return None,
@@ -264,18 +282,18 @@ impl Owner {
                     guard_outcome: GuardOutcome::Known,
                     peak: None,
                     key: receipt.key,
+                    vm: receipt.vm,
                     adopted_saver: Some(saver),
                 },
             );
             // Only guard adopted jobs whose receipt shows cede serve started them.
-            // Adopted jobs have unknown parentage, so they may be paused but never stopped.
             if started_by_service {
-                self.add_to_guard(id, false);
+                self.add_to_guard(id);
             }
         }
     }
 
-    fn add_to_guard(&mut self, id: JobId, can_stop: bool) {
+    fn add_to_guard(&mut self, id: JobId) {
         let Some(ref guard) = self.guard else {
             return;
         };
@@ -306,7 +324,7 @@ impl Owner {
             uuid: meta.uuid,
             scope,
             parent,
-            can_stop,
+            kind: meta.kind(),
             cgroup,
         });
     }
@@ -574,7 +592,7 @@ impl Owner {
                         reserved,
                     ) && let Some(meta) = self.jobs.get(&id)
                     {
-                        receipt.key.clone_from(&meta.key);
+                        meta.label(&mut receipt);
                         Self::wake_job(
                             meta,
                             JobCommand::SaveReceipt {
@@ -832,6 +850,7 @@ impl Owner {
                 work_dir,
                 stop_fd,
                 key,
+                vm,
                 job_tx,
             } => {
                 let parent = self.resolve_parent(&caller_cgroup, &ancestors);
@@ -868,6 +887,7 @@ impl Owner {
                         guard_outcome: GuardOutcome::Known,
                         peak: None,
                         key,
+                        vm,
                         adopted_saver: None,
                     },
                 );
@@ -979,7 +999,7 @@ impl Owner {
                     self.state.jobs().get(&id).map(|j| &j.phase),
                     Some(JobPhase::Running { cancel: false, .. })
                 ) {
-                    self.add_to_guard(id, true);
+                    self.add_to_guard(id);
                 }
                 effects
             }

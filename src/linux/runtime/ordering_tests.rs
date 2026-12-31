@@ -572,13 +572,16 @@ fn python_scope(program: &str, marker: &Path) -> PreparedScope {
     fake_scope(sock, helper)
 }
 
-/// Contact with this helper is lost after Cede told it to start: nothing listens at
-/// the other end of the socket, so sending works and the next read fails.
-fn scope_that_loses_contact(helper: Command) -> PreparedScope {
+/// Contact with this helper is lost after Cede told it to start: the other end of the
+/// socket only listens to itself, so sending works and the next read fails.
+/// Keep the returned socket, or another program could take its address and listen.
+fn scope_that_loses_contact(helper: Command) -> (UdpSocket, PreparedScope) {
     let sock = UdpSocket::bind("127.0.0.1:0").expect("bind");
-    let closed = UdpSocket::bind("127.0.0.1:0").and_then(|other| other.local_addr());
-    sock.connect(closed.expect("address")).expect("connect");
-    fake_scope(sock.into(), helper)
+    let other = UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let address = other.local_addr().expect("address");
+    other.connect(address).expect("connect");
+    sock.connect(address).expect("connect");
+    (other, fake_scope(sock.into(), helper))
 }
 
 fn fake_scope(sock: OwnedFd, mut helper: Command) -> PreparedScope {
@@ -603,7 +606,7 @@ fn helper_that_ends_without_reading_go_is_a_failed_launch() {
 fn service_does_not_wait_for_a_command_after_lost_contact() {
     let mut command = Command::new("sleep");
     command.arg("60");
-    let prepared = scope_that_loses_contact(command);
+    let (_other, prepared) = scope_that_loses_contact(command);
     let wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("eventfd");
     let mut stop = LaunchStop {
         wake: &wake,
@@ -692,7 +695,7 @@ fn job_that_started_never_reports_that_nothing_started() {
 
 #[test]
 fn lost_contact_after_go_never_reports_that_nothing_started() {
-    let prepared = scope_that_loses_contact(Command::new("true"));
+    let (_other, prepared) = scope_that_loses_contact(Command::new("true"));
     let result = drive_until_scheduler_is_gone(prepared, vec![JobCommand::ReleaseGo], None);
     let error = format!("{:#}", result.expect_err("nobody knows the result"));
     assert!(

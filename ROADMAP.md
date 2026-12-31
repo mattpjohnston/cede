@@ -57,8 +57,9 @@ Build these parts in order:
 5. **Guard the computer and budget all of it** ([#25](https://github.com/mattpjohnston/cede/issues/25)). This is the main part of M2. Build it
    in this order:
    - The guard pauses running jobs when the computer stalls. It stops one only if
-     pausing does not help. Later it may also pause a virtual machine. It never
-     pauses or stops an agent session. It shows which sessions use the most.
+     pausing does not help. A virtual machine started with `--vm` is paused last and
+     never stopped. The guard never pauses or stops an agent session. It shows which
+     sessions use the most.
    - `status` shows every large group and what it holds, including work that
      never came through Cede.
    - A virtual machine asks Cede before it starts. Its memory stays counted until

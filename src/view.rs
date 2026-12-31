@@ -271,6 +271,44 @@ pub struct WorkloadFacts {
     pub adopted: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub confirmed_not_running: bool,
+    /// The caller marked the command as a virtual machine.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vm: bool,
+}
+
+impl WorkloadFacts {
+    fn from_receipt(receipt: &Receipt) -> Self {
+        Self {
+            vm: receipt.vm,
+            ..Self::default()
+        }
+    }
+}
+
+/// Say what the memory guard may do to a job and what it did.
+fn write_guard_lines(
+    f: &mut fmt::Formatter<'_>,
+    facts: WorkloadFacts,
+    state: WorkloadState,
+    paused: Option<bool>,
+    guard: Option<GuardRecord>,
+) -> fmt::Result {
+    if facts.vm {
+        write!(f, "\nThis job is marked as a virtual machine.")?;
+        if !state.is_final() {
+            write!(f, " The memory guard pauses it last and never stops it.")?;
+        }
+    }
+    if paused == Some(true) {
+        write!(
+            f,
+            "\nThe memory guard paused this job because the PC is short of memory."
+        )?;
+    }
+    if let Some(sentence) = guard.and_then(GuardRecord::pause_sentence) {
+        write!(f, "\n{sentence}")?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -367,7 +405,7 @@ impl InspectOutput {
                 observed_at_unix_ms: receipt.recorded_at_unix_ms,
                 stale: is_stale,
                 state,
-                facts: WorkloadFacts::default(),
+                facts: WorkloadFacts::from_receipt(&receipt),
                 paused: None,
                 guard: None,
                 permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
@@ -435,17 +473,8 @@ impl fmt::Display for InspectOutput {
         } else {
             write!(f, "\nThis reading is live.")?;
         }
-        if view.paused == Some(true) {
-            write!(
-                f,
-                "\nThe memory guard paused this job because the PC is short of memory."
-            )?;
-        }
-        if self.receipt.guard.is_none()
-            && let Some(sentence) = view.guard.and_then(GuardRecord::pause_sentence)
-        {
-            write!(f, "\n{sentence}")?;
-        }
+        let guard = view.guard.filter(|_| self.receipt.guard.is_none());
+        write_guard_lines(f, view.facts, view.state, view.paused, guard)?;
         if let (Some(pid), Some(start)) = (view.pid, view.start_time_ticks) {
             write!(
                 f,
@@ -541,6 +570,7 @@ impl WorkloadView {
     pub fn from_receipt(saved: Receipt) -> Self {
         let state = WorkloadState::from_outcome(&saved.outcome);
         let is_stale = state == WorkloadState::Unknown;
+        let facts = WorkloadFacts::from_receipt(&saved);
         Self {
             id: saved.id,
             host: saved.host,
@@ -548,7 +578,7 @@ impl WorkloadView {
             observed_at_unix_ms: saved.recorded_at_unix_ms,
             stale: is_stale,
             state,
-            facts: WorkloadFacts::default(),
+            facts,
             paused: None,
             permissions: vec![ActionPermission::Inspect, ActionPermission::Explain],
             requested_bytes: saved.requested_bytes,
@@ -1352,15 +1382,7 @@ fn fmt_workload_view(
             "\nAdopted after a service restart. {live}Cede will record its exit status if it can."
         )?;
     }
-    if w.paused == Some(true) {
-        write!(
-            f,
-            "\nThe memory guard paused this job because the PC is short of memory."
-        )?;
-    }
-    if let Some(sentence) = w.guard.and_then(GuardRecord::pause_sentence) {
-        write!(f, "\n{sentence}")?;
-    }
+    write_guard_lines(f, w.facts, w.state, w.paused, w.guard)?;
     if let Some(q) = &w.queue {
         write!(
             f,

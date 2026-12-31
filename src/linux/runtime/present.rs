@@ -199,6 +199,7 @@ pub(super) fn build_receipt(
                 stopped_on_disconnect: false,
                 service: true,
                 key: None,
+                vm: false,
                 process: meta.live.as_ref().map(|live| ProcessIdentity {
                     pid: live.pid,
                     start_time_ticks: live.start_ticks,
@@ -362,6 +363,7 @@ pub(super) fn build_receipt(
                     stopped_on_disconnect,
                     service: true,
                     key: None,
+                    vm: false,
                     process: None,
                     peak: None,
                 };
@@ -384,8 +386,8 @@ pub(super) fn build_job_view(
 ) -> Option<(WorkloadView, Option<Receipt>, bool)> {
     let job = state.jobs().get(&id)?;
     let meta = jobs.get(&id)?;
-    match &job.phase {
-        JobPhase::Pending(_) => None,
+    let (mut view, mut snapshot, needs_refresh) = match &job.phase {
+        JobPhase::Pending(_) => return None,
         JobPhase::Queued(queued_info) => {
             let queue_position = state
                 .queue(PoolId::DEFAULT)?
@@ -410,12 +412,12 @@ pub(super) fn build_job_view(
             };
             let view = queued_view(&queued, queue_position, host, actor, now_ms);
             let snapshot = queued_snapshot(&queued, host, actor);
-            Some((view, Some(snapshot), true))
+            (view, Some(snapshot), true)
         }
         JobPhase::Finalizing(.., false) => {
             let receipt = meta.finalizing_receipt.as_ref()?;
             let view = finalizing_view(receipt, host, actor, now_ms);
-            Some((view, Some(receipt.clone()), false))
+            (view, Some(receipt.clone()), false)
         }
         phase => {
             let view_kind = phase.view();
@@ -463,9 +465,14 @@ pub(super) fn build_job_view(
                 .then(|| starting_snapshot(&active, host, actor, sampled_at))
                 .flatten();
             let needs_refresh = view_kind != JobView::Unknown;
-            Some((view, snapshot, needs_refresh))
+            (view, snapshot, needs_refresh)
         }
+    };
+    view.facts.vm = meta.vm;
+    if let Some(receipt) = &mut snapshot {
+        meta.label(receipt);
     }
+    Some((view, snapshot, needs_refresh))
 }
 
 #[allow(clippy::too_many_lines)]
