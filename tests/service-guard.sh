@@ -82,9 +82,12 @@ wait_ticks_started() {
   wait_for ticks_started_check
 }
 
+# The guard says that a job is paused once it has told the kernel. The kernel then needs
+# a moment to stop every process of the job, and longer on a busy PC.
 assert_stopped_progress() {
-  local f="$1" t1 t2
-  sleep 0.08
+  local f="$1" id="$2" events t1 t2
+  events="/sys/fs/cgroup$(jq -r .boundary.cgroup "cede/$id.json")/cgroup.events"
+  wait_for grep -Fxq 'frozen 1' "$events"
   t1=$(<"$f")
   sleep 0.4
   t2=$(<"$f")
@@ -170,7 +173,7 @@ pr_paused() {
   "$bin" status --json | jq -e --arg id "$pr_id" 'any(.workloads[]; .id == $id and .state == "running" and .paused == true) and any(.holds[]; .kind == "memory_guard")' >/dev/null
 }
 wait_for pr_paused
-assert_stopped_progress "$state/guard-pr.ticks"
+assert_stopped_progress "$state/guard-pr.ticks" "$pr_id"
 "$bin" inspect "$pr_id" --json | jq -e '.view.state == "running" and .view.paused == true' >/dev/null
 "$bin" explain "$pr_id" --json | jq -e '.state == "running" and .paused == true' >/dev/null
 "$bin" status >guard-status.txt
@@ -301,8 +304,8 @@ gk_paused() {
   "$bin" status --json | jq -e --arg a "$gk1_id" --arg b "$gk2_id" 'any(.workloads[]; .id == $a and .paused == true) and any(.workloads[]; .id == $b and .paused == true)' >/dev/null
 }
 wait_for gk_paused
-assert_stopped_progress "$state/guard-kill-1.ticks"
-assert_stopped_progress "$state/guard-kill-2.ticks"
+assert_stopped_progress "$state/guard-kill-1.ticks" "$gk1_id"
+assert_stopped_progress "$state/guard-kill-2.ticks" "$gk2_id"
 old_guard_pid=$(guard_pid_of "$owner")
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 touch "$state/guard-kill-rel-1" "$state/guard-kill-rel-2"
@@ -380,7 +383,7 @@ psi_paused() {
   "$bin" status --json | jq -e --arg id "$psi_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
 wait_for psi_paused
-assert_stopped_progress "$state/guard-psi.ticks"
+assert_stopped_progress "$state/guard-psi.ticks" "$psi_id"
 
 # Lose PSI readings while paused: must thaw after ~1 s and report guard cannot act.
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":{"error":"PSI read failed"},"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
@@ -400,7 +403,7 @@ wait_for psi_recovered
 "$bin" doctor --json | jq -e '.guard.running == true and .guard.detail == null' >/dev/null
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 wait_for psi_paused
-assert_stopped_progress "$state/guard-psi.ticks"
+assert_stopped_progress "$state/guard-psi.ticks" "$psi_id"
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 psi_resumed_twice() {
   test "$(grep -Fxc 'cede: Resumed.' guard-psi.err)" -ge 2
@@ -481,7 +484,7 @@ assert_advancing "$state/guard-adopt.ticks" "$ad_id"
 # Adopted service job (unknown parent) may pause under pressure but must never be stopped.
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"guard_min_stop_bytes":1048576,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 wait_for ad_paused
-assert_stopped_progress "$state/guard-adopt.ticks"
+assert_stopped_progress "$state/guard-adopt.ticks" "$ad_id"
 sleep 3.4
 "$bin" status --json | jq -e --arg id "$ad_id" 'any(.workloads[]; .id == $id and .state == "running" and .paused == true)' >/dev/null
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
@@ -591,7 +594,7 @@ int_paused() {
   "$bin" status --json | jq -e --arg id "$int_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
 wait_for int_paused
-assert_stopped_progress "$state/guard-int.ticks"
+assert_stopped_progress "$state/guard-int.ticks" "$int_id"
 touch "$state/guard-int-rel"
 kill -INT -- "-$fg_pgid"
 wait "$owner" 2>/dev/null || true
@@ -728,7 +731,7 @@ above_paused() {
   "$bin" status --json | jq -e --arg id "$above_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
 wait_for above_paused
-assert_stopped_progress "$state/guard-above.ticks"
+assert_stopped_progress "$state/guard-above.ticks" "$above_id"
 # The PC has memory left, so stopping a job would not help.
 sleep 4
 above_paused
@@ -736,7 +739,7 @@ above_paused
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_stall_5s_pct":22,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 sleep 3.3
 "$bin" status --json | jq -e --arg id "$above_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
-assert_stopped_progress "$state/guard-above.ticks"
+assert_stopped_progress "$state/guard-above.ticks" "$above_id"
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_stall_5s_pct":0,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 above_resumed() {
   grep -Fx 'cede: Resumed.' guard-above.err >/dev/null
@@ -858,8 +861,15 @@ for sig in TERM INT KILL; do
   kill -0 "$main_pid"
   kill -0 "$child_pid"
   kill "-$sig" "$client"
-  wait "$client" 2>/dev/null || true
+  rc=0
+  wait "$client" 2>/dev/null || rc=$?
   client=''
+  if [[ $sig != KILL ]]; then
+    # The client ends from its own signal, but only after the whole job has ended.
+    test "$rc" = "$((128 + $(kill -l "$sig")))"
+    if kill -0 "$main_pid" 2>/dev/null || kill -0 "$child_pid" 2>/dev/null; then exit 1; fi
+    if grep -F 'may still run' "disc-$sig.err"; then exit 1; fi
+  fi
   wait_pid_gone "$main_pid"
   wait_pid_gone "$child_pid"
   disc_done() {
@@ -871,7 +881,6 @@ for sig in TERM INT KILL; do
     ' >/dev/null
   }
   wait_for disc_done
-  test "$sig" != INT || grep -F "Disconnected from job $disc_id." "disc-$sig.err" >/dev/null
   "$bin" inspect "$disc_id" | grep -F 'Cede told this job to stop because its client disconnected.' >/dev/null
   if "$bin" inspect "$disc_id" | grep -F 'owner cancelled' >/dev/null; then exit 1; fi
   "$bin" explain "$disc_id" --json | jq -e '.stopped_on_disconnect == true and .termination == null' >/dev/null
@@ -879,6 +888,92 @@ for sig in TERM INT KILL; do
   wait_for no_live_workloads
 done
 echo 'PASS: --stop-on-disconnect stopped the whole job on client TERM, INT, and KILL'
+
+# The command gets time to clean up. Its last output and its exit code still arrive.
+# shellcheck disable=SC2016 # The job shell expands these.
+cleans_up='trap "sleep .3; echo cleaned up; exit 5" TERM; echo ready; while :; do sleep .02; done'
+for sig in TERM INT; do
+  start_client_with_int "$bin" run --service --stop-on-disconnect --need-mib 4 -- \
+    sh -c "$cleans_up" >"clean-$sig.out" 2>"clean-$sig.err" &
+  client=$!
+  wait_for grep -q ready "clean-$sig.out"
+  kill "-$sig" "$client"
+  rc=0
+  wait "$client" || rc=$?
+  client=''
+  test "$rc" = 5
+  test "$(cat "clean-$sig.out")" = "$(printf 'ready\ncleaned up')"
+  clean_id=$(awk '/^cede: receipt / {print $3}' "clean-$sig.err")
+  "$bin" inspect "$clean_id" --json | jq -e '
+    .outcome == {kind:"exited", code:5} and .stopped_on_disconnect == true' >/dev/null
+done
+rc=0
+timeout 1 "$bin" run --service --stop-on-disconnect --need-mib 4 -- sh -c "$cleans_up" >clean.out 2>&1 || rc=$?
+test "$rc" = 124
+grep -Fx 'cleaned up' clean.out >/dev/null
+no_live_workloads
+
+# The memory limit kills the command while it cleans up. That is not the client's signal.
+start_client_with_int "$bin" run --service --stop-on-disconnect --need-mib 4 --limit-mib 24 -- \
+  python3 -c 'import signal, time
+signal.signal(signal.SIGTERM, lambda *_: b"x" * (64 << 20))
+print("ready", flush=True)
+while True: time.sleep(.02)' >clean.out 2>clean.err &
+client=$!
+wait_for grep -q ready clean.out
+kill -INT "$client"
+rc=0
+wait "$client" || rc=$?
+client=''
+test "$rc" = 137
+grep -F 'memory limit of 24 MiB' clean.err >/dev/null
+
+# The signal comes before the service has read the request, so nothing may start. The
+# client lets go of its output once the request is out.
+kill -STOP "$owner"
+"$bin" run --service --stop-on-disconnect --need-mib 4 -- touch disc-early >early.out 2>early.err &
+client=$!
+has_sent() { [[ $(readlink "/proc/$client/fd/1") == /dev/null ]]; }
+wait_for has_sent
+kill -TERM "$client"
+sleep .1
+kill -CONT "$owner"
+rc=0
+wait "$client" || rc=$?
+client=''
+test "$rc" = 1
+test "$(cat early.err)" = 'cede: The client disconnected before launch. Nothing started.'
+
+# The client of a parent goes away while the first receipt of a child waits for this lock.
+rm -f early-ready early-go
+# shellcheck disable=SC2016 # The job shell expands these.
+"$bin" run --service --stop-on-disconnect --need-mib 8 -- sh -c '
+  trap "" TERM
+  touch early-ready
+  while ! test -e early-go; do sleep .01; done
+  "$1" run --service --need-mib 4 -- touch disc-early 2>early.err
+' _ "$bin" 2>early-parent.err &
+client=$!
+wait_for test -e early-ready
+exec {receipts_lock}<"$state/cede"
+flock "$receipts_lock"
+touch early-go
+is_starting() {
+  "$bin" status --json | jq -e 'any(.workloads[]; .state == "starting")' >/dev/null
+}
+wait_for is_starting
+kill -TERM "$client"
+is_stopping() {
+  "$bin" status --json | jq -e 'any(.workloads[]; .state == "cancel_pending")' >/dev/null
+}
+wait_for is_stopping
+exec {receipts_lock}<&-
+wait "$client" || true
+client=''
+test "$(cat early.err)" = 'cede: The client disconnected before launch. Nothing started.'
+test ! -e disc-early
+wait_for no_live_workloads
+echo 'PASS: a client that was told to stop showed how its job ended'
 
 # 2. A SIGTERM-ignoring job receives grace then cgroup.kill (signal 9) on disconnect.
 rm -f disc-ign.pids disc-ign.err
@@ -941,9 +1036,13 @@ r2=$!
 wait_for grep -q '^cede: queued ' disc-q-after.err
 test ! -e disc-q-after-ran
 
-kill -KILL "$client"
-wait "$client" 2>/dev/null || true
+kill -TERM "$client"
+rc=0
+wait "$client" || rc=$?
 client=''
+test "$rc" = 1
+grep -F 'The command did not start.' disc-q-wait.err >/dev/null
+if grep -F 'may still run' disc-q-wait.err; then exit 1; fi
 wait_for test -e disc-q-after-ran
 wait "$r2"
 r2=''
@@ -1008,7 +1107,7 @@ for sig in TERM INT KILL; do
   kill -0 "$nf_pid"
   if test "$sig" = INT; then
     test "$rc" = 130
-    grep -F "Disconnected from job $nf_id." "disc-noflag-$sig.err" >/dev/null
+    grep -F "Disconnected from job $nf_id, which may still run." "disc-noflag-$sig.err" >/dev/null
   fi
   "$bin" inspect "$nf_id" --json | jq -e '.view.state == "running"' >/dev/null
   touch disc-noflag-rel
@@ -1042,10 +1141,12 @@ dg_paused() {
   "$bin" status --json | jq -e --arg id "$dg_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
 wait_for dg_paused
-assert_stopped_progress "$state/disc-guard.ticks"
-kill -KILL "$client"
-wait "$client" 2>/dev/null || true
+assert_stopped_progress "$state/disc-guard.ticks" "$dg_id"
+kill -TERM "$client"
+rc=0
+wait "$client" 2>/dev/null || rc=$?
 client=''
+test "$rc" = 143
 dg_done() {
   "$bin" inspect "$dg_id" --json | jq -e '
     .outcome == {kind:"signaled", signal:15}
@@ -1306,9 +1407,6 @@ echo 'PASS: a stopping service finished a cancel that was under way'
 launch_hold=$state/launch-hold
 rm -f hung-ran
 CEDE_TEST_LAUNCH_HOLD=$launch_hold start
-is_starting() {
-  "$bin" status --json | jq -e 'any(.workloads[]; .state == "starting")' >/dev/null
-}
 no_job_starting() { ! is_starting; }
 for how in cancel client client-then-stop; do
   touch "$launch_hold"

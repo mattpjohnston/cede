@@ -2634,7 +2634,7 @@ fn run_service_refuses_a_service_that_ignores_the_caller() {
     net::bind(&listener, &SocketAddrUnix::new(&sock_path).unwrap()).unwrap();
     net::listen(&listener, 4).unwrap();
 
-    // Simulate an older service that rejects run version 9 with
+    // Simulate an older service that rejects run version 10 with
     // UNSUPPORTED_VERSION_MSG + exit 1.
     let server = thread::spawn(move || {
         for expected_flags in [0u8, 0u8, 1u8] {
@@ -2650,7 +2650,7 @@ fn run_service_refuses_a_service_that_ignores_the_caller() {
             )
             .unwrap();
             assert!(msg.bytes > 1);
-            assert_eq!(buf[0], 9, "client must send run version 9");
+            assert_eq!(buf[0], 10, "client must send run version 10");
             assert_eq!(buf[1], expected_flags, "unexpected run flags byte");
             net::send(
                 &conn,
