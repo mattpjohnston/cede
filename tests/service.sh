@@ -349,6 +349,7 @@ printf -v big '%0100000d' 0
 (
   ulimit -s 65536
   for part in {1..30}; do export "BIG_$part=$big"; done
+  # shellcheck disable=SC2016 # The job expands these.
   "$bin" run --service --need-mib 1 -- sh -c 'echo "${#BIG_1} ${#BIG_30}"'
 ) >big-env-out
 grep -Fx '100000 100000' big-env-out >/dev/null
