@@ -1,14 +1,18 @@
 //! Ctrl-C in a client whose job belongs to the service. If the job stops with its client,
 //! `SIGTERM` works the same way, because `timeout` and agents send that.
 use super::{
-    CTRL_C_TIMEOUT, ControlReply, ControlRequest, read_owner_token, send_control_optional,
+    CTRL_C_TIMEOUT, ControlReply, ControlRequest, Submitted, read_owner_token,
+    send_control_optional,
 };
 use crate::{
     linux::process::signal_ignored,
+    receipt::{Outcome, read_receipt_file_if_present, receipt_path},
     view::WorkloadState::{Running, Starting},
 };
+use anyhow::Result;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
     net::{Shutdown, shutdown},
 };
 use signal_hook::{
@@ -74,10 +78,34 @@ impl CtrlC {
         end_from(&self.signal)
     }
 
-    /// End as the job did, from the signal that this client got first.
-    pub fn end(self) -> ! {
-        end_from(&self.signal)
+    /// Use the answer that came after Ctrl-C, or say that there was none.
+    pub fn finish(
+        self,
+        state: &Path,
+        id: Option<Uuid>,
+        result: Result<Submitted>,
+    ) -> Result<Submitted> {
+        match (&result, id) {
+            (Ok(_), Some(id)) if ended_with_client(state, id) => end_from(&self.signal),
+            (Ok(_), _) => result,
+            (Err(_), None) => self.leave(
+                "Disconnected before a job ID arrived, so the command may still run. Run cede status to check.",
+            ),
+            (Err(_), Some(id)) => self.leave(&format!(
+                "Disconnected from job {id}, which may still run. Run cede inspect {id} to check, or cede cancel {id} to stop it."
+            )),
+        }
     }
+}
+
+/// Whether this job died from a signal that the service sent because its client went away.
+/// Its last receipt says so, and not that a memory limit or a cancel ended it.
+fn ended_with_client(state: &Path, id: Uuid) -> bool {
+    let receipt = read_receipt_file_if_present(&receipt_path(state, id), id);
+    receipt.ok().flatten().is_some_and(|receipt| {
+        receipt.stopped_on_disconnect
+            && matches!(receipt.outcome, Outcome::Signaled { signal: 9 | 15 })
+    })
 }
 
 /// Handle Ctrl-C on a thread that prints nothing. It only makes the service give
@@ -91,6 +119,19 @@ pub fn watch(state: PathBuf, client: Arc<OwnedFd>, stops_job: bool) -> io::Resul
         end_now: Arc::default(),
         events: sender,
     };
+    let mut signals = Vec::new();
+    for signal in [Some(SIGINT), stops_job.then_some(SIGTERM)]
+        .into_iter()
+        .flatten()
+    {
+        // A script's background client starts with Ctrl-C ignored. Keep it so.
+        if !signal_ignored(signal)? {
+            signals.push(signal);
+        }
+    }
+    if signals.is_empty() {
+        return Ok(ctrl_c);
+    }
     let (mut wake, waker) = UnixStream::pair()?;
     let first = Arc::clone(&ctrl_c.signal);
     thread::Builder::new().spawn(move || {
@@ -103,16 +144,7 @@ pub fn watch(state: PathBuf, client: Arc<OwnedFd>, stops_job: bool) -> io::Resul
             exit_if_nothing_reads_stderr(&first);
         }
     })?;
-    let signals: &[_] = if stops_job {
-        &[SIGINT, SIGTERM]
-    } else {
-        &[SIGINT]
-    };
-    for &signal in signals {
-        // A script's background client starts with Ctrl-C ignored. Keep it so.
-        if signal_ignored(signal)? {
-            continue;
-        }
+    for signal in signals {
         // One signal runs these in order. The first ends the client on a second
         // signal, and the thread must not wake before the flags are set.
         flag::register_conditional_default(signal, Arc::clone(&ctrl_c.pressed))?;
@@ -133,7 +165,13 @@ fn stop_job(client: &OwnedFd, events: &Receiver<Event>) {
         return;
     }
     let _ = shutdown(client, Shutdown::Write);
-    thread::sleep(limit(STOP_TIMEOUT));
+    let timeout = Timespec::try_from(limit(STOP_TIMEOUT)).ok();
+    // The service closes its side once it has answered.
+    while poll(
+        &mut [PollFd::new(client, PollFlags::empty())],
+        timeout.as_ref(),
+    ) == Err(Errno::INTR)
+    {}
     let _ = shutdown(client, Shutdown::Both);
 }
 

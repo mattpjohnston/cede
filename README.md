@@ -159,9 +159,10 @@ IDs.
 - `130`: Ctrl-C ended `run --service` before the service gave a final answer.
   The job may still run, unless Cede says that nothing started. If an answer
   arrives first, its own code applies, such as `1` for a job that Ctrl-C removed
-  from the queue. With `--stop-on-disconnect`, `130` with no such message means that
-  Ctrl-C ended the job, and `143` that `SIGTERM` did. Ctrl-C during `cede wait`
-  ends only the waiting.
+  from the queue. Ctrl-C during `cede wait` ends only the waiting.
+- `130` or `143` with `--stop-on-disconnect`: Ctrl-C or `SIGTERM` ended the job. If
+  Cede says that the job may still run, or if you sent a second signal, the client
+  left before the job had ended.
 - Child exit code (`0` to `255`) or `128 + signal`: The command started and
   finished with that status or signal. `cede wait` exits with the same code as
   `cede run`. Retry with a higher `--limit-mib` only when `termination.cause` is `job_limit`.
@@ -329,10 +330,11 @@ a queued request from the queue so it never starts. Receipts record
 never records a job that finishes on its own as stopped on disconnect. Without
 `--stop-on-disconnect`, a client disconnect leaves the job running.
 
-With `--stop-on-disconnect`, Ctrl-C and `SIGTERM` stop the job as they would stop
-the command without Cede. The client stays until the job has ended, so you still
-see its last output and get its exit code, and `timeout 60 cede run` returns only
-when the command is gone.
+With `--stop-on-disconnect`, Ctrl-C or a `SIGTERM` to the client stops the job in
+the same way, and the client stays until the job has ended. So you see its last
+output and get its exit code, and `timeout 60 cede run` returns only when the
+command is gone. The job gets `SIGTERM` in both cases. If the service has not said
+within 10 seconds how the job ended, the client leaves and tells you so.
 
 Ctrl-C while a job waits removes it from the queue, because it never started.
 Without `--stop-on-disconnect`, a job that has started keeps running, and the
@@ -434,8 +436,9 @@ never stops a virtual machine, and resumes it before all other jobs.
   `status --json` and under `view` in `inspect --json`. Add that time to your limit.
 
 The client and `cede serve` must be the same build for Ctrl-C to remove a
-waiting job, and for the last line that explains a command's own exit 75. After
-you replace the binary, restart `cede serve`.
+waiting job, for a client with `--stop-on-disconnect` to see its job end, and for
+the last line that explains a command's own exit 75. After you replace the
+binary, restart `cede serve`.
 
 When `NOTIFY_SOCKET` is set, `cede serve` sends `READY=1` only after startup
 recovery finishes and `owner.sock` accepts requests, and sends `STOPPING=1`

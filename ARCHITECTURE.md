@@ -377,11 +377,10 @@ can be stuck, so the Ctrl-C thread ends the client.
 
 With `--stop-on-disconnect`, that thread handles `SIGTERM` too, and closes only the
 sending half of the connection. The service takes that for a lost client and stops
-the job, but its answer still arrives. The scheduler has no news for a lost client,
-so the connection thread reads the answer from the last receipt it saved. If the job
-ended from the service's `SIGTERM` or `SIGKILL`, the client ends from the signal
-that it got itself, as the command would have. After 10 seconds without an answer
-it says that the job may still run.
+the job, but its answer still arrives. If the receipt then says that the job died from
+a signal because its client left, the client ends from the signal that it got itself,
+as the command would have. In every other case it exits with the job's code. After 10
+seconds without an answer it says that the job may still run.
 
 The service accepts only run protocol version 9 and control protocol version 6.
 Run version 9 carries a 1 byte flags field after the version byte. Bit 0

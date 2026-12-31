@@ -29,6 +29,7 @@ use anyhow::{Context, Result, ensure};
 use caller::CallerEnv;
 use cede::{Decision, is_same_or_descendant_limit, preserves_all_limits};
 use rustix::{
+    event::{PollFd, PollFlags, poll},
     fs::{Mode, OFlags, fstat, open},
     process::getuid,
 };
@@ -111,10 +112,18 @@ pub struct LaunchSpec {
     pub label: Option<String>,
 }
 
+const CLIENT_LEFT: &str = "The client disconnected before launch. Nothing started.";
+
 /// Wakes a poll when the peer closes the connection, or only its sending half. A client
 /// that is told to stop does the latter, so that it still gets the final answer.
-pub(super) fn disconnect_poll_fd(fd: &OwnedFd) -> rustix::event::PollFd<'_> {
-    rustix::event::PollFd::new(fd, rustix::event::PollFlags::RDHUP)
+pub(super) fn disconnect_poll_fd(fd: &OwnedFd) -> PollFd<'_> {
+    PollFd::new(fd, PollFlags::RDHUP)
+}
+
+/// Whether a poll with `disconnect_poll_fd` found that the peer has left.
+pub(super) fn has_disconnected(polled: &PollFd<'_>) -> bool {
+    let gone = PollFlags::RDHUP | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+    polled.revents().intersects(gone)
 }
 
 pub(super) fn is_peer_disconnected(fd: &OwnedFd) -> bool {
@@ -124,17 +133,10 @@ pub(super) fn is_peer_disconnected(fd: &OwnedFd) -> bool {
     };
     loop {
         let mut fds = [disconnect_poll_fd(fd)];
-        match rustix::event::poll(&mut fds, Some(&zero)) {
+        match poll(&mut fds, Some(&zero)) {
             Err(rustix::io::Errno::INTR) => {}
-            Ok(n) if n > 0 => {
-                return fds[0].revents().intersects(
-                    rustix::event::PollFlags::RDHUP
-                        | rustix::event::PollFlags::HUP
-                        | rustix::event::PollFlags::ERR
-                        | rustix::event::PollFlags::NVAL,
-                );
-            }
-            Ok(_) | Err(_) => return false,
+            Ok(_) => return has_disconnected(&fds[0]),
+            Err(_) => return false,
         }
     }
 }

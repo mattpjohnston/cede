@@ -909,6 +909,38 @@ timeout 1 "$bin" run --service --stop-on-disconnect --need-mib 4 -- sh -c "$clea
 test "$rc" = 124
 grep -Fx 'cleaned up' clean.out >/dev/null
 no_live_workloads
+
+# The memory limit kills the command while it cleans up. That is not the client's signal.
+start_client_with_int "$bin" run --service --stop-on-disconnect --need-mib 4 --limit-mib 24 -- \
+  python3 -c 'import signal, time
+signal.signal(signal.SIGTERM, lambda *_: b"x" * (64 << 20))
+print("ready", flush=True)
+while True: time.sleep(.02)' >clean.out 2>clean.err &
+client=$!
+wait_for grep -q ready clean.out
+kill -INT "$client"
+rc=0
+wait "$client" || rc=$?
+client=''
+test "$rc" = 137
+grep -F 'memory limit of 24 MiB' clean.err >/dev/null
+
+# The signal comes before the service has read the request, so nothing may start. The
+# client lets go of its output once the request is out.
+kill -STOP "$owner"
+"$bin" run --service --stop-on-disconnect --need-mib 4 -- touch disc-early >early.out 2>early.err &
+client=$!
+has_sent() { [[ $(readlink "/proc/$client/fd/1") == /dev/null ]]; }
+wait_for has_sent
+kill -TERM "$client"
+sleep .1
+kill -CONT "$owner"
+rc=0
+wait "$client" || rc=$?
+client=''
+test "$rc" = 1
+test "$(cat early.err)" = 'cede: The client disconnected before launch. Nothing started.'
+test ! -e disc-early
 echo 'PASS: a client that was told to stop showed how its job ended'
 
 # 2. A SIGTERM-ignoring job receives grace then cgroup.kill (signal 9) on disconnect.
@@ -972,9 +1004,13 @@ r2=$!
 wait_for grep -q '^cede: queued ' disc-q-after.err
 test ! -e disc-q-after-ran
 
-kill -KILL "$client"
-wait "$client" 2>/dev/null || true
+kill -TERM "$client"
+rc=0
+wait "$client" || rc=$?
 client=''
+test "$rc" = 1
+grep -F 'The command did not start.' disc-q-wait.err >/dev/null
+if grep -F 'may still run' disc-q-wait.err; then exit 1; fi
 wait_for test -e disc-q-after-ran
 wait "$r2"
 r2=''
@@ -1039,7 +1075,7 @@ for sig in TERM INT KILL; do
   kill -0 "$nf_pid"
   if test "$sig" = INT; then
     test "$rc" = 130
-    grep -F "Disconnected from job $nf_id." "disc-noflag-$sig.err" >/dev/null
+    grep -F "Disconnected from job $nf_id, which may still run." "disc-noflag-$sig.err" >/dev/null
   fi
   "$bin" inspect "$nf_id" --json | jq -e '.view.state == "running"' >/dev/null
   touch disc-noflag-rel
@@ -1074,9 +1110,11 @@ dg_paused() {
 }
 wait_for dg_paused
 assert_stopped_progress "$state/disc-guard.ticks"
-kill -KILL "$client"
-wait "$client" 2>/dev/null || true
+kill -TERM "$client"
+rc=0
+wait "$client" 2>/dev/null || rc=$?
 client=''
+test "$rc" = 143
 dg_done() {
   "$bin" inspect "$dg_id" --json | jq -e '
     .outcome == {kind:"signaled", signal:15}

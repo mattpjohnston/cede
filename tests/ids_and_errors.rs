@@ -653,14 +653,26 @@ mod linux {
 
     #[test]
     fn a_client_that_stops_its_job_ends_as_the_job_did() {
+        let killed = |signal| json!({"kind": "signaled", "signal": signal});
         for signal in [Signal::INT, Signal::TERM] {
-            for (answer, code, from_signal) in [
-                (0, Some(0), None),
-                (5, Some(5), None),
-                (143, None, Some(signal.as_raw())),
-                (137, None, Some(signal.as_raw())),
+            let own = Some(signal.as_raw());
+            for (outcome, for_client, answer, code, from_signal) in [
+                (json!({"kind": "exited", "code": 5}), true, 5, Some(5), None),
+                (killed(15), true, 143, None, own),
+                (killed(9), true, 137, None, own),
+                // Something else ended these, such as a memory limit or a crash.
+                (killed(9), false, 137, Some(137), None),
+                (killed(6), true, 134, Some(134), None),
             ] {
                 let client = Waiting::with(&STOPS_JOB, NO_LIMIT, false);
+                save(client.state.path(), LOST, &outcome, &Value::Null);
+                if for_client {
+                    let path = client.state.path().join(format!("cede/{LOST}.json"));
+                    let mut receipt: Value =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    receipt["stopped_on_disconnect"] = json!(true);
+                    std::fs::write(path, receipt.to_string()).unwrap();
+                }
                 let id_line = format!("cede: receipt {LOST}");
                 client.send(id_line.as_bytes());
                 client.signal(signal);
@@ -686,13 +698,28 @@ mod linux {
             assert_eq!(text.matches("may still run").count(), 1, "{text}");
             assert_eq!(status.signal(), Some(signal.as_raw()));
 
-            let client = Waiting::with(&STOPS_JOB, NO_LIMIT, false);
-            client.signal(signal);
-            // The second signal can be the other one.
-            interrupt(&client.child);
-            let (status, text) = client.end();
-            assert_eq!((status.signal(), text.as_str()), (Some(2), ""));
+            for second in [Signal::INT, Signal::TERM] {
+                let client = Waiting::with(&STOPS_JOB, NO_LIMIT, false);
+                client.signal(signal);
+                send_signal(&client.child, second);
+                let (status, text) = client.end();
+                assert_eq!(status.signal(), Some(second.as_raw()));
+                assert_eq!(text, "");
+            }
         }
+    }
+
+    #[test]
+    fn a_client_that_stops_its_job_ends_with_it_while_nothing_reads_the_terminal() {
+        let mut client = Waiting::with(&STOPS_JOB, NO_LIMIT, true);
+        // The client is stuck as soon as it prints this.
+        client.send(format!("cede: receipt {LOST}").as_bytes());
+        send_signal(&client.child, Signal::TERM);
+        client.send(&[143]);
+        // The service closes the connection after its answer.
+        drop(client.run);
+        wait_until(|| client.child.try_wait().unwrap().is_some());
+        assert_eq!(client.child.wait().unwrap().signal(), Some(15));
     }
 
     #[test]

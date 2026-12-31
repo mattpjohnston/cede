@@ -3127,7 +3127,12 @@ fn stop_on_disconnect_covers_all_phases_and_leaves_default_alone() {
     // Pending: dropped immediately without starting.
     let mut d = Driver::default();
     d.submit(1, req_stop(1, None, 20 * MIB, 0));
-    assert_eq!(d.step(Event::ClientDisconnected(ConnId(1))), Vec::new());
+    // The client may only have been told to stop, so it still gets an answer.
+    let rejected = ClientNotice::Rejected(JobId(1), "client disconnected");
+    assert_eq!(
+        d.step(Event::ClientDisconnected(ConnId(1))),
+        vec![Effect::NotifyClient(ConnId(1), rejected)]
+    );
     assert!(!d.st.jobs().contains_key(&JobId(1)));
 
     // Queued: removed from queue, saved as Cancelled with ClientDisconnect source,
@@ -3223,6 +3228,16 @@ fn stop_on_disconnect_covers_all_phases_and_leaves_default_alone() {
         d.st.jobs()[&JobId(2)].cancel_source(),
         Some(CancelSource::ClientDisconnect)
     );
+    // Only the client that stops its job hears how it ended.
+    for id in [1, 2] {
+        d.exited(id);
+        d.torn_down(id);
+        let fx = d.save_ok(id, SavePhase::Final);
+        let told = fx.iter().any(|e| {
+            matches!(e, Effect::NotifyClient(_, ClientNotice::Finished(job, _)) if *job == JobId(id))
+        });
+        assert_eq!(told, id == 2);
+    }
 }
 
 #[test]

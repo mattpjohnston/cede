@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     linux::{
-        LaunchSpec, RunNotice,
+        CLIENT_LEFT, LaunchSpec, RunNotice,
         caller::Caller,
         cgroup::{JobCgroup, MemoryWatch, TEARDOWN_GRACE},
         disconnect_poll_fd, is_peer_disconnected, job_exit,
@@ -15,7 +15,7 @@ use crate::{
         save, scope,
         work_group::WorkGroup,
     },
-    receipt::{GroupLimit, Outcome as ReceiptOutcome, Reason, Receipt},
+    receipt::{GroupLimit, Outcome as ReceiptOutcome, Receipt},
 };
 use anyhow::{Context, Result};
 use cede::scheduler::{
@@ -356,7 +356,7 @@ pub(super) fn run_job(
         scope::check_can_create_scope(requested_bytes, spec.limit_bytes, &spec, work_group)?;
     caller.check_placement(&target_cgroup)?;
     if client_conn.is_some_and(is_peer_disconnected) {
-        return Ok(None);
+        anyhow::bail!("{CLIENT_LEFT}");
     }
     let ancestors = ancestor_identities(caller.identity);
     let uuid = Uuid::new_v4();
@@ -504,8 +504,7 @@ pub(super) fn drive_job_commands(
                         connection_id,
                         &mut disconnect_sent,
                     )?;
-                    let message =
-                        "The client disconnected before launch. Nothing started.".to_owned();
+                    let message = CLIENT_LEFT.to_owned();
                     last_error = Some(message.clone());
                     send_launch_failed(owner_tx, health, drop_guard, job_id, None, message)?;
                     continue;
@@ -533,8 +532,7 @@ pub(super) fn drive_job_commands(
                                 connection_id,
                                 &mut disconnect_sent,
                             )?;
-                            let message = "The client disconnected before launch. Nothing started."
-                                .to_owned();
+                            let message = CLIENT_LEFT.to_owned();
                             last_error = Some(message.clone());
                             send_launch_failed(
                                 owner_tx, health, drop_guard, job_id, None, message,
@@ -678,8 +676,7 @@ pub(super) fn drive_job_commands(
                         connection_id,
                         &mut disconnect_sent,
                     )?;
-                    let message =
-                        "The client disconnected before launch. Nothing started.".to_owned();
+                    let message = CLIENT_LEFT.to_owned();
                     last_error = Some(message.clone());
                     send_launch_failed(
                         owner_tx,
@@ -884,44 +881,24 @@ fn finish_job(
             }
             "parent exited" => "The parent workload is no longer active. Nothing started.",
             "stopping" => "The service is stopping. Nothing started.",
-            "client disconnected" => "The client left before the job was queued. Nothing started.",
+            "client disconnected" => CLIENT_LEFT,
             other => other,
         };
         anyhow::bail!("{message}");
     }
-    let outcome = match (finished_outcome, last_error, last_saved_receipt) {
-        (Some(outcome), ..) => receipt_outcome_from_scheduler(outcome),
-        // The scheduler sends no news to a client that has left. But one that was told to
-        // stop still waits for the end of its job, and the last receipt has that.
-        (None, None, Some(receipt))
-            if !matches!(receipt.outcome, ReceiptOutcome::Queued { .. }) =>
-        {
-            receipt.outcome.clone()
-        }
-        (None, error, _) => {
-            anyhow::bail!(
-                "{}",
-                error.unwrap_or("The service request failed. Nothing started.")
-            )
-        }
+    let Some(outcome) = finished_outcome else {
+        let message = last_error.unwrap_or("The service request failed. Nothing started.");
+        anyhow::bail!("{message}");
     };
-    if matches!(
-        outcome,
-        ReceiptOutcome::Exited { .. } | ReceiptOutcome::Signaled { .. }
-    ) && let Some(notice) = last_saved_receipt.and_then(Receipt::format_end_notice)
+    if matches!(outcome, SchedOutcome::Exited(_) | SchedOutcome::Signaled(_))
+        && let Some(notice) = last_saved_receipt.and_then(Receipt::format_end_notice)
     {
         announce(RunNotice::Diagnostic(&notice));
     }
-    let code = outcome.exit_code();
+    let code = receipt_outcome_from_scheduler(outcome).exit_code();
     match outcome {
-        ReceiptOutcome::Exited { .. } | ReceiptOutcome::Signaled { .. } => Ok(Some(code)),
-        ReceiptOutcome::Deferred {
-            reason: Reason::Aborted,
-        } => {
-            let message = last_error.unwrap_or("The queued request was aborted. Nothing started.");
-            anyhow::bail!("{message}");
-        }
-        ReceiptOutcome::Deferred { .. } | ReceiptOutcome::Cancelled => {
+        SchedOutcome::Exited(_) | SchedOutcome::Signaled(_) => Ok(Some(code)),
+        SchedOutcome::Deferred(_) | SchedOutcome::Expired(_) | SchedOutcome::Cancelled => {
             if let Some(receipt) = last_saved_receipt {
                 announce(RunNotice::Receipt {
                     receipt,
@@ -930,7 +907,7 @@ fn finish_job(
             }
             Ok(Some(code))
         }
-        ReceiptOutcome::LaunchFailed => {
+        SchedOutcome::LaunchFailed => {
             if let Some(receipt) = last_saved_receipt
                 && announced_id
             {
@@ -942,7 +919,11 @@ fn finish_job(
             let message = last_error.unwrap_or("Cede could not launch the command.");
             anyhow::bail!("{message}");
         }
-        ReceiptOutcome::Queued { .. } | ReceiptOutcome::Uncollected => {
+        SchedOutcome::Aborted => {
+            let message = last_error.unwrap_or("The queued request was aborted. Nothing started.");
+            anyhow::bail!("{message}");
+        }
+        SchedOutcome::Uncollected => {
             anyhow::bail!("Cede lost the exit status. Check the command before you retry.");
         }
     }

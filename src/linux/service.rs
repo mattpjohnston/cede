@@ -291,9 +291,6 @@ fn read_replies(
 }
 
 const NOTHING_SENT: &str = "Stopped before sending the request. Nothing started.";
-/// The answers for a job that ended from `SIGTERM` or `SIGKILL`.
-const STOPPED: u8 = 128 + 15;
-const KILLED: u8 = 128 + 9;
 
 pub struct RunRequest<'a> {
     pub bytes: NonZeroU64,
@@ -452,22 +449,10 @@ pub fn submit(state: &Path, request: &RunRequest<'_>) -> Result<Submitted> {
             rustix::stdio::dup2_stdout(&stdout).context("Cannot print to stdout again.")?;
         }
     }
-    if !pressed() {
-        return result;
+    if pressed() {
+        return ctrl_c.finish(state, receipt_id, result);
     }
-    match result {
-        // The job ended because this client was told to.
-        Ok(Submitted::Ended(STOPPED | KILLED)) if request.stop_on_disconnect => ctrl_c.end(),
-        Err(_) => ctrl_c.leave(&unconfirmed_message(receipt_id)),
-        answer => answer,
-    }
-}
-
-fn unconfirmed_message(id: Option<Uuid>) -> String {
-    id.map_or_else(
-        || "Disconnected before a job ID arrived, so the command may still run. Run cede status to check.".to_owned(),
-        |id| format!("Disconnected from job {id}. The service did not confirm that it was removed, so it may still run. Run cede inspect {id} to check, or cede cancel {id} to stop it."),
-    )
+    result
 }
 
 #[cfg(test)]

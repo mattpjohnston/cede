@@ -666,9 +666,11 @@ impl SchedulerState {
     fn on_client_disconnected(&mut self, conn: ConnId, fx: &mut Vec<Effect>) {
         let mut to_stop = Vec::new();
         for j in self.jobs.values_mut().filter(|j| j.conn == Some(conn)) {
-            j.conn = None;
             if j.req.stop_on_disconnect && !self.stopping {
+                // The client may only have been told to stop. It still wants the answer.
                 to_stop.push(j.req.id);
+            } else {
+                j.conn = None;
             }
         }
         for id in to_stop {
