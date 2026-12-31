@@ -5,6 +5,7 @@ mod guard;
 #[cfg(test)]
 mod ordering_tests;
 mod owner;
+mod parking;
 mod present;
 mod sampler;
 #[cfg(test)]

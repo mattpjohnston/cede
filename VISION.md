@@ -35,7 +35,7 @@ separately from running jobs, with a default bound of 16 running jobs set via
 Cede cannot yet protect the computer from work that is never sent to it, such as
 an agent session or a virtual machine. That comes next. Cede will keep one budget
 for the whole computer and count everything that holds memory. A guard will pause
-jobs within about a second when the computer stalls, and stop one only if that is
+jobs within seconds when the computer stalls, and stop one only if that is
 not enough. It will never pause or stop an agent session. Virtual machines will
 ask before they start. Measure interactive delay before and after each step. Test
 each operating system before promising protection there.
