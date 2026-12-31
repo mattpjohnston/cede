@@ -909,10 +909,15 @@ echo 'PASS: --stop-on-disconnect stopped the whole job on client TERM, INT, and 
 # shellcheck disable=SC2016 # The job shell expands these.
 cleans_up='trap "sleep .3; echo cleaned up; exit 5" TERM; echo ready; while :; do sleep .02; done'
 for sig in TERM INT; do
-  start_client_with_int "$bin" run --service --stop-on-disconnect --need-mib 4 -- \
+  # However slow this PC is, the second signal comes within the time for one request.
+  CEDE_TEST_ONE_REQUEST_MS=600000 \
+    start_client_with_int "$bin" run --service --stop-on-disconnect --need-mib 4 -- \
     sh -c "$cleans_up" >"clean-$sig.out" 2>"clean-$sig.err" &
   client=$!
   wait_for grep -q ready "clean-$sig.out"
+  # `timeout` sends its signal to its child and then to its whole group.
+  kill "-$sig" "$client"
+  sleep .05
   kill "-$sig" "$client"
   rc=0
   wait "$client" || rc=$?
