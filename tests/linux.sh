@@ -1063,6 +1063,7 @@ bash "$(dirname "$0")/keep-output.sh" "$bin"
 bash "$(dirname "$0")/job-key.sh" "$bin"
 bash "$(dirname "$0")/vm-jobs.sh" "$bin"
 bash "$(dirname "$0")/parking.sh" "$bin"
+bash "$(dirname "$0")/links.sh" "$bin"
 
 # A limit that changes on the parent after admission must refuse launch before exec.
 systemd-run --user --quiet --collect --scope --slice="$parent_slice" \

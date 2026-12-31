@@ -1,4 +1,5 @@
 //! Read-only whole-host memory breakdown and libvirt VM accounting for Linux.
+use super::scope::job_of_unit;
 use crate::receipt::{BoundaryKind, VmMemory};
 use crate::view::{
     HOST_MEMORY_GROUP_MIN_BYTES, HostMemoryFiles, HostMemoryGroup, HostMemoryLeaf as Leaf,
@@ -15,7 +16,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{cmp::Ordering, sync::mpsc, thread};
-use uuid::Uuid;
 
 pub(crate) type VmSizeCache = HashMap<(String, u64), u64>;
 
@@ -406,11 +406,7 @@ impl Scanner<'_> {
     }
 
     fn is_cede(&self, rel: &str, name: &str) -> bool {
-        let scope_uuid = name
-            .strip_prefix("cede-")
-            .and_then(|s| s.strip_suffix(".scope"))
-            .is_some_and(|s| Uuid::try_parse(s).is_ok_and(|u| u.hyphenated().to_string() == s));
-        self.scopes.contains(rel) || scope_uuid
+        self.scopes.contains(rel) || job_of_unit(name).is_some()
     }
 
     fn read_swap(&self, mem: &HashMap<&str, u64>, mem_ok: bool) -> HostMemorySwap {
