@@ -487,8 +487,8 @@ starts until they resume and notifies waiting clients on stderr while keeping co
 stdout intact. If `MemAvailable` is below that reserve, or unreadable, and the 1 s stall
 stays at 20% or more for 3 s after every job except virtual machines is paused, it stops
 the newest eligible paused job holding at least 64 MiB (exit `137` with `guard.stopped`
-set to `true` in the receipt). With more memory left, it stops nothing, and jobs stay
-paused until the stall ends. It resumes jobs in growing batches once pressure drops, the oldest first. While another
+set to `true` in the receipt). Jobs that hold a tenth of the RAM of all such jobs come
+first. With more memory left, it stops nothing, and jobs stay paused until the stall ends. It resumes jobs in growing batches once pressure drops, the oldest first. While another
 job works, each one waits until the memory that it would bring back from swap fits. No job
 waits for one that hardly uses the processor, like a development server. A job that was
 paused for 2 minutes goes first and resumes even if it does not fit, so a job that works

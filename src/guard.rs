@@ -626,22 +626,27 @@ impl GuardState {
         self.jobs.iter().any(|j| j.parent == Some(id))
     }
 
+    /// Paused jobs that the guard may stop, and what they hold in RAM. Stopping a smaller one
+    /// would not help.
+    fn can_stop<'a>(
+        &'a self,
+        ops: &'a mut impl GuardOps,
+    ) -> impl Iterator<Item = (u64, &'a GuardJob)> {
+        let paused = self.jobs.iter().filter(|j| {
+            j.paused && !j.thaw_pending && j.kind == JobKind::Ordinary && !self.has_children(j.id)
+        });
+        paused
+            .map(|j| (ops.memory_bytes(j.id), j))
+            .filter(|(bytes, _)| *bytes >= self.min_stop_bytes)
+    }
+
+    /// The newest job that would free a tenth of what all these jobs hold in RAM, or else the
+    /// newest one. A job whose memory is in swap frees little.
     fn select_stop_victim(&self, ops: &mut impl GuardOps) -> Option<JobId> {
-        let mut best: Option<(u64, JobId)> = None;
-        for job in &self.jobs {
-            if !job.paused
-                || job.thaw_pending
-                || job.kind != JobKind::Ordinary
-                || self.has_children(job.id)
-                || ops.memory_bytes(job.id) < self.min_stop_bytes
-            {
-                continue;
-            }
-            if best.is_none_or(|(seq, _)| job.added_seq > seq) {
-                best = Some((job.added_seq, job.id));
-            }
-        }
-        best.map(|(_, id)| id)
+        let all = (self.can_stop(ops)).fold(0u64, |sum, (bytes, _)| sum.saturating_add(bytes));
+        self.can_stop(ops)
+            .max_by_key(|(bytes, j)| (*bytes >= all / 10, j.added_seq))
+            .map(|(_, j)| j.id)
     }
 
     fn stop_victim(&mut self, now_ms: u64, ops: &mut impl GuardOps, out: &mut Vec<GuardAction>) {
@@ -976,7 +981,7 @@ impl GuardState {
         from
     }
 
-    /// Stop the newest job if memory is still short some time after all jobs were paused.
+    /// Stop a job if memory is still short some time after all jobs were paused.
     fn step_stop(
         &mut self,
         now_ms: u64,
@@ -1476,6 +1481,29 @@ mod tests {
             tick_low(&mut gp, 13_100, StallReading::steady(25), &mut ops),
             vec![GuardAction::Stop(J2)]
         );
+    }
+
+    #[test]
+    fn a_job_that_frees_memory_stops_before_a_newer_one_in_swap() {
+        let min = MIN_STOP_BYTES;
+        for (ram, stopped) in [
+            // Stopping the second one would free less than a tenth.
+            (vec![11 * min, min], JobId(1)),
+            (vec![9 * min, min], JobId(2)),
+            // Jobs that are too small to be stopped do not count.
+            (vec![8 * min, min, min - 1, min - 1], JobId(2)),
+            // None of them holds a tenth.
+            (vec![min; 11], JobId(11)),
+        ] {
+            let (mut g, mut ops) = (GuardState::default(), FakeOps::default());
+            for (id, bytes) in (1..).map(JobId).zip(&ram) {
+                g.add_job(id, None, JobKind::Ordinary, &mut ops);
+                ops.mem.insert(id, *bytes);
+            }
+            let actions = run_ticks(&mut g, &mut ops, 1_000, 20_000, StallReading::steady(25));
+            let first = (actions.iter()).find(|(_, action)| matches!(action, GuardAction::Stop(_)));
+            assert_eq!(first.unwrap().1, GuardAction::Stop(stopped), "{ram:?}");
+        }
     }
 
     #[test]
@@ -2188,8 +2216,8 @@ mod tests {
                     1 => JobKind::Vm,
                     _ => JobKind::Ordinary,
                 };
-                ops.mem
-                    .insert(id, if next().is_multiple_of(2) { BIG } else { SMALL });
+                let sizes = [SMALL, SMALL, BIG, 20 * BIG];
+                ops.mem.insert(id, sizes[(next() % 4) as usize]);
                 ops.swapped.insert(id, (next() % 100) << 20);
                 let same =
                     |j: &JobId| parent.is_some() && [Some(*j), self.meta[j].0].contains(&parent);
@@ -2394,7 +2422,11 @@ mod tests {
                     assert!(stop_high, "short={short} pause_pct={pause_pct}");
                     assert!(self.others_paused());
                     assert!(now_ms - self.high_since.unwrap() >= STOP_DELAY_MS);
-                    assert!(self.can_stop(id, ops));
+                    // The newest one that frees a tenth goes first. A newer job has a higher number.
+                    let all = self.meta.keys().filter(|&&id| self.can_stop(id, ops));
+                    let bytes = all.clone().map(|id| ops.mem[id]).sum::<u64>();
+                    let first = all.max_by_key(|&id| (ops.mem[id] >= bytes / 10, id));
+                    assert_eq!(first, Some(&id));
                     self.paused.remove(&id);
                     ops.mem.remove(&id);
                     self.meta.remove(&id);
