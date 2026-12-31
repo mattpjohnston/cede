@@ -367,6 +367,26 @@ mod linux {
     }
 
     #[test]
+    fn signals_do_not_give_a_question_more_time() {
+        let state = seeded();
+        let _listener = listen(state.path());
+        let _queued = fill_queue(state.path());
+        let mut child = Command::new(BIN)
+            .env("XDG_STATE_HOME", state.path())
+            .args(["wait", LOST, "--timeout", "300ms"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_until(|| {
+            // Each stop interrupts the client while it waits to connect.
+            send_signal(&child, Signal::STOP);
+            send_signal(&child, Signal::CONT);
+            child.try_wait().unwrap().is_some()
+        });
+        assert_eq!(child.wait().unwrap().code(), Some(124));
+    }
+
+    #[test]
     fn a_result_is_not_lost_while_a_service_process_remains() {
         let state = seeded();
         // A service that starts or stops has this lock but no socket.
@@ -533,22 +553,26 @@ mod linux {
         }
     }
 
-    #[test]
-    fn ctrl_c_before_the_request_is_sent_starts_nothing() {
-        let state = tempfile::tempdir().unwrap();
-        let listener = listen(state.path());
-        let address = SocketAddrUnix::new(state.path().join("cede/owner.sock")).unwrap();
-        // Fill the queue of connections, so the client waits to connect.
+    /// Fill the service's queue of connections, so the next client waits to connect.
+    fn fill_queue(state: &Path) -> Vec<OwnedFd> {
+        let address = SocketAddrUnix::new(state.join("cede/owner.sock")).unwrap();
         let mut queued = Vec::new();
         loop {
             let (unix, packets) = (AddressFamily::UNIX, SocketType::SEQPACKET);
             let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
             let socket = net::socket_with(unix, packets, flags, None).unwrap();
             if net::connect(&socket, &address).is_err() {
-                break;
+                return queued;
             }
             queued.push(socket);
         }
+    }
+
+    #[test]
+    fn ctrl_c_before_the_request_is_sent_starts_nothing() {
+        let state = tempfile::tempdir().unwrap();
+        let listener = listen(state.path());
+        let queued = fill_queue(state.path());
         let (mut stderr, writer) = pipe().unwrap();
         let mut child = client(state.path(), "--default-signal=INT", NO_LIMIT, &[], writer);
         wait_until(|| has_sigint(&child, "SigCgt:"));
@@ -609,6 +633,7 @@ mod linux {
         client.signal_to(ctrl_c_thread(&client.child).unwrap(), Signal::INT);
         let removed = br#"{"Inspect":null}"#;
         net::send(&question, removed, net::SendFlags::NOSIGNAL).unwrap();
+        drop(question);
         client.send(b"The command did not start.");
         client.send(&[1]);
         let (status, text) = client.end();

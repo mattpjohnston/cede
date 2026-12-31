@@ -1,9 +1,6 @@
 //! Ctrl-C in a client whose job belongs to the service. If the job stops with its client,
 //! `SIGTERM` works the same way, because `timeout` and agents send that.
-use super::{
-    CTRL_C_TIMEOUT, ControlReply, ControlRequest, Submitted, read_owner_token,
-    send_control_optional,
-};
+use super::{ControlReply, ControlRequest, Submitted, read_owner_token, send_control_optional};
 use crate::{
     linux::process::signal_ignored,
     receipt::{Outcome, read_receipt_file_if_present, receipt_path},
@@ -197,7 +194,7 @@ fn disconnect(state: &Path, client: &OwnedFd, events: &Receiver<Event>) {
     if !matches!(events.recv(), Ok(Event::SendEnded)) {
         return;
     }
-    let limit = limit(ANSWER_LIMIT, CTRL_C_TIMEOUT);
+    let limit = ctrl_c_timeout();
     let deadline = Instant::now() + limit;
     let answer_follows = match events.recv_timeout(limit) {
         Ok(Event::Id(id)) => leave_queue(state, id),
@@ -207,6 +204,12 @@ fn disconnect(state: &Path, client: &OwnedFd, events: &Receiver<Event>) {
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
     let _ = shutdown(client, Shutdown::Both);
+}
+
+/// Nobody should wait long after pressing Ctrl-C. The service still acts on a request that
+/// it has received.
+pub fn ctrl_c_timeout() -> Duration {
+    limit(ANSWER_LIMIT, Duration::from_secs(3))
 }
 
 /// How long the service has to answer after a signal, in a test.
