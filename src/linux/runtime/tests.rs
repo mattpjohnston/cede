@@ -95,6 +95,7 @@ pub(super) fn start_mock_runtime() -> MockRuntime {
         guard_done: Mutex::new(None),
         next_connection_id: AtomicU64::new(0),
         next_reply_id: AtomicU64::new(0),
+        key_lock: Mutex::new(()),
     };
     MockRuntime {
         runtime,
@@ -421,6 +422,7 @@ pub(super) fn submit_job_with_disconnect(
             ancestors: Vec::new(),
             work_dir: None,
             stop_fd: None,
+            key: None,
             job_tx,
         })
         .expect("submit");
@@ -625,6 +627,7 @@ fn worker_died_on_panic_and_early_return_runs_detached_cleanup_on_third_thread()
                 ancestors: Vec::new(),
                 work_dir: None,
                 stop_fd: None,
+                key: None,
                 job_tx: late_tx,
             })
             .expect("submit from survivor");
@@ -2375,6 +2378,7 @@ fn prepare_and_verify_admission_receipt(
             ancestors: Vec::new(),
             work_dir: None,
             stop_fd: None,
+            key: None,
             job_tx,
         })
         .unwrap();

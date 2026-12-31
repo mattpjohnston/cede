@@ -405,6 +405,9 @@ impl fmt::Display for InspectOutput {
             view.actor,
             format_timestamp(view.observed_at_unix_ms, now_ms)
         )?;
+        if let Some(key) = &self.receipt.key {
+            write!(f, "\nThe job key is {}.", key.name)?;
+        }
         if view.stale {
             if !self.saved_on_disk && view.state.is_final() {
                 write!(

@@ -136,8 +136,9 @@ IDs.
   error while running.
 - `2`: Invalid CLI arguments, such as `--need-mib 0`, `--limit-mib 0`,
   `--max-running` outside `1` to `64`, `--wait` with a nonzero duration without
-  `--service`, `--stop-on-disconnect` without `--service`, `--recent 0`, or a
-  malformed ID or one shorter than 8 characters.
+  `--service`, `--stop-on-disconnect`, `--keep-output` or `--key` without
+  `--service`, `--key` with `--stop-on-disconnect`, `--recent 0`, or a malformed ID
+  or one shorter than 8 characters.
 - `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout` with
   nothing started, or the started command itself exited 75. In the second case,
   the last line on stderr says so. Owner pause, memory
@@ -365,6 +366,33 @@ cede output <id>
   with `2>&1`.
 - Output that a leftover process prints after the command has ended may be lost.
 
+Add `--key` with `--service` to make a request safe to repeat. Choose a name for the
+piece of work, such as `build-42`:
+
+```sh
+cede run --service --need-mib 4096 --keep-output --key build-42 -- cargo build
+```
+
+If a job with that key is waiting, running or over, Cede starts nothing. It waits for
+that job to end, prints its saved output to stdout, and exits with its exit code. So
+if an agent dies during a build, the next agent runs the same line and gets the result
+of the first build.
+
+- The command and the working directory must be the same as the first time. If not,
+  Cede refuses and exits `1`. It does not compare the environment or the memory
+  options, and those of the first request count.
+- A request that never started gives its key back. You can repeat it, and Cede tries
+  again.
+- A job that failed, was killed or ran out of memory has a result, so it keeps its key.
+  If the result is lost, Cede says so and exits `1`. To run the command again, use a
+  new key.
+- A key lasts as long as the job's receipt. Cede keeps up to 256 receipts and deletes
+  the oldest finished ones first. A service older than this option drops the key of a
+  job that it takes over.
+- Without `--keep-output` on the first request, you get only the exit code.
+- A key has 1 to 100 ASCII letters, digits or symbols, and no spaces. The receipt shows
+  it, so do not put a secret in it. You cannot combine it with `--stop-on-disconnect`.
+
 The client and `cede serve` must be the same build for Ctrl-C to remove a
 waiting job, and for the last line that explains a command's own exit 75. After
 you replace the binary, restart `cede serve`.
@@ -378,7 +406,8 @@ when stopping. On `SIGTERM`, `cede serve` stops taking requests, removes
 10 seconds it leaves a job that still has a live process to the next service. Once
 nothing is left of a job, the service always finishes saving its result. `SIGINT` keeps the default Linux signal termination. If a running job
 outlives the service, its client exits `1`, reports that the outcome is
-unknown, names `cede inspect <id>`, and warns not to retry automatically.
+unknown, names `cede inspect <id>`, and warns not to retry automatically. With
+`--key` it says instead that the same command is safe to run again.
 
 When `cede serve` restarts on the same host and user, it adopts surviving
 `cede-<id>.scope` jobs before accepting new requests, thaws any scope that was

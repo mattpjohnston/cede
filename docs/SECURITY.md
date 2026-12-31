@@ -43,6 +43,10 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
   can include secrets. It is off by default. The file has mode `0600` or `0400` inside the mode
   `0700` state directory, and other processes in your account can read it. Cede deletes
   it together with the job's receipt and never copies it into the receipt.
+- Job keys. With `--key`, the receipt holds the key and a SHA-256 of the working
+  directory and the command. The hash does not show the command, but someone who has
+  the receipt can check a guess. Do not share such a receipt if the command held a
+  short or common password.
 - Memory-limit enforcement. Cede refuses to start a command when it cannot
   verify a finite `memory.max` hard limit or preserved ancestor ceilings. That
   covers the finite memory limits on the client's own cgroups, not its CPU, I/O,

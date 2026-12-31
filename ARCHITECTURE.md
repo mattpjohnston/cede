@@ -449,6 +449,28 @@ the caller. If the caller goes away, only the second step stops.
   says that the end may be missing. A failed write does not stop the job.
 - Bit 1 of the run flags asks for this. An older service refuses the request.
 
+With `--key`, the receipt holds the key and the SHA-256 of the working directory and
+the command. There is no other list of keys, so a key and its job cannot disagree, and
+a key goes when Cede deletes the receipt.
+
+- The service takes one request with a key at a time, until the scheduler has the new
+  job. It looks at the active jobs first and at the receipts second. A job stays active
+  until its last receipt is saved, so it is always in one of the two.
+- A new request can still be rejected without a receipt until the first memory reading.
+  A second request with its key waits for that decision.
+- Cede saves an `uncollected` receipt before it starts a command. If the service dies
+  after that, the key stays taken, because the command may have run. A receipt that
+  says the command never started does not count.
+- If Cede cannot read a receipt, it refuses a new key, because that job might have it.
+  Receipts older than schema 3 cannot have a key.
+- The service answers with the ID of the first job. The client then does what
+  `cede wait` and `cede output` do, so a second caller takes no place in the service
+  while it waits. A request from inside the job that has the key is refused, because it
+  would wait for itself.
+- The hash has to stay the same between builds, which the hash in the Rust standard
+  library does not promise. That is why Cede depends on `sha2`.
+- Bit 2 of the run flags says that a key follows. An older service refuses the request.
+
 `cede wait` looks at the job four times a second and changes nothing. A final
 receipt ends the wait. While the job's scope has a live process, the job is
 running, and the wait does not need the service. Otherwise it asks the service,

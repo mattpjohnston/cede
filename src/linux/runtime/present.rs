@@ -198,6 +198,7 @@ pub(super) fn build_receipt(
                 guard: None,
                 stopped_on_disconnect: false,
                 service: true,
+                key: None,
                 process: meta.live.as_ref().map(|live| ProcessIdentity {
                     pid: live.pid,
                     start_time_ticks: live.start_ticks,
@@ -360,6 +361,7 @@ pub(super) fn build_receipt(
                     guard: None,
                     stopped_on_disconnect,
                     service: true,
+                    key: None,
                     process: None,
                     peak: None,
                 };

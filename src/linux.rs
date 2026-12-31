@@ -632,8 +632,15 @@ fn save_locked(directory: &File, state: &Path, receipt: &Receipt) -> Result<()> 
         }
     }
     tmp.as_file().sync_all()?;
-    tmp.persist(target)?;
-    directory.sync_all()?;
+    tmp.persist(&target)?;
+    if let Err(error) = directory.sync_all() {
+        // The caller gives up on this job, so its receipt must not keep a key.
+        if !target_exists && let Err(left) = fs::remove_file(&target) {
+            return Err(error)
+                .context(format!("Cannot remove {} either. {left}", target.display()));
+        }
+        return Err(error.into());
+    }
     if receipt.service && !matches!(receipt.outcome, Outcome::Uncollected) {
         // The receipt has the result now.
         let _ = fs::remove_file(job_exit::exit_path(state, receipt.id));
@@ -860,6 +867,7 @@ fn build_receipt_at(
         guard: None,
         stopped_on_disconnect: false,
         service: false,
+        key: None,
         process: None,
         peak: None,
     })

@@ -16,14 +16,19 @@ use super::{
     cgroup::JobCgroup,
     host::{DiskProber, HostObservation, read_host_observation},
     hostname,
+    process::ancestor_identities,
     work_group::WorkGroup,
     workload::{InspectReply, QueueAnnouncement, live_limits, refresh_view_limits},
 };
 use crate::{
-    receipt::{Boundary, HoldRecord, PeakUsage, Receipt, Reserved as ReceiptReserved, Termination},
+    job_key::JobKey,
+    receipt::{
+        Boundary, HoldRecord, PeakUsage, Receipt, Reserved as ReceiptReserved, Termination,
+        find_key,
+    },
     view::{CancelReport, GuardHealth, HostChecks, WorkloadView},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use cede::scheduler::{
     ClientNotice, ConnId, ExitOutcome, JobId, QueryKind, ReplyId, Sample, SavePhase, ScopeInfo,
 };
@@ -39,11 +44,12 @@ use std::{
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -55,6 +61,29 @@ pub enum CancelIf {
         start_ticks: Option<u64>,
     },
     Waiting,
+}
+
+/// A key that no job has. Until this is gone, no other request can claim a key.
+pub struct ClaimedKey<'a> {
+    key: JobKey,
+    _lock: MutexGuard<'a, ()>,
+}
+
+pub enum KeyClaim<'a> {
+    Free(ClaimedKey<'a>),
+    /// This job already runs, or ran, the same request.
+    HeldBy(Uuid),
+}
+
+pub(super) enum ActiveKey {
+    /// Cede may still reject this request, and then it leaves no receipt.
+    Undecided,
+    Job {
+        id: Uuid,
+        key: JobKey,
+        /// The caller runs inside that job, so waiting for it would never end.
+        caller_inside: bool,
+    },
 }
 
 pub struct AdoptedJob {
@@ -174,7 +203,14 @@ pub(super) enum OwnerMessage {
         ancestors: Vec<(u32, u64)>,
         work_dir: Option<(Arc<PinnedDir>, PathBuf)>,
         stop_fd: Option<Arc<OwnedFd>>,
+        key: Option<JobKey>,
         job_tx: mpsc::Sender<JobCommand>,
+    },
+    FindKey {
+        name: String,
+        caller_cgroup: String,
+        ancestors: Vec<(u32, u64)>,
+        found_tx: mpsc::Sender<Option<ActiveKey>>,
     },
     ClientDisconnected(ConnId),
     SampleReady {
@@ -369,6 +405,7 @@ pub struct Runtime {
     guard_done: Mutex<Option<mpsc::Receiver<()>>>,
     next_connection_id: AtomicU64,
     next_reply_id: AtomicU64,
+    key_lock: Mutex<()>,
 }
 
 impl Runtime {
@@ -474,6 +511,7 @@ impl Runtime {
             guard_done: Mutex::new(guard_done_rx),
             next_connection_id: AtomicU64::new(0),
             next_reply_id: AtomicU64::new(0),
+            key_lock: Mutex::new(()),
         })
     }
 
@@ -669,10 +707,61 @@ impl Runtime {
         }
     }
 
+    /// Find the job that has this key, or claim the key for a new one.
+    pub fn claim_key(&self, key: JobKey, caller: &Caller) -> Result<KeyClaim<'_>> {
+        let ancestors = ancestor_identities(caller.identity);
+        let (lock, active) = loop {
+            let lock = self.key_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let (found_tx, found_rx) = mpsc::channel();
+            self.owner_tx
+                .send(OwnerMessage::FindKey {
+                    name: key.name.clone(),
+                    caller_cgroup: caller.cgroup.clone(),
+                    ancestors: ancestors.clone(),
+                    found_tx,
+                })
+                .map_err(|_| self.health.stopped_error())?;
+            match found_rx.recv().map_err(|_| self.health.stopped_error())? {
+                Some(ActiveKey::Undecided) => {
+                    drop(lock);
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Some(ActiveKey::Job {
+                    id,
+                    key: held,
+                    caller_inside,
+                }) => {
+                    ensure!(
+                        !caller_inside,
+                        "This command already runs inside job {id}, which has key {}. Nothing started.",
+                        key.name
+                    );
+                    break (lock, Some((id, held)));
+                }
+                None => break (lock, None),
+            }
+        };
+        // Look at the receipts second. A job stays active until its last one is saved.
+        let holder = match active {
+            Some(job) => Some(job),
+            None => find_key(&self.state_dir, &key.name)?,
+        };
+        let Some((id, held)) = holder else {
+            return Ok(KeyClaim::Free(ClaimedKey { key, _lock: lock }));
+        };
+        ensure!(
+            held == key,
+            "Key {} belongs to job {id}, which runs a different command or started in another directory. Use a new key. Nothing started.",
+            key.name
+        );
+        Ok(KeyClaim::HeldBy(id))
+    }
+
     pub fn run_job(
         &self,
         requested_bytes: NonZeroU64,
         spec: LaunchSpec,
+        key: Option<ClaimedKey<'_>>,
         caller: &Caller,
         client_conn: Option<&OwnedFd>,
         announce: impl FnMut(RunNotice<'_>),
@@ -690,6 +779,7 @@ impl Runtime {
             connection_id,
             requested_bytes,
             spec,
+            key,
             caller,
             client_conn,
             announce,

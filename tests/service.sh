@@ -592,7 +592,7 @@ submit(connect(), own_cgroup(), own_start(), streams + [unsealed_env()], "sealed
 for old_version in (2, 4, 7, 8):
     submit(connect(), own_cgroup(), own_start(), streams, f"version {old_version}", version=old_version)
     submit(connect(), own_cgroup(), own_start(), streams, "run version 9", version=old_version)
-submit(connect(), own_cgroup(), own_start(), streams + [env], "unsupported flags", version=9, flags=4)
+submit(connect(), own_cgroup(), own_start(), streams + [env], "unsupported flags", version=9, flags=1 << 7)
 PYEOF
 test ! -e unexpected
 echo 'PASS: refused callers that were bounded elsewhere, exited, moved or sent no environment'
