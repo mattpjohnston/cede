@@ -11,7 +11,7 @@ test. A plan does not imply platform support.
 | --- | --- | --- |
 | [M0. Foundations](https://github.com/mattpjohnston/cede/milestone/1) | Implemented on Linux | Tell which command ran when both attempts returned 75. |
 | [M1. Trust one workload](https://github.com/mattpjohnston/cede/milestone/2) | Implemented on Linux; quiet-machine sample pending in [#7](https://github.com/mattpjohnston/cede/issues/7) | Reconnect while the command runs. Inspect its limits and cancel the right workload. |
-| [M2. Share one machine](https://github.com/mattpjohnston/cede/milestone/3) | Reservations, the wait queue, holds, the guard, virtual machine jobs and the view of the whole computer implemented on Linux; the replay of a real freeze, one limit over all agent work, install commands and the last callers pending | Fill the memory with agents, a virtual machine and temporary files. The computer still responds. |
+| [M2. Share one machine](https://github.com/mattpjohnston/cede/milestone/3) | Reservations, the wait queue, holds, the guard, virtual machine jobs and the view of the whole computer implemented on Linux; the replay of a real freeze, one limit over all agent work, install commands, the last callers and learned memory needs pending | Fill the memory with agents, a virtual machine and temporary files. The computer still responds. |
 | [M3. Protect the desktop](https://github.com/mattpjohnston/cede/milestone/4) | Measurement script implemented; policy comparison pending | Compare completed work and interactive delay before and after a policy change. |
 | [M4. Retire agentjob](https://github.com/mattpjohnston/cede/milestone/8) | Planned in [#29](https://github.com/mattpjohnston/cede/issues/29) | Run the same jobs without `agentjob` and lose no function that someone still uses. |
 | [M5. Check native controls](https://github.com/mattpjohnston/cede/milestone/5) | Offline receipt scanning implemented; native enforcement pending | Test the limits Windows and macOS can enforce. |
@@ -56,21 +56,21 @@ Build these parts in order:
    memory stays reserved until they have gone.
 5. **Guard the computer and budget all of it** ([#25](https://github.com/mattpjohnston/cede/issues/25)). This is the main part of M2.
    - Done. The guard pauses running jobs when the computer stalls. It stops one only if
-     pausing does not help and memory is short. The guard never pauses or stops an
-     agent session.
-   - Done. `status` shows every large group and what it holds, including agent sessions
+     pausing does not help and memory is short. It only acts on jobs, so it never pauses
+     or stops an agent session that runs outside Cede.
+   - Done. `status` shows the largest groups and what they hold, including agent sessions
      and other work that never came through Cede.
-   - Done. A virtual machine started with `cede run --service --vm` asks Cede first. Its
-     memory stays counted until it stops. The guard pauses it last and never stops it.
-     Cede also counts running libvirt machines that did not ask.
-   - Done for jobs. If `/tmp` is in memory, a job keeps its temporary files on disk.
-     Cede cannot do that for an agent session.
+   - Done. A virtual machine started with `cede run --service --vm` waits until it fits.
+     Its memory stays counted until it stops. The guard pauses it last and never stops
+     it. Cede also counts the full size of a QEMU machine that the system libvirt runs.
+   - Done for jobs. If `/tmp` is in memory and the caller set no `TMPDIR`, a job gets
+     `TMPDIR=/var/tmp`. Cede cannot do that for an agent session.
    - Next. Replay the freeze of 27 December in a virtual machine, and fix what it shows.
    - Then. One limit over all agent work acts as a backstop. The owner turns it on with
      one command and can undo it.
    - Later. Cede learns what each kind of job needs from past runs
-     ([#128](https://github.com/mattpjohnston/cede/issues/128)). A week of real jobs is
-     recorded until 7 January 2027. A caller may still state a figure. Group runs by a
+     ([#128](https://github.com/mattpjohnston/cede/issues/128)). A recorder collects a week of real
+     jobs until 7 January 2027. A caller may still state a figure. Group runs by their
      label, because receipts do not contain command arguments. A wrong estimate must not
      weaken a limit.
 6. **Keep the service available** ([#27](https://github.com/mattpjohnston/cede/issues/27)). Done except for two

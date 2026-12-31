@@ -581,20 +581,23 @@ These do not go through a link:
 
 ## What Cede does not control
 
-Cede limits, pauses and stops only the jobs that are sent to `cede serve`.
+Cede queues, pauses and stops only the jobs of `cede serve`, and it sets limits only on
+commands that start with `cede run` or a link. It cannot limit or pause these:
 
-- Agent sessions, and the programs that they start without Cede. `status` shows how
-  much memory each one holds, but Cede sets no limit on them.
-- Virtual machines and containers that something else starts. Cede counts a running
-  libvirt machine with its full size. A container shows up as an ordinary group, with
-  what it uses now. Docker starts containers outside the job that asked for them.
-- Files in `/tmp`, if that is in memory. Cede counts them and never deletes one. Its
-  own jobs use `/var/tmp`, but a program can still write to `/tmp` by name.
-- Direct runs. `cede run` without `--service` has a memory limit, but the guard does
-  not watch it.
+- Programs that start without Cede, such as an agent session, a browser or a database.
+  What they use now lowers the free memory that Cede sees. `cede status` shows the
+  largest groups. Agents that share one terminal or service show up as one group.
+- Virtual machines and containers that start without Cede. If the system libvirt runs a
+  QEMU machine, Cede counts its full size. It counts the others with what they use now.
+  Docker starts a container outside the job that ran `docker`.
+- Files in `/tmp` while `/tmp` is in memory. Cede counts them and never deletes one. A
+  job without a `TMPDIR` of its own gets `/var/tmp`, but a program can still write to
+  `/tmp` by name.
+- Jobs of other users, or of a second service with another state directory.
 
-If these fill the memory by themselves, Cede can hold back new jobs and say what holds
-the memory. It cannot free it.
+The memory guard also leaves direct runs alone, which are `cede run` without
+`--service`. If programs outside Cede fill the memory, Cede can hold back new jobs and
+name the largest groups. It cannot free that memory.
 
 ## Measure responsiveness
 
