@@ -626,20 +626,25 @@ impl GuardState {
         self.jobs.iter().any(|j| j.parent == Some(id))
     }
 
-    /// Paused jobs that the guard may stop.
-    fn can_stop(&self) -> impl Iterator<Item = &GuardJob> {
-        self.jobs.iter().filter(|j| {
+    /// Paused jobs that the guard may stop, and what they hold in RAM. Stopping a smaller one
+    /// would not help.
+    fn can_stop<'a>(
+        &'a self,
+        ops: &'a mut impl GuardOps,
+    ) -> impl Iterator<Item = (u64, &'a GuardJob)> {
+        let paused = self.jobs.iter().filter(|j| {
             j.paused && !j.thaw_pending && j.kind == JobKind::Ordinary && !self.has_children(j.id)
-        })
+        });
+        paused
+            .map(|j| (ops.memory_bytes(j.id), j))
+            .filter(|(bytes, _)| *bytes >= self.min_stop_bytes)
     }
 
     /// The newest job that would free a tenth of what all these jobs hold in RAM, or else the
     /// newest one. A job whose memory is in swap frees little.
     fn select_stop_victim(&self, ops: &mut impl GuardOps) -> Option<JobId> {
-        let all = (self.can_stop()).fold(0u64, |sum, j| sum.saturating_add(ops.memory_bytes(j.id)));
-        self.can_stop()
-            .map(|j| (ops.memory_bytes(j.id), j))
-            .filter(|(bytes, _)| *bytes >= self.min_stop_bytes)
+        let all = (self.can_stop(ops)).fold(0u64, |sum, (bytes, _)| sum.saturating_add(bytes));
+        self.can_stop(ops)
             .max_by_key(|(bytes, j)| (*bytes >= all / 10, j.added_seq))
             .map(|(_, j)| j.id)
     }
@@ -976,7 +981,7 @@ impl GuardState {
         from
     }
 
-    /// Stop the newest job if memory is still short some time after all jobs were paused.
+    /// Stop a job if memory is still short some time after all jobs were paused.
     fn step_stop(
         &mut self,
         now_ms: u64,
@@ -1480,26 +1485,25 @@ mod tests {
 
     #[test]
     fn a_job_that_frees_memory_stops_before_a_newer_one_in_swap() {
-        let high = StallReading::steady(25);
-        let (mut g, mut ops) = two_paused(1_000);
-        ops.mem
-            .extend([(J1, 11 * MIN_STOP_BYTES), (J2, MIN_STOP_BYTES)]);
-        assert_eq!(
-            run_ticks(&mut g, &mut ops, 1_100, 7_000, high),
-            vec![(4_100, GuardAction::Stop(J1))]
-        );
-        assert_eq!(
-            tick_low(&mut g, 7_100, high, &mut ops),
-            vec![GuardAction::Stop(J2)]
-        );
-        // The newer one goes first as soon as it holds a tenth.
-        let (mut g, mut ops) = two_paused(1_000);
-        ops.mem
-            .extend([(J1, 9 * MIN_STOP_BYTES), (J2, MIN_STOP_BYTES)]);
-        assert_eq!(
-            run_ticks(&mut g, &mut ops, 1_100, 7_000, high),
-            vec![(4_100, GuardAction::Stop(J2))]
-        );
+        let min = MIN_STOP_BYTES;
+        for (ram, stopped) in [
+            // Stopping the second one would free less than a tenth.
+            (vec![11 * min, min], JobId(1)),
+            (vec![9 * min, min], JobId(2)),
+            // Jobs that are too small to be stopped do not count.
+            (vec![8 * min, min, min - 1, min - 1], JobId(2)),
+            // None of them holds a tenth.
+            (vec![min; 11], JobId(11)),
+        ] {
+            let (mut g, mut ops) = (GuardState::default(), FakeOps::default());
+            for (id, bytes) in (1..).map(JobId).zip(&ram) {
+                g.add_job(id, None, JobKind::Ordinary, &mut ops);
+                ops.mem.insert(id, *bytes);
+            }
+            let actions = run_ticks(&mut g, &mut ops, 1_000, 20_000, StallReading::steady(25));
+            let first = (actions.iter()).find(|(_, action)| matches!(action, GuardAction::Stop(_)));
+            assert_eq!(first.unwrap().1, GuardAction::Stop(stopped), "{ram:?}");
+        }
     }
 
     #[test]

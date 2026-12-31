@@ -757,8 +757,8 @@ thaw write succeeds.
   spare, a stall is a reason to pause jobs, but not to lose the work of one. When memory
   is short and the 1 s stall reading stays at 20% or more for 3 s after every job is
   paused, the guard picks the newest eligible paused job holding at least 64 MiB. Jobs that
-  hold a tenth of the RAM of all eligible ones come first, because stopping a job whose
-  memory is in swap frees little. It writes `cgroup.kill` first and sends `stopped <id>`
+  hold a tenth of the RAM of all such jobs come first, because stopping a job whose memory
+  is in swap frees little. It writes `cgroup.kill` first and sends `stopped <id>`
   only if that write succeeds, repeating every 3 s while the 1 s reading stays at 20% or
   more. It never stops a job that was not paused first, never stops a parent job before its
   tracked children, and never stops an adopted job with unknown parentage. Order of `add` sets age.

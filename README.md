@@ -486,8 +486,8 @@ goes for the memory pressure that holds new work. While jobs are paused, Cede ho
 starts until they resume and notifies waiting clients on stderr while keeping command
 stdout intact. If `MemAvailable` is below that reserve, or unreadable, and the 1 s stall
 stays at 20% or more for 3 s after every job except virtual machines is paused, it stops
-the newest eligible paused job that would free a good part of the memory (exit `137` with
-`guard.stopped` set to `true` in the receipt). With more memory left, it stops nothing, and jobs stay
+the newest eligible paused job that holds at least 64 MiB and a tenth of the RAM of all
+such jobs (exit `137` with `guard.stopped` set to `true` in the receipt). With more memory left, it stops nothing, and jobs stay
 paused until the stall ends. It resumes jobs in growing batches once pressure drops, the oldest first. While another
 job works, each one waits until the memory that it would bring back from swap fits. No job
 waits for one that hardly uses the processor, like a development server. A job that was
