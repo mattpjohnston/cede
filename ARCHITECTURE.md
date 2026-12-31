@@ -664,8 +664,8 @@ the parent job ID if there is one. The service
 never registers a job while the scope helper still waits for `GO`. When a job
 cancels, tears down, or exits, the worker or cancel thread sends `remove <id>`.
 The guard accepts only verified `cede-<id>.scope` paths under the user's slice
-tree and opens `cgroup.freeze`, `cgroup.kill`, and `memory.current` once per
-scope. It skips a scope that already ended without logging an error. It never
+tree and opens `cgroup.freeze`, `cgroup.kill`, `memory.current`,
+`memory.swap.current`, and `cpu.stat` once per scope. It skips a scope that already ended without logging an error. It never
 touches agent sessions, virtual machines that Cede did not start, or anything
 else outside those scopes. When
 a job is added and should not be paused, the guard writes `0` to `cgroup.freeze`
@@ -697,9 +697,9 @@ work group around the jobs, and `MemTotal` and `MemAvailable` from an already op
 `/proc/meminfo` cannot be opened, read, or parsed, the guard treats memory as below
 reserve so protection never weakens. If the gap since the previous sample is more
 than 1.5 s, the guard computes the stall share over the whole gap and restarts
-the 1 s window for later normal ticks. A high late reading pauses jobs as
-normal. One late reading alone never stops a job, and a second high late
-reading in a row may stop one once 3 s have passed. A calm late reading starts
+the 1 s window for later normal ticks. A high late reading pauses all jobs at
+once, because the guard itself was held up. One late reading alone never stops
+a job, and a second high late reading in a row may stop one once 3 s have passed. A calm late reading starts
 the calm timer from now. After system sleep, the stall share over the gap is
 close to zero, so nothing is paused or stopped. A filling window stays distinct
 from a failed read. After 1 s of continuous failed reads, the guard thaws every
@@ -711,10 +711,13 @@ freeze leaves the job unpaused and ineligible to be stopped. A failed thaw
 keeps the job paused, retries on every tick, and sends `resumed` only after a
 thaw write succeeds.
 
+- Line: the guard keeps the jobs in a line. A new job joins at the end, or right behind
+  the job it runs in and that job's other children. The first job is paused last and
+  resumes first. If all jobs paused and resumed together, they would stall together again
+  each time, and none of them would get far.
 - Pause: the guard pauses at 20% in all cases, using two windows. When
-  `MemAvailable` is below Cede's 15% host reserve or cannot be read, a 20% or
-  higher stall over the last 1 s freezes every tracked job except virtual machines
-  at once. When
+  `MemAvailable` is below Cede's 15% host reserve or cannot be read, the stall over the
+  last 1 s counts. When
   `MemAvailable` is at or above that 15% reserve, the guard measures the same
   20% threshold over the last 5 s, and uses the stall of the work group if that is lower
   than that of the PC. So a program at its own memory limit pauses nothing. A paused job
@@ -737,6 +740,18 @@ thaw write succeeds.
   others are already paused is frozen at once when registered, and the 3 s
   stop timer waits for 3 s of high 1 s stall after every job is paused. Virtual
   machines do not count here, and below.
+- Idle jobs: a job is idle when it uses less than 2% of one processor for 5 s. A development
+  server that waits for a request is one, and so is a job that waits for another job it
+  started. The guard only looks at time without a memory stall, because a job that waits for
+  its memory uses little processor time too. Other jobs do not wait for an idle one, and it
+  does not pause before them.
+- Which jobs pause: the last ones in line that hold up to half of the memory of all jobs
+  that work, in RAM and swap. That is at least one job, but never the first one that works.
+  If the stall is still there after another whole window, the guard pauses more jobs in the
+  same way. The last job that works goes on until the stall over 5 s is at 20% too, and for
+  at least 5 s after the last pause or resume, because no work gets done once it is paused.
+  Idle jobs pause together with it. After a late reading, the guard pauses all jobs at once.
+  Virtual machines do not count here. They have their own rule below.
 - Stop: the guard stops a job only while memory is short in this sense. With memory to
   spare, a stall is a reason to pause jobs, but not to lose the work of one. When memory
   is short and the 1 s stall reading stays at 20% or more for 3 s after every job is
@@ -757,16 +772,25 @@ thaw write succeeds.
   or more, the guard keeps resume timers cleared so a 1 s dip between bursts
   cannot resume a job paused by the 5 s window early. Once the larger of the
   1 s reading and the active pause window stays below 5% for 3 s, or the
-  current relapse backoff if longer, the guard thaws the oldest paused job.
+  current relapse backoff if longer, the guard thaws the next paused job.
   While it stays below 5%, the guard thaws again every 2 s and doubles the
   batch to 2, 4, 8, and so on. With normal 100 ms readings, that resumes 10
-  paused jobs in at most 18 s once calm, however many relapses came before.
+  paused jobs in at most 18 s once calm, however many relapses came before,
+  as long as their memory fits.
   If that reading stays between 5% and 20% for 6 s, or the current relapse
-  backoff if longer, the guard thaws the oldest paused job anyway. With normal
+  backoff if longer, the guard thaws the next paused job anyway. With normal
   100 ms readings, after relapses that waits at most 12 s per job, or 120 s in
-  the worst case for 10 jobs. Late readings can lengthen either recovery bound.
+  the worst case for 10 jobs, again as long as their memory fits. Late readings
+  can lengthen either recovery bound.
   A calm tick also honors that elapsed below-20% timer so brief blips above 5%
   cannot delay a due thaw.
+- Which job resumes next: the first paused one in line if no other job works. Otherwise it
+  is the first one that fits. Its memory in swap and that of all jobs that work must fit into
+  `MemAvailable` minus half of the reserve, because all of it could come back to RAM. If
+  no paused job fits, they wait until a job ends, needs less, or is idle. So that they never
+  wait forever for a long job, one that was paused for 2 minutes moves to the front of the
+  line and resumes even if it does not fit. The next such turn comes 2 minutes later at the
+  earliest.
 - Relapse backoff: a pause within 10 s of a thaw never stops a job straight
   away. Instead, each relapse doubles the calm wait before the next thaw from
   3 s to 6 s and up to 12 s. Once no job has been paused for 60 s, the calm
