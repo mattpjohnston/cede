@@ -316,7 +316,8 @@ the job may write there. If you set `TMPDIR` yourself, Cede keeps your choice.
 `cede status` and `cede doctor` show its RAM and swap limits.
 With `--limit-mib`, that job scope also sets its own `MemoryMax` and
 `MemorySwapMax=0`. If the client's own cgroup has a memory limit that would no
-longer apply, Cede refuses the request.
+longer apply, Cede refuses the request. It also refuses a client in a sandbox or
+container that the service is not in, because the job would run outside it.
 
 Add `--stop-on-disconnect` with `--service` when a job should stop if its
 client goes away. If that client closes or dies before the job ends, including

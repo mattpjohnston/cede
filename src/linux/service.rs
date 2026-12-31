@@ -185,7 +185,11 @@ fn listener_socket() -> Result<OwnedFd> {
 }
 
 fn peer_uid(connection: &OwnedFd) -> Result<i32> {
-    let credentials = socket_peercred(connection)?;
+    // A peer outside this PID namespace has no process ID here. The kernel reports 0,
+    // which rustix cannot hold, so it returns an unrelated error number.
+    let credentials = socket_peercred(connection).map_err(|_| {
+        anyhow::anyhow!("The Cede service is not in the same sandbox or container as this command.")
+    })?;
     ensure_same_user(credentials.uid)?;
     Ok(credentials.pid.as_raw_pid())
 }
@@ -1305,12 +1309,12 @@ fn handle_run(
             .context("The service request is missing a working directory.")?,
     );
     ensure!(dir.is_absolute(), "The working directory must be absolute.");
-    let dir_pin = Arc::new(PinnedDir::open(dir)?);
     let stated_cgroup = fields
         .next()
         .and_then(OsStr::to_str)
         .context("The service request is missing the caller cgroup.")?;
     let caller = Caller::verify(peer_pid, stated_cgroup, start_ticks)?;
+    let dir_pin = Arc::new(PinnedDir::open(dir)?);
     let mut name = |flag, missing| {
         (flags & flag != 0)
             .then(|| fields.next().and_then(OsStr::to_str).context(missing))

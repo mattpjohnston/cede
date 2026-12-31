@@ -13,7 +13,7 @@ use rustix::{
 };
 use std::{
     ffi::{OsStr, OsString},
-    fs::File,
+    fs::{File, read_link, read_to_string},
     io::Write,
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
@@ -39,6 +39,16 @@ impl Caller {
     /// now. A mismatch means it exited, its ID was reused or it moved.
     pub fn verify(pid: i32, stated_cgroup: &str, stated_start_ticks: u64) -> Result<Self> {
         let identity = process_identity_for_raw_pid(pid).filter(|_| !has_exited(pid));
+        let sandboxed = is_sandboxed(pid);
+        // Reading about a caller that has exited fails, and the check below says why.
+        if identity.is_some() && process_identity_for_raw_pid(pid) == identity {
+            ensure!(
+                !sandboxed.context(
+                    "Cede cannot check whether the caller is in a sandbox. Nothing started."
+                )?,
+                "This command was started inside a sandbox or container, and the Cede service would run it outside. Nothing started. Start it from outside to use Cede."
+            );
+        }
         let cgroup = process_cgroup_path(&pid.to_string()).ok();
         let unchanged = identity.is_some_and(|(_, ticks)| ticks == stated_start_ticks)
             && cgroup.as_deref() == Some(stated_cgroup)
@@ -84,9 +94,31 @@ impl Caller {
     }
 }
 
+/// Whether a process has a namespace or a restriction that the service does not. A
+/// command runs beside the service, so it would leave the caller's sandbox.
+fn is_sandboxed(pid: i32) -> std::io::Result<bool> {
+    for name in ["mnt", "user", "pid", "net", "ipc", "uts", "cgroup"] {
+        let namespace = |process: &str| read_link(format!("/proc/{process}/ns/{name}"));
+        if namespace(&pid.to_string())? != namespace("self")? {
+            return Ok(true);
+        }
+    }
+    // A program that sandboxes itself without root, with seccomp or Landlock, must
+    // first set `no_new_privs`. A process can never drop either of the two again.
+    let caller = read_to_string(format!("/proc/{pid}/status"))?;
+    let service = read_to_string("/proc/self/status")?;
+    Ok(["NoNewPrivs:", "Seccomp:"].iter().any(|name| {
+        let value = |status: &str| {
+            let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+            line.trim().parse::<u32>().ok()
+        };
+        value(&caller) > value(&service)
+    }))
+}
+
 /// An exited process keeps its ID and cgroup until its parent collects it.
 fn has_exited(pid: i32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+    read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
         stat.rsplit_once(") ")
             .is_none_or(|(_, rest)| rest.starts_with(['Z', 'X', 'x']))
     })

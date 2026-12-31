@@ -33,6 +33,11 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
   directory using the existing same-user directory checks and no separate
   token. Any job or command running as this user may pause or resume new
   launches.
+- Sandboxes and containers. With `--service`, a command runs beside the service, not
+  inside the client. The service refuses a client that has other namespaces, or that
+  has `no_new_privs` or a seccomp filter when the service has none. Otherwise Cede
+  would run the command outside the client's sandbox. This is no isolation. A sandbox
+  that can reach your systemd user bus can start programs outside it without Cede.
 - Safe failure and PID reuse. On Linux, the service opens a `pidfd` and records
   `/proc/<pid>/stat` start time at launch so stale cancellation requests cannot
   signal a reused process ID. Cancellation reports `cancel_pending` until the

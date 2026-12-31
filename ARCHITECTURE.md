@@ -283,6 +283,10 @@ again just before launch, because a limit can change while a request waits.
 If the client's cgroup has gone, Cede checks the ancestors that remain. Cede
 does not carry over the client's CPU, I/O, process count or swap limits.
 
+A command would also escape the client's sandbox. So the service compares the
+client's namespaces, `no_new_privs` and seccomp mode with its own, and refuses a
+client that has other namespaces or is more restricted.
+
 The client sends its environment in a sealed memory file, which nothing can
 change afterwards. The command gets exactly that environment and none of the
 service's own. For a new scope, Cede passes the file to the helper inside the

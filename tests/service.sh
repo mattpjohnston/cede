@@ -334,6 +334,26 @@ test "$rc" = 1
 grep -F 'without leaving the bounded cgroup' sibling
 test ! -e unexpected
 
+# A command runs beside the service, so a caller in a sandbox must not get it started.
+refuse_sandboxed() {
+  local rc=0
+  caller_scope -- "$@" "${run[@]}" touch unexpected 2>sandboxed || rc=$?
+  test "$rc" = 1
+  grep -F 'sandbox or container' sandboxed >/dev/null
+  test ! -e unexpected
+}
+refuse_sandboxed setpriv --no-new-privs
+new_user=(unshare --user --map-current-user)
+if "${new_user[@]}" true 2>/dev/null; then
+  refuse_sandboxed "${new_user[@]}"
+  refuse_sandboxed "${new_user[@]}" --net
+  refuse_sandboxed "${new_user[@]}" --cgroup
+  refuse_sandboxed "${new_user[@]}" --pid --fork --mount-proc
+  echo 'PASS: refused a caller in a sandbox or container'
+else
+  echo 'PASS: refused a caller with no_new_privs. This system allows no user namespaces to test the rest'
+fi
+
 # Speak the protocol directly to submit a caller that exits, moves or lies.
 caller_scope -p Delegate=yes -- python3 - "$state/cede/owner.sock" "$state" <<'PYEOF'
 import array, os, pathlib, socket, struct, sys
