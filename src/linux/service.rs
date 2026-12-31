@@ -29,6 +29,7 @@ use cede::{
     MAX_WAIT_MS, constant_time_eq, is_same_or_descendant,
     scheduler::{MAX_NESTED_EXTRA, MAX_WAITING},
 };
+use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use rustix::{
     event::{PollFd, PollFlags, poll},
     fs::{FlockOperation, fcntl_lock},
@@ -36,7 +37,7 @@ use rustix::{
         self, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
         SendAncillaryBuffer, SendAncillaryMessage, SendFlags, Shutdown, SocketAddrUnix,
         SocketFlags, SocketType,
-        sockopt::{Timeout, set_socket_timeout, socket_peercred},
+        sockopt::{Timeout, set_socket_timeout},
     },
     process::{Flock, FlockType, Uid, fcntl_getlk, getuid},
 };
@@ -184,10 +185,12 @@ fn listener_socket() -> Result<OwnedFd> {
     )?)
 }
 
+/// The process ID of a peer that belongs to this user, or 0 if the peer is outside this
+/// PID namespace. `rustix` cannot hold that 0.
 fn peer_uid(connection: &OwnedFd) -> Result<i32> {
-    let credentials = socket_peercred(connection)?;
-    ensure_same_user(credentials.uid)?;
-    Ok(credentials.pid.as_raw_pid())
+    let credentials = getsockopt(connection, PeerCredentials)?;
+    ensure_same_user(Uid::from_raw(credentials.uid()))?;
+    Ok(credentials.pid())
 }
 
 fn ensure_same_user(peer: Uid) -> Result<()> {
@@ -1319,12 +1322,12 @@ fn handle_run(
             .context("The service request is missing a working directory.")?,
     );
     ensure!(dir.is_absolute(), "The working directory must be absolute.");
-    let dir_pin = Arc::new(PinnedDir::open(dir)?);
     let stated_cgroup = fields
         .next()
         .and_then(OsStr::to_str)
         .context("The service request is missing the caller cgroup.")?;
     let caller = Caller::verify(peer_pid, stated_cgroup, start_ticks)?;
+    let dir_pin = Arc::new(PinnedDir::open(dir)?);
     let mut name = |flag, missing| {
         (flags & flag != 0)
             .then(|| fields.next().and_then(OsStr::to_str).context(missing))

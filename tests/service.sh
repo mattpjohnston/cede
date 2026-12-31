@@ -400,6 +400,57 @@ test "$rc" = 1
 grep -F 'without leaving the bounded cgroup' sibling
 test ! -e unexpected
 
+# A command runs beside the service, so a caller in a sandbox must not get it started.
+make_file=("${run[@]}" touch unexpected)
+expect_refused() {
+  local reason=$1 rc=0
+  shift
+  caller_scope -- "$@" 2>refused || rc=$?
+  test "$rc" = 1
+  grep -F "$reason" refused >/dev/null
+  grep -F 'Nothing started.' refused >/dev/null
+  test ! -e unexpected
+}
+elsewhere='not in the same sandbox or container'
+expect_refused "$elsewhere" setpriv --no-new-privs "${make_file[@]}"
+echo 'PASS: refused a caller with no_new_privs'
+new_user=(unshare --user --map-root-user)
+if "${new_user[@]}" true 2>/dev/null; then
+  expect_refused "$elsewhere" "${new_user[@]}" "${make_file[@]}"
+  # Inside, these callers see another cgroup path, process ID or folder than the
+  # service does. The reason must still be the sandbox.
+  expect_refused "$elsewhere" "${new_user[@]}" --cgroup "${make_file[@]}"
+  expect_refused "$elsewhere" "${new_user[@]}" --pid --fork "${make_file[@]}"
+  expect_refused "$elsewhere" "${new_user[@]}" --mount sh -c \
+    'mount -t tmpfs tmpfs /mnt && mkdir /mnt/inside && cd /mnt/inside && exec "$@"' _ "${make_file[@]}"
+  echo 'PASS: refused a caller in other namespaces'
+else
+  echo 'SKIP: this system allows no user namespaces, so no caller could use one'
+fi
+
+# The kernel hides a process in another group, so the service cannot check it.
+other_group=$(id -Gn | awk '{print $2}')
+if [[ -n $other_group ]] && sg "$other_group" -c true 2>/dev/null; then
+  expect_refused 'cannot check' sg "$other_group" -c "$(printf '%q ' "${make_file[@]}")"
+  echo 'PASS: refused a caller that it cannot check'
+else
+  echo 'SKIP: this user cannot start a command in another group'
+fi
+
+# It also hides one with a capability that the service lacks. A login at the PC itself
+# can have CAP_WAKE_ALARM, so the client must drop it.
+with_capability=(systemd-run --user --quiet --collect --wait --pipe
+  --slice="${CEDE_TEST_SLICE:-app.slice}" --working-directory="$PWD"
+  --setenv=XDG_STATE_HOME="$state" -p RuntimeMaxSec=20s -p AmbientCapabilities=CAP_WAKE_ALARM)
+if "${with_capability[@]}" true 2>/dev/null; then
+  "${with_capability[@]}" "${run[@]}" touch allowed 2>allowed-err
+  test -e allowed
+  rm "cede/$(awk '/^cede: receipt / {print $3}' allowed-err).json"
+  echo 'PASS: accepted a caller with one more capability'
+else
+  echo 'SKIP: the user manager has no capability to hand on'
+fi
+
 # Speak the protocol directly to submit a caller that exits, moves or lies.
 caller_scope -p Delegate=yes -- python3 - "$state/cede/owner.sock" "$state" <<'PYEOF'
 import array, os, pathlib, socket, struct, sys

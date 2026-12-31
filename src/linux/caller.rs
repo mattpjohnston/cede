@@ -6,19 +6,20 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use rustix::{
     fs::{
-        Access, FsWord, MemfdFlags, Mode, SealFlags, access, fcntl_add_seals, fcntl_get_seals,
-        memfd_create, statfs,
+        Access, AtFlags, CWD, FsWord, MemfdFlags, Mode, SealFlags, StatxFlags, access,
+        fcntl_add_seals, fcntl_get_seals, memfd_create, statfs, statx,
     },
     io::Errno,
     process::{
         Resource, Rlimit, getpid, getpriority_process, getrlimit, setpriority_process, setrlimit,
         umask,
     },
+    thread::{CapabilitySet, CapabilitySets, set_capabilities},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
-    fs::File,
+    fs::{File, read_dir, read_to_string},
     io::{self, Write},
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
@@ -33,8 +34,24 @@ pub struct Caller {
     pub cgroup: String,
 }
 
+const GONE: &str = "The caller exited or changed cgroup during the request. Nothing started.";
+const ELSEWHERE: &str = "This command and the Cede service are not in the same sandbox or container. Nothing started. Run the command without Cede, or start it where the service runs.";
+const HIDDEN: &str = "Cede cannot check whether this command was started in a sandbox. Nothing started. If newgrp or sg started this shell, use another one.";
+
 impl Caller {
+    /// What a client says about itself. It gives up its capabilities first. The kernel
+    /// hides a process from the service if it has one that the service lacks, and
+    /// systemd can give one to a login at the PC itself.
     pub fn current() -> Result<(String, u64)> {
+        let none = CapabilitySet::empty();
+        let _ = set_capabilities(
+            None,
+            CapabilitySets {
+                effective: none,
+                permitted: none,
+                inheritable: none,
+            },
+        );
         let (_, start_ticks) = process_identity_for_raw_pid(getpid().as_raw_pid())
             .context("Cede cannot read its own process start time. Nothing started.")?;
         Ok((current_cgroup_path()?, start_ticks))
@@ -43,18 +60,27 @@ impl Caller {
     /// Compare what the client said about itself with what the kernel reports
     /// now. A mismatch means it exited, its ID was reused or it moved.
     pub fn verify(pid: i32, stated_cgroup: &str, stated_start_ticks: u64) -> Result<Self> {
-        let identity = process_identity_for_raw_pid(pid).filter(|_| !has_exited(pid));
+        // The kernel reports 0 for a process outside the service's PID namespace.
+        ensure!(pid != 0, ELSEWHERE);
+        let identity = process_identity_for_raw_pid(pid).context(GONE)?;
+        let elsewhere = is_elsewhere(
+            &Path::new("/proc").join(pid.to_string()),
+            Path::new("/proc/self"),
+        );
         let cgroup = process_cgroup_path(&pid.to_string()).ok();
-        let unchanged = identity.is_some_and(|(_, ticks)| ticks == stated_start_ticks)
-            && cgroup.as_deref() == Some(stated_cgroup)
-            && process_identity_for_raw_pid(pid) == identity;
-        identity
-            .filter(|_| unchanged)
-            .map(|identity| Self {
-                identity,
-                cgroup: stated_cgroup.to_owned(),
-            })
-            .context("The caller exited or changed cgroup during the request. Nothing started.")
+        // Only now is it certain that all of this was about the caller.
+        let still_there = !has_exited(pid) && process_identity_for_raw_pid(pid) == Some(identity);
+        ensure!(still_there, GONE);
+        // A sandbox can also change what the caller sees of its cgroup and start time.
+        ensure!(!elsewhere.context(HIDDEN)?, ELSEWHERE);
+        ensure!(
+            identity.1 == stated_start_ticks && cgroup.as_deref() == Some(stated_cgroup),
+            GONE
+        );
+        Ok(Self {
+            identity,
+            cgroup: stated_cgroup.to_owned(),
+        })
     }
 
     /// Refuse to place a command where one of the caller's limits would stop
@@ -89,9 +115,45 @@ impl Caller {
     }
 }
 
+/// Whether a process sees another system than the service, or is more restricted. A
+/// command runs beside the service, so it would leave the caller's sandbox. Both paths
+/// are folders in `/proc`.
+fn is_elsewhere(caller: &Path, service: &Path) -> std::io::Result<bool> {
+    // Every kind of namespace that this kernel has. After a chroot, only `root` differs.
+    let mut links = Vec::new();
+    for namespace in read_dir(service.join("ns"))? {
+        links.push(Path::new("ns").join(namespace?.file_name()));
+    }
+    links.push("root".into());
+    for link in links {
+        // A bind mount shows the same inode in another place, so the mount counts too.
+        let id = |process: &Path| {
+            let fields = StatxFlags::BASIC_STATS | StatxFlags::MNT_ID;
+            let to = statx(CWD, process.join(&link), AtFlags::empty(), fields)?;
+            let device = (to.stx_dev_major, to.stx_dev_minor);
+            Ok::<_, std::io::Error>((device, to.stx_ino, to.stx_mnt_id))
+        };
+        if id(caller)? != id(service)? {
+            return Ok(true);
+        }
+    }
+    // A program that sandboxes itself without root, with seccomp or Landlock, must
+    // first set `no_new_privs`. A process can never drop either of the two again.
+    let caller = read_to_string(caller.join("status"))?;
+    let service = read_to_string(service.join("status"))?;
+    let restrictions = ["NoNewPrivs:", "Seccomp:", "Seccomp_filters:"];
+    Ok(restrictions.iter().any(|name| {
+        let value = |status: &str| {
+            let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+            line.trim().parse::<u32>().ok()
+        };
+        value(&caller) > value(&service)
+    }))
+}
+
 /// An exited process keeps its ID and cgroup until its parent collects it.
 fn has_exited(pid: i32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+    read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
         stat.rsplit_once(") ")
             .is_none_or(|(_, rest)| rest.starts_with(['Z', 'X', 'x']))
     })
@@ -243,5 +305,58 @@ impl CallerEnv {
 impl AsFd for CallerEnv {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{create_dir_all, hard_link, remove_file, write};
+
+    #[test]
+    fn each_difference_from_the_service_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (caller, service) = (dir.path().join("7"), dir.path().join("self"));
+        let links = ["root", "ns/mnt", "ns/net", "ns/user", "ns/a_new_kind"];
+        for link in links {
+            for process in [&caller, &service] {
+                create_dir_all(process.join(link).parent().unwrap()).unwrap();
+            }
+            write(service.join(link), "").unwrap();
+            hard_link(service.join(link), caller.join(link)).unwrap();
+        }
+        let status = |process: &Path, privs, mode, filters| {
+            let text =
+                format!("NoNewPrivs:\t{privs}\nSeccomp:\t{mode}\nSeccomp_filters:\t{filters}\n");
+            write(process.join("status"), text).unwrap();
+        };
+        for (of_caller, of_service, expected) in [
+            ((0, 0, 0), (0, 0, 0), false),
+            ((1, 0, 0), (0, 0, 0), true),
+            ((0, 2, 0), (0, 0, 0), true),
+            ((0, 2, 2), (0, 2, 1), true),
+            ((1, 2, 1), (1, 2, 1), false),
+            ((0, 0, 0), (1, 2, 1), false),
+        ] {
+            status(&caller, of_caller.0, of_caller.1, of_caller.2);
+            status(&service, of_service.0, of_service.1, of_service.2);
+            assert_eq!(is_elsewhere(&caller, &service).unwrap(), expected);
+        }
+        for link in links {
+            let path = caller.join(link);
+            remove_file(&path).unwrap();
+            assert!(is_elsewhere(&caller, &service).is_err(), "{link}");
+            write(&path, "").unwrap();
+            assert!(is_elsewhere(&caller, &service).unwrap(), "{link}");
+            remove_file(&path).unwrap();
+            hard_link(service.join(link), &path).unwrap();
+        }
+        assert!(!is_elsewhere(&caller, &service).unwrap());
+    }
+
+    #[test]
+    fn a_caller_without_a_process_id_here_is_refused() {
+        let error = Caller::verify(0, "/", 0).err().unwrap();
+        assert_eq!(error.to_string(), ELSEWHERE);
     }
 }
