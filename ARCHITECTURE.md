@@ -197,9 +197,10 @@ and then `sock` and `kernel` less `slab_reclaimable`. In swap it is
 `memory.swap.current` less `swapcached`, because a page can be in RAM and in swap
 at once. Linux keeps the copy in swap when a job reads a page back, and it can keep
 a page in RAM after it wrote it to swap. Only the two page lists count the second
-kind. Cede reads the swap before and after and uses the lower figure, so a page that
-comes back in between does not count twice. An adopted job has no `own_bytes`,
-because its group is empty by then. `memory.peak` is the highest memory
+kind. Linux cannot show both files at one moment. So Cede reads the swap before and
+after and uses the lower figure. The sum can still be a little too high if a job swaps
+out and in at that moment. An adopted job has no `own_bytes`, because its group is
+empty by then. `memory.peak` is the highest memory
 charged to that group, including private memory, file cache, shared memory, and
 kernel memory. Cede saves those byte counts in the optional `peak` field of
 schema 3 receipts so older builds ignore the unknown field and earlier schema 3
@@ -707,7 +708,7 @@ never registers a job while the scope helper still waits for `GO`. When a job
 cancels, tears down, or exits, the worker or cancel thread sends `remove <id>`.
 The guard accepts only verified `cede-<id>.scope` paths under the user's slice
 tree and opens `cgroup.freeze`, `cgroup.kill`, `memory.current`,
-`memory.swap.current`, and `cpu.stat` once per scope. It skips a scope that already ended without logging an error. It never
+`memory.swap.current`, `memory.stat`, and `cpu.stat` once per scope. It skips a scope that already ended without logging an error. It never
 touches agent sessions, virtual machines that Cede did not start, or anything
 else outside those scopes. When
 a job is added and should not be paused, the guard writes `0` to `cgroup.freeze`
