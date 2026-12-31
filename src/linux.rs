@@ -9,6 +9,7 @@ mod process;
 mod runtime;
 pub mod scope;
 pub mod service;
+pub mod starter;
 mod usage;
 pub mod wait;
 mod work_group;

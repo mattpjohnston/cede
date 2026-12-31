@@ -3,7 +3,8 @@
 //! The service collects the exit of this parent as it would the command's own. If
 //! the service has gone by then, the file written here still says how it ended.
 use super::{
-    caller::Settings, keep_output::Copies, process::signal_ignored, scope::write_oom_score_adj,
+    caller::CallerEnv, keep_output::Copies, process::signal_ignored, scope::write_oom_score_adj,
+    starter,
 };
 use crate::{output, receipt::Outcome};
 use anyhow::Result;
@@ -97,7 +98,7 @@ fn write_exit(path: &Path, outcome: &Outcome) -> Result<()> {
 /// command ends. Then record how, and end the same way.
 pub fn run_as_parent(
     mut command: Command,
-    settings: Option<&Settings>,
+    env: CallerEnv,
     exit_file: &Path,
     keep_output: Option<(u32, u64)>,
     oom_score_before: Option<i32>,
@@ -124,12 +125,7 @@ pub fn run_as_parent(
         .map(|client| Copies::start(&mut command, &output_file, client))
         .transpose()
         .map_err(|error| io::Error::other(format!("Cede cannot save the output. {error}")))?;
-    let mut spawn = || command.spawn();
-    let child = match settings {
-        Some(settings) => settings.during(spawn),
-        None => spawn(),
-    };
-    let mut child = child.inspect_err(|_| {
+    let mut child = starter::spawn(command, env).inspect_err(|_| {
         // Nothing ran, so there is no output to keep.
         if copies.is_some() {
             let _ = fs::remove_file(&output_file);
@@ -143,8 +139,6 @@ pub fn run_as_parent(
             }
         }
     }
-    // Frees the copy of the caller's environment, and this end of the output pipes.
-    drop(command);
     let_go_of_caller();
     // When memory runs out, Linux should end the command first.
     if let Some(score) = oom_score_before {

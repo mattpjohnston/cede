@@ -289,11 +289,11 @@ service's own. For a new scope, Cede passes the file to the helper inside the
 scope, not to `systemd-run`. Cede never puts the environment in a receipt, a
 log or an error.
 
-The same file holds the client's umask, nice value and soft resource limits, the ones
-from `ulimit`. The helper takes them on to start the command. Then it takes its own
-umask and limits back, because it still has to save the output and the exit. It could
-not raise a hard limit again, so the command keeps the hard limits of the service. It
-also gets no higher priority or limit than the service can give.
+The same file holds the client's umask, nice value and `ulimit` limits. The parent
+process of a job does not take them on, because a low limit could stop it from saving
+the output or the exit. It starts `cede __start`, which takes them on and then becomes
+the command. If the service may not give a high limit or priority, the command gets the
+highest that it may give.
 
 There is one addition. If `/tmp` is a `tmpfs`, `/var/tmp` is writable and not a
 `tmpfs`, and the caller set no `TMPDIR`, the job gets `TMPDIR=/var/tmp`. Files
@@ -381,8 +381,8 @@ once the job ID is known, and closes the connection if the job has started or no
 final answer comes in a few seconds. If nothing reads stderr, the main thread
 can be stuck, so the Ctrl-C thread ends the client.
 
-The service accepts only run protocol version 9 and control protocol version 6.
-Run version 9 carries a 1 byte flags field after the version byte. Bit 0
+The service accepts only run protocol version 10 and control protocol version 6.
+Run version 10 carries a 1 byte flags field after the version byte. Bit 0
 selects `--stop-on-disconnect`, and the service refuses unknown flag bits. Any
 other version receives a version mismatch error from either endpoint.
 

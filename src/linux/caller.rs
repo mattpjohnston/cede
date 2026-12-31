@@ -9,6 +9,7 @@ use rustix::{
         Access, FsWord, MemfdFlags, Mode, SealFlags, access, fcntl_add_seals, fcntl_get_seals,
         memfd_create, statfs,
     },
+    io::Errno,
     process::{
         Resource, Rlimit, getpid, getpriority_process, getrlimit, setpriority_process, setrlimit,
         umask,
@@ -135,8 +136,8 @@ const LIMITS: [Resource; 16] = [
 pub struct Settings {
     umask: u32,
     nice: i32,
-    /// The soft value of each of `LIMITS`. `None` is no limit.
-    limits: [Option<u64>; LIMITS.len()],
+    /// The soft and the hard value of each of `LIMITS`. `None` is no limit.
+    limits: [(Option<u64>, Option<u64>); LIMITS.len()],
 }
 
 impl Settings {
@@ -147,32 +148,28 @@ impl Settings {
         Ok(Self {
             umask: mask.bits(),
             nice: getpriority_process(None)?,
-            limits: LIMITS.map(|which| getrlimit(which).current),
+            limits: LIMITS.map(|which| {
+                let limit = getrlimit(which);
+                (limit.current, limit.maximum)
+            }),
         })
     }
 
-    /// Start a command with these settings, then take the old ones back. The parent of a
-    /// job still has files to write. It could never raise a hard limit again, so only the
-    /// soft ones change. It cannot take its old nice value back either, but needs little
-    /// processor time.
-    pub fn during<T>(&self, start: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-        if self.nice > getpriority_process(None)? {
-            setpriority_process(None, self.nice)?;
+    /// Give this process these settings, as far as the service may.
+    pub fn apply(&self) -> io::Result<()> {
+        umask(Mode::from_bits_truncate(self.umask));
+        match setpriority_process(None, self.nice) {
+            // Most users may not raise a priority again.
+            Err(Errno::ACCESS | Errno::PERM) => {}
+            result => result?,
         }
-        let own = LIMITS.map(getrlimit);
-        for ((which, soft), own) in LIMITS.into_iter().zip(self.limits).zip(&own) {
-            // A soft limit cannot be above the hard one.
-            let current = [soft, own.maximum].into_iter().flatten().min();
-            let maximum = own.maximum;
+        for (which, (soft, hard)) in LIMITS.into_iter().zip(self.limits) {
+            let own = getrlimit(which).maximum;
+            let up_to_own = |limit| [limit, own].into_iter().flatten().min();
+            let (current, maximum) = (up_to_own(soft), up_to_own(hard));
             setrlimit(which, Rlimit { current, maximum })?;
         }
-        let mask = umask(Mode::from_bits_truncate(self.umask));
-        let started = start();
-        umask(mask);
-        for (which, own) in LIMITS.into_iter().zip(own) {
-            setrlimit(which, own)?;
-        }
-        started
+        Ok(())
     }
 }
 

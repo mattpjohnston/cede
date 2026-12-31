@@ -324,20 +324,21 @@ grep -Fx 'tool-error' tool-err >/dev/null
 rc=0
 caller_scope -- env -i "${caller_env[@]}" "$bin" run --service --need-mib 1 -- ./missing-command 2>env-fail-err || rc=$?
 test "$rc" = 1
+grep -Fx 'cede: Cede could not launch the command. No such file or directory (os error 2)' env-fail-err >/dev/null
 if grep -rF "$secret" cede owner.log env-err tool-err env-fail-err; then exit 1; fi
 echo 'PASS: the command used the caller environment, directory and streams without recording them'
 
-# The command also gets the caller's umask, nice value and soft limits. The parent of the
-# job must not keep them, because it still has to save more than 64 KiB of output here.
+# The command also gets the caller's umask, nice value and limits. They must not reach the
+# parent of the job. It needs more memory and files, and saves more than 64 KiB here.
 cat >show-settings <<'EOF'
-umask; nice; ulimit -Sa; head -c 100000 /dev/zero | tr '\0' x
+umask; nice; ulimit -Sa; ulimit -Ha; head -c 100000 /dev/zero | tr '\0' x
 EOF
-with_settings() { (umask 0027; ulimit -Sn 777; ulimit -Sc 0; ulimit -Sf 64; exec nice -n 3 "$@"); }
+with_settings() { (umask 0027; ulimit -n 16; ulimit -c 0; ulimit -f 64; ulimit -v 98304; exec nice -n 3 "$@"); }
 with_settings bash show-settings | cat >settings-expected
 with_settings "$bin" run --service --need-mib 1 --keep-output -- bash show-settings 2>settings-err | cat >settings-actual
 cmp settings-expected settings-actual || diff <(head -c 2000 settings-expected) <(head -c 2000 settings-actual)
 "$bin" output "$(sed -n 's/^cede: receipt //p' settings-err)" | cmp - settings-expected
-echo 'PASS: the command used the umask, nice value and soft limits of the caller'
+echo 'PASS: the command used the umask, nice value and limits of the caller'
 
 # A caller with a tighter limit of its own must not escape it.
 rc=0
@@ -443,10 +444,10 @@ read_end, write_end = os.pipe()
 submit(connect(), own_cgroup(), own_start(), streams + [read_end], "sealed")
 submit(connect(), own_cgroup(), own_start(), streams + [unsealed_env()], "sealed")
 # Older run protocol versions and unknown flags are refused clearly.
-for old_version in (2, 4, 7, 8):
+for old_version in (2, 4, 7, 8, 9):
     submit(connect(), own_cgroup(), own_start(), streams, f"version {old_version}", version=old_version)
-    submit(connect(), own_cgroup(), own_start(), streams, "run version 9", version=old_version)
-submit(connect(), own_cgroup(), own_start(), streams + [env], "unsupported flags", version=9, flags=1 << 7)
+    submit(connect(), own_cgroup(), own_start(), streams, "run version 10", version=old_version)
+submit(connect(), own_cgroup(), own_start(), streams + [env], "unsupported flags", flags=1 << 7)
 PYEOF
 test ! -e unexpected
 echo 'PASS: refused callers that were bounded elsewhere, exited, moved or sent no environment'
