@@ -38,9 +38,9 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
   client that has another namespace or root directory, more seccomp filters, or
   `no_new_privs` when the service has none. It also refuses a client that it cannot
   check, such as one in a shell that `newgrp` started. This is no isolation. If you
-  give the service `no_new_privs`, it can no longer notice a client that only Landlock
-  restricts. A sandbox that can reach your systemd user bus can start programs outside
-  it without Cede.
+  give the service `no_new_privs` or a seccomp filter of its own, it can miss a client
+  that Landlock or another filter restricts. A sandbox that can reach your systemd user
+  bus can start programs outside it without Cede.
 - Safe failure and PID reuse. On Linux, the service opens a `pidfd` and records
   `/proc/<pid>/stat` start time at launch so stale cancellation requests cannot
   signal a reused process ID. Cancellation reports `cancel_pending` until the
