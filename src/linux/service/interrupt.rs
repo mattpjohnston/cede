@@ -1,9 +1,6 @@
 //! Ctrl-C in a client whose job belongs to the service. If the job stops with its client,
 //! `SIGTERM` works the same way, because `timeout` and agents send that.
-use super::{
-    CTRL_C_TIMEOUT, ControlReply, ControlRequest, Submitted, read_owner_token,
-    send_control_optional,
-};
+use super::{ControlReply, ControlRequest, Submitted, read_owner_token, send_control_optional};
 use crate::{
     linux::process::signal_ignored,
     receipt::{Outcome, read_receipt_file_if_present, receipt_path},
@@ -38,6 +35,11 @@ use uuid::Uuid;
 /// How long the service may take to stop a job. It kills what is left after 2 seconds,
 /// but a busy disk can hold up the receipt.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Signals this close together are one request to stop. `timeout` sends two, one to its
+/// child and one to its whole group, and npm passes on a Ctrl-C that the terminal has
+/// already sent to every program.
+const ONE_REQUEST: Duration = Duration::from_secs(1);
 
 /// End from the signal itself. A shell shows 130 for Ctrl-C, and a loop in it then
 /// stops too, as it does for any other command.
@@ -134,8 +136,20 @@ pub fn watch(state: PathBuf, client: Arc<OwnedFd>, stops_job: bool) -> io::Resul
     }
     let (mut wake, waker) = UnixStream::pair()?;
     let first = Arc::clone(&ctrl_c.signal);
+    let next_ends_client = Arc::new(AtomicBool::new(false));
+    let later = Arc::clone(&next_ends_client);
     thread::Builder::new().spawn(move || {
         if wake.read_exact(&mut [0]).is_ok() {
+            // On its own thread, because this one is about to wait.
+            let over = Arc::clone(&later);
+            let timer = thread::Builder::new().spawn(move || {
+                thread::sleep(limit("CEDE_TEST_ONE_REQUEST_MS", ONE_REQUEST));
+                over.store(true, Ordering::SeqCst);
+            });
+            if timer.is_err() {
+                // Without a timer, the next signal must work, however soon it comes.
+                later.store(true, Ordering::SeqCst);
+            }
             if stops_job {
                 stop_job(&client, &events);
             } else {
@@ -145,9 +159,9 @@ pub fn watch(state: PathBuf, client: Arc<OwnedFd>, stops_job: bool) -> io::Resul
         }
     })?;
     for signal in signals {
-        // One signal runs these in order. The first ends the client on a second
-        // signal, and the thread must not wake before the flags are set.
-        flag::register_conditional_default(signal, Arc::clone(&ctrl_c.pressed))?;
+        // One signal runs these in order. The thread must not wake before the flags are
+        // set.
+        flag::register_conditional_default(signal, Arc::clone(&next_ends_client))?;
         let number = usize::try_from(signal).map_err(io::Error::other)?;
         flag::register_usize(signal, Arc::clone(&ctrl_c.signal), number)?;
         flag::register(signal, Arc::clone(&ctrl_c.pressed))?;
@@ -165,7 +179,7 @@ fn stop_job(client: &OwnedFd, events: &Receiver<Event>) {
         return;
     }
     let _ = shutdown(client, Shutdown::Write);
-    let timeout = Timespec::try_from(limit(STOP_TIMEOUT)).ok();
+    let timeout = Timespec::try_from(limit(ANSWER_LIMIT, STOP_TIMEOUT)).ok();
     // The service closes its side once it has answered.
     while poll(
         &mut [PollFd::new(client, PollFlags::empty())],
@@ -180,8 +194,9 @@ fn disconnect(state: &Path, client: &OwnedFd, events: &Receiver<Event>) {
     if !matches!(events.recv(), Ok(Event::SendEnded)) {
         return;
     }
-    let deadline = Instant::now() + limit(CTRL_C_TIMEOUT);
-    let answer_follows = match events.recv_timeout(limit(CTRL_C_TIMEOUT)) {
+    let limit = ctrl_c_timeout();
+    let deadline = Instant::now() + limit;
+    let answer_follows = match events.recv_timeout(limit) {
         Ok(Event::Id(id)) => leave_queue(state, id),
         _ => false,
     };
@@ -191,12 +206,22 @@ fn disconnect(state: &Path, client: &OwnedFd, events: &Receiver<Event>) {
     let _ = shutdown(client, Shutdown::Both);
 }
 
-fn limit(usual: Duration) -> Duration {
-    #[cfg(debug_assertions)]
-    if let Ok(ms) = std::env::var("CEDE_TEST_CTRL_C_MS") {
-        return Duration::from_millis(ms.parse().expect("CEDE_TEST_CTRL_C_MS is a number"));
-    }
-    usual
+/// Nobody should wait long after pressing Ctrl-C. The service still acts on a request that
+/// it has received.
+pub fn ctrl_c_timeout() -> Duration {
+    limit(ANSWER_LIMIT, Duration::from_secs(3))
+}
+
+/// How long the service has to answer after a signal, in a test.
+const ANSWER_LIMIT: &str = "CEDE_TEST_CTRL_C_MS";
+
+/// A debug build takes this time from a variable, so that no test depends on how fast the
+/// machine is.
+fn limit(variable: &str, usual: Duration) -> Duration {
+    let set = cfg!(debug_assertions).then(|| std::env::var(variable).ok());
+    set.flatten().map_or(usual, |ms| {
+        Duration::from_millis(ms.parse().expect("the variable is a number"))
+    })
 }
 
 /// Take the job out of the queue. True if the service will now send the reader a

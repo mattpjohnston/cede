@@ -389,7 +389,9 @@ ended the wait, the client ends from SIGINT itself, so a shell loop stops too.
 The Ctrl-C thread prints nothing. It waits for the send to finish, sends `CancelWaiting`
 once the job ID is known, and closes the connection if the job has started or no
 final answer comes in a few seconds. If nothing reads stderr, the main thread
-can be stuck, so the Ctrl-C thread ends the client.
+can be stuck, so the Ctrl-C thread ends the client. Signals within one second are one
+request to stop, because `timeout` sends two and npm passes on a Ctrl-C that the terminal
+has already sent to every program. A later one ends the client at once.
 
 With `--stop-on-disconnect`, that thread handles `SIGTERM` too, and closes only the
 sending half of the connection. The service takes that for a lost client and stops

@@ -162,7 +162,8 @@ IDs.
   from the queue. Ctrl-C during `cede wait` ends only the waiting.
 - `130` or `143` with `--stop-on-disconnect`: Ctrl-C or `SIGTERM` ended the job, or
   Cede says that nothing started. If Cede says that the job may still run, or if you
-  sent a second signal, the client left before the job had ended.
+  sent another signal a second or more after the first, the client left before the job
+  had ended.
 - Child exit code (`0` to `255`) or `128 + signal`: The command started and
   finished with that status or signal. `cede wait` exits with the same code as
   `cede run`. Retry with a higher `--limit-mib` only when `termination.cause` is `job_limit`.
@@ -342,7 +343,11 @@ Ctrl-C while a job waits removes it from the queue, because it never started.
 Without `--stop-on-disconnect`, a job that has started keeps running, and the
 client leaves without waiting for it. After Ctrl-C the client waits a few seconds
 for the service's answer. If none arrives, it says that the job may still run and
-how to check. A second Ctrl-C ends the client at once.
+how to check.
+
+Signals to the client that come within one second are one request, because `timeout`
+and npm can send theirs twice. Another one a second or more later ends the client at
+once.
 
 `cede wait <id>` waits until a service job has ended, then exits with the code
 that `cede run` uses for it. Use it from any terminal after a client has gone, or
