@@ -27,8 +27,8 @@ pub const RELAPSE_WINDOW_MS: u64 = 10_000;
 /// may never end. The next one does so only after as long again.
 pub const TURN_MS: u64 = 120_000;
 pub const MIN_STOP_BYTES: u64 = 64 * 1024 * 1024;
-/// A job that uses less than this share of one processor is idle.
-pub const IDLE_PCT: u8 = 2;
+/// A job that uses less processor time than this in 5 s is idle. It is 2% of one processor.
+pub const IDLE_US: u64 = 100_000;
 pub const MAX_RESTARTS_PER_MIN: usize = 5;
 pub const RESTART_WINDOW_MS: u64 = 60_000;
 
@@ -558,19 +558,26 @@ impl GuardState {
     }
 
     /// Find out which running jobs are idle. A job that waits for its memory to come back uses
-    /// little processor time too, so this looks only at whole 5 s without such a stall.
+    /// little processor time too, so one becomes idle only after 5 s without such a stall. It
+    /// works again as soon as it has used more than an idle job does.
     fn watch_idle(&mut self, now_ms: u64, calm: bool, ops: &mut impl GuardOps) {
+        let over = |(ms, _): (u64, u64)| now_ms.saturating_sub(ms) >= LONG_WINDOW_MS;
         for job in self.jobs.iter_mut().filter(|j| !j.paused) {
-            let since = job.used.filter(|_| calm);
-            let span_ms = since.map_or(0, |(ms, _)| now_ms.saturating_sub(ms));
-            if since.is_some() && span_ms < LONG_WINDOW_MS {
-                continue;
+            if !job.idle {
+                job.used = job.used.filter(|_| calm);
+                if !calm || job.used.is_some_and(|since| !over(since)) {
+                    continue;
+                }
             }
-            let used = calm.then(|| ops.processor_us(job.id)).flatten();
-            if let (Some((_, before)), Some(now)) = (since, used) {
-                job.idle = stall_pct(now.saturating_sub(before), span_ms) < IDLE_PCT;
+            let used = ops.processor_us(job.id).map(|us| (now_ms, us));
+            if let (Some(since), Some(now)) = (job.used, used) {
+                let little = now.1.saturating_sub(since.1) < IDLE_US;
+                if little && !over(since) {
+                    continue;
+                }
+                job.idle = little;
             }
-            job.used = used.map(|us| (now_ms, us));
+            job.used = used;
         }
     }
 
@@ -927,9 +934,13 @@ impl GuardState {
             MemoryLevel::AboveReserve => LONG_WINDOW_MS,
         };
         if !late && since(self.last_step_ms) >= window_ms {
-            let from = self.last_half(ops);
-            if self.pause_running(from, false, now_ms, stop_high, ops, out) {
-                return false;
+            let first = self.jobs.iter().position(GuardJob::works);
+            let others = first.map_or(self.jobs.len(), |pos| pos + 1);
+            // One that has just ended cannot be paused. Then it is the turn of those before it.
+            for from in (others..=self.last_half(others, ops)).rev() {
+                if self.pause_running(from, false, now_ms, stop_high, ops, out) {
+                    return false;
+                }
             }
         }
         let ran_on = since(self.last_step_ms).min(since(self.last_thaw_ms));
@@ -944,26 +955,18 @@ impl GuardState {
     }
 
     /// Where the last jobs in line begin that hold up to half of the memory of all jobs that
-    /// work. It is at least one job, but never the first one that works. Without a second one,
-    /// this is the end of the line.
-    fn last_half(&self, ops: &mut impl GuardOps) -> usize {
-        let works = |(_, job): &(usize, &GuardJob)| job.works();
+    /// work. It is at least one of those from `others` on, which is behind the first one that
+    /// works. If none of them works, this is the end of the line.
+    fn last_half(&self, others: usize, ops: &mut impl GuardOps) -> usize {
         let mut bytes = |job: &GuardJob| {
             let swapped = ops.swapped_bytes(job.id);
             ops.memory_bytes(job.id).saturating_add(swapped)
         };
-        let (mut first, mut all) = (None, 0u64);
-        for (pos, job) in self.jobs.iter().enumerate().filter(works) {
-            first.get_or_insert(pos);
-            all = all.saturating_add(bytes(job));
-        }
+        let works = |(_, job): &(usize, &GuardJob)| job.works();
+        let working = || self.jobs.iter().enumerate().filter(works);
+        let all = working().fold(0u64, |sum, (_, job)| sum.saturating_add(bytes(job)));
         let (mut from, mut held) = (self.jobs.len(), 0u64);
-        let others = self
-            .jobs
-            .iter()
-            .enumerate()
-            .skip(first.map_or(0, |pos| pos + 1));
-        for (pos, job) in others.rev().filter(works) {
+        for (pos, job) in working().rev().take_while(|(pos, _)| *pos >= others) {
             held = held.saturating_add(bytes(job));
             if from < self.jobs.len() && held > all / 2 {
                 break;
@@ -1593,6 +1596,55 @@ mod tests {
     }
 
     #[test]
+    fn a_job_that_was_idle_counts_again_as_soon_as_it_works() {
+        let (high, calm) = (StallReading::steady(25), StallReading::steady(0));
+        let start = |idle| {
+            let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+            for id in [J1, J2] {
+                g.add_job(id, None, JobKind::Ordinary, &mut ops);
+                ops.swapped.insert(id, 1);
+            }
+            ops.idle.insert(idle);
+            assert_eq!(run_ticks(&mut g, &mut ops, 1_000, 6_000, calm), vec![]);
+            (g, ops)
+        };
+        // J2 starts to work and the PC stalls. It is the last in line, so it pauses first.
+        let (mut g, mut ops) = start(J2);
+        ops.idle.clear();
+        let short = StallReading::Pct {
+            short: 25,
+            long: 10,
+        };
+        assert_eq!(
+            run_ticks(&mut g, &mut ops, 6_100, 10_000, short),
+            vec![(6_100, GuardAction::Pause(J2))]
+        );
+        // J1 starts to work after a pause. There is no room for J2 beside it.
+        let (mut g, mut ops) = start(J1);
+        assert_eq!(tick_low(&mut g, 6_100, high, &mut ops).len(), 2);
+        ops.idle.clear();
+        assert_eq!(
+            run_ticks(&mut g, &mut ops, 6_200, 60_000, calm),
+            vec![(9_200, GuardAction::Resume(J1))]
+        );
+    }
+
+    #[test]
+    fn a_job_that_has_just_ended_leaves_its_turn_to_the_one_before_it() {
+        let (mut g, mut ops) = (GuardState::default(), FakeOps::default());
+        for id in [J1, J2, J3] {
+            g.add_job(id, None, JobKind::Ordinary, &mut ops);
+        }
+        // J3 is gone, but the guard has not heard of it yet.
+        ops.mem.extend([(J1, 100), (J2, 150)]);
+        ops.fail_freeze.insert(J3);
+        assert_eq!(
+            tick_low(&mut g, 1_000, StallReading::steady(25), &mut ops),
+            vec![GuardAction::Pause(J2)]
+        );
+    }
+
+    #[test]
     fn a_job_paused_for_two_minutes_gets_its_turn_at_the_front() {
         let (high, calm) = (StallReading::steady(25), StallReading::steady(0));
         // J1 never ends, and there is never room for a second job.
@@ -2104,6 +2156,10 @@ mod tests {
         /// Jobs that were idle for 5 s without a stall, and since when each one runs like that.
         idle: BTreeSet<JobId>,
         calm_from: BTreeMap<JobId, u64>,
+        /// Since when each paused job waits, and when one last had its turn at the front.
+        waits_from: BTreeMap<JobId, u64>,
+        last_turn: u64,
+        turns: usize,
         /// Time and level of each memory reading.
         memory: Vec<(u64, MemoryLevel)>,
         /// The PC itself is short of memory.
@@ -2118,9 +2174,10 @@ mod tests {
             now_ms: u64,
             g: &mut GuardState,
             ops: &mut FakeOps,
+            churn: u64,
             next: &mut impl FnMut() -> u64,
         ) {
-            let op = next() % 100;
+            let op = next() % churn;
             if op < 8 && ops.mem.len() < 8 {
                 self.jobs_so_far += 1;
                 let id = JobId(self.jobs_so_far);
@@ -2133,9 +2190,7 @@ mod tests {
                 };
                 ops.mem
                     .insert(id, if next().is_multiple_of(2) { BIG } else { SMALL });
-                if next().is_multiple_of(3) {
-                    ops.idle.insert(id);
-                }
+                ops.swapped.insert(id, (next() % 100) << 20);
                 let same =
                     |j: &JobId| parent.is_some() && [Some(*j), self.meta[j].0].contains(&parent);
                 let place = self.line.iter().rposition(same);
@@ -2144,6 +2199,7 @@ mod tests {
                 self.meta.insert(id, (parent, kind));
                 if let Some(GuardAction::Pause(p)) = g.add_job(id, parent, kind, ops) {
                     self.paused.insert(p);
+                    self.waits_from.insert(p, now_ms - TICK_MS);
                     self.high_since = None;
                     if kind != JobKind::Vm {
                         self.last_step = Some(now_ms - TICK_MS);
@@ -2161,6 +2217,13 @@ mod tests {
                 if self.paused.is_empty() {
                     self.clear_timers();
                 }
+            } else if op < 15 && !ops.mem.is_empty() {
+                let id = pick_job(&ops.mem, next());
+                if !ops.idle.remove(&id) {
+                    ops.idle.insert(id);
+                }
+            } else if op < 17 {
+                ops.room = (next() % 150) << 20;
             }
         }
 
@@ -2186,7 +2249,7 @@ mod tests {
 
         /// The jobs that pause now are the last ones in line that work. They hold up to half of
         /// the memory or are only one. The first one pauses after it ran on for longer, and the
-        /// idle ones together with it. No job here waits long enough for a turn at the front.
+        /// idle ones together with it.
         fn check_pauses(&self, actions: &[GuardAction], now_ms: u64, ops: &FakeOps) {
             let runs = |id: &JobId| !self.is_vm(*id) && !self.paused.contains(id);
             let running: Vec<JobId> = self.line.iter().copied().filter(runs).collect();
@@ -2198,7 +2261,8 @@ mod tests {
             });
             let pauses: Vec<JobId> = pauses.collect();
             let since = |step: Option<u64>| step.map_or(u64::MAX, |t| now_ms - t);
-            let held = |ids: &[JobId]| ids.iter().map(|id| ops.mem[id]).sum::<u64>();
+            let bytes = |id: &JobId| ops.mem[id] + ops.swapped[id];
+            let held = |ids: &[JobId]| ids.iter().map(bytes).sum::<u64>();
             if pauses.is_empty() {
             } else if pauses.len() < running.len() {
                 assert!(working[1..].ends_with(&pauses), "{pauses:?} of {working:?}");
@@ -2212,6 +2276,38 @@ mod tests {
             }
         }
 
+        /// The first in line resumes if no other job works, and otherwise the first that fits. The
+        /// one that has waited longest has a turn every 2 minutes and moves to the front, behind
+        /// the jobs that it runs in.
+        fn check_resume(&mut self, id: JobId, now_ms: u64, ops: &FakeOps) {
+            let (waiting, running): (Vec<JobId>, Vec<JobId>) = (self.line.iter())
+                .filter(|&&id| !self.is_vm(id))
+                .partition(|&id| self.paused.contains(id));
+            let working = running.iter().filter(|&id| !self.idle.contains(id));
+            let working: Vec<u64> = working.map(|id| ops.swapped[id]).collect();
+            let longest = *waiting
+                .iter()
+                .min_by_key(|&id| self.waits_from[id])
+                .unwrap();
+            if working.is_empty() {
+                assert_eq!(id, waiting[0]);
+            } else if now_ms - self.last_turn.max(self.waits_from[&longest]) >= TURN_MS {
+                assert_eq!(id, longest);
+                self.last_turn = now_ms;
+                self.turns += 1;
+                let mut front = vec![id];
+                while let Some(outer) = self.meta[&front[0]].0.filter(|p| self.line.contains(p)) {
+                    front.insert(0, outer);
+                }
+                self.line.retain(|id| !front.contains(id));
+                self.line.splice(..0, front);
+            } else {
+                let needed: u64 = working.iter().sum();
+                let fits = |id: &&JobId| needed + ops.swapped[id] <= ops.room;
+                assert_eq!(Some(&id), waiting.iter().find(fits));
+            }
+        }
+
         /// Every job except the virtual machines is paused.
         fn others_paused(&self) -> bool {
             let mut others = self.meta.keys().filter(|&&id| !self.is_vm(id));
@@ -2219,14 +2315,18 @@ mod tests {
         }
 
         fn step_input(&mut self, now_ms: u64, short: u8, pause_pct: u8, ops: &FakeOps) {
+            let calm = short.max(pause_pct) < RESUME_BELOW_PCT;
             for id in self.line.iter().filter(|id| !self.paused.contains(id)) {
-                let from = self.calm_from.entry(*id).or_insert(now_ms);
-                if short.max(pause_pct) >= RESUME_BELOW_PCT {
+                let (was_idle, idle) = (self.idle.contains(id), ops.idle.contains(id));
+                if !calm && !was_idle {
                     self.calm_from.remove(id);
-                } else if now_ms - *from >= LONG_WINDOW_MS {
-                    *from = now_ms;
+                    continue;
+                }
+                let from = *self.calm_from.entry(*id).or_insert(now_ms);
+                if now_ms - from >= LONG_WINDOW_MS || was_idle && !idle && now_ms > from {
+                    self.calm_from.insert(*id, now_ms);
                     self.idle.remove(id);
-                    self.idle.extend(ops.idle.get(id));
+                    self.idle.extend(idle.then_some(*id));
                 }
             }
             let pause_high = pause_pct >= PAUSE_PCT;
@@ -2285,6 +2385,7 @@ mod tests {
                         self.last_step = Some(now_ms);
                     }
                     assert!(self.paused.insert(id));
+                    self.waits_from.insert(id, now_ms);
                     self.calm_from.remove(&id);
                     self.high_since = stop_high.then_some(now_ms);
                     self.calm_last_thaw = None;
@@ -2303,7 +2404,10 @@ mod tests {
                 }
                 GuardAction::Resume(id) => {
                     assert!(!pause_high && short < PAUSE_PCT);
-                    assert!(self.is_vm(id) || !self.paused.iter().any(|&p| self.is_vm(p)));
+                    if !self.is_vm(id) {
+                        assert!(!self.paused.iter().any(|&p| self.is_vm(p)));
+                        self.check_resume(id, now_ms, ops);
+                    }
                     assert!(self.paused.remove(&id));
                     self.last_resume = Some(now_ms);
                     let resume_pct = short.max(pause_pct);
@@ -2333,7 +2437,8 @@ mod tests {
         }
     }
 
-    fn run_random_trial(seed: &mut u64) {
+    /// Returns how many jobs had a turn at the front.
+    fn run_random_trial(seed: &mut u64, ticks: u32, churn: u64) -> usize {
         let mut next = || {
             *seed ^= *seed << 13;
             *seed ^= *seed >> 7;
@@ -2348,11 +2453,11 @@ mod tests {
         let (mut now_ms, mut regime, mut streak) = (0, 0, 0);
         let (mut memory, mut jobs_like_pc) = (MemoryLevel::Low, true);
 
-        for _ in 0..600 {
+        for _ in 0..ticks {
             now_ms += TICK_MS;
-            m.change_jobs(now_ms, &mut g, &mut ops, &mut next);
+            m.change_jobs(now_ms, &mut g, &mut ops, churn, &mut next);
             if streak == 0 {
-                (regime, streak) = (next() % 5, 1 + next() % 50);
+                (regime, streak) = (next() % 5, 1 + next() % (churn / 2));
                 jobs_like_pc = next().is_multiple_of(2);
                 memory = if next().is_multiple_of(2) {
                     MemoryLevel::Low
@@ -2404,8 +2509,9 @@ mod tests {
                 m.check_action(action, now_ms, short, pause_pct, &mut ops);
             }
         }
-        // Up to 8 paused jobs must all resume within 18 s under calm (< 5%),
+        // Up to 8 paused jobs that fit must all resume within 18 s under calm (< 5%),
         // even at maximum relapse backoff (12 s + 2 s + 2 s + 2 s = 18 s).
+        ops.room = u64::MAX;
         let calm_mem = if next().is_multiple_of(2) {
             MemoryLevel::Low
         } else {
@@ -2421,6 +2527,7 @@ mod tests {
             }
         }
         assert!(m.paused.is_empty() && !g.any_paused());
+        m.turns
     }
 
     #[test]
@@ -2828,8 +2935,13 @@ mod tests {
     fn random_sequence_invariants() {
         let mut seed = 0x5EED_CAFE_BABE_1234;
         for _ in 0..40 {
-            run_random_trial(&mut seed);
+            run_random_trial(&mut seed, 600, 100);
         }
+        // Here jobs stay for minutes, so some wait long enough for a turn at the front.
+        let turns: usize = (0..20)
+            .map(|_| run_random_trial(&mut seed, 10_000, 1_000))
+            .sum();
+        assert!(turns > 20, "only {turns} turns");
     }
 
     #[test]

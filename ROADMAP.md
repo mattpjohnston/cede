@@ -39,7 +39,7 @@ Cede needs three ideas:
   processes: a job, an agent session or a virtual machine.
 - The **budget** covers the whole computer. It counts every group, files held in
   memory and the memory that compressed swap really uses.
-- The **guard** watches for a stall and acts within about a second.
+- The **guard** watches for a stall and acts within seconds.
 
 Build these parts in order:
 

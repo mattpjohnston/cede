@@ -478,7 +478,9 @@ much the PC and Cede's jobs stall on memory, and how much is available. It pause
 newest service jobs at 20% memory stall, and more of them while the stall goes on, so
 the oldest job gets on with its work for as long as possible. The stall is measured over
 1 s when `MemAvailable` is below the 15% host reserve or unreadable, and over 5 s when
-`MemAvailable` is at or above that reserve. In the second case a stall counts only as far as the jobs feel
+`MemAvailable` is at or above that reserve. The last job that works is paused only when the
+stall over 5 s is at 20% too, and not within 5 s of the last pause or resume. With memory
+above the reserve, a stall counts only as far as the jobs feel
 it too, so a program that waits at its own memory limit does not pause them. The same
 goes for the memory pressure that holds new work. While jobs are paused, Cede holds new
 starts until they resume and notifies waiting clients on stderr while keeping command

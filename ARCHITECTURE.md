@@ -697,8 +697,8 @@ work group around the jobs, and `MemTotal` and `MemAvailable` from an already op
 `/proc/meminfo` cannot be opened, read, or parsed, the guard treats memory as below
 reserve so protection never weakens. If the gap since the previous sample is more
 than 1.5 s, the guard computes the stall share over the whole gap and restarts
-the 1 s window for later normal ticks. A high late reading pauses all jobs at
-once, because the guard itself was held up. One late reading alone never stops
+the 1 s window for later normal ticks. A high late reading pauses all jobs but
+virtual machines at once, because the guard itself was held up. One late reading alone never stops
 a job, and a second high late reading in a row may stop one once 3 s have passed. A calm late reading starts
 the calm timer from now. After system sleep, the stall share over the gap is
 close to zero, so nothing is paused or stopped. A filling window stays distinct
@@ -743,10 +743,11 @@ thaw write succeeds.
 - Idle jobs: a job is idle when it uses less than 2% of one processor for 5 s. A development
   server that waits for a request is one, and so is a job that waits for another job it
   started. The guard only looks at time without a memory stall, because a job that waits for
-  its memory uses little processor time too. Other jobs do not wait for an idle one, and it
-  does not pause before them.
+  its memory uses little processor time too. The job works again as soon as it has used more
+  than that. Other jobs do not wait for an idle one, and it does not pause before them.
 - Which jobs pause: the last ones in line that hold up to half of the memory of all jobs
   that work, in RAM and swap. That is at least one job, but never the first one that works.
+  A job that has just ended leaves its turn to the one before it.
   If the stall is still there after another whole window, the guard pauses more jobs in the
   same way. The last job that works goes on until the stall over 5 s is at 20% too, and for
   at least 5 s after the last pause or resume, because no work gets done once it is paused.
