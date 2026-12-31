@@ -11,7 +11,7 @@ test. A plan does not imply platform support.
 | --- | --- | --- |
 | [M0. Foundations](https://github.com/mattpjohnston/cede/milestone/1) | Implemented on Linux | Tell which command ran when both attempts returned 75. |
 | [M1. Trust one workload](https://github.com/mattpjohnston/cede/milestone/2) | Implemented on Linux; quiet-machine sample pending in [#7](https://github.com/mattpjohnston/cede/issues/7) | Reconnect while the command runs. Inspect its limits and cancel the right workload. |
-| [M2. Share one machine](https://github.com/mattpjohnston/cede/milestone/3) | Memory reservations, a bounded wait queue, pressure and pause holds, and requests from any session implemented on Linux; the guard and the budget for the whole computer pending | Fill the memory with agents, a virtual machine and temporary files. The computer still responds. |
+| [M2. Share one machine](https://github.com/mattpjohnston/cede/milestone/3) | Reservations, the wait queue, holds, the guard, virtual machine jobs and the view of the whole computer implemented on Linux; the replay of a real freeze, one limit over all agent work, install commands, the last callers and learned memory needs pending | Fill the memory with agents, a virtual machine and temporary files. The computer still responds. |
 | [M3. Protect the desktop](https://github.com/mattpjohnston/cede/milestone/4) | Measurement script implemented; policy comparison pending | Compare completed work and interactive delay before and after a policy change. |
 | [M4. Retire agentjob](https://github.com/mattpjohnston/cede/milestone/8) | Planned in [#29](https://github.com/mattpjohnston/cede/issues/29) | Run the same jobs without `agentjob` and lose no function that someone still uses. |
 | [M5. Check native controls](https://github.com/mattpjohnston/cede/milestone/5) | Offline receipt scanning implemented; native enforcement pending | Test the limits Windows and macOS can enforce. |
@@ -52,39 +52,46 @@ Build these parts in order:
 3. **Count memory once** ([#40](https://github.com/mattpjohnston/cede/issues/40), [#41](https://github.com/mattpjohnston/cede/issues/41)). Done. Clean, inactive file cache no
    longer counts as used memory. Cede holds back only the part of a reservation
    that a running job has not used.
-4. **Stop the whole job** ([#46](https://github.com/mattpjohnston/cede/issues/46)). Cancelling a job stops every process it started. Its
+4. **Stop the whole job** ([#46](https://github.com/mattpjohnston/cede/issues/46)). Done. Cancelling a job stops every process it started. Its
    memory stays reserved until they have gone.
-5. **Guard the computer and budget all of it** ([#25](https://github.com/mattpjohnston/cede/issues/25)). This is the main part of M2. Build it
-   in this order:
-   - The guard pauses running jobs when the computer stalls. It stops one only if
-     pausing does not help and memory is short. A virtual machine started with `--vm` is paused last and
-     never stopped. The guard never pauses or stops an agent session. It shows which
-     sessions use the most.
-   - `status` shows every large group and what it holds, including work that
-     never came through Cede.
-   - A virtual machine asks Cede before it starts. Its memory stays counted until
-     it stops.
-   - One limit over all agent work acts as a backstop. The owner turns it on with
-     one command and can undo it. Agents keep temporary files on disk, not in
-     memory.
-   - Cede learns what each kind of job needs from past runs. A caller may still
-     state a figure. Group runs by a label from the caller, because receipts do not
-     contain command arguments. A wrong estimate must not weaken a limit.
-6. **Keep the service available** ([#27](https://github.com/mattpjohnston/cede/issues/27)). Start it at login. After a crash, find any
-   workload that survived and count what it uses before accepting new work.
-   Refuse work when that is unknown, and show the owner how to resolve it.
-   Never replay a command.
+5. **Guard the computer and budget all of it** ([#25](https://github.com/mattpjohnston/cede/issues/25)). This is the main part of M2.
+   - Done. The guard pauses running jobs when the computer stalls. It stops one only if
+     pausing does not help and memory is short. It only acts on jobs, so it never pauses
+     or stops an agent session that runs outside Cede.
+   - Done. `status` shows the largest groups and what they hold, including agent sessions
+     and other work that never came through Cede.
+   - Done. A virtual machine started with `cede run --service --vm` starts only if it
+     fits, and can queue with `--wait`. Its memory stays counted until it stops. The
+     guard pauses it last and never stops it. Cede also counts the full size of a QEMU
+     machine that the system libvirt runs.
+   - Done for jobs. If `/tmp` is in memory and the caller set no `TMPDIR`, a job gets
+     `TMPDIR=/var/tmp`. Cede cannot do that for an agent session.
+   - Next. Replay the freeze of 27 December in a virtual machine, and fix what it shows.
+   - Then. One limit over all agent work acts as a backstop. The owner turns it on with
+     one command and can undo it.
+   - Later. Cede learns what each kind of job needs from past runs
+     ([#128](https://github.com/mattpjohnston/cede/issues/128)). A recorder collects a week of real
+     jobs until 7 January 2027. A caller may still state a figure. Group runs by their
+     label, because receipts do not contain command arguments. A wrong estimate must not
+     weaken a limit.
+6. **Keep the service available** ([#27](https://github.com/mattpjohnston/cede/issues/27)). Done except for two
+   commands that install and remove the systemd user service without root. After a
+   crash, Cede finds any workload that survived and counts it before it accepts new
+   work. It refuses work when that is unknown, and shows the owner how to resolve it.
+   It never replays a command.
 7. **Accept more requests** ([#42](https://github.com/mattpjohnston/cede/issues/42)). Done. Running and waiting
    have separate bounds: 16 running by default (`--max-running`, 1 to 64) and up
    to 64 waiting.
 8. **Wait for capacity** ([#8](https://github.com/mattpjohnston/cede/issues/8), [#36](https://github.com/mattpjohnston/cede/issues/36)). Done. The queue, pressure holds, and pause control are implemented.
-9. **Name a pressure kill** ([#26](https://github.com/mattpjohnston/cede/issues/26)). Record it only when the host reports it, so an
+9. **Name a pressure kill** ([#26](https://github.com/mattpjohnston/cede/issues/26)). Done. Cede records it only when the host reports it, so an
    agent does not repeat the same command without a change.
 10. **Send existing work through Cede** ([#28](https://github.com/mattpjohnston/cede/issues/28)). The guard can only pause jobs that
-    Cede started, so move the local scripts soon after it. `bg-compute` is one of
-    them. Keep private scratch space on disk, thread caps, shared
-    compiler slots and the refusal to run without limits. Jobs get normal CPU and
-    disk priority ([#95](https://github.com/mattpjohnston/cede/issues/95)). Delete the old capacity checks once their callers have moved.
+    Cede started. `bg-compute` has sent its jobs to Cede since 28 December, and links now
+    send the heavy commands of agents ([#136](https://github.com/mattpjohnston/cede/issues/136)). A website test runner and the
+    scripts that start panels of agents are left. Keep private scratch space on disk,
+    shared compiler slots and the refusal to run without limits. Do not copy thread caps
+    or low priority. Jobs get normal CPU and disk priority
+    ([#95](https://github.com/mattpjohnston/cede/issues/95)). Delete the old capacity checks once their callers have moved.
 
 ### Wait for capacity
 

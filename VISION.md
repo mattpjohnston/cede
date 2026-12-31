@@ -32,13 +32,17 @@ responsiveness under bounded loads. It queues up to 64 waiting requests
 separately from running jobs, with a default bound of 16 running jobs set via
 `cede serve --max-running`. Any of your terminals or jobs can use the same queue.
 
-Cede cannot yet protect the computer from work that is never sent to it, such as
-an agent session or a virtual machine. That comes next. Cede will keep one budget
-for the whole computer and count everything that holds memory. A guard will pause
-jobs within seconds when the computer stalls, and stop one only if that is
-not enough. It will never pause or stop an agent session. Virtual machines will
-ask before they start. Measure interactive delay before and after each step. Test
-each operating system before promising protection there.
+Before Cede starts more work, it looks at the free memory of the whole computer, so
+everything that holds memory counts. A guard pauses Cede's jobs when the computer
+stalls, and stops one only if that is not enough and memory is short. It does not touch
+anything else, such as an agent session. Cede can also queue the start of a virtual
+machine.
+
+Cede cannot yet protect the computer from work that is never sent to it. If agent
+sessions alone fill the memory, it can only hold back new jobs and show what holds the
+memory. One limit over all agent work is planned as a backstop that the owner can turn
+on. Measure interactive delay before and after each step. Test each operating system
+before promising protection there.
 
 ## What belongs elsewhere
 
