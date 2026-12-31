@@ -31,21 +31,20 @@ pub(super) fn start(
 }
 
 fn run(lists: &mpsc::Receiver<PausedJobs>, memory_is_short: impl Fn(bool) -> bool) {
-    while let Ok(mut jobs) = lists.recv() {
+    let newest = |list| lists.try_iter().last().unwrap_or(list);
+    while let Ok(list) = lists.recv() {
+        let mut jobs = newest(list);
         let mut moving = false;
         while !jobs.is_empty() {
             moving = memory_is_short(moving);
             // The guard resumes a job a moment before the list says so. Linux knows at once.
-            let paused = jobs.iter().rposition(|job| moving && job.is_frozen());
-            if let Some(at) = paused
-                && !jobs[at].move_to_swap(STEP_BYTES)
-            {
-                // The rest of its memory cannot move.
-                jobs.remove(at);
-            }
-            let wait = paused.map_or(TICK, |_| Duration::ZERO);
+            // A job that has nothing to move costs about 0.3 ms.
+            let mut newest_first = jobs.iter().rev();
+            let moved =
+                moving && newest_first.any(|job| job.is_frozen() && job.move_to_swap(STEP_BYTES));
+            let wait = if moved { Duration::ZERO } else { TICK };
             match lists.recv_timeout(wait) {
-                Ok(list) => jobs = lists.try_iter().last().unwrap_or(list),
+                Ok(list) => jobs = newest(list),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -87,7 +86,7 @@ fn is_short(
 mod tests {
     use super::*;
     use std::{
-        sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+        sync::atomic::{AtomicU64, Ordering::SeqCst},
         time::Instant,
     };
 
@@ -120,13 +119,14 @@ mod tests {
         set("resumed", "cgroup.events", "populated 1\nfrozen 0\n");
         set("no-swap", "memory.swap.max", "0\n");
 
-        let short = Arc::new(AtomicBool::new(false));
-        let checks = Arc::new(AtomicU32::new(0));
+        // Of 100 units, the reserve is 15.
+        let available = Arc::new(AtomicU64::new(50));
+        let checks = Arc::new(AtomicU64::new(0));
         let lists = start({
-            let (short, checks) = (Arc::clone(&short), Arc::clone(&checks));
-            move |_| {
+            let (available, checks) = (Arc::clone(&available), Arc::clone(&checks));
+            move |moving| {
                 checks.fetch_add(1, SeqCst);
-                short.load(SeqCst)
+                is_short(moving, (available.load(SeqCst), 100, 15), (100, 100))
             }
         });
         let two_more_checks = || {
@@ -137,27 +137,36 @@ mod tests {
         two_more_checks();
         assert_eq!(moved("second"), "", "moved while enough memory was left");
 
-        short.store(true, SeqCst);
+        available.store(10, SeqCst);
         wait_for("the second job", || {
             moved("second") == "16777216 swappiness=max"
         });
         for other in ["first", "resumed", "no-swap"] {
             assert_eq!(moved(other), "", "{other}");
         }
+        available.store(20, SeqCst);
+        two_more_checks();
+        set("second", "memory.reclaim", "");
+        wait_for("a quarter to be available", || !moved("second").is_empty());
 
-        // The second job resumes before a new list arrives.
-        set("second", "cgroup.events", "populated 1\nfrozen 0\n");
+        // The second job may not swap for a while, and then resumes. No new list arrives.
+        set("second", "memory.swap.max", "0\n");
         wait_for("the first job", || !moved("first").is_empty());
+        two_more_checks();
+        set("second", "memory.reclaim", "");
+        set("second", "memory.swap.max", "max\n");
+        wait_for("the second job again", || !moved("second").is_empty());
+        set("second", "cgroup.events", "populated 1\nfrozen 0\n");
+        two_more_checks();
         set("second", "memory.reclaim", "");
         two_more_checks();
         assert_eq!(moved("second"), "", "a job that resumed keeps its memory");
 
-        lists.send(Vec::new()).unwrap();
-        wait_for("an empty list", || {
-            set("first", "memory.reclaim", "");
-            thread::sleep(Duration::from_millis(20));
-            moved("first").is_empty()
-        });
+        available.store(25, SeqCst);
+        two_more_checks();
+        set("first", "memory.reclaim", "");
+        two_more_checks();
+        assert_eq!(moved("first"), "", "moved while a quarter was available");
     }
 
     #[test]

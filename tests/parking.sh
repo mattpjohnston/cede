@@ -26,6 +26,11 @@ fi
 
 state=$3
 cd "$state"
+# This asks for nothing, so it only shows whether the kernel knows the option.
+if ! echo '0 swappiness=200' >"/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.reclaim"; then
+  echo 'SKIP: this kernel cannot move the memory of one job to swap'
+  exit
+fi
 export XDG_STATE_HOME="$state"
 export CEDE_TEST_HOST_READINGS="$state/host.json"
 # host STALL AVAILABLE sets how much the PC stalls and how many percent of memory are available.
@@ -62,6 +67,7 @@ print(data == bytes(range(256)) * 4096 * 100)
 ' >out 2>err &
 client=$!
 wait_for grep -qx ready out
+wait_for grep -q '^cede: receipt ' err
 id=$(awk '/^cede: receipt / {print $3; exit}' err)
 group="/sys/fs/cgroup$(jq -r .boundary.cgroup "cede/$id.json")"
 test "$(<"$group/memory.current")" -gt 100000000
