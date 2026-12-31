@@ -712,8 +712,8 @@ thaw write succeeds.
   jobs is still there 3 s after the last other step, and no other job can be stopped. A
   step is a pause, a stop, or a paused job that left and gave its memory back. If a job
   could be stopped, but the stall comes in bursts too short for that, the guard pauses
-  virtual machines after 10 s. With only virtual machines, it pauses them at once. It
-  never stops one, and thaws them before all other jobs. A parent job is not stopped
+  virtual machines after 10 s. A failed reading starts the wait again. With only virtual
+  machines, the guard pauses them at once, but still 3 s after such a step. It never stops one, and thaws them before all other jobs. A parent job is not stopped
   while its virtual machine runs. The receipt keeps the mark (`vm`), so it survives a
   restart of the service.
 - Resume: while either the active pause window or the 1 s reading stays at 20%

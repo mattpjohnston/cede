@@ -906,7 +906,7 @@ if [ ! -f '{count}' ]; then
   seen=0
   while IFS= read -r line; do
     seen=$((seen + 1))
-    if [ "$seen" -eq 3 ]; then
+    if [ "$seen" -eq 4 ]; then
       printf 'stopped {u_stopped}\n'
       exit 1
     fi
