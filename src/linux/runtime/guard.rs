@@ -1,5 +1,5 @@
 //! Supervise the `cede __guard` child process off the owner thread.
-use super::{OwnerMessage, boottime_nanos};
+use super::{OwnerMessage, boottime_nanos, parking};
 use crate::{linux::cgroup::JobCgroup, view::GuardHealth};
 use anyhow::{Context, Result};
 use cede::{
@@ -189,6 +189,7 @@ struct TrackedJob {
     scope: String,
     parent: Option<Uuid>,
     kind: JobKind,
+    paused: bool,
     stopped: bool,
     cgroup: Arc<JobCgroup>,
 }
@@ -371,18 +372,20 @@ fn handle_guard_line(
         .strip_prefix("paused ")
         .and_then(|s| Uuid::parse_str(s.trim()).ok())
     {
-        let _ = owner_tx.send(OwnerMessage::GuardPaused {
-            id: JobId(id.as_u128()),
-            at_ms,
-        });
+        let id = JobId(id.as_u128());
+        if let Some(job) = tracked.get_mut(&id) {
+            job.paused = true;
+        }
+        let _ = owner_tx.send(OwnerMessage::GuardPaused { id, at_ms });
     } else if let Some(id) = line
         .strip_prefix("resumed ")
         .and_then(|s| Uuid::parse_str(s.trim()).ok())
     {
-        let _ = owner_tx.send(OwnerMessage::GuardResumed {
-            id: JobId(id.as_u128()),
-            at_ms,
-        });
+        let id = JobId(id.as_u128());
+        if let Some(job) = tracked.get_mut(&id) {
+            job.paused = false;
+        }
+        let _ = owner_tx.send(OwnerMessage::GuardResumed { id, at_ms });
     } else if let Some(id) = line
         .strip_prefix("stopped ")
         .and_then(|s| Uuid::parse_str(s.trim()).ok())
@@ -392,6 +395,7 @@ fn handle_guard_line(
         // before teardown still thaws the scope.
         if let Some(job) = tracked.get_mut(&id) {
             job.stopped = true;
+            job.paused = false;
         }
         let _ = owner_tx.send(OwnerMessage::GuardStopped { id, at_ms });
     } else if let Some(id) = line
@@ -519,6 +523,8 @@ fn supervisor_loop(
         RestartLimiter::new(),
     );
     let (mut disabled, mut restart_at, mut next_seq) = (false, None::<Instant>, 0u64);
+    let parking_tx = parking::start(parking::memory_is_short);
+    let mut parked = Vec::new();
     let mut health = GuardHealth {
         running: false,
         locked: false,
@@ -561,6 +567,7 @@ fn supervisor_loop(
                         scope,
                         parent,
                         kind,
+                        paused: false,
                         stopped: false,
                         cgroup,
                     };
@@ -649,6 +656,17 @@ fn supervisor_loop(
             }
         }
 
+        // The newest job mostly resumes last. A virtual machine resumes first and keeps its memory.
+        let mut paused: Vec<&TrackedJob> = (tracked.values())
+            .filter(|job| job.paused && job.kind != JobKind::Vm)
+            .collect();
+        paused.sort_by_key(|job| job.added_seq);
+        let order: Vec<u64> = paused.iter().map(|job| job.added_seq).collect();
+        if order != parked {
+            let _ = parking_tx.send(paused.iter().map(|job| Arc::clone(&job.cgroup)).collect());
+            parked = order;
+        }
+
         let mut child_dead = child
             .as_mut()
             .is_some_and(|c| !c.write_buf.is_empty() && !c.flush_stdin());
@@ -721,6 +739,9 @@ fn supervisor_loop(
                 c.stop_and_reap();
             }
             ready_deadline = None;
+            for job in tracked.values_mut() {
+                job.paused = false;
+            }
             thaw_all(&tracked);
             drain_pending_removals(&mut pending_removals);
             let _ = owner_tx.send(OwnerMessage::GuardDied {

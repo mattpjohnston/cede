@@ -6,7 +6,7 @@ use anyhow::Result;
 use cede::{
     guard::{
         GuardAction, GuardOps, GuardState, JobKind, MIN_STOP_BYTES, MemoryLevel, PsiWindow,
-        StallReading, TICK_MS, parse_meminfo_level, parse_psi_full_total_us,
+        StallReading, TICK_MS, parse_meminfo, parse_psi_full_total_us,
     },
     scheduler::JobId,
 };
@@ -155,6 +155,9 @@ struct JobHandles {
     freeze: OwnedFd,
     kill: OwnedFd,
     mem_current: OwnedFd,
+    /// `None` on a kernel that does not count this.
+    swap_current: Option<OwnedFd>,
+    processor: Option<OwnedFd>,
     /// The group around the job. `None` if its stall cannot be read.
     group: Option<u64>,
 }
@@ -169,6 +172,7 @@ struct JobGroup {
 
 struct GuardHandles {
     jobs: Vec<JobHandles>,
+    room_bytes: u64,
     /// The group of the job that came last.
     group: Option<JobGroup>,
     #[cfg(debug_assertions)]
@@ -183,6 +187,7 @@ impl GuardHandles {
     fn new() -> Self {
         Self {
             jobs: Vec::with_capacity(MAX_GUARD_JOBS),
+            room_bytes: 0,
             group: None,
             #[cfg(debug_assertions)]
             jobs_stall: None,
@@ -244,6 +249,8 @@ impl GuardHandles {
         else {
             return Ok(false);
         };
+        let swap_current = (ctl("memory.swap.current", OFlags::RDONLY, "").ok()).flatten();
+        let processor = ctl("cpu.stat", OFlags::RDONLY, "").ok().flatten();
         let pressure = ctl("../memory.pressure", OFlags::RDONLY, "").ok().flatten();
         let pressure = pressure.and_then(|file| Some((fstat(&file).ok()?.st_ino, file)));
         let group = pressure.as_ref().map(|(inode, _)| *inode);
@@ -261,6 +268,8 @@ impl GuardHandles {
             freeze,
             kill,
             mem_current,
+            swap_current,
+            processor,
             group,
         });
         Ok(true)
@@ -300,14 +309,29 @@ impl GuardHandles {
     }
 }
 
+/// The number in a cgroup file, or 0 if it cannot be read.
+fn read_bytes(file: Option<&OwnedFd>) -> u64 {
+    let mut buf = [0u8; 64];
+    file.and_then(|file| pread(file, &mut buf, 0).ok())
+        .and_then(|n| std::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 impl GuardOps for GuardHandles {
     fn memory_bytes(&mut self, id: JobId) -> u64 {
-        let Some(job) = self.find(id) else { return 0 };
+        read_bytes(self.find(id).map(|job| &job.mem_current))
+    }
+    fn swapped_bytes(&mut self, id: JobId) -> u64 {
+        read_bytes(self.find(id).and_then(|job| job.swap_current.as_ref()))
+    }
+    fn room_bytes(&mut self) -> u64 {
+        self.room_bytes
+    }
+    fn processor_us(&mut self, id: JobId) -> Option<u64> {
         let mut buf = [0u8; 64];
-        pread(&job.mem_current, &mut buf, 0)
-            .ok()
-            .and_then(|n| std::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok())
-            .unwrap_or(0)
+        let len = pread(self.find(id)?.processor.as_ref()?, &mut buf, 0).ok()?;
+        let line = std::str::from_utf8(&buf[..len]).ok()?.lines().next()?;
+        line.strip_prefix("usage_usec ")?.parse().ok()
     }
     fn freeze(&mut self, id: JobId) -> bool {
         self.find(id)
@@ -502,14 +526,12 @@ impl PsiSource {
         )
     }
 
-    fn sample_mem_level(&mut self) -> MemoryLevel {
-        let Some(ref fd) = self.meminfo_fd else {
-            return MemoryLevel::Low;
-        };
-        pread(fd, &mut self.meminfo_buf, 0)
-            .ok()
+    /// Whether memory is short, and how much paused jobs may take back from swap.
+    fn sample_memory(&mut self) -> (MemoryLevel, u64) {
+        (self.meminfo_fd.as_ref())
+            .and_then(|fd| pread(fd, &mut self.meminfo_buf, 0).ok())
             .and_then(|n| std::str::from_utf8(&self.meminfo_buf[..n]).ok())
-            .map_or(MemoryLevel::Low, parse_meminfo_level)
+            .map_or((MemoryLevel::Low, 0), parse_meminfo)
     }
 
     fn sample(
@@ -528,15 +550,16 @@ impl PsiSource {
             handles.jobs_stall = ov.jobs_stall_pct.map(StallReading::steady);
             let mem = ov.mem_low.map(|low| {
                 if low {
-                    MemoryLevel::Low
+                    (MemoryLevel::Low, u64::MAX)
                 } else {
-                    MemoryLevel::AboveReserve
+                    (MemoryLevel::AboveReserve, u64::MAX)
                 }
             });
             match ov.stall {
                 test_override::StallOverride::None => mem,
                 test_override::StallOverride::Pct(p) => {
-                    let level = mem.unwrap_or_else(|| self.sample_mem_level());
+                    let (level, room) = mem.unwrap_or_else(|| self.sample_memory());
+                    handles.room_bytes = room;
                     let long = ov.stall_5s_pct.unwrap_or(p);
                     return (StallReading::Pct { short: p, long }, level, None);
                 }
@@ -544,18 +567,19 @@ impl PsiSource {
                     window.reset();
                     return (
                         StallReading::Failed,
-                        mem.unwrap_or(MemoryLevel::Low),
+                        mem.map_or(MemoryLevel::Low, |(level, _)| level),
                         Some(msg),
                     );
                 }
             }
         };
         #[cfg(not(debug_assertions))]
-        let mem_override: Option<MemoryLevel> = {
-            let _ = (state, handles);
+        let mem_override: Option<(MemoryLevel, u64)> = {
+            let _ = state;
             None
         };
-        let level = mem_override.unwrap_or_else(|| self.sample_mem_level());
+        let (level, room) = mem_override.unwrap_or_else(|| self.sample_memory());
+        handles.room_bytes = room;
         if let Some(ref fd) = self.fd {
             if let Some(total) = read_stall_total_us(fd) {
                 (window.push(tick_now, total), level, None)
@@ -976,6 +1000,33 @@ mod tests {
         assert_eq!(h.sample_jobs(2_500), StallReading::Failed);
         stalled("two.slice", 900);
         assert_eq!(h.sample_jobs(2_600), StallReading::Filling);
+    }
+
+    #[test]
+    fn swap_and_processor_use_are_read_and_a_kernel_may_not_have_them() {
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut h = GuardHandles::new();
+        for (id, has_both) in [(1, true), (2, false)] {
+            let job = root.path().join(format!("{id}.scope"));
+            fs::create_dir(&job).unwrap();
+            for name in ["cgroup.freeze", "cgroup.kill", "memory.current"] {
+                fs::write(job.join(name), "4096\n").unwrap();
+            }
+            if has_both {
+                fs::write(job.join("memory.swap.current"), "73400320\n").unwrap();
+                fs::write(job.join("cpu.stat"), "usage_usec 81\nuser_usec 7\n").unwrap();
+            }
+            let path = format!("/{id}.scope");
+            let opened = h.open_and_insert(root.path(), JobId(id), &path);
+            assert_eq!(opened, Ok(true));
+        }
+        assert_eq!(h.swapped_bytes(JobId(1)), 73_400_320);
+        assert_eq!(h.memory_bytes(JobId(1)), 4_096);
+        assert_eq!(h.processor_us(JobId(1)), Some(81));
+        assert_eq!(h.swapped_bytes(JobId(2)), 0);
+        assert_eq!(h.processor_us(JobId(2)), None);
     }
 
     #[test]
