@@ -39,9 +39,14 @@ pub struct Starter {
 
 impl Starter {
     pub fn new(program: &OsStr, args: &[OsString], env: CallerEnv) -> Self {
-        // This very build of Cede, even if the file was replaced since.
+        // This very build of Cede, even if the file was replaced since. Without its own name it
+        // would take itself for a link to Cede.
         let mut process = Command::new("/proc/self/exe");
-        process.args(["__start", "--"]).arg(program).args(args);
+        process
+            .arg0("cede")
+            .args(["__start", "--"])
+            .arg(program)
+            .args(args);
         // Every program acts on variables such as `LD_PRELOAD` as it starts. Here only the
         // command may do so.
         process.env_clear();
