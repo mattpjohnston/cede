@@ -1136,10 +1136,11 @@ echo 'PASS: nested requests from a stopping parent were refused and queued child
 
 # Default running bound (16), fixed waiting bound (64), nested child when full,
 # control responsiveness, custom --max-running 2, and full-queue fairness.
+# The test ends these waits itself, so their time limit must not come first on a busy PC.
 queue_detached() {
   local prefix=$1 start_i=$2 end_i=$3 mib=$4 batch=() i j p
   for i in $(seq "$start_i" "$end_i"); do
-    "$bin" run --service --need-mib "$mib" --wait 25s -- touch unexpected 2>"$prefix.$i.err" &
+    "$bin" run --service --need-mib "$mib" --wait 10m -- touch unexpected 2>"$prefix.$i.err" &
     batch+=("$!")
     if ((${#batch[@]} == 8 || i == end_i)); then
       for j in $(seq $((i - ${#batch[@]} + 1)) "$i"); do
@@ -1186,7 +1187,7 @@ test ! -e unexpected
 cap_nowait_id=$(awk '/^cede: receipt / {print $3}' cap-nowait.err)
 "$bin" inspect "$cap_nowait_id" --json | jq -e '.outcome == {kind:"deferred", reason:"busy"} and .wait == null' >/dev/null
 "$bin" inspect "$cap_nowait_id" | grep -F 'Cede had no free place to run it.' >/dev/null
-"$bin" run --service --need-mib 1 --wait 25s -- touch cap-w1-ran 2>cap-wait.1.err &
+"$bin" run --service --need-mib 1 --wait 10m -- touch cap-w1-ran 2>cap-wait.1.err &
 r1=$!
 wait_for grep -q '^cede: queued ' cap-wait.1.err
 cap_w1_id=$(awk '/^cede: receipt / {print $3}' cap-wait.1.err)
@@ -1207,9 +1208,9 @@ wait_for test -e cap-nested-done
 cancel_err_range cap-wait 3 64
 cap_run2_id=$(awk '/^cede: receipt / {print $3}' cap-run.2.err)
 "$bin" cancel "$cap_run2_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+wait_for test -e cap-w1-ran
 wait "$r1"
 r1=''
-test -e cap-w1-ran
 "$bin" inspect "$cap_w1_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .wait.reason == "busy" and .wait.resolution == "admitted"' >/dev/null
 touch four-release
 for p in "${four_pids[@]}"; do

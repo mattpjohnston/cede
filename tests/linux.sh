@@ -49,6 +49,9 @@ cleanup() {
   rm -rf "$state" "${disk:-$state}"
 }
 trap cleanup EXIT
+# Without this, a failed check ends the run with no sign of where it stopped.
+set -o errtrace
+trap 'if [[ $- == *e* ]]; then printf "Linux check failed at line %s: %.300s\n" "$LINENO" "$BASH_COMMAND" >&2; fi' ERR
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 143; fi' TERM
 trap 'if [[ $cleaning == 0 ]]; then cleaning=1; exit 130; fi' INT
 export XDG_STATE_HOME="$state"
@@ -1369,6 +1372,7 @@ if [[ -n $service_pid ]]; then
   service_pid=''
   cat "$state/service.log"
   if [[ $svc_rc != 0 ]]; then
+    echo "The service checks exited $svc_rc. Code 143 means they were stopped, for example at their 300 s time limit." >&2
     exit "$svc_rc"
   fi
 else
