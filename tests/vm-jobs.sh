@@ -56,7 +56,7 @@ wait_job() {
   shift 2
   "$bin" run --service --need-mib 1 "$@" -- sh -c "until test -e go; do sleep .02; done; exit $code" 2>"$name.err" &
   client=$!
-  wait_for grep -q '^cede: receipt ' "$name.err"
+  wait_for grep -qs '^cede: receipt ' "$name.err"
   id=$(id_in "$name.err")
   wait_for running "$id"
 }
@@ -139,15 +139,12 @@ echo 'PASS: a virtual machine keeps its mark after a service crash'
 "$bin" run --service --need-mib 1 --vm -- "$bin" run --service --need-mib 1 -- true 2>nested.err
 mapfile -t ids < <(awk '/^cede: receipt / {print $3}' nested.err)
 test "${#ids[@]}" = 2
-marked=0
-for id in "${ids[@]}"; do
-  if jq -e '.vm == true' "cede/$id.json" >/dev/null; then marked=$((marked + 1)); fi
-done
-test "$marked" = 1
+jq -e '.vm == true' "cede/${ids[0]}.json" >/dev/null
+jq -e 'has("vm") | not' "cede/${ids[1]}.json" >/dev/null
 "$bin" pause >/dev/null
 "$bin" run --service --need-mib 1 --vm --wait 30s -- true 2>waits.err &
 client=$!
-wait_for grep -q '^cede: receipt ' waits.err
+wait_for grep -qs '^cede: receipt ' waits.err
 "$bin" inspect "$(id_in waits.err)" --json | jq -e '.view.state == "queued" and .view.vm == true and .vm == true' >/dev/null
 "$bin" resume >/dev/null
 wait "$client"
@@ -157,3 +154,24 @@ test "$rc" = 2
 grep -qxF 'cede: Marking a virtual machine requires --service. Nothing started.' err
 test ! -e unexpected
 echo 'PASS: only the marked job counts as a virtual machine'
+
+# Alone, it is paused at once. The owner can still cancel it.
+rm go
+wait_job alone 0 --vm
+stall 25 1
+wait_for paused "$id"
+"$bin" cancel "$id" >/dev/null
+rc=0
+wait "$client" || rc=$?
+test "$rc" = 143
+jq -e '.vm == true and .outcome.kind == "signaled" and .guard.stopped == false' "cede/$id.json" >/dev/null
+stall 0 1
+echo 'PASS: a paused virtual machine can still be cancelled'
+
+# The guard takes the mark and a parent job together.
+a=11111111-1111-4111-8111-111111111111
+ended="/user.slice/user-$UID.slice/user@$UID.service/app.slice/cede-$a.scope"
+printf 'add %s %s vm %s\nadd %s %s vm wrong\n' "$a" "$ended" "$a" "$a" "$ended" | "$bin" __guard >guard.out
+test "$(grep -c '^error ' guard.out)" = 1
+grep -qx 'error Invalid parent job ID.' guard.out
+echo 'PASS: the guard accepts a virtual machine with a parent job'

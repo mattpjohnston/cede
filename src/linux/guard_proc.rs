@@ -619,7 +619,7 @@ fn handle_cmd(
                 return out.push_normal("error Invalid job ID.");
             };
             let id = JobId(uuid.as_u128());
-            let _ = state.remove_job(id);
+            let _ = state.remove_job(id, now_ms());
             handles.remove_and_thaw(id);
             fmt_id(buf, "removed", id);
             out.push_critical(buf);

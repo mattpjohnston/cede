@@ -2063,7 +2063,8 @@ impl Receipt {
             self.outcome,
             Outcome::Exited { .. } | Outcome::Signaled { .. }
         );
-        let cause_ok = !guard.stopped || self.termination.is_none();
+        // The guard never stops a virtual machine.
+        let cause_ok = !guard.stopped || (self.termination.is_none() && !self.vm);
         ensure!(
             counts_ok && outcome_ok && cause_ok,
             "The guard record disagrees with the receipt."

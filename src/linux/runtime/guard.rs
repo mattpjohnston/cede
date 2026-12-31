@@ -895,6 +895,8 @@ done"#,
         let cg1 = fake_cgroup(dir.path(), "j1");
         let cg2 = fake_cgroup(dir.path(), "j2");
         let cg3 = fake_cgroup(dir.path(), "j3");
+        let u_vm = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000);
+        let cg4 = fake_cgroup(dir.path(), "j4");
         let script = fake_guard_script(
             dir.path(),
             &format!(
@@ -920,25 +922,26 @@ fi"#,
         );
         let (owner_tx, _owner_rx) = mpsc::channel();
         let (handle, _, done_rx) = start_guard_supervisor(script, owner_tx).unwrap();
-        for (u, scope, cg, kind) in [
-            (u_first, "/fake/j1", Arc::clone(&cg1), JobKind::Ordinary),
-            (u_stopped, "/fake/j2", Arc::clone(&cg2), JobKind::Ordinary),
-            (u_last, "/fake/j3", Arc::clone(&cg3), JobKind::Adopted),
+        for (u, scope, cg, kind, parent) in [
+            (u_first, "/fake/j1", &cg1, JobKind::Ordinary, None),
+            (u_stopped, "/fake/j2", &cg2, JobKind::Ordinary, None),
+            (u_last, "/fake/j3", &cg3, JobKind::Adopted, None),
+            (u_vm, "/fake/j4", &cg4, JobKind::Vm, Some(u_first)),
         ] {
             handle.send(GuardCommand::Add {
                 id: JobId(u.as_u128()),
                 uuid: u,
                 scope: scope.to_owned(),
-                parent: None,
+                parent,
                 kind,
-                cgroup: cg,
+                cgroup: Arc::clone(cg),
             });
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         let lines = loop {
             if let Ok(text) = fs::read_to_string(&log) {
                 let got: Vec<String> = text.lines().map(str::to_owned).collect();
-                if got.len() >= 2 {
+                if got.len() >= 3 {
                     break got;
                 }
             }
@@ -953,6 +956,7 @@ fi"#,
             vec![
                 format!("add {u_first} /fake/j1"),
                 format!("add {u_last} /fake/j3 adopted"),
+                format!("add {u_vm} /fake/j4 vm {u_first}"),
             ]
         );
         // Stopped job was also thawed when guard died!

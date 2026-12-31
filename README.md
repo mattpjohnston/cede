@@ -400,18 +400,18 @@ cede run --service --need-mib 8192 --vm -- qemu-system-x86_64 -m 7680 disk.qcow2
 ```
 
 If the memory guard stopped it, that would be like pulling its power plug. So when the
-PC stalls, the guard pauses all other jobs first, then stops them one at a time. Only if
-the PC still stalls after that does it pause the virtual machine. It never stops one,
-and a virtual machine is the first to resume.
+PC stalls, the guard pauses all other jobs first, then stops them one at a time. It
+pauses the virtual machine only if that was not enough, or if no other job can be
+stopped. It never stops one, and a virtual machine is the first to resume.
 
 - All limits still apply, and so does `cede cancel`. If memory runs out completely, Linux
   can still kill a virtual machine.
 - Cede does not check that the command is a virtual machine. `status`, `inspect` and the
   receipt show the mark. Jobs that the virtual machine's program starts do not get it.
 - A paused virtual machine stands still, so a program that waits for it may run into its own
-  time limit. `status --json` and `inspect --json` show `guard.pause_count` and
-  `guard.pause_total_ms` while the job runs, including a pause that is not over yet. Add
-  that time to your limit.
+  time limit. While the job runs, `guard.pause_count` and `guard.pause_total_ms` count its
+  pauses, including one that is not over yet. They are in each entry of `workloads` in
+  `status --json` and under `view` in `inspect --json`. Add that time to your limit.
 
 The client and `cede serve` must be the same build for Ctrl-C to remove a
 waiting job, and for the last line that explains a command's own exit 75. After
@@ -451,7 +451,7 @@ below the 15% host reserve or unreadable, and over 5 s when `MemAvailable` is
 at or above that reserve. While jobs are paused, Cede holds new starts until
 they resume and notifies waiting clients on stderr while keeping command
 stdout intact. If the 1 s stall stays at 20% or more for 3 s after every job
-is paused, it stops the newest eligible paused job holding at least 64 MiB
+except virtual machines is paused, it stops the newest eligible paused job holding at least 64 MiB
 (exit `137` with `guard.stopped` set to `true` in the receipt) and resumes
 jobs in growing batches once pressure drops. Repeated pauses soon after a thaw
 back off the calm wait up to 12 s instead of stopping a job straight away.

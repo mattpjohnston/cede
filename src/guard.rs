@@ -14,6 +14,9 @@ pub const PAUSE_PCT: u8 = 20;
 pub const RESUME_BELOW_PCT: u8 = 5;
 pub const STOP_DELAY_MS: u64 = 3_000;
 pub const STOP_REPEAT_MS: u64 = 3_000;
+/// How long a virtual machine runs on when a job could be stopped, but the stall comes
+/// in bursts too short for that.
+pub const VM_BURST_DELAY_MS: u64 = 10_000;
 pub const RESUME_CALM_MS: u64 = 3_000;
 pub const RESUME_BACKOFF_MAX_MS: u64 = 12_000;
 pub const BACKOFF_RESET_MS: u64 = 60_000;
@@ -260,8 +263,9 @@ pub struct GuardState {
     last_tick_ms: Option<u64>,
     last_usable_pct_ms: Option<u64>,
     high_since_ms: Option<u64>,
-    /// When a paused job last left, which gives its memory back.
-    last_left_ms: Option<u64>,
+    /// Since when virtual machines wait for other steps to end this stall: a pause, a
+    /// stop, or a paused job that left and gave its memory back.
+    vm_wait_since_ms: Option<u64>,
     stopped_in_high: bool,
     prev_high_late: bool,
     calm_since_ms: Option<u64>,
@@ -291,7 +295,7 @@ impl GuardState {
             last_tick_ms: None,
             last_usable_pct_ms: None,
             high_since_ms: None,
-            last_left_ms: None,
+            vm_wait_since_ms: None,
             stopped_in_high: false,
             prev_high_late: false,
             calm_since_ms: None,
@@ -382,13 +386,13 @@ impl GuardState {
     }
 
     /// Stop tracking a job. Returns whether it was paused.
-    pub fn remove_job(&mut self, id: JobId) -> bool {
+    pub fn remove_job(&mut self, id: JobId, now_ms: u64) -> bool {
         let Some(pos) = self.jobs.iter().position(|j| j.id == id) else {
             return false;
         };
         let was_paused = self.jobs.remove(pos).paused;
         if was_paused {
-            self.last_left_ms = self.last_tick_ms;
+            self.vm_wait_since_ms = Some(now_ms);
         }
         if !self.any_paused() {
             self.clear_active_timers();
@@ -431,13 +435,17 @@ impl GuardState {
                 };
                 let stop_high = short >= PAUSE_PCT;
                 let pause_high = pause_pct >= PAUSE_PCT;
-                // A virtual machine that still runs has its turn after the others.
+                if !pause_high {
+                    self.vm_wait_since_ms = None;
+                }
+                // Other jobs can be stopped while a virtual machine still runs.
                 let all_paused = self.any_paused()
                     && (self.jobs.iter()).all(|j| j.paused || j.kind == JobKind::Vm);
                 let allow_stop = !late || self.prev_high_late;
                 self.prev_high_late = late && stop_high && (pause_high || all_paused);
                 if pause_high {
                     self.step_high(now_ms, stop_high, allow_stop, ops, out);
+                    self.step_vms(now_ms, stop_high, allow_stop, ops, out);
                 } else if all_paused && stop_high {
                     self.step_high(now_ms, true, allow_stop, ops, out);
                 } else if stop_high {
@@ -517,33 +525,28 @@ impl GuardState {
         best.map(|(_, id)| id)
     }
 
-    /// Returns whether a job was stopped.
-    fn stop_victim(
-        &mut self,
-        now_ms: u64,
-        ops: &mut impl GuardOps,
-        out: &mut Vec<GuardAction>,
-    ) -> bool {
+    fn stop_victim(&mut self, now_ms: u64, ops: &mut impl GuardOps, out: &mut Vec<GuardAction>) {
         let Some(victim) = self.select_stop_victim(ops) else {
-            return false;
+            return;
         };
         if !ops.kill(victim) {
-            return false;
+            return;
         }
         let after_ms = ops.now_ms(now_ms).max(now_ms);
-        let _ = self.remove_job(victim);
-        self.last_left_ms = Some(after_ms);
+        let _ = self.remove_job(victim, after_ms);
         self.high_since_ms = self.any_paused().then_some(after_ms);
         self.stopped_in_high = self.any_paused();
         out.push(GuardAction::Stop(victim));
-        true
     }
 
-    /// Pause every running job, either the virtual machines or all the others.
-    /// Returns whether that paused any.
+    /// Pause every running job, either the virtual machines or all the others. That
+    /// starts the wait before the next step again. If jobs had only just resumed, they
+    /// resume more slowly next time.
     fn pause_running(
         &mut self,
         vms: bool,
+        now_ms: u64,
+        stop_high: bool,
         ops: &mut impl GuardOps,
         out: &mut Vec<GuardAction>,
     ) -> bool {
@@ -557,14 +560,12 @@ impl GuardState {
             newly_paused = true;
             out.push(GuardAction::Pause(job.id));
         }
-        newly_paused
-    }
-
-    /// Start the wait before the next step again, and resume more slowly if jobs had
-    /// only just resumed.
-    fn after_pause(&mut self, now_ms: u64, stop_high: bool, ops: &mut impl GuardOps) {
+        if !newly_paused {
+            return false;
+        }
         let after_ms = ops.now_ms(now_ms).max(now_ms);
         self.unpaused_since_ms = None;
+        self.vm_wait_since_ms = Some(after_ms);
         self.high_since_ms = stop_high.then_some(after_ms);
         self.stopped_in_high = false;
         if self
@@ -576,6 +577,35 @@ impl GuardState {
                 .resume_calm_ms
                 .saturating_mul(2)
                 .min(RESUME_BACKOFF_MAX_MS);
+        }
+        true
+    }
+
+    /// Pause the virtual machines if nothing else is left that could end the stall.
+    fn step_vms(
+        &mut self,
+        now_ms: u64,
+        stop_high: bool,
+        allow_stop: bool,
+        ops: &mut impl GuardOps,
+        out: &mut Vec<GuardAction>,
+    ) {
+        if !(self.jobs.iter()).any(|j| j.kind == JobKind::Vm && !j.paused) {
+            return;
+        }
+        let alone = self.jobs.iter().all(|j| j.kind == JobKind::Vm);
+        let due = match self.vm_wait_since_ms {
+            None => alone,
+            Some(since) => {
+                let waited = now_ms.saturating_sub(since);
+                allow_stop
+                    && waited >= STOP_DELAY_MS
+                    && (waited >= VM_BURST_DELAY_MS || self.select_stop_victim(ops).is_none())
+            }
+        };
+        self.vm_wait_since_ms.get_or_insert(now_ms);
+        if due {
+            self.pause_running(true, now_ms, stop_high, ops, out);
         }
     }
 
@@ -734,18 +764,8 @@ impl GuardState {
         for job in self.jobs.iter_mut().filter(|j| j.paused) {
             job.thaw_pending = false;
         }
-        let mut newly_paused = self.pause_running(false, ops, out);
-        // With no other job to hold back, only pausing the virtual machines can help.
-        // First give the memory of a job that just left time to end the stall.
-        if !(self.jobs.iter()).any(|j| j.paused && j.kind != JobKind::Vm)
-            && self
-                .last_left_ms
-                .is_none_or(|t| now_ms.saturating_sub(t) >= STOP_REPEAT_MS)
-        {
-            newly_paused = self.pause_running(true, ops, out);
-        }
-        if newly_paused {
-            return self.after_pause(now_ms, stop_high, ops);
+        if self.pause_running(false, now_ms, stop_high, ops, out) {
+            return;
         }
         if !self.any_paused() {
             return self.clear_active_timers();
@@ -766,9 +786,7 @@ impl GuardState {
                 self.stopped_in_high = false;
             }
             Some(since) if allow_stop && now_ms.saturating_sub(since) >= wait_ms => {
-                if !self.stop_victim(now_ms, ops, out) && self.pause_running(true, ops, out) {
-                    self.after_pause(now_ms, stop_high, ops);
-                }
+                self.stop_victim(now_ms, ops, out);
             }
             Some(_) => {}
         }
@@ -1204,7 +1222,7 @@ mod tests {
             run_ticks(&mut gp, &mut ops, 4_100, 7_000, StallReading::steady(25)),
             vec![]
         );
-        assert!(gp.remove_job(J3));
+        assert!(gp.remove_job(J3, 7_000));
         assert_eq!(
             tick_low(&mut gp, 7_100, StallReading::steady(25), &mut ops),
             vec![GuardAction::Stop(J2)]
@@ -1712,6 +1730,7 @@ mod tests {
         calm_since: Option<u64>,
         calm_last_thaw: Option<u64>,
         below_since: Option<u64>,
+        vm_wait: Option<u64>,
     }
 
     impl RandomModel {
@@ -1744,6 +1763,9 @@ mod tests {
         fn step_input(&mut self, now_ms: u64, short: u8, pause_pct: u8) {
             let pause_high = pause_pct >= PAUSE_PCT;
             let stop_high = short >= PAUSE_PCT;
+            if !pause_high {
+                self.vm_wait = None;
+            }
             let all_paused = !self.paused.is_empty() && self.others_paused();
             if pause_high {
                 (self.calm_since, self.calm_last_thaw, self.below_since) = (None, None, None);
@@ -1769,6 +1791,26 @@ mod tests {
             }
         }
 
+        fn check_tick(
+            &mut self,
+            actions: &[GuardAction],
+            now_ms: u64,
+            short: u8,
+            pause_pct: u8,
+            ops: &mut FakeOps,
+        ) {
+            let vm_paused =
+                (actions.iter()).any(|a| matches!(a, GuardAction::Pause(id) if self.is_vm(*id)));
+            for &action in actions {
+                self.check_action(action, now_ms, short, pause_pct, ops);
+            }
+            if vm_paused {
+                self.vm_wait = Some(now_ms);
+            } else if pause_pct >= PAUSE_PCT && self.meta.keys().any(|&id| self.is_vm(id)) {
+                self.vm_wait.get_or_insert(now_ms);
+            }
+        }
+
         fn check_action(
             &mut self,
             action: GuardAction,
@@ -1781,12 +1823,20 @@ mod tests {
             let stop_high = short >= PAUSE_PCT;
             match action {
                 GuardAction::Pause(id) => {
+                    assert!(pause_high, "pause_pct={pause_pct} short={short}");
                     if self.is_vm(id) {
-                        assert!(pause_high || stop_high && !self.paused.is_empty());
                         assert!(self.others_paused());
-                        assert!(!self.meta.keys().any(|&other| self.can_stop(other, ops)));
+                        let waited = self.vm_wait.map(|since| now_ms - since);
+                        let could_stop = self.meta.keys().any(|&other| self.can_stop(other, ops));
+                        let least = if could_stop {
+                            VM_BURST_DELAY_MS
+                        } else {
+                            STOP_DELAY_MS
+                        };
+                        let alone = self.meta.keys().all(|&other| self.is_vm(other));
+                        assert!(waited.map_or(alone, |ms| ms >= least));
                     } else {
-                        assert!(pause_high, "pause_pct={pause_pct} short={short}");
+                        self.vm_wait = Some(now_ms);
                     }
                     assert!(self.paused.insert(id));
                     self.high_since = stop_high.then_some(now_ms);
@@ -1800,6 +1850,7 @@ mod tests {
                     ops.mem.remove(&id);
                     self.meta.remove(&id);
                     self.high_since = (!self.paused.is_empty()).then_some(now_ms);
+                    self.vm_wait = Some(now_ms);
                 }
                 GuardAction::Resume(id) => {
                     assert!(!pause_high && !stop_high);
@@ -1869,7 +1920,9 @@ mod tests {
                 }
             } else if op < 12 && !ops.mem.is_empty() {
                 let id = pick_job(&ops.mem, next());
-                let _ = g.remove_job(id);
+                if g.remove_job(id, now_ms) {
+                    m.vm_wait = Some(now_ms);
+                }
                 m.paused.remove(&id);
                 ops.mem.remove(&id);
                 m.meta.remove(&id);
@@ -1914,9 +1967,8 @@ mod tests {
                 MemoryLevel::AboveReserve => long,
             };
             m.step_input(now_ms, short, pause_pct);
-            for action in g.tick(now_ms, StallReading::Pct { short, long }, memory, &mut ops) {
-                m.check_action(action, now_ms, short, pause_pct, &mut ops);
-            }
+            let actions = g.tick(now_ms, StallReading::Pct { short, long }, memory, &mut ops);
+            m.check_tick(&actions, now_ms, short, pause_pct, &mut ops);
         }
         // Up to 8 paused jobs must all resume within 18 s under calm (< 5%),
         // even at maximum relapse backoff (12 s + 2 s + 2 s + 2 s = 18 s).
@@ -1986,6 +2038,108 @@ mod tests {
     }
 
     #[test]
+    fn vm_waits_until_failed_writes_had_their_chance() {
+        // A job that cannot be paused at first is tried again on the next reading.
+        let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+        let high = StallReading::steady(25);
+        g.add_job(J1, None, JobKind::Ordinary, &mut ops);
+        g.add_job(J2, None, JobKind::Vm, &mut ops);
+        ops.fail_freeze.insert(J1);
+        assert_eq!(run_ticks(&mut g, &mut ops, 1_000, 2_000, high), vec![]);
+        ops.fail_freeze.remove(&J1);
+        assert_eq!(
+            tick_low(&mut g, 2_100, high, &mut ops),
+            vec![GuardAction::Pause(J1)]
+        );
+        // So is a stop. The virtual machine still gets 3 s after it.
+        ops.fail_kill.insert(J1);
+        assert_eq!(run_ticks(&mut g, &mut ops, 2_200, 5_500, high), vec![]);
+        ops.fail_kill.remove(&J1);
+        assert_eq!(
+            run_ticks(&mut g, &mut ops, 5_600, 9_000, high),
+            vec![
+                (5_600, GuardAction::Stop(J1)),
+                (8_600, GuardAction::Pause(J2))
+            ]
+        );
+
+        // If nothing can hold back the other job, pausing the virtual machine still helps.
+        let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+        ops.fail_freeze.insert(J1);
+        g.add_job(J1, None, JobKind::Ordinary, &mut ops);
+        g.add_job(J2, None, JobKind::Vm, &mut ops);
+        assert_eq!(
+            run_ticks(&mut g, &mut ops, 1_000, 9_000, high),
+            vec![(4_000, GuardAction::Pause(J2))]
+        );
+    }
+
+    #[test]
+    fn vm_is_paused_when_a_stall_in_bursts_stops_nothing() {
+        // Over 5 s the PC stalls, but no stall over 1 s lasts long enough to stop a job.
+        for (kind, paused_at) in [(JobKind::Adopted, 4_000), (JobKind::Ordinary, 11_000)] {
+            let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+            g.add_job(J1, None, kind, &mut ops);
+            g.add_job(J2, None, JobKind::Vm, &mut ops);
+            let mut events = Vec::new();
+            for t in (1_000..=20_000).step_by(100) {
+                let short = if t % 1_000 < 500 { 40 } else { 0 };
+                let reading = StallReading::Pct { short, long: 22 };
+                for action in g.tick(t, reading, MemoryLevel::AboveReserve, &mut ops) {
+                    events.push((t, action));
+                }
+            }
+            assert_eq!(
+                events,
+                vec![
+                    (1_000, GuardAction::Pause(J1)),
+                    (paused_at, GuardAction::Pause(J2))
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn running_vm_does_not_keep_other_jobs_from_being_stopped() {
+        // The stall over 5 s is already low again, but the one over 1 s goes on.
+        let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+        g.add_job(J1, None, JobKind::Ordinary, &mut ops);
+        g.add_job(J2, None, JobKind::Vm, &mut ops);
+        let above = MemoryLevel::AboveReserve;
+        assert_eq!(
+            g.tick(1_000, StallReading::steady(20), above, &mut ops),
+            vec![GuardAction::Pause(J1)]
+        );
+        let reading = StallReading::Pct {
+            short: 20,
+            long: 10,
+        };
+        assert_eq!(
+            run_ticks_mem(&mut g, &mut ops, 1_100, 20_000, reading, above),
+            vec![(4_000, GuardAction::Stop(J1))]
+        );
+    }
+
+    #[test]
+    fn short_burst_does_not_pause_a_resumed_vm_again() {
+        let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+        g.add_job(J1, None, JobKind::Vm, &mut ops);
+        g.add_job(J2, None, JobKind::Vm, &mut ops);
+        let above = MemoryLevel::AboveReserve;
+        let (high, calm) = (StallReading::steady(25), StallReading::steady(0));
+        assert_eq!(g.tick(1_000, high, above, &mut ops).len(), 2);
+        assert_eq!(
+            run_ticks_mem(&mut g, &mut ops, 1_100, 4_100, calm, above),
+            vec![(4_100, GuardAction::Resume(J1))]
+        );
+        let burst = StallReading::Pct { short: 20, long: 4 };
+        assert_eq!(
+            run_ticks_mem(&mut g, &mut ops, 4_200, 4_400, burst, above),
+            vec![]
+        );
+    }
+
+    #[test]
     fn vms_alone_are_paused_at_once_and_new_jobs_join_their_own_kind() {
         let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
         let high = StallReading::steady(25);
@@ -1996,10 +2150,11 @@ mod tests {
         );
         // Only an ordinary job is paused, so a new virtual machine runs.
         assert_eq!(g.add_job(J2, None, JobKind::Vm, &mut ops), None);
-        assert!(g.remove_job(J1));
+        // The guard was held up, so the job left long after the last reading.
+        assert!(g.remove_job(J1, 4_100));
         assert_eq!(
-            run_ticks(&mut g, &mut ops, 1_100, 5_000, high),
-            vec![(4_000, GuardAction::Pause(J2))]
+            run_ticks(&mut g, &mut ops, 4_100, 9_000, high),
+            vec![(7_100, GuardAction::Pause(J2))]
         );
         assert_eq!(
             g.add_job(J3, None, JobKind::Vm, &mut ops),
