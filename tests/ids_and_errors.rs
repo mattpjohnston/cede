@@ -1,4 +1,4 @@
-//! Short job IDs, cancel messages and Ctrl-C. See tests/service.sh for a real service.
+//! Short job IDs, cancel messages and Ctrl-C. See tests/service.sh and tests/service-guard.sh for a real service.
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;

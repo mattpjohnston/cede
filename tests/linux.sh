@@ -6,6 +6,7 @@ state=$(mktemp -d)
 base_slice="${CEDE_TEST_SLICE:-app.slice}"
 parent_slice="${base_slice%.slice}-cedetest_$$.slice"
 service_slice="${base_slice%.slice}-cedesvc_$$.slice"
+guard_slice="${base_slice%.slice}-cedeguard_$$.slice"
 high_slice="${base_slice%.slice}-cedehigh_$$.slice"
 high_svc_slice="${base_slice%.slice}-cedehighsvc_$$.slice"
 high_only_slice="${base_slice%.slice}-cedehighonly_$$.slice"
@@ -13,6 +14,7 @@ high_only_child_slice="${high_only_slice%.slice}-max.slice"
 term_slice="${base_slice%.slice}-cedeterm_$$.slice"
 unit="cede-test-$$"
 service_pid=''
+guard_pid=''
 cleaning=0
 cleaned=0
 cleanup() {
@@ -20,14 +22,15 @@ cleanup() {
   cleaned=1
   cleaning=1
   set +e
-  if [[ -n $service_pid ]]; then
-    kill "$service_pid" 2>/dev/null || true
-    wait "$service_pid" 2>/dev/null || true
-  fi
-  systemctl --user kill --signal=SIGKILL "$unit-service.scope" 2>/dev/null || true
-  systemctl --user stop "$unit-service.scope" 2>/dev/null || true
-  local slice jobs_slice
-  for slice in "$parent_slice" "$service_slice" "$high_slice" "$high_svc_slice" "$high_only_child_slice" "$term_slice"; do
+  local pid part slice jobs_slice
+  # Tell both to stop before waiting for either, so they clean up at the same time.
+  for pid in $service_pid $guard_pid; do kill "$pid" 2>/dev/null || true; done
+  for pid in $service_pid $guard_pid; do wait "$pid" 2>/dev/null || true; done
+  for part in service guard; do
+    systemctl --user kill --signal=SIGKILL "$unit-$part.scope" 2>/dev/null || true
+    systemctl --user stop "$unit-$part.scope" 2>/dev/null || true
+  done
+  for slice in "$parent_slice" "$service_slice" "$guard_slice" "$high_slice" "$high_svc_slice" "$high_only_child_slice" "$term_slice"; do
     jobs_slice="${slice%.slice}-cedejobs.slice"
     systemctl --user stop "$jobs_slice" 2>/dev/null || true
     systemctl --user revert "$jobs_slice" 2>/dev/null || true
@@ -36,6 +39,8 @@ cleanup() {
   systemctl --user revert "$parent_slice" 2>/dev/null || true
   systemctl --user stop "$service_slice" 2>/dev/null || true
   systemctl --user revert "$service_slice" 2>/dev/null || true
+  systemctl --user stop "$guard_slice" 2>/dev/null || true
+  systemctl --user revert "$guard_slice" 2>/dev/null || true
   systemctl --user stop "$high_slice" 2>/dev/null || true
   systemctl --user revert "$high_slice" 2>/dev/null || true
   systemctl --user stop "$high_svc_slice" 2>/dev/null || true
@@ -61,14 +66,19 @@ export CEDE_TEST_HOST_READINGS="$quiet_host"
 scope=(systemd-run --user --scope --quiet --collect --slice="$base_slice"
        -p MemoryMax=128M -p MemorySwapMax=0 -p RuntimeMaxSec=30s)
 systemctl --user set-property --runtime "$service_slice" MemoryMax=128M MemorySwapMax=0
-service_scope=(systemd-run --user --scope --quiet --collect --slice="$service_slice"
-       -p RuntimeMaxSec=300s)
+systemctl --user set-property --runtime "$guard_slice" MemoryMax=128M MemorySwapMax=0
+service_checks=(systemd-run --user --scope --quiet --collect -p RuntimeMaxSec=300s
+       --slice="$service_slice" --unit="$unit-service" -- bash tests/service.sh "$bin")
+guard_checks=(systemd-run --user --scope --quiet --collect -p RuntimeMaxSec=300s
+       --slice="$guard_slice" --unit="$unit-guard" -- bash tests/service-guard.sh "$bin")
 
-# Run the isolated service suite alongside direct/scope checks when using the
+# Run the isolated service suites alongside direct/scope checks when using the
 # default slice; stay sequential under a caller-supplied tight CEDE_TEST_SLICE.
 if [[ -z ${CEDE_TEST_SLICE:-} ]]; then
-  "${service_scope[@]}" --unit="$unit-service" -- bash tests/service.sh "$bin" >"$state/service.log" 2>&1 &
+  "${service_checks[@]}" >"$state/service.log" 2>&1 &
   service_pid=$!
+  "${guard_checks[@]}" >"$state/guard.log" 2>&1 &
+  guard_pid=$!
 fi
 
 run75() {
@@ -1374,16 +1384,19 @@ test "${#full_old_files[@]}" = 256
 echo 'PASS: full store of finished schema 2 receipts named schema and file without deleting them'
 
 if [[ -n $service_pid ]]; then
-  svc_rc=0
-  wait "$service_pid" || svc_rc=$?
+  service_rc=0 guard_rc=0
+  wait "$service_pid" || service_rc=$?
   service_pid=''
-  cat "$state/service.log"
-  if [[ $svc_rc != 0 ]]; then
-    echo "The service checks exited $svc_rc. Code 143 means they were stopped, for example at their 300 s time limit." >&2
-    exit "$svc_rc"
+  wait "$guard_pid" || guard_rc=$?
+  guard_pid=''
+  cat "$state/service.log" "$state/guard.log"
+  if [[ $service_rc != 0 || $guard_rc != 0 ]]; then
+    echo "tests/service.sh exited $service_rc and tests/service-guard.sh exited $guard_rc. Code 143 means that one was stopped, for example at its 300 s time limit." >&2
+    exit 1
   fi
 else
-  "${service_scope[@]}" --unit="$unit-service" -- bash tests/service.sh "$bin"
+  "${service_checks[@]}"
+  "${guard_checks[@]}"
 fi
 
 # Issue #26: Record host-proven kill causes in small (<=64 MiB, no swap) scopes.
