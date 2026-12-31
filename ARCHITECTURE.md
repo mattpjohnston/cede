@@ -716,10 +716,13 @@ thaw write succeeds.
   `MemAvailable` is at or above that 15% reserve, the guard measures the same
   20% threshold over the last 5 s, and uses the stall of the work group if that is lower
   than that of the PC. So a program at its own memory limit pauses nothing. A paused job
-  cannot stall, so jobs do not wait for such a program either. For up to 1 s after its
-  first job, the guard does not know the stall of the group yet and waits. If it cannot
-  read it, the stall of the PC counts. A short 1 s refault burst from Cede jobs
-  averages below 20% over 5 s. A sustained 20% or higher stall still pauses
+  cannot stall, so jobs do not wait for such a program either. Only another try can show
+  whether a job still stalls, and each try soon after the last comes later (see "Resume").
+  For up to 1 s after the first job of a group, the guard does not know its stall yet and
+  changes nothing, unless a late reading shows that the guard itself was held up. If it
+  cannot read the stall of the group, that of the PC counts. The same goes while jobs are
+  in two groups, as after `cede serve` moved to another slice. A short 1 s refault burst
+  from Cede jobs averages below 20% over 5 s. A sustained 20% or higher stall still pauses
   within 5 s, and a 100% stall reaches 20% of the 5 s window in about 1 s.
   Memory counts as short until every reading of the last second was at or above the
   reserve, so a value that goes back and forth does not change the rule each time.

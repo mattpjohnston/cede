@@ -722,11 +722,11 @@ r1=$!
 wait_ticks_started "$state/guard-above.ticks"
 wait_for grep -q '^cede: receipt ' guard-above.err
 above_id=$(awk '/^cede: receipt / {print $3}' guard-above.err)
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_stall_5s_pct":4,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_stall_5s_pct":4,"guard_jobs_stall_pct":25,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 sleep 0.5
 "$bin" status --json | jq -e --arg id "$above_id" 'any(.workloads[]; .id == $id and (.paused // false) == false)' >/dev/null
 assert_advancing "$state/guard-above.ticks" "$above_id"
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_stall_5s_pct":25,"guard_mem_low":false,"guard_min_stop_bytes":1,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_stall_5s_pct":25,"guard_jobs_stall_pct":25,"guard_mem_low":false,"guard_min_stop_bytes":1,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 above_paused() {
   "$bin" status --json | jq -e --arg id "$above_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
@@ -736,7 +736,7 @@ assert_stopped_progress "$state/guard-above.ticks" "$above_id"
 sleep 4
 above_paused
 # A 1 s dip to 0% while the 5 s window stays >= 20% must not resume after 3 s.
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_stall_5s_pct":22,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_stall_5s_pct":22,"guard_jobs_stall_pct":22,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 sleep 3.3
 "$bin" status --json | jq -e --arg id "$above_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 assert_stopped_progress "$state/guard-above.ticks" "$above_id"
@@ -747,15 +747,16 @@ above_resumed() {
 wait_for above_resumed
 assert_advancing "$state/guard-above.ticks" "$above_id"
 # Another program stalls and the jobs do not, as when a web service reaches its own memory
-# limit. With memory to spare, pausing the jobs would only cost time.
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":77,"guard_jobs_stall_pct":0,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+# limit. With memory to spare, pausing the jobs would only cost time. The stall of the jobs
+# is a real reading here.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":77,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 sleep 1.5
 "$bin" status --json | jq -e --arg id "$above_id" 'any(.workloads[]; .id == $id and (.paused // false) == false)' >/dev/null
 assert_advancing "$state/guard-above.ticks" "$above_id"
 # When memory is short, the same stall is a reason to pause.
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":77,"guard_jobs_stall_pct":0,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":77,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 wait_for above_paused
-set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":77,"guard_jobs_stall_pct":0,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":77,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 above_resumed_twice() {
   test "$(grep -cFx 'cede: Resumed.' guard-above.err)" = 2
 }

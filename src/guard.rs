@@ -41,7 +41,7 @@ pub enum MemoryLevel {
 impl MemoryLevel {
     #[must_use]
     pub const fn new(available_bytes: u64, total_bytes: u64) -> Self {
-        if available_bytes < crate::host_reserve_bytes(total_bytes) {
+        if total_bytes == 0 || available_bytes < crate::host_reserve_bytes(total_bytes) {
             Self::Low
         } else {
             Self::AboveReserve
@@ -74,9 +74,6 @@ pub fn parse_meminfo_level(text: &str) -> MemoryLevel {
     else {
         return MemoryLevel::Low;
     };
-    if total_kib == 0 {
-        return MemoryLevel::Low;
-    }
     let Some(total_bytes) = total_kib.checked_mul(1024) else {
         return MemoryLevel::Low;
     };
@@ -435,6 +432,20 @@ impl GuardState {
         was_paused
     }
 
+    fn stall_that_counts(&self, pc: StallReading, jobs: StallReading, late: bool) -> StallReading {
+        use StallReading::{Filling, Pct};
+        match (pc, jobs) {
+            (Pct { short, long }, Pct { short: s, long: l }) => Pct {
+                short: self.memory.stall(short, Some(s)),
+                long: self.memory.stall(long, Some(l)),
+            },
+            // For 1 s after the first job, nobody knows yet whether it stalls. But if the
+            // guard itself was held up, the PC is in trouble.
+            (Pct { .. }, Filling) if self.memory == MemoryLevel::AboveReserve && !late => Filling,
+            _ => pc,
+        }
+    }
+
     /// `pc` is the stall of the whole PC and `jobs` that of all tracked jobs together.
     pub fn tick_into(
         &mut self,
@@ -460,18 +471,10 @@ impl GuardState {
         }
         self.update_backoff_reset(now_ms);
         self.update_memory(now_ms, memory);
-        match pc {
+        match self.stall_that_counts(pc, jobs, late) {
             StallReading::Failed => self.step_failed(now_ms, ops, out),
             StallReading::Filling => self.step_filling(now_ms, ops, out),
             StallReading::Pct { short, long } => {
-                let (jobs_short, jobs_long) = match jobs {
-                    StallReading::Pct { short, long } => (Some(short), Some(long)),
-                    // For 1 s after the first job, nobody knows yet whether it stalls.
-                    StallReading::Filling => (Some(0), Some(0)),
-                    StallReading::Failed => (None, None),
-                };
-                let short = self.memory.stall(short, jobs_short);
-                let long = self.memory.stall(long, jobs_long);
                 self.psi_fail_since_ms = None;
                 self.psi_unhealthy = false;
                 self.last_usable_pct_ms = Some(now_ms);
@@ -2410,6 +2413,35 @@ mod tests {
     }
 
     #[test]
+    fn unknown_stall_of_the_jobs_changes_nothing_unless_the_guard_was_held_up() {
+        let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+        let mut out = Vec::new();
+        let (stall, none) = (StallReading::steady(95), StallReading::steady(0));
+        let unknown = (stall, StallReading::Filling);
+        let mut run = |g: &mut GuardState, time, readings| {
+            run_ticks_jobs(g, &mut ops, time, readings, MemoryLevel::AboveReserve)
+        };
+        g.add_job(J1, None, JobKind::Ordinary, &mut FakeOps::all_big());
+        assert_eq!(run(&mut g, (1_000, 2_000), unknown), vec![]);
+        assert_eq!(run(&mut g, (2_100, 2_100), (stall, stall)).len(), 1);
+        // 2.9 s of calm are not enough to resume, and nor is another second of not knowing.
+        assert_eq!(run(&mut g, (2_200, 5_100), (stall, none)), vec![]);
+        assert_eq!(run(&mut g, (5_200, 6_100), unknown), vec![]);
+        assert_eq!(run(&mut g, (6_200, 6_200), (stall, none)).len(), 1);
+
+        let level = MemoryLevel::AboveReserve;
+        g.tick_into(
+            8_800,
+            stall,
+            StallReading::Filling,
+            level,
+            &mut ops,
+            &mut out,
+        );
+        assert_eq!(out, vec![GuardAction::Pause(J1)]);
+    }
+
+    #[test]
     fn paused_jobs_do_not_wait_for_another_program() {
         let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
         g.add_job(J1, None, JobKind::Ordinary, &mut ops);
@@ -2417,15 +2449,18 @@ mod tests {
         let mut run = |time, readings| {
             run_ticks_jobs(&mut g, &mut ops, time, readings, MemoryLevel::AboveReserve)
         };
-        assert_eq!(
-            run((1_000, 1_000), (stall, stall)),
-            vec![(1_000, GuardAction::Pause(J1))]
-        );
-        // A paused job cannot stall, but the other program goes on.
-        assert_eq!(
-            run((1_100, 60_000), (stall, none)),
-            vec![(4_100, GuardAction::Resume(J1))]
-        );
+        // The other program stalls all the time. A paused job cannot, so only another try
+        // shows whether it still does. Each try comes later.
+        let mut now = 1_000;
+        for wait in [3_000, 6_000, 12_000, 12_000] {
+            let paused = run((now, now), (stall, stall));
+            assert_eq!(paused, vec![(now, GuardAction::Pause(J1))]);
+            let resume = now + 100 + wait;
+            let resumed = run((now + 100, resume), (stall, none));
+            assert_eq!(resumed, vec![(resume, GuardAction::Resume(J1))]);
+            now = resume + 100;
+        }
+        assert_eq!(run((now, now + 60_000), (stall, none)), vec![]);
     }
 
     #[test]

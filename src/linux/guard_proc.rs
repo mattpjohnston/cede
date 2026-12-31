@@ -12,7 +12,7 @@ use cede::{
 };
 use rustix::{
     event::{PollFd, PollFlags, poll},
-    fs::{Mode, OFlags, fcntl_getfl, fcntl_setfl, open, openat},
+    fs::{Mode, OFlags, fcntl_getfl, fcntl_setfl, fstat, open, openat},
     io::{Errno, pread, read, write},
     mm::{MlockAllFlags, mlockall},
     net::{AddressFamily, SocketFlags, SocketType, socketpair},
@@ -155,13 +155,22 @@ struct JobHandles {
     freeze: OwnedFd,
     kill: OwnedFd,
     mem_current: OwnedFd,
+    /// The group around the job. `None` if its stall cannot be read.
+    group: Option<u64>,
+}
+
+/// A group with jobs in it. The number of its `memory.pressure` file is never used again,
+/// also when the group stops and starts.
+struct JobGroup {
+    inode: u64,
+    pressure: OwnedFd,
+    window: PsiWindow,
 }
 
 struct GuardHandles {
     jobs: Vec<JobHandles>,
-    /// `memory.pressure` of the group that holds the jobs, opened again with each job.
-    group_pressure: Option<OwnedFd>,
-    group_window: PsiWindow,
+    /// The group of the job that came last.
+    group: Option<JobGroup>,
     #[cfg(debug_assertions)]
     jobs_stall: Option<StallReading>,
     #[cfg(debug_assertions)]
@@ -174,8 +183,7 @@ impl GuardHandles {
     fn new() -> Self {
         Self {
             jobs: Vec::with_capacity(MAX_GUARD_JOBS),
-            group_pressure: None,
-            group_window: PsiWindow::new(),
+            group: None,
             #[cfg(debug_assertions)]
             jobs_stall: None,
             #[cfg(debug_assertions)]
@@ -236,18 +244,24 @@ impl GuardHandles {
         else {
             return Ok(false);
         };
-        self.group_pressure = openat(
-            &dir,
-            "../memory.pressure",
-            OFlags::RDONLY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .ok();
+        let pressure = ctl("../memory.pressure", OFlags::RDONLY, "").ok().flatten();
+        let pressure = pressure.and_then(|file| Some((fstat(&file).ok()?.st_ino, file)));
+        let group = pressure.as_ref().map(|(inode, _)| *inode);
+        if let Some((inode, pressure)) = pressure
+            && self.group.as_ref().is_none_or(|group| group.inode != inode)
+        {
+            self.group = Some(JobGroup {
+                inode,
+                pressure,
+                window: PsiWindow::new(),
+            });
+        }
         self.jobs.push(JobHandles {
             id,
             freeze,
             kill,
             mem_current,
+            group,
         });
         Ok(true)
     }
@@ -258,11 +272,20 @@ impl GuardHandles {
         if let Some(reading) = self.jobs_stall {
             return reading;
         }
-        (self.group_pressure.as_ref())
-            .and_then(read_stall_total_us)
-            .map_or(StallReading::Failed, |total| {
-                self.group_window.push(tick_now, total)
-            })
+        let Some(group) = &mut self.group else {
+            return StallReading::Failed;
+        };
+        let Some(total) = read_stall_total_us(&group.pressure) else {
+            group.window.reset();
+            return StallReading::Failed;
+        };
+        let reading = group.window.push(tick_now, total);
+        // Jobs from before a restart can be in another group. This one does not count them.
+        if self.jobs.iter().all(|job| job.group == Some(group.inode)) {
+            reading
+        } else {
+            StallReading::Failed
+        }
     }
     fn remove_and_thaw(&mut self, id: JobId) {
         if let Some(pos) = self.jobs.iter().position(|j| j.id == id) {
@@ -502,7 +525,7 @@ impl PsiSource {
             state.set_min_stop_bytes(ov.min_stop_bytes.unwrap_or(MIN_STOP_BYTES));
             handles.stop_marker = ov.stop_marker;
             handles.kill_self_after_kill = ov.kill_self_after_kill;
-            handles.jobs_stall = None;
+            handles.jobs_stall = ov.jobs_stall_pct.map(StallReading::steady);
             let mem = ov.mem_low.map(|low| {
                 if low {
                     MemoryLevel::Low
@@ -515,11 +538,7 @@ impl PsiSource {
                 test_override::StallOverride::Pct(p) => {
                     let level = mem.unwrap_or_else(|| self.sample_mem_level());
                     let long = ov.stall_5s_pct.unwrap_or(p);
-                    let reading = StallReading::Pct { short: p, long };
-                    // A test that does not say otherwise means that the jobs stall too.
-                    let jobs = ov.jobs_stall_pct.map_or(reading, StallReading::steady);
-                    handles.jobs_stall = Some(jobs);
-                    return (reading, level, None);
+                    return (StallReading::Pct { short: p, long }, level, None);
                 }
                 test_override::StallOverride::Unavailable(msg) => {
                     window.reset();
@@ -897,38 +916,66 @@ mod tests {
         use std::fs;
 
         let root = tempfile::tempdir().unwrap();
-        let group = root.path().join("jobs.slice");
-        let pressure = group.join("memory.pressure");
         let mut h = GuardHandles::new();
-        let add = |h: &mut GuardHandles, id: u128| {
-            let job = group.join(format!("{id}.scope"));
+        let add = |h: &mut GuardHandles, group: &str, id: u128| {
+            let path = format!("{group}/{id}.scope");
+            let job = root.path().join(&path);
             fs::create_dir_all(&job).unwrap();
             for name in ["cgroup.freeze", "cgroup.kill", "memory.current"] {
                 fs::write(job.join(name), "0\n").unwrap();
             }
-            let path = format!("/jobs.slice/{id}.scope");
+            let path = format!("/{path}");
             assert_eq!(h.open_and_insert(root.path(), JobId(id), &path), Ok(true));
         };
-        let stalled = |ms: u64| {
+        let stalled = |group: &str, ms: u64| {
             let line = format!(
                 "full avg10=0.00 avg60=0.00 avg300=0.00 total={}\n",
                 ms * 1_000
             );
-            fs::write(&pressure, format!("some avg10=9.00 total=9\n{line}")).unwrap();
+            let file = root.path().join(group).join("memory.pressure");
+            fs::write(file, format!("some avg10=9.00 total=9\n{line}")).unwrap();
         };
         // No job yet, and then a kernel that does not measure groups.
         assert_eq!(h.sample_jobs(0), StallReading::Failed);
-        add(&mut h, 1);
+        add(&mut h, "one.slice", 1);
         assert_eq!(h.sample_jobs(100), StallReading::Failed);
+        h.remove_and_thaw(JobId(1));
 
-        stalled(5_000);
-        add(&mut h, 2);
+        stalled("one.slice", 5_000);
+        add(&mut h, "one.slice", 2);
         assert_eq!(h.sample_jobs(200), StallReading::Filling);
-        stalled(5_300);
+        stalled("one.slice", 5_300);
         assert_eq!(
             h.sample_jobs(1_200),
             StallReading::Pct { short: 30, long: 6 }
         );
+        add(&mut h, "one.slice", 3);
+        assert_eq!(
+            h.sample_jobs(1_300),
+            StallReading::Pct { short: 27, long: 6 }
+        );
+
+        // Another group counts from the start again, and only once all jobs are in it.
+        fs::create_dir(root.path().join("two.slice")).unwrap();
+        stalled("two.slice", 0);
+        add(&mut h, "two.slice", 4);
+        h.remove_and_thaw(JobId(2));
+        assert_eq!(h.sample_jobs(1_400), StallReading::Failed);
+        h.remove_and_thaw(JobId(3));
+        assert_eq!(h.sample_jobs(1_500), StallReading::Filling);
+        stalled("two.slice", 800);
+        assert_eq!(
+            h.sample_jobs(2_400),
+            StallReading::Pct {
+                short: 80,
+                long: 16
+            }
+        );
+        // A group that stopped cannot be read any more.
+        fs::write(root.path().join("two.slice/memory.pressure"), "").unwrap();
+        assert_eq!(h.sample_jobs(2_500), StallReading::Failed);
+        stalled("two.slice", 900);
+        assert_eq!(h.sample_jobs(2_600), StallReading::Filling);
     }
 
     #[test]

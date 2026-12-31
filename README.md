@@ -142,7 +142,7 @@ IDs.
 - `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout` with
   nothing started, or the started command itself exited 75. In the second case,
   the last line on stderr says so. Owner pause, memory
-  guard pauses, host memory pressure, host disk pressure, and low free disk
+  guard pauses, memory pressure, host disk pressure, and low free disk
   space also defer with reason `busy` and record the hold details in the
   optional `hold` field. This happens immediately, when a `--wait` deadline
   expires, or when a tightened limit makes a queued request unable to fit even
@@ -468,8 +468,8 @@ cut, Cede says that the result is lost. It never guesses.
 If a job's scope is already empty or gone, `cede serve` holds nothing for it and starts. If `cede serve` cannot verify an
 uncollected or unreadable receipt, it exits `1` without changing any receipt.
 
-`cede serve` also runs an emergency memory guard child process that watches
-`/proc/pressure/memory` and `/proc/meminfo` every 100 ms. It pauses running
+`cede serve` also runs an emergency memory guard child process. Every 100 ms it reads how
+much the PC and Cede's jobs stall on memory, and how much is available. It pauses running
 service jobs at 20% memory stall, measured over 1 s when `MemAvailable` is
 below the 15% host reserve or unreadable, and over 5 s when `MemAvailable` is
 at or above that reserve. In the second case a stall counts only as far as the jobs feel

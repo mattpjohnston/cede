@@ -3510,7 +3510,7 @@ fn hold_receipts_validate_and_render_across_views() {
             String::from_utf8_lossy(&out.stderr)
         );
         let txt = String::from_utf8_lossy(&out.stdout);
-        assert!(txt.contains("host memory pressure to fall"), "{txt}");
+        assert!(txt.contains("memory pressure to fall"), "{txt}");
         assert!(!txt.contains("a free place to run"), "{txt}");
     }
     for (outcome_json, hold_json) in [

@@ -139,7 +139,9 @@ impl HostChecks {
         let jobs = self
             .jobs_memory_pressure_avg10
             .map_or_else(String::new, |pct| {
-                format!(" Cede's jobs have {pct}. That counts, because the PC has memory to spare.")
+                format!(
+                    " Only the {pct} of Cede's jobs counts, because the PC has memory to spare."
+                )
             });
         let mut psi = |name, val, jobs: &str, err: Option<&str>, hold, resume| match val {
             Some(pct) if include_readable => writeln!(

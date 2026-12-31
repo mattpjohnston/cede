@@ -14,7 +14,7 @@ use super::{
     LaunchSpec, MemorySample, PinnedDir, RunNotice,
     caller::Caller,
     cgroup::JobCgroup,
-    host::{DiskProber, HostObservation, read_host_observation},
+    host::{DiskProber, HostObservation, read_host_observation, read_jobs_pressure},
     hostname,
     process::ancestor_identities,
     work_group::WorkGroup,
@@ -568,8 +568,8 @@ impl Runtime {
         if self.health.is_exiting() {
             return Err(self.control_error());
         }
-        let jobs_group = self.work_group.as_deref().map(WorkGroup::cgroup);
-        let host_obs = read_host_observation(&self.state_dir, &self.disk_prober, jobs_group);
+        let jobs_pressure = || read_jobs_pressure(self.work_group.as_deref()?.cgroup());
+        let host_obs = read_host_observation(&self.state_dir, &self.disk_prober, jobs_pressure);
         let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
         let (control_tx, control_rx) = mpsc::channel();
         self.owner_tx
