@@ -10,9 +10,10 @@ use core::num::NonZeroU64;
 use crate::{
     ActiveHold, AdmissionAction, Budget, Decision, DiskReading, DiskTarget, EffectiveLimits,
     GroupMemory, HoldState, HostReadings, MAX_QUEUE_BYPASSES, MAX_WAIT_MS, StaticLimits,
-    WaitBlockReason, admission_reserve_bytes, competing_reserved_bytes, decide_with_hold,
-    effective_cgroup_limits, is_deadline_reached, subtree_reserved_bytes, subtree_used_bytes,
-    target_identity_matches,
+    WaitBlockReason, admission_reserve_bytes, competing_reserved_bytes,
+    cpu_room::{CPU_ROOM_JOBS, CpuRoom, CpuTimes},
+    decide_with_hold, effective_cgroup_limits, is_deadline_reached, subtree_reserved_bytes,
+    subtree_used_bytes, target_identity_matches,
 };
 
 const NS_PER_MS: u128 = 1_000_000;
@@ -64,6 +65,7 @@ enum WaitFit {
     Ready,
     Memory,
     Slot,
+    Processors,
     Hold(ActiveHold),
     PendingDisk,
 }
@@ -81,6 +83,8 @@ impl QueuedEval {
         matches!(
             self.fit,
             WaitFit::PendingDisk
+                // Every job that can wait is held by the same rule, so nobody jumps ahead.
+                | WaitFit::Processors
                 | WaitFit::Hold(ActiveHold::DiskSpace {
                     target: DiskTarget::WorkingDir,
                     ..
@@ -124,6 +128,7 @@ pub struct Sample {
     pub host: HostReadings,
     pub host_observed_ns: u64,
     pub job_disks: BTreeMap<JobId, DiskReading>,
+    pub cpu: Option<CpuTimes>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopeInfo {
@@ -402,6 +407,7 @@ pub struct SchedulerState {
     holds: HoldState,
     last_host_ns: Option<u64>,
     pace_next_ns: Option<u64>,
+    cpu_room: CpuRoom,
     armed_timer: Option<u64>,
     stopping: bool,
     exited: bool,
@@ -776,6 +782,7 @@ impl SchedulerState {
             return self.request_sample(fx);
         }
         self.last_sample_ns = Some(boot);
+        self.cpu_room.note(boot, s.cpu);
         self.last_usage.clear();
         for (&id, &b) in &s.scope_usage {
             if let Some(j) = self.jobs.get(&id)
@@ -1295,6 +1302,16 @@ impl SchedulerState {
         };
         running < limit
     }
+    /// A child is never held, because its parent may be waiting for it.
+    fn held_for_processors(
+        &self,
+        req: RunRequest,
+        running: usize,
+        nested: bool,
+        boot: u64,
+    ) -> bool {
+        req.wait_ms > 0 && !nested && running >= CPU_ROOM_JOBS && !self.cpu_room.has_room(boot)
+    }
     fn job_hold_for(&self, disk: DiskReading, boot: u64) -> Option<ActiveHold> {
         let work_disk = match disk {
             DiskReading::Available(d) => Some(d),
@@ -1403,6 +1420,8 @@ impl SchedulerState {
                     WaitFit::Memory
                 } else if s.slot_free && !slot {
                     WaitFit::Slot
+                } else if self.held_for_processors(job.req, running, nested, boot) {
+                    WaitFit::Processors
                 } else {
                     WaitFit::Ready
                 }
@@ -1497,6 +1516,9 @@ impl SchedulerState {
                             match q.fit {
                                 WaitFit::Hold(hold) => WaitBlockReason::Hold(hold),
                                 WaitFit::Slot => WaitBlockReason::Busy,
+                                WaitFit::Processors => {
+                                    WaitBlockReason::Hold(ActiveHold::Processors)
+                                }
                                 WaitFit::Ready if blk => WaitBlockReason::Queue,
                                 WaitFit::Memory | WaitFit::Ready | WaitFit::PendingDisk => {
                                     WaitBlockReason::Memory
@@ -1615,6 +1637,13 @@ impl SchedulerState {
                 self.slot_free_for(running, nested),
                 wait,
             );
+            let action = if action == AdmissionAction::Admit
+                && self.held_for_processors(req, running, nested, t)
+            {
+                AdmissionAction::Queue(WaitBlockReason::Hold(ActiveHold::Processors))
+            } else {
+                action
+            };
             match action {
                 AdmissionAction::Admit => {
                     if !zd {
@@ -1655,6 +1684,7 @@ impl SchedulerState {
         let j = self.jobs.get_mut(&id).expect("job");
         j.reserved = comp;
         j.phase = JobPhase::Preparing(None);
+        self.cpu_room.job_started(self.last_sample_ns.unwrap_or(0));
         let lb = j.req.limit_bytes;
         let plan = lb.map_or(ScopePlan::Inherited, ScopePlan::CreatedScope);
         fx.push(Effect::PrepareScope(id, j.req.pool, plan, comp));

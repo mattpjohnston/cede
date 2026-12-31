@@ -2,8 +2,8 @@
 use super::PinnedDir;
 use crate::receipt::read_pause_file;
 use cede::{
-    ActiveHold, DiskReading, DiskSpace, HoldState, HostReadings, PauseReading, guard::MemoryLevel,
-    scheduler::JobId,
+    ActiveHold, DiskReading, DiskSpace, HoldState, HostReadings, PauseReading, cpu_room::CpuTimes,
+    guard::MemoryLevel, scheduler::JobId,
 };
 use rustix::time::{ClockId, clock_gettime};
 use std::{
@@ -94,6 +94,32 @@ fn read_psi_file(path: &Path) -> Result<u16, String> {
     })?;
     parse_psi_full_avg10_bps(&text)
         .ok_or_else(|| format!("Unexpected PSI format in {}.", path.display()))
+}
+
+/// Processor time from the first line of `/proc/stat`. Waiting for a disk leaves a
+/// processor free, so it counts as idle.
+fn parse_cpu_times(text: &str) -> Option<CpuTimes> {
+    let mut words = text.lines().next()?.split_whitespace();
+    if words.next()? != "cpu" {
+        return None;
+    }
+    // Guest time, after the eighth number, is already part of user time.
+    let times: Vec<u64> = words
+        .take(8)
+        .map(|word| word.parse().ok())
+        .collect::<Option<_>>()?;
+    Some(CpuTimes {
+        idle: times.get(3)?.saturating_add(*times.get(4)?),
+        total: times.iter().fold(0, |sum: u64, t| sum.saturating_add(*t)),
+    })
+}
+
+pub fn read_cpu_times() -> Option<CpuTimes> {
+    #[cfg(debug_assertions)]
+    if let Some(overrides) = test_override::load() {
+        return overrides.ok()?.idle_percent.map(test_override::cpu_times);
+    }
+    parse_cpu_times(&fs::read_to_string("/proc/stat").ok()?)
 }
 
 /// Memory pressure of the group that holds Cede's jobs, or `None` if it cannot be read.
@@ -252,9 +278,9 @@ impl DiskProber {
 
 #[cfg(debug_assertions)]
 mod test_override {
-    use cede::DiskSpace;
+    use cede::{DiskSpace, cpu_room::CpuTimes};
     use serde::Deserialize;
-    use std::{collections::BTreeMap, env, fs, path::Path};
+    use std::{collections::BTreeMap, env, fs, path::Path, sync::Mutex};
 
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -277,6 +303,7 @@ mod test_override {
         #[serde(default)]
         pub working_dir_disks: BTreeMap<String, Val<DiskVal>>,
         pub host_memory: Option<DiskVal>,
+        pub idle_percent: Option<u8>,
     }
     pub fn load() -> Option<Result<Overrides, String>> {
         let raw = fs::read_to_string(env::var_os("CEDE_TEST_HOST_READINGS")?)
@@ -284,6 +311,17 @@ mod test_override {
         Some(raw.and_then(|s| {
             serde_json::from_str(&s).map_err(|e| format!("Invalid test readings file: {e}."))
         }))
+    }
+    /// Counts that grow with the clock and never step back, like the real ones.
+    pub fn cpu_times(idle_percent: u8) -> CpuTimes {
+        static LAST: Mutex<(u64, CpuTimes)> = Mutex::new((0, CpuTimes { idle: 0, total: 0 }));
+        let now = super::next_observed_ns() / 1_000_000;
+        let mut last = super::lock(&LAST);
+        let passed = now.saturating_sub(last.0);
+        last.0 = now;
+        last.1.idle += passed * u64::from(idle_percent.min(100));
+        last.1.total += passed * 100;
+        last.1
     }
     pub fn psi(v: &Val<f64>) -> Result<u16, String> {
         match v {
@@ -479,6 +517,19 @@ mod tests {
         assert_eq!(parse_psi_full_avg10_bps("some avg10=0.00\n"), None);
         assert_eq!(parse_psi_full_avg10_bps("full avg10=100.01\n"), None);
         assert!(read_psi_file(Path::new("/nonexistent/psi/file")).is_err());
+    }
+
+    #[test]
+    fn reads_idle_and_total_processor_time() {
+        let text = "cpu  10 20 30 400 50 6 7 8 90 100\ncpu0 1 2 3 4 5 6 7 8 9 10\n";
+        let times = CpuTimes {
+            idle: 450,
+            total: 531,
+        };
+        assert_eq!(parse_cpu_times(text), Some(times));
+        assert_eq!(parse_cpu_times("cpu  10 20 30\n"), None);
+        assert_eq!(parse_cpu_times("cpu  10 20 x 400 50\n"), None);
+        assert_eq!(parse_cpu_times("intr 1 2 3 4 5 6 7 8\n"), None);
     }
 
     #[test]

@@ -4,7 +4,8 @@ use crate::{
     linux::{
         MemorySample,
         host::{
-            DiskProber, HostObservation, read_host_observation, read_job_disks, read_jobs_pressure,
+            DiskProber, HostObservation, read_cpu_times, read_host_observation, read_job_disks,
+            read_jobs_pressure,
         },
         memory_with_cgroup_for_service,
         process::process_identity,
@@ -77,6 +78,7 @@ pub(super) fn to_scheduler_sample(
         host: cede::HostReadings::default(),
         host_observed_ns: 0,
         job_disks: BTreeMap::new(),
+        cpu: None,
     }
 }
 
@@ -236,6 +238,7 @@ fn sampler_loop_inner(
             sample.host = readings;
             sample.host_observed_ns = host_observed_ns;
             sample.job_disks = job_disks;
+            sample.cpu = read_cpu_times();
             Ok((
                 memory_sample,
                 sample,

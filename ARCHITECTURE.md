@@ -678,6 +678,19 @@ state directory error alongside the last reading when it has both.
 `status` reports any active hold, its reading, and its level even when nothing
 is waiting.
 
+Busy processors are not a host hold, but they can delay a request with `--wait`
+that is not a child of a running job, while two or more jobs run
+(`src/cpu_room.rs`). The next one starts when at least half of the time in
+`/proc/stat`, over three seconds or more since the last start, was idle. Waiting
+for a disk counts as idle. If no job has started for two minutes, one starts
+anyway. The receipt gets `hold.kind` set to `processors`, also when the wait ends
+first. `status` shows this only for a waiting job. The rule is about speed, not
+safety, so it does not touch a request without `--wait`, does not use up a bypass,
+and lets work start when Cede cannot read processor time. It looks at the whole
+PC, so an idle dev server does not take the place of a build, and a busy virtual
+machine counts. The time includes sleep, so one job may start early after the PC
+wakes up.
+
 ## Emergency memory guard
 
 While host holds stop new launches, `cede serve` also runs a separate hidden
