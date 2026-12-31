@@ -291,13 +291,13 @@ log or an error.
 
 The same file holds the client's umask, nice value and `ulimit` limits. The parent
 process of a job does not take them on, because a low limit could stop it from saving
-the output or the exit. It starts `cede __start`, which takes them on and then becomes
-the command. That process says when it is ready. If it fails before that, the job counts
-as not started, unless something was already stopping the job. Variables that every
-program acts on as it starts, such as `LD_PRELOAD`, reach it under another name, so that
-only the command acts on them. If the service may not give a high limit, the command
-gets the highest that it may give. If it may not give a high priority, the command keeps
-the priority of the service.
+the output or the exit. It starts `cede __start`, which reads the file, takes them on and
+then becomes the command. That process says when it is ready. If it fails before that,
+the job counts as not started, unless something was already stopping the job. Its own
+environment is empty, because every program acts on variables such as `LD_PRELOAD` as it
+starts, and here only the command may do so. If the service may not give a high limit,
+the command gets the highest that it may give. If it may not give a high priority, the
+command keeps the priority of the service.
 
 There is one addition. If `/tmp` is a `tmpfs`, `/var/tmp` is writable and not a
 `tmpfs`, and the caller set no `TMPDIR`, the job gets `TMPDIR=/var/tmp`. Files
@@ -345,8 +345,8 @@ cancel. After 10 seconds the service leaves a job that still has a live process 
 the next service. Once
 the scope is empty, the service stays until the result is saved. When a client
 passes `--stop-on-disconnect` with `--service`, the existing connection thread
-watches the client Unix socket for `POLLHUP` or `POLLERR` with no heartbeat,
-signal protocol, or extra thread. If the socket closes while the job is queued,
+watches the client Unix socket for `POLLRDHUP`, `POLLHUP` or `POLLERR` with no
+heartbeat, signal protocol, or extra thread. If the socket closes while the job is queued,
 Cede removes it from the queue and writes a final `cancelled` receipt with
 `stopped_on_disconnect: true`. If the socket closes while the job is preparing
 or starting before launch, Cede aborts the scope without starting the command
@@ -384,6 +384,13 @@ The Ctrl-C thread prints nothing. It waits for the send to finish, sends `Cancel
 once the job ID is known, and closes the connection if the job has started or no
 final answer comes in a few seconds. If nothing reads stderr, the main thread
 can be stuck, so the Ctrl-C thread ends the client.
+
+With `--stop-on-disconnect`, that thread handles `SIGTERM` too, and closes only the
+sending half of the connection. The service takes that for a lost client and stops
+the job, but its answer still arrives. If the receipt then says that the job died from
+`SIGTERM` or `SIGKILL` because its client left, the client ends from the signal that it
+got itself, as the command would have. In every other case it exits with the code that
+the service sent. After 10 seconds without an answer it says that the job may still run.
 
 The service accepts only run protocol version 10 and control protocol version 6.
 Run version 10 carries a 1 byte flags field after the version byte. Bit 0

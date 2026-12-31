@@ -344,6 +344,14 @@ LD_SHOW_AUXV=1 "$bin" run --service --need-mib 1 --keep-output -- /usr/bin/env >
 test "$(grep -c '^AT_EXECFN:' linker-out)" = 1
 grep -Fx 'LD_SHOW_AUXV=1' linker-out >/dev/null
 test "$(grep -c LD_SHOW_AUXV linker-out)" = 1
+# Linux allows an environment of 3 MB if the limit of the stack is high enough.
+printf -v big '%0100000d' 0
+(
+  ulimit -s 65536
+  for part in {1..30}; do export "BIG_$part=$big"; done
+  "$bin" run --service --need-mib 1 -- sh -c 'echo "${#BIG_1} ${#BIG_30}"'
+) >big-env-out
+grep -Fx '100000 100000' big-env-out >/dev/null
 echo 'PASS: the command used the umask, nice value and limits of the caller'
 
 # The process that starts the command can end before it gets there. Then nothing started,

@@ -1,10 +1,10 @@
 //! Create and verify a transient Linux systemd scope before executing a command.
 use super::{
-    LaunchSpec, PinnedDir,
+    CLIENT_LEFT, LaunchSpec, PinnedDir,
     caller::{CallerEnv, disk_temp_dir},
-    current_cgroup_path, ensure_limits_preserved, format_recheck_refusal, is_peer_disconnected,
-    job_exit, memory_with_cgroup, parse_cgroup_limit_file, read_cgroup_limits,
-    read_limits_for_cgroup_path,
+    current_cgroup_path, disconnect_poll_fd, ensure_limits_preserved, format_recheck_refusal,
+    has_disconnected, is_peer_disconnected, job_exit, memory_with_cgroup, parse_cgroup_limit_file,
+    read_cgroup_limits, read_limits_for_cgroup_path,
     starter::Starter,
     work_group::WorkGroup,
 };
@@ -427,15 +427,12 @@ fn poll_for_fd_or_disconnect(
     let mut fds = Vec::with_capacity(2);
     fds.push(PollFd::new(fd, PollFlags::IN));
     if let Some(cancel) = cancel_conn {
-        fds.push(PollFd::new(cancel, PollFlags::empty()));
+        fds.push(disconnect_poll_fd(cancel));
     }
     match poll(&mut fds, Some(&ts)) {
         Ok(_) => {
-            if fds.get(1).is_some_and(|p| {
-                p.revents()
-                    .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
-            }) {
-                anyhow::bail!("The client disconnected before launch. Nothing started.");
+            if fds.get(1).is_some_and(has_disconnected) {
+                anyhow::bail!("{CLIENT_LEFT}");
             }
             Ok(fds[0]
                 .revents()
@@ -458,7 +455,7 @@ fn accept_helper(
     let owner_uid = getuid();
     let conn = loop {
         if cancel_conn.is_some_and(is_peer_disconnected) {
-            anyhow::bail!("The client disconnected before launch. Nothing started.");
+            anyhow::bail!("{CLIENT_LEFT}");
         }
         if child.try_wait()?.is_some() {
             anyhow::bail!("Cede could not create a verified Linux memory scope. Nothing started.");
@@ -502,7 +499,7 @@ fn accept_helper(
     let read_deadline = Instant::now() + remaining.max(Duration::from_secs(1));
     loop {
         if cancel_conn.is_some_and(is_peer_disconnected) {
-            anyhow::bail!("The client disconnected before launch. Nothing started.");
+            anyhow::bail!("{CLIENT_LEFT}");
         }
         let left = read_deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -888,7 +885,7 @@ fn wait_for_launch(sock: &OwnedFd, stop: Option<&mut LaunchStop<'_>>) -> rustix:
             fds.push(PollFd::new(stop.wake, PollFlags::IN));
         }
         if let Some(client) = stop.client {
-            fds.push(PollFd::new(client, PollFlags::empty()));
+            fds.push(disconnect_poll_fd(client));
         }
         match poll(&mut fds, timeout.as_ref()) {
             Ok(_) if !fds[0].revents().is_empty() => return Ok(true),
@@ -1408,15 +1405,13 @@ fn start_command(sock: OwnedFd, req: &ScopeRequest, env: Option<CallerEnv>) -> R
     }
     let mut sock = Some(sock);
     let run = match (&req.exit_file, env) {
-        (Some(path), Some(env)) => Starter::new(&program, &args, env).and_then(|starter| {
-            job_exit::run_as_parent(
-                starter,
-                Path::new(OsStr::from_bytes(path)),
-                req.keep_output,
-                raised.ok().flatten(),
-                || drop(sock.take()),
-            )
-        }),
+        (Some(path), Some(env)) => job_exit::run_as_parent(
+            Starter::new(&program, &args, env),
+            Path::new(OsStr::from_bytes(path)),
+            req.keep_output,
+            raised.ok().flatten(),
+            || drop(sock.take()),
+        ),
         // This process is a child of the caller and has all that the caller has.
         _ => Err(Command::new(&program)
             .args(&args)
