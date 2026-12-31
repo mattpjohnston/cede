@@ -579,6 +579,23 @@ These do not go through a link:
   environment that the agent activates later.
 - A link with a name that starts with `cede`. That is Cede itself.
 
+## What Cede does not control
+
+Cede limits, pauses and stops only the jobs that are sent to `cede serve`.
+
+- Agent sessions, and the programs that they start without Cede. `status` shows how
+  much memory each one holds, but Cede sets no limit on them.
+- Virtual machines and containers that something else starts. Cede counts a running
+  libvirt machine with its full size. A container shows up as an ordinary group, with
+  what it uses now. Docker starts containers outside the job that asked for them.
+- Files in `/tmp`, if that is in memory. Cede counts them and never deletes one. Its
+  own jobs use `/var/tmp`, but a program can still write to `/tmp` by name.
+- Direct runs. `cede run` without `--service` has a memory limit, but the guard does
+  not watch it.
+
+If these fill the memory by themselves, Cede can hold back new jobs and say what holds
+the memory. It cannot free it.
+
 ## Measure responsiveness
 
 On Linux, `scripts/measure-responsiveness` compares a baseline window against
