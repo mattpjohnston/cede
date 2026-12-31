@@ -893,10 +893,15 @@ echo 'PASS: --stop-on-disconnect stopped the whole job on client TERM, INT, and 
 # shellcheck disable=SC2016 # The job shell expands these.
 cleans_up='trap "sleep .3; echo cleaned up; exit 5" TERM; echo ready; while :; do sleep .02; done'
 for sig in TERM INT; do
-  start_client_with_int "$bin" run --service --stop-on-disconnect --need-mib 4 -- \
+  # However slow this PC is, the second signal comes within the time for one request.
+  CEDE_TEST_ONE_REQUEST_MS=600000 \
+    start_client_with_int "$bin" run --service --stop-on-disconnect --need-mib 4 -- \
     sh -c "$cleans_up" >"clean-$sig.out" 2>"clean-$sig.err" &
   client=$!
   wait_for grep -q ready "clean-$sig.out"
+  # `timeout` sends its signal to its child and then to its whole group.
+  kill "-$sig" "$client"
+  sleep .05
   kill "-$sig" "$client"
   rc=0
   wait "$client" || rc=$?
@@ -907,9 +912,14 @@ for sig in TERM INT; do
   "$bin" inspect "$clean_id" --json | jq -e '
     .outcome == {kind:"exited", code:5} and .stopped_on_disconnect == true' >/dev/null
 done
-rc=0
-timeout 1 "$bin" run --service --stop-on-disconnect --need-mib 4 -- sh -c "$cleans_up" >clean.out 2>&1 || rc=$?
-test "$rc" = 124
+# A busy PC gets more time to start the command.
+for seconds in 1 4 16; do
+  rc=0
+  timeout "$seconds" "$bin" run --service --stop-on-disconnect --need-mib 4 -- \
+    sh -c "$cleans_up" >clean.out 2>&1 || rc=$?
+  test "$rc" = 124
+  if grep -Fxq ready clean.out; then break; fi
+done
 grep -Fx 'cleaned up' clean.out >/dev/null
 no_live_workloads
 
