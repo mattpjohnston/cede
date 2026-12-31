@@ -1797,9 +1797,53 @@ mod tests {
         memory: Vec<(u64, MemoryLevel)>,
         /// The PC itself is short of memory.
         short_of_memory: bool,
+        jobs_so_far: u128,
     }
 
     impl RandomModel {
+        /// Sometimes a job starts or leaves.
+        fn change_jobs(
+            &mut self,
+            now_ms: u64,
+            g: &mut GuardState,
+            ops: &mut FakeOps,
+            next: &mut impl FnMut() -> u64,
+        ) {
+            let op = next() % 100;
+            if op < 8 && ops.mem.len() < 8 {
+                self.jobs_so_far += 1;
+                let id = JobId(self.jobs_so_far);
+                let parent = (!ops.mem.is_empty() && next().is_multiple_of(3))
+                    .then(|| pick_job(&ops.mem, next()));
+                let kind = match next() % 5 {
+                    0 => JobKind::Adopted,
+                    1 => JobKind::Vm,
+                    _ => JobKind::Ordinary,
+                };
+                ops.mem
+                    .insert(id, if next().is_multiple_of(2) { BIG } else { SMALL });
+                self.meta.insert(id, (parent, kind));
+                if let Some(GuardAction::Pause(p)) = g.add_job(id, parent, kind, ops) {
+                    self.paused.insert(p);
+                    self.high_since = None;
+                    if kind != JobKind::Vm {
+                        self.last_step = Some(now_ms - TICK_MS);
+                    }
+                }
+            } else if op < 12 && !ops.mem.is_empty() {
+                let id = pick_job(&ops.mem, next());
+                if g.remove_job(id, now_ms) {
+                    self.last_step = Some(now_ms);
+                }
+                self.paused.remove(&id);
+                ops.mem.remove(&id);
+                self.meta.remove(&id);
+                if self.paused.is_empty() {
+                    self.clear_timers();
+                }
+            }
+        }
+
         fn clear_timers(&mut self) {
             (
                 self.high_since,
@@ -1939,45 +1983,12 @@ mod tests {
             FakeOps::default(),
             RandomModel::default(),
         );
-        let (mut next_id, mut now_ms, mut regime, mut streak) = (1u128, 0u64, 0u64, 0u64);
+        let (mut now_ms, mut regime, mut streak) = (0, 0, 0);
         let (mut memory, mut jobs_like_pc) = (MemoryLevel::Low, true);
 
         for _ in 0..600 {
             now_ms += TICK_MS;
-            let op = next() % 100;
-            if op < 8 && ops.mem.len() < 8 {
-                let id = JobId(next_id);
-                next_id += 1;
-                let parent = (!ops.mem.is_empty() && next().is_multiple_of(3))
-                    .then(|| pick_job(&ops.mem, next()));
-                let kind = match next() % 5 {
-                    0 => JobKind::Adopted,
-                    1 => JobKind::Vm,
-                    _ => JobKind::Ordinary,
-                };
-                ops.mem
-                    .insert(id, if next().is_multiple_of(2) { BIG } else { SMALL });
-                m.meta.insert(id, (parent, kind));
-                if let Some(GuardAction::Pause(p)) = g.add_job(id, parent, kind, &mut ops) {
-                    m.paused.insert(p);
-                    m.high_since = None;
-                    if kind != JobKind::Vm {
-                        m.last_step = Some(now_ms - TICK_MS);
-                    }
-                }
-            } else if op < 12 && !ops.mem.is_empty() {
-                let id = pick_job(&ops.mem, next());
-                if g.remove_job(id, now_ms) {
-                    m.last_step = Some(now_ms);
-                }
-                m.paused.remove(&id);
-                ops.mem.remove(&id);
-                m.meta.remove(&id);
-                if m.paused.is_empty() {
-                    (m.high_since, m.calm_since, m.calm_last_thaw, m.below_since) =
-                        (None, None, None, None);
-                }
-            }
+            m.change_jobs(now_ms, &mut g, &mut ops, &mut next);
             if streak == 0 {
                 (regime, streak) = (next() % 5, 1 + next() % 50);
                 jobs_like_pc = next().is_multiple_of(2);
