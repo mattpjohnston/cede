@@ -95,14 +95,16 @@ pub(super) struct OwnerJob {
     pub guard_outcome: GuardOutcome,
     pub peak: Option<PeakUsage>,
     pub key: Option<JobKey>,
+    pub label: Option<String>,
     pub vm: bool,
     pub adopted_saver: Option<Arc<AdoptedSaver>>,
 }
 
 impl OwnerJob {
     /// Write down what the caller said about this job.
-    pub fn label(&self, receipt: &mut Receipt) {
+    pub fn describe(&self, receipt: &mut Receipt) {
         receipt.key.clone_from(&self.key);
+        receipt.label.clone_from(&self.label);
         receipt.vm = self.vm;
     }
 
@@ -282,6 +284,7 @@ impl Owner {
                     guard_outcome: GuardOutcome::Known,
                     peak: None,
                     key: receipt.key,
+                    label: receipt.label,
                     vm: receipt.vm,
                     adopted_saver: Some(saver),
                 },
@@ -592,7 +595,7 @@ impl Owner {
                         reserved,
                     ) && let Some(meta) = self.jobs.get(&id)
                     {
-                        meta.label(&mut receipt);
+                        meta.describe(&mut receipt);
                         Self::wake_job(
                             meta,
                             JobCommand::SaveReceipt {
@@ -850,6 +853,7 @@ impl Owner {
                 work_dir,
                 stop_fd,
                 key,
+                label,
                 vm,
                 job_tx,
             } => {
@@ -887,6 +891,7 @@ impl Owner {
                         guard_outcome: GuardOutcome::Known,
                         peak: None,
                         key,
+                        label,
                         vm,
                         adopted_saver: None,
                     },

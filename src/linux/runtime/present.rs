@@ -199,6 +199,7 @@ pub(super) fn build_receipt(
                 stopped_on_disconnect: false,
                 service: true,
                 key: None,
+                label: None,
                 vm: false,
                 process: meta.live.as_ref().map(|live| ProcessIdentity {
                     pid: live.pid,
@@ -363,6 +364,7 @@ pub(super) fn build_receipt(
                     stopped_on_disconnect,
                     service: true,
                     key: None,
+                    label: None,
                     vm: false,
                     process: None,
                     peak: None,
@@ -469,8 +471,9 @@ pub(super) fn build_job_view(
         }
     };
     view.facts.vm = meta.vm;
+    view.facts.label.clone_from(&meta.label);
     if let Some(receipt) = &mut snapshot {
-        meta.label(receipt);
+        meta.describe(receipt);
     }
     Some((view, snapshot, needs_refresh))
 }

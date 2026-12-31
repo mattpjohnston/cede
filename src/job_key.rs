@@ -43,9 +43,18 @@ impl JobKey {
 }
 
 pub fn parse_name(name: &str) -> Result<String> {
+    check_name("A key", name)
+}
+
+/// A label groups jobs of one kind. Unlike a key, many jobs can share it.
+pub fn parse_label(name: &str) -> Result<String> {
+    check_name("A label", name)
+}
+
+fn check_name(what: &str, name: &str) -> Result<String> {
     ensure!(
         (1..=MAX_NAME_BYTES).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic()),
-        "A key has 1 to {MAX_NAME_BYTES} ASCII letters, digits or symbols, and no spaces."
+        "{what} has 1 to {MAX_NAME_BYTES} ASCII letters, digits or symbols, and no spaces."
     );
     Ok(name.to_owned())
 }
