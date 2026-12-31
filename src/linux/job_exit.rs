@@ -3,8 +3,7 @@
 //! The service collects the exit of this parent as it would the command's own. If
 //! the service has gone by then, the file written here still says how it ended.
 use super::{
-    caller::CallerEnv, keep_output::Copies, process::signal_ignored, scope::write_oom_score_adj,
-    starter,
+    keep_output::Copies, process::signal_ignored, scope::write_oom_score_adj, starter::Starter,
 };
 use crate::{output, receipt::Outcome};
 use anyhow::Result;
@@ -23,7 +22,6 @@ use std::{
     io::{self, Read},
     os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -94,15 +92,14 @@ fn write_exit(path: &Path, outcome: &Outcome) -> Result<()> {
     Ok(())
 }
 
-/// Start the command, tell the service through `started`, and stay until the
+/// Start the command, call `tell_service`, and stay until the
 /// command ends. Then record how, and end the same way.
 pub fn run_as_parent(
-    mut command: Command,
-    env: &CallerEnv,
+    mut starter: Starter,
     exit_file: &Path,
     keep_output: Option<(u32, u64)>,
     oom_score_before: Option<i32>,
-    started: impl FnOnce(),
+    tell_service: impl FnOnce(),
 ) -> Result<u8> {
     // A cancel or a Ctrl-C reaches every process of the job. The parent must outlive
     // the command to record its exit. The command does not inherit a handler, but it
@@ -122,10 +119,10 @@ pub fn run_as_parent(
     }
     let output_file = exit_file.with_extension(output::EXTENSION);
     let copies = keep_output
-        .map(|client| Copies::start(&mut command, &output_file, client))
+        .map(|client| Copies::start(&mut starter.process, &output_file, client))
         .transpose()
         .map_err(|error| io::Error::other(format!("Cede cannot save the output. {error}")))?;
-    let mut child = match starter::spawn(command, env) {
+    let mut child = match starter.start() {
         Ok(child) => child,
         Err(error) => {
             // Nothing ran, so there is no output to keep.
@@ -155,7 +152,7 @@ pub fn run_as_parent(
     if let Some(score) = oom_score_before {
         let _ = write_oom_score_adj(score);
     }
-    started();
+    tell_service();
     let status = child.wait()?;
     let outcome = super::outcome_from_status(status).ok();
     let name = match outcome {

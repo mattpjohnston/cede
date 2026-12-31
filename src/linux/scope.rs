@@ -4,7 +4,8 @@ use super::{
     caller::{CallerEnv, disk_temp_dir},
     current_cgroup_path, ensure_limits_preserved, format_recheck_refusal, is_peer_disconnected,
     job_exit, memory_with_cgroup, parse_cgroup_limit_file, read_cgroup_limits,
-    read_limits_for_cgroup_path, starter,
+    read_limits_for_cgroup_path,
+    starter::Starter,
     work_group::WorkGroup,
 };
 use crate::receipt::{Boundary, GroupLimit, Memory, Reserved};
@@ -1407,15 +1408,15 @@ fn start_command(sock: OwnedFd, req: &ScopeRequest, env: Option<CallerEnv>) -> R
     }
     let mut sock = Some(sock);
     let run = match (&req.exit_file, env) {
-        // Dropping the socket tells the service that the command has started.
-        (Some(path), Some(env)) => job_exit::run_as_parent(
-            starter::starter(&program, &args),
-            &env,
-            Path::new(OsStr::from_bytes(path)),
-            req.keep_output,
-            raised.ok().flatten(),
-            || drop(sock.take()),
-        ),
+        (Some(path), Some(env)) => Starter::new(&program, &args, env).and_then(|starter| {
+            job_exit::run_as_parent(
+                starter,
+                Path::new(OsStr::from_bytes(path)),
+                req.keep_output,
+                raised.ok().flatten(),
+                || drop(sock.take()),
+            )
+        }),
         // This process is a child of the caller and has all that the caller has.
         _ => Err(Command::new(&program)
             .args(&args)

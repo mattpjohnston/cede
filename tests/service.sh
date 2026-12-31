@@ -338,6 +338,12 @@ with_settings bash show-settings | cat >settings-expected
 with_settings "$bin" run --service --need-mib 1 --keep-output -- bash show-settings 2>settings-err | cat >settings-actual
 cmp settings-expected settings-actual || diff <(head -c 2000 settings-expected) <(head -c 2000 settings-actual)
 "$bin" output "$(sed -n 's/^cede: receipt //p' settings-err)" | cmp - settings-expected
+# Every program acts on LD_ variables as it starts. Of the job, only the command may do so.
+LD_SHOW_AUXV=1 "$bin" run --service --need-mib 1 --keep-output -- /usr/bin/env >/dev/null 2>linker-err
+"$bin" output "$(sed -n 's/^cede: receipt //p' linker-err)" >linker-out
+test "$(grep -c '^AT_EXECFN:' linker-out)" = 1
+grep -Fx 'LD_SHOW_AUXV=1' linker-out >/dev/null
+test "$(grep -c LD_SHOW_AUXV linker-out)" = 1
 echo 'PASS: the command used the umask, nice value and limits of the caller'
 
 # The process that starts the command can end before it gets there. Then nothing started,

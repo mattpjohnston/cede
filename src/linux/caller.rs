@@ -218,7 +218,7 @@ impl CallerEnv {
         Ok(Self(file))
     }
 
-    pub fn unpack(&self) -> Result<(Settings, Vec<(OsString, OsString)>)> {
+    pub fn unpack(self) -> Result<(Settings, Vec<(OsString, OsString)>)> {
         let mut bytes = vec![0; usize::try_from(self.0.metadata()?.len())?];
         self.0
             .read_exact_at(&mut bytes, 0)

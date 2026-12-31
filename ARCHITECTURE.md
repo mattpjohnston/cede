@@ -292,8 +292,10 @@ log or an error.
 The same file holds the client's umask, nice value and `ulimit` limits. The parent
 process of a job does not take them on, because a low limit could stop it from saving
 the output or the exit. It starts `cede __start`, which takes them on and then becomes
-the command. That process says when it is ready, so if it dies before that, Cede knows
-that the command did not start. If the service may not give a high limit, the command
+the command. That process says when it is ready. If it fails before that, the job counts
+as not started, unless something was already stopping the job. Variables that every
+program acts on as it starts, such as `LD_PRELOAD`, reach it under another name, so that
+only the command acts on them. If the service may not give a high limit, the command
 gets the highest that it may give. If it may not give a high priority, the command keeps
 the priority of the service.
 
