@@ -382,20 +382,25 @@ mod linux {
         assert!(stderr.contains("no final result"), "{stderr}");
     }
 
-    /// The debug build takes the client's own time limit from here, so that no
-    /// test depends on how fast this machine is.
-    const NO_LIMIT: &str = "600000";
+    /// The debug build takes the client's own time limits from here, so that no test
+    /// depends on how fast this machine is. The first is for the service's answer. The
+    /// second says how close together signals are one request to stop.
+    type Limits = [&'static str; 2];
+    const NO_LIMIT: Limits = ["600000", "600000"];
+    const NO_TIME_TO_ANSWER: Limits = ["0", "600000"];
+    const EACH_SIGNAL_COUNTS: Limits = ["600000", "0"];
 
     fn client(
         state: &Path,
         sigint: &str,
-        limit_ms: &str,
+        limits: Limits,
         options: &[&str],
         stderr: impl Into<Stdio>,
     ) -> Child {
         Command::new("env")
             .env("XDG_STATE_HOME", state)
-            .env("CEDE_TEST_CTRL_C_MS", limit_ms)
+            .env("CEDE_TEST_CTRL_C_MS", limits[0])
+            .env("CEDE_TEST_ONE_REQUEST_MS", limits[1])
             .args([sigint, BIN, "run", "--service", "--need-mib", "1"])
             .args(options)
             .args(["--", "true"])
@@ -444,11 +449,11 @@ mod linux {
     }
 
     impl Waiting {
-        fn start(limit_ms: &str, full_pipe: bool) -> Self {
-            Self::with(&[], limit_ms, full_pipe)
+        fn start(limits: Limits, full_pipe: bool) -> Self {
+            Self::with(&[], limits, full_pipe)
         }
 
-        fn with(options: &[&str], limit_ms: &str, full_pipe: bool) -> Self {
+        fn with(options: &[&str], limits: Limits, full_pipe: bool) -> Self {
             let state = tempfile::tempdir().unwrap();
             let listener = listen(state.path());
             let (stderr, mut writer) = pipe().unwrap();
@@ -459,7 +464,7 @@ mod linux {
                 fcntl_setfl(&writer, flags).unwrap();
             }
             let sigint = "--default-signal=INT";
-            let child = client(state.path(), sigint, limit_ms, options, writer);
+            let child = client(state.path(), sigint, limits, options, writer);
             let (run, _) = take_request(&listener);
             Self {
                 state,
@@ -470,8 +475,10 @@ mod linux {
             }
         }
 
+        /// The terminal sends this to every program, and npm passes it on once more.
         fn press_ctrl_c(&self) {
             self.signal(Signal::INT);
+            interrupt(&self.child);
         }
 
         /// Send one signal, and return when the client has acted on it and waits
@@ -484,6 +491,13 @@ mod linux {
             });
             send_signal(&self.child, signal);
             wait_until(|| sleeps(&self.child) > before);
+        }
+
+        fn signal_until_it_ends(&mut self, signal: Signal) {
+            wait_until(|| {
+                send_signal(&self.child, signal);
+                self.child.try_wait().unwrap().is_some()
+            });
         }
 
         fn send(&self, reply: &[u8]) {
@@ -603,7 +617,13 @@ mod linux {
             let state = tempfile::tempdir().unwrap();
             let listener = listen(state.path());
             let (mut stderr, writer) = pipe().unwrap();
-            let mut child = client(state.path(), "--default-signal=INT", "0", &[], writer);
+            let mut child = client(
+                state.path(),
+                "--default-signal=INT",
+                NO_TIME_TO_ANSWER,
+                &[],
+                writer,
+            );
             let conn = net::accept_with(&listener, SocketFlags::CLOEXEC).unwrap();
             net::shutdown(&conn, net::Shutdown::Read).unwrap();
             let sent = net::recv(&conn, &mut [0u8; 8][..], net::RecvFlags::DONTWAIT);
@@ -630,7 +650,7 @@ mod linux {
 
     #[test]
     fn ctrl_c_says_how_to_check_when_no_job_id_arrives() {
-        let client = Waiting::start("0", false);
+        let client = Waiting::start(NO_TIME_TO_ANSWER, false);
         client.press_ctrl_c();
         let (status, text) = client.end();
         assert_eq!(text.matches("may still run").count(), 1, "{text}");
@@ -639,11 +659,11 @@ mod linux {
     }
 
     #[test]
-    fn a_second_ctrl_c_ends_the_client_with_no_message() {
-        let mut client = Waiting::start(NO_LIMIT, false);
-        client.press_ctrl_c();
+    fn a_later_ctrl_c_ends_the_client_with_no_message() {
+        let mut client = Waiting::start(EACH_SIGNAL_COUNTS, false);
+        client.signal(Signal::INT);
         assert_eq!(client.child.try_wait().unwrap(), None);
-        interrupt(&client.child);
+        client.signal_until_it_ends(Signal::INT);
         let (status, text) = client.end();
         assert_eq!((status.signal(), text.as_str()), (Some(2), ""));
     }
@@ -675,7 +695,9 @@ mod linux {
                 }
                 let id_line = format!("cede: receipt {LOST}");
                 client.send(id_line.as_bytes());
+                // As `timeout` does, once to its child and once to its whole group.
                 client.signal(signal);
+                send_signal(&client.child, signal);
                 // Nothing more comes from the client, but it still reads.
                 let left = net::recv(&client.run, &mut [0u8; 8][..], net::RecvFlags::empty());
                 assert_eq!(left.unwrap().1, 0);
@@ -691,19 +713,19 @@ mod linux {
     #[test]
     fn a_client_that_stops_its_job_does_not_wait_forever() {
         for signal in [Signal::INT, Signal::TERM] {
-            let client = Waiting::with(&STOPS_JOB, "0", false);
+            let client = Waiting::with(&STOPS_JOB, NO_TIME_TO_ANSWER, false);
             client.send(format!("cede: receipt {LOST}").as_bytes());
             client.signal(signal);
             let (status, text) = client.end();
             assert_eq!(text.matches("may still run").count(), 1, "{text}");
             assert_eq!(status.signal(), Some(signal.as_raw()));
 
-            for second in [Signal::INT, Signal::TERM] {
-                let client = Waiting::with(&STOPS_JOB, NO_LIMIT, false);
+            for later in [Signal::INT, Signal::TERM] {
+                let mut client = Waiting::with(&STOPS_JOB, EACH_SIGNAL_COUNTS, false);
                 client.signal(signal);
-                send_signal(&client.child, second);
+                client.signal_until_it_ends(later);
                 let (status, text) = client.end();
-                assert_eq!(status.signal(), Some(second.as_raw()));
+                assert_eq!(status.signal(), Some(later.as_raw()));
                 assert_eq!(text, "");
             }
         }
@@ -756,7 +778,13 @@ mod linux {
     fn a_background_client_that_ignores_sigint_keeps_waiting() {
         let state = tempfile::tempdir().unwrap();
         let listener = listen(state.path());
-        let mut child = client(state.path(), "--ignore-signal=INT", "0", &[], Stdio::null());
+        let mut child = client(
+            state.path(),
+            "--ignore-signal=INT",
+            NO_TIME_TO_ANSWER,
+            &[],
+            Stdio::null(),
+        );
         let run = answer(&listener, &format!("cede: receipt {LOST}"));
         assert!(has_sigint(&child, "SigIgn:"));
         interrupt(&child);

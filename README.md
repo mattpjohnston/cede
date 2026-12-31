@@ -341,7 +341,7 @@ Ctrl-C while a job waits removes it from the queue, because it never started.
 Without `--stop-on-disconnect`, a job that has started keeps running, and the
 client leaves without waiting for it. After Ctrl-C the client waits a few seconds
 for the service's answer. If none arrives, it says that the job may still run and
-how to check. A second Ctrl-C ends the client at once.
+how to check. Another Ctrl-C a second or more later ends the client at once.
 
 `cede wait <id>` waits until a service job has ended, then exits with the code
 that `cede run` uses for it. Use it from any terminal after a client has gone, or

@@ -897,6 +897,9 @@ for sig in TERM INT; do
     sh -c "$cleans_up" >"clean-$sig.out" 2>"clean-$sig.err" &
   client=$!
   wait_for grep -q ready "clean-$sig.out"
+  # `timeout` sends its signal to its child and then to its whole group.
+  kill "-$sig" "$client"
+  sleep .05
   kill "-$sig" "$client"
   rc=0
   wait "$client" || rc=$?
@@ -907,9 +910,14 @@ for sig in TERM INT; do
   "$bin" inspect "$clean_id" --json | jq -e '
     .outcome == {kind:"exited", code:5} and .stopped_on_disconnect == true' >/dev/null
 done
-rc=0
-timeout 1 "$bin" run --service --stop-on-disconnect --need-mib 4 -- sh -c "$cleans_up" >clean.out 2>&1 || rc=$?
-test "$rc" = 124
+# A busy PC gets more time to start the command.
+for seconds in 1 4 16; do
+  rc=0
+  timeout "$seconds" "$bin" run --service --stop-on-disconnect --need-mib 4 -- \
+    sh -c "$cleans_up" >clean.out 2>&1 || rc=$?
+  test "$rc" = 124
+  if grep -Fxq ready clean.out; then break; fi
+done
 grep -Fx 'cleaned up' clean.out >/dev/null
 no_live_workloads
 
