@@ -42,7 +42,7 @@ fn connection_handles_teardown_before_watch_pidfd_without_deadlock() {
     let child = Command::new("sh")
         .args([
             "-c",
-            "trap 'echo cede-exit-0 >/proc/$$/comm; exit 0' TERM; touch \"$1\"; while :; do sleep 0.05; done",
+            "trap 'exit 0' TERM; touch \"$1\"; while :; do sleep 0.05; done",
             "_",
         ])
         .arg(&ready)
@@ -389,7 +389,7 @@ fn signal_scope_once_signals_remaining_processes_when_target_already_exited() {
     let survivor = Command::new("sh")
         .args([
             "-c",
-            "trap 'touch \"$1\"; echo cede-exit-0 >/proc/$$/comm; exit 0' TERM; touch \"$2\"; while :; do sleep 0.05; done",
+            "trap 'touch \"$1\"; exit 0' TERM; touch \"$2\"; while :; do sleep 0.05; done",
             "_",
         ])
         .arg(&got_term)
@@ -545,10 +545,39 @@ fn parent_cancel_during_persisting_produces_valid_launch_failed_receipt() {
         .expect("final receipt for child stopped before GO must validate");
 }
 
+/// Writes the marker when it is told to start the command.
+const GOOD_HELPER: &str = "import pathlib, socket, sys\ns = socket.socket(fileno=0)\ndata = s.recv(64)\nif data and data[0] == 1:\n    pathlib.Path(sys.argv[1]).write_text('ran\\n')\n";
+
+/// A scope whose helper is this Python program. Its socket is file descriptor 0.
+fn fake_scope(helper: &str, marker: &Path, flags: SocketFlags) -> PreparedScope {
+    let cgroup = current_cgroup_path().expect("current cgroup");
+    let (parent_sock, child_sock) =
+        net::socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, flags, None)
+            .expect("socketpair");
+    let helper = Command::new("python3")
+        .args(["-c", helper])
+        .arg(marker)
+        .stdin(Stdio::from(child_sock))
+        .spawn()
+        .expect("spawn fake scope helper");
+    let boundary = Boundary::inherited_with_requested_limit(cgroup.clone(), false, None);
+    let memory = make_memory_sample(&cgroup, 128, None, 8).memory;
+    PreparedScope::fake_for_test(parent_sock, helper, boundary, memory)
+}
+
+#[test]
+fn helper_that_ends_without_reading_go_is_a_failed_launch() {
+    let helper = "import select; select.select([0], [], [])";
+    let outcome = fake_scope(helper, Path::new("unused"), SocketFlags::empty()).launch(None);
+    assert!(matches!(
+        outcome.expect("nothing started, and Cede knows it"),
+        crate::linux::scope::ScopeOutcome::LaunchFailed { .. }
+    ));
+}
+
 /// Give the job thread `commands`, then close its channel as a dead scheduler does.
-/// The fake helper writes `marker` when it is told to start the command.
 fn drive_until_scheduler_is_gone(
-    marker: &Path,
+    prepared: PreparedScope,
     commands: Vec<JobCommand>,
     fatal: Option<&str>,
 ) -> anyhow::Result<Option<u8>> {
@@ -556,25 +585,6 @@ fn drive_until_scheduler_is_gone(
     let job_id = JobId(uuid.as_u128());
     let requested = NonZeroU64::new(MIB).expect("nonzero");
     let current_cg = current_cgroup_path().expect("current cgroup");
-    let (parent_sock, child_sock) = net::socketpair(
-        AddressFamily::UNIX,
-        SocketType::SEQPACKET,
-        SocketFlags::empty(),
-        None,
-    )
-    .expect("socketpair");
-    let helper = Command::new("python3")
-        .args([
-            "-c",
-            "import pathlib, socket, sys\ns = socket.socket(fileno=0)\ndata = s.recv(64)\nif data and data[0] == 1:\n    pathlib.Path(sys.argv[1]).write_text('ran\\n')\n",
-        ])
-        .arg(marker)
-        .stdin(Stdio::from(child_sock))
-        .spawn()
-        .expect("spawn fake scope helper");
-    let boundary = Boundary::inherited_with_requested_limit(current_cg.clone(), false, None);
-    let memory = make_memory_sample(&current_cg, 128, None, 8).memory;
-    let prepared = PreparedScope::fake_for_test(parent_sock, helper, boundary, memory);
     let caller = Caller {
         identity: (std::process::id(), 1),
         cgroup: current_cg,
@@ -606,7 +616,7 @@ fn drive_until_scheduler_is_gone(
         running_child: None,
     };
     drive_job_commands(
-        marker.parent().expect("state folder"),
+        Path::new("unused"),
         None,
         &owner_tx,
         &health,
@@ -632,9 +642,22 @@ fn job_that_started_never_reports_that_nothing_started() {
     let watch = JobCommand::WatchPidfd {
         cancel_requested: Arc::default(),
     };
-    let result = drive_until_scheduler_is_gone(&marker, vec![JobCommand::ReleaseGo, watch], None);
+    let prepared = fake_scope(GOOD_HELPER, &marker, SocketFlags::empty());
+    let result = drive_until_scheduler_is_gone(prepared, vec![JobCommand::ReleaseGo, watch], None);
     assert!(marker.exists());
     assert_eq!(result.expect("the result is unknown, not refused"), None);
+}
+
+#[test]
+fn lost_contact_after_go_never_reports_that_nothing_started() {
+    // The first read fails, because it does not wait for the helper.
+    let prepared = fake_scope("", Path::new("unused"), SocketFlags::NONBLOCK);
+    let result = drive_until_scheduler_is_gone(prepared, vec![JobCommand::ReleaseGo], None);
+    let error = format!("{:#}", result.expect_err("nobody knows the result"));
+    assert!(
+        error.contains("Check the command before you retry") && !error.contains("Nothing started"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -643,7 +666,7 @@ fn buffered_release_go_after_owner_death_aborts_without_launching() {
     let marker = dir.path().join("unexpected-go-ran");
     // The owner dies before the connection reads the buffered command.
     let err = drive_until_scheduler_is_gone(
-        &marker,
+        fake_scope(GOOD_HELPER, &marker, SocketFlags::empty()),
         vec![JobCommand::ReleaseGo],
         Some("The service scheduler thread died. Stopping the service."),
     )

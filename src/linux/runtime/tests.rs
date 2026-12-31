@@ -1047,7 +1047,7 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
         let child = Command::new("sh")
             .args([
                 "-c",
-                "trap 'touch \"$1\"; echo cede-exit-0 >/proc/$$/comm; exit 0' TERM; touch \"$2\"; n=0; while [ ! -f \"$3\" ] && [ $n -lt 1000 ]; do sleep 0.01; n=$((n+1)); done; echo cede-exit-0 >/proc/$$/comm; exit 0",
+                "trap 'touch \"$1\"; exit 0' TERM; touch \"$2\"; n=0; while [ ! -f \"$3\" ] && [ $n -lt 1000 ]; do sleep 0.01; n=$((n+1)); done; exit 0",
                 "_",
             ])
             .arg(&got_term)
@@ -1444,11 +1444,7 @@ fn cancel_during_removed_wait_does_not_mark_exited_job_owner_cancel() {
             remove\\ *) id=${line#remove }; sleep 0.25; printf 'removed %s\\n' \"$id\" ;;\n\
           esac\n\
         done";
-    let job = start_guarded_test_job(
-        fake_root.path(),
-        guard_body,
-        "echo cede-exit-0 >/proc/$$/comm; exit 0",
-    );
+    let job = start_guarded_test_job(fake_root.path(), guard_body, "exit 0");
     let cancel_owner = job.owner_tx.clone();
     let cancel_id = job.id;
     let cancel_thread = thread::spawn(move || {
@@ -1479,7 +1475,7 @@ fn cancel_during_removed_wait_does_not_mark_exited_job_owner_cancel() {
              remove\\ *) printf 'removed %s\\n' \"${line#remove }\" ;;\n\
            esac\n\
          done",
-        "sleep 0.25; kill -KILL $$",
+        "sleep 0.25; exit 0",
     );
     let (control_tx, _control_rx) = mpsc::channel();
     job2.owner_tx
@@ -1511,11 +1507,7 @@ fn removed_timeout_omits_unknown_guard_field_from_receipt() {
             remove\\ *) sleep 5 ;;\n\
           esac\n\
         done";
-    let job = start_guarded_test_job(
-        fake_root.path(),
-        guard_body,
-        "sleep 0.15; echo cede-exit-0 >/proc/$$/comm; exit 0",
-    );
+    let job = start_guarded_test_job(fake_root.path(), guard_body, "sleep 0.15; exit 0");
     assert!(matches!(
         job.job_rx.recv_timeout(TIMEOUT).unwrap(),
         JobCommand::Diagnostic(msg) if msg.contains("Paused")
@@ -1685,7 +1677,7 @@ fn disconnect_on_last_paused_job_releases_guard_hold_once_signaled() {
     let child = Command::new("sh")
         .args([
             "-c",
-            "trap 'touch \"$1\"' TERM; touch \"$2\"; n=0; while [ ! -f \"$3\" ] && [ $n -lt 1000 ]; do sleep 0.01; n=$((n+1)); done; echo cede-exit-0 >/proc/$$/comm; exit 0",
+            "trap 'touch \"$1\"' TERM; touch \"$2\"; n=0; while [ ! -f \"$3\" ] && [ $n -lt 1000 ]; do sleep 0.01; n=$((n+1)); done; exit 0",
             "_",
         ])
         .arg(&got_term)
@@ -2138,7 +2130,7 @@ fn self_exit_before_disconnect_sigterm_never_marks_stopped_on_disconnect() {
     fs::write(cg_dir.join("cgroup.kill"), "").expect("kill");
 
     let child = Command::new("sh")
-        .args(["-c", "echo cede-exit-0 >/proc/$$/comm; exit 0"])
+        .args(["-c", "exit 0"])
         .spawn()
         .expect("spawn fast child");
     let child_pid = child.id();

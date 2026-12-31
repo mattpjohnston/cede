@@ -830,9 +830,37 @@ pub struct LaunchStop<'a> {
     pub give_up: Option<Instant>,
 }
 
+/// If this fails, the command did not start.
+fn send_go(sock: &OwnedFd, env: Option<&CallerEnv>) -> Result<()> {
+    // Clear any handshake timeout before GO so a slow exec cannot release
+    // the admission slot while the command is starting.
+    set_socket_timeout(sock, Timeout::Recv, None)?;
+    let mut go_packet = [GO];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    // Hand the environment to the helper rather than to systemd-run, which
+    // needs the service's own to reach the user manager.
+    let env_fd = env.map(|env| [env.as_fd()]);
+    if let Some(fds) = &env_fd {
+        go_packet[0] = GO_WITH_ENV;
+        ensure!(
+            control.push(SendAncillaryMessage::ScmRights(fds)),
+            "Cannot pass the caller environment. Nothing started."
+        );
+    }
+    net::sendmsg(
+        sock,
+        &[IoSlice::new(&go_packet)],
+        &mut control,
+        SendFlags::NOSIGNAL,
+    )
+    .context("Cede lost contact with the scope launcher before starting the command.")?;
+    Ok(())
+}
+
 /// Wait until the helper answers. False means that someone asked to stop the job
 /// and the helper still said nothing `LAUNCH_STOP_GRACE` later.
-fn wait_for_launch(sock: &OwnedFd, stop: Option<&mut LaunchStop<'_>>) -> Result<bool> {
+fn wait_for_launch(sock: &OwnedFd, stop: Option<&mut LaunchStop<'_>>) -> rustix::io::Result<bool> {
     let Some(stop) = stop else {
         return Ok(true);
     };
@@ -863,7 +891,7 @@ fn wait_for_launch(sock: &OwnedFd, stop: Option<&mut LaunchStop<'_>>) -> Result<
             Ok(_) if !fds[0].revents().is_empty() => return Ok(true),
             Ok(_) if left.is_some_and(|d| d.is_zero()) => return Ok(false),
             Ok(_) | Err(rustix::io::Errno::INTR) => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         }
     }
 }
@@ -899,6 +927,7 @@ impl PreparedScope {
     }
 
     /// Start the command and wait until the helper has become it, or says why not.
+    /// After an error, nobody knows whether the command ran.
     /// `stop` lets a service give up on a helper that hangs. The command may then
     /// still start, so the job counts as running and must be torn down.
     pub fn launch(self, mut stop: Option<&mut LaunchStop<'_>>) -> Result<ScopeOutcome> {
@@ -914,38 +943,21 @@ impl PreparedScope {
         let child = self.child;
         let sock = self.sock;
         let dir_pin = self.dir_pin;
-        // Clear any handshake timeout before GO so a slow exec cannot release
-        // the admission slot while the command is starting.
-        set_socket_timeout(&sock, Timeout::Recv, None)?;
-        let mut go_packet = [GO];
-        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-        let mut control = SendAncillaryBuffer::new(&mut space);
-        // Hand the environment to the helper rather than to systemd-run, which
-        // needs the service's own to reach the user manager.
         let env = self.env;
-        let env_fd = env.as_ref().map(|env| [env.as_fd()]);
-        if let Some(fds) = &env_fd {
-            go_packet[0] = GO_WITH_ENV;
-            ensure!(
-                control.push(SendAncillaryMessage::ScmRights(fds)),
-                "Cannot pass the caller environment. Nothing started."
-            );
+        if let Err(error) = send_go(&sock, env.as_ref()) {
+            return Ok(ScopeOutcome::LaunchFailed {
+                message: format!("{error:#}"),
+                recheck_memory: None,
+            });
         }
-        net::sendmsg(
-            &sock,
-            &[IoSlice::new(&go_packet)],
-            &mut control,
-            SendFlags::NOSIGNAL,
-        )
-        .context("Cede lost contact with the scope launcher before starting the command.")?;
         drop(env);
         let mut buf = vec![0u8; MAX_SCOPE_PACKET];
         let mut oom_warned = false;
-        // The command may start from here on. If contact is lost, the job counts as
-        // running, and how its process ends says the rest.
         let read = loop {
-            if !wait_for_launch(&sock, stop.as_deref_mut()).unwrap_or(false) {
-                break Ok(0);
+            match wait_for_launch(&sock, stop.as_deref_mut()) {
+                Ok(true) => {}
+                Ok(false) => break Ok(0),
+                Err(error) => break Err(error),
             }
             let read = rustix::io::read(&sock, &mut buf[..]);
             if let Ok(n) = read
@@ -961,7 +973,7 @@ impl PreparedScope {
             break read;
         };
         match read {
-            Ok(0) | Err(_) => {
+            Ok(0) => {
                 // The CLOEXEC socket closed without an error packet: either exec
                 // replaced the helper or an external signal ended it before exec.
                 // Or the helper hangs and someone asked to stop the job.
@@ -985,6 +997,19 @@ impl PreparedScope {
                     message,
                     recheck_memory,
                 })
+            }
+            // The launcher ended without reading GO, so it started nothing.
+            Err(rustix::io::Errno::CONNRESET) => Ok(ScopeOutcome::LaunchFailed {
+                message: "The scope launcher ended before it could start the command.".to_owned(),
+                recheck_memory: None,
+            }),
+            Err(error) => {
+                drop(sock);
+                drop(dir_pin);
+                let _ = child.into_inner().wait();
+                Err(error).context(
+                    "Cede lost contact with the scope launcher. Check the command before you retry.",
+                )
             }
         }
     }
