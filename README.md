@@ -541,8 +541,10 @@ still match, because the command did not change. Links also work inside scripts.
   --need-mib 512` would, with a label such as `cargo-test`. It prints the receipt ID only
   if it has something else to say about the job.
 - Other uses run as if there were no link, such as `cargo fmt`, `npm install` and
-  `python3 script.py`. So does anything with `--watch`, which would never end.
-- For a link with a name that Cede does not know, every use is a job.
+  `python3 script.py`. So do uses that Cede is not sure about, such as `make deploy`, and
+  anything with `--watch`, which would never end.
+- For a link with a name that Cede does not know, every use is a job, except with
+  `--help`, `--version` or `--watch`.
 - A link inside a job starts no second job. So to ask for more memory, type
   `cede run --service --need-mib 4096 -- cargo test` as before.
 - If the agent runs commands in a sandbox, as Claude Code and Codex can, or has a memory

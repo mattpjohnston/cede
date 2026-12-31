@@ -18,13 +18,9 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, IsTerminal},
     num::NonZeroU64,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::MetadataExt,
-        process::{CommandExt, parent_id},
-    },
+    os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{self, Command},
+    process::Command,
 };
 
 const NEED: NonZeroU64 = NonZeroU64::new(512 * 1024 * 1024).unwrap();
@@ -64,7 +60,7 @@ impl Link {
         let kind = uses::heavy_use(&name, &args, io::stdin().is_terminal());
         if let Some(kind) = kind.filter(|_| !self.stays_with_caller()) {
             let state = state_dir()?;
-            if !leaves_a_limit(&state) {
+            if !leaves_a_limit_above(&state) {
                 return Ok(self.submit(&state, &kind, program));
             }
         }
@@ -74,14 +70,22 @@ impl Link {
     /// Whether a job would lose something that the caller has. The service refuses what this
     /// cannot see, such as another kind of sandbox.
     fn stays_with_caller(&self) -> bool {
-        // Bash writes `<(command)` as a file that only its own children have.
-        let own_file = |arg: &OsString| arg.to_string_lossy().contains("/dev/fd/");
-        // A job already counts everything that it starts.
-        let in_job = |cgroup: String| cgroup.split('/').any(|unit| job_of_unit(unit).is_some());
+        // A shell writes `<(command)` as a file that only its own children have.
+        let own_file = |arg: &OsString| {
+            let arg = arg.to_string_lossy();
+            arg.contains("/dev/fd/") || arg.contains("/proc/self/fd/")
+        };
+        // A job already counts everything that it starts. And no job can be below a cgroup that
+        // has processes of its own, so it would leave the limit of that.
+        let bounded = |cgroup: String| {
+            cgroup.split('/').any(|unit| job_of_unit(unit).is_some())
+                || read_limits_for_cgroup_path(&cgroup)
+                    .is_ok_and(|limits| limits.iter().any(|limit| limit.path == cgroup))
+        };
         // A program that sandboxes itself without root must set this first.
         let sandboxed = |status: String| status.lines().any(|line| line == "NoNewPrivs:\t1");
         self.args.iter().any(own_file)
-            || current_cgroup_path().is_ok_and(in_job)
+            || current_cgroup_path().is_ok_and(bounded)
             || fs::read_to_string("/proc/self/status").is_ok_and(sandboxed)
     }
 
@@ -123,25 +127,23 @@ impl Link {
     /// Become the program, as if the link were not there. Returns only if that failed.
     fn become_program(&self, programs: &[PathBuf]) -> u8 {
         let visits = Visits::of(self);
-        let name = self.name.display();
-        if visits.any >= MAX_VISITS {
-            say(&format!(
-                "This {name} is a link to Cede. It and {} start each other without end, so Cede stopped them.",
-                programs[0].display()
-            ));
-            return 126;
-        }
         // The first time back can be a script that starts itself again. After that, the
         // program was looking for one that comes after itself in `PATH`.
         let next = visits.same_line.saturating_sub(1).min(programs.len() - 1);
-        let error = Command::new(&programs[next])
+        let program = &programs[next];
+        if visits.any >= MAX_VISITS {
+            say(&format!(
+                "This {} is a link to Cede. It and {} start each other without end, so Cede stopped them.",
+                self.name.display(),
+                program.display()
+            ));
+            return 126;
+        }
+        let error = Command::new(program)
             .args(&self.args)
             .env(VISITS, visits.next())
             .exec();
-        say(&format!(
-            "Cannot start {}. {error}",
-            programs[next].display()
-        ));
+        say(&format!("Cannot start {}. {error}", program.display()));
         126
     }
 }
@@ -152,7 +154,7 @@ impl Link {
 struct Visits {
     /// How many links are above this one.
     any: usize,
-    /// How many of them came directly before it, with the same command line and folder.
+    /// How many of them in a row, up to this one, had the same command line and folder.
     same_line: usize,
     line: u64,
 }
@@ -165,17 +167,11 @@ impl Visits {
         let line = line.finish();
         let before = || {
             let value = env::var(VISITS).ok()?;
-            let numbers = value.split(' ').map(|number| number.parse::<u64>().ok());
-            let [by, any, same_line, last] = numbers.collect::<Option<Vec<_>>>()?[..] else {
-                return None;
-            };
-            let is_next = [process::id(), parent_id()].map(u64::from).contains(&by);
-            let same_line = if is_next && last == line {
-                same_line
-            } else {
-                0
-            };
-            Some((usize::try_from(any).ok()?, usize::try_from(same_line).ok()?))
+            let mut numbers = value.split(' ');
+            let any = numbers.next()?.parse().ok()?;
+            let same_line = numbers.next()?.parse().ok()?;
+            let is_same = numbers.next()? == line.to_string();
+            Some((any, if is_same { same_line } else { 0 }))
         };
         let (any, same_line) = before().unwrap_or_default();
         Self {
@@ -186,8 +182,7 @@ impl Visits {
     }
 
     fn next(&self) -> String {
-        let (any, same_line) = (self.any + 1, self.same_line + 1);
-        format!("{} {any} {same_line} {}", process::id(), self.line)
+        format!("{} {} {}", self.any + 1, self.same_line + 1, self.line)
     }
 }
 
@@ -214,17 +209,12 @@ fn programs(name: &OsStr) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Whether a job would leave a memory limit of the caller. The service refuses such a job.
-fn leaves_a_limit(state: &Path) -> bool {
-    let Ok(cgroup) = current_cgroup_path() else {
-        return false;
-    };
-    let limits = read_limits_for_cgroup_path(&cgroup).unwrap_or_default();
-    // No job can be below a cgroup that has processes of its own.
-    if limits.iter().any(|limit| limit.path == cgroup) {
-        return true;
-    }
-    // A limit further up can cover the jobs too.
+/// Whether a job would leave a memory limit further up that also holds the caller. The service
+/// refuses such a job.
+fn leaves_a_limit_above(state: &Path) -> bool {
+    let limits = current_cgroup_path().and_then(|cgroup| read_limits_for_cgroup_path(&cgroup));
+    let limits = limits.unwrap_or_default();
+    // The limit can cover the jobs too.
     !limits.is_empty()
         && ping_service(state).is_ok_and(|(.., work_group)| {
             work_group.is_some_and(|group| ensure_limits_preserved(&group.cgroup, &limits).is_err())

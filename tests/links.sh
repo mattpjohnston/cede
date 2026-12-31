@@ -80,8 +80,8 @@ echo 'PASS: a link needed no home folder for a light use, and no service inside 
 mkdir after before closed here
 printf '#!/bin/sh\nexec "%s/links/cargo" "$@"\n' "$state" >before/cargo
 printf '#!/bin/sh\nexec cargo "$@"\n' >after/cargo
-# This one has a shell in between.
-printf '#!/bin/sh\nrender "$@"\nexit $?\n' >after/render
+# This one has two shells in between.
+printf '#!/bin/sh\n(render "$@"; exit $?)\nexit $?\n' >after/render
 chmod +x before/cargo after/cargo after/render
 cp real/cargo here
 cp real/cargo closed

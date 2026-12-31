@@ -477,9 +477,10 @@ heavy ones inside scripts. We did not use a hook that rewrites the agent's comma
 a hook has to parse shell code, breaks the permission rules that match the command, does
 not know whether the agent's shell is in a sandbox, and differs for each agent.
 
-- `src/linux/link/uses.rs` lists the light and heavy uses of common programs. If it is not
-  clear, a use is light. A link with any other name is always heavy, so people can add a
-  program without a change to Cede.
+- `src/linux/link/uses.rs` lists the heavy uses of common programs. A use that Cede is not
+  sure about is light. Missing a heavy one changes nothing, but a quick question must not
+  wait for a long build. A link with any other name is heavy, except with `--help`,
+  `--version` or `--watch`, so people can add a program without a change to Cede.
 - The label comes from that list and the name of the link, never from other arguments.
 - A light use replaces the process with the real program, about 1 ms later than without
   the link.
@@ -490,10 +491,10 @@ not know whether the agent's shell is in a sandbox, and differs for each agent.
 - Inside a job, the outer job already counts all memory, so the program runs in place.
 - The real program is the first one after the link in `PATH`. Version managers such as
   pyenv then look for the program after themselves by its name, and find the link again.
-  So a link tells the program which link started it, in `CEDE_LINK_VISITS`. If the same
-  command line comes back for the second time, the link goes on to the next program in
-  `PATH`. The first time can be a script that starts itself again on purpose. After 50
-  links in a row it stops with exit 126.
+  So a link leaves a count for the links below it in `CEDE_LINK_VISITS`. If the same
+  command line keeps coming back, the link goes on to the next program in `PATH`. It does
+  not do so the first time, because a script can start itself again on purpose. If there
+  are 50 links above it, it stops with exit 126.
 
 With `--key`, the receipt holds the key and the SHA-256 of the working directory and
 the command. There is no other list of keys, so a key and its job cannot disagree, and
