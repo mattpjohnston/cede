@@ -452,10 +452,11 @@ service jobs at 20% memory stall, measured over 1 s when `MemAvailable` is
 below the 15% host reserve or unreadable, and over 5 s when `MemAvailable` is
 at or above that reserve. While jobs are paused, Cede holds new starts until
 they resume and notifies waiting clients on stderr while keeping command
-stdout intact. If the 1 s stall stays at 20% or more for 3 s after every job
-except virtual machines is paused, it stops the newest eligible paused job holding at least 64 MiB
-(exit `137` with `guard.stopped` set to `true` in the receipt) and resumes
-jobs in growing batches once pressure drops. Repeated pauses soon after a thaw
+stdout intact. If `MemAvailable` is below that reserve, or unreadable, and the 1 s stall
+stays at 20% or more for 3 s after every job except virtual machines is paused, it stops
+the newest eligible paused job holding at least 64 MiB (exit `137` with `guard.stopped`
+set to `true` in the receipt). With more memory left, it stops nothing, and jobs stay
+paused until the stall ends. It resumes jobs in growing batches once pressure drops. Repeated pauses soon after a thaw
 back off the calm wait up to 12 s instead of stopping a job straight away.
 With normal 100 ms readings, 10 paused jobs resume within 18 s once calm,
 though late readings can lengthen recovery. Adopted service

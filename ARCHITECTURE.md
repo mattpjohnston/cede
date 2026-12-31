@@ -701,19 +701,23 @@ thaw write succeeds.
   others are already paused is frozen at once when registered, and the 3 s
   stop timer waits for 3 s of high 1 s stall after every job is paused. Virtual
   machines do not count here, and below.
-- Stop: 3 s after every job is paused, if the 1 s stall reading stays at 20%
-  or more, the guard picks the newest eligible paused job holding at least
-  64 MiB. It writes `cgroup.kill` first and sends `stopped <id>` only if that
+- Stop: the guard stops a job only while `MemAvailable` is below the 15% host
+  reserve or cannot be read. Linux also counts a program that waits at its own memory
+  limit as a stall of the whole PC. Stopping another job does not help that program,
+  and a paused job cannot cause a stall. So with enough memory left, jobs stay paused
+  until the stall ends. When memory is short and the 1 s stall reading stays at 20%
+  or more for 3 s after every job is paused, the guard picks the newest eligible
+  paused job holding at least 64 MiB. It writes `cgroup.kill` first and sends `stopped <id>` only if that
   write succeeds, repeating every 3 s while the 1 s reading stays at 20% or
   more. It never stops a job that was not paused first, never stops a parent
   job before its tracked children, and never stops an adopted job with unknown
   parentage. Order of `add` sets age.
 - Virtual machines: a job started with `--vm` has its turn when the stall that pauses
-  jobs is still there 3 s after the last other step, and no other job can be stopped. A
-  step is a pause, a stop, or a paused job that left and gave its memory back. If a job
-  could be stopped, but the stall comes in bursts too short for that, the guard pauses
-  virtual machines after 10 s. A failed reading starts the wait again. With only virtual
-  machines, the guard pauses them at once, but still 3 s after such a step. It never stops one, and thaws them before all other jobs. A parent job is not stopped
+  jobs is still there 3 s after the last other step, and the guard has no other job to
+  stop. A step is a pause, a stop, or a paused job that left and gave its memory back. A
+  failed reading starts the wait again. With only virtual machines, the guard pauses them
+  at once, but still 3 s after such a step. It never stops one, and thaws them before all
+  other jobs. A parent job is not stopped
   while its virtual machine runs. The receipt keeps the mark (`vm`), so it survives a
   restart of the service.
 - Resume: while either the active pause window or the 1 s reading stays at 20%
