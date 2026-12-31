@@ -11,7 +11,12 @@ use super::{
     },
 };
 use crate::{
-    linux::{caller::Caller, cgroup::JobCgroup, current_cgroup_path, scope::PreparedScope},
+    linux::{
+        caller::Caller,
+        cgroup::JobCgroup,
+        current_cgroup_path,
+        scope::{LaunchStop, PreparedScope, ScopeOutcome},
+    },
     receipt::{Boundary, Outcome as ReceiptOutcome},
 };
 use cede::scheduler::{
@@ -24,7 +29,9 @@ use rustix::{
 };
 use std::{
     fs,
+    net::UdpSocket,
     num::NonZeroU64,
+    os::fd::OwnedFd,
     path::Path,
     process::{Command, Stdio},
     sync::{Arc, atomic::AtomicBool, mpsc},
@@ -549,30 +556,65 @@ fn parent_cancel_during_persisting_produces_valid_launch_failed_receipt() {
 const GOOD_HELPER: &str = "import pathlib, socket, sys\ns = socket.socket(fileno=0)\ndata = s.recv(64)\nif data and data[0] == 1:\n    pathlib.Path(sys.argv[1]).write_text('ran\\n')\n";
 
 /// A scope whose helper is this Python program. Its socket is file descriptor 0.
-fn fake_scope(helper: &str, marker: &Path, flags: SocketFlags) -> PreparedScope {
-    let cgroup = current_cgroup_path().expect("current cgroup");
-    let (parent_sock, child_sock) =
-        net::socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, flags, None)
-            .expect("socketpair");
-    let helper = Command::new("python3")
-        .args(["-c", helper])
+fn python_scope(program: &str, marker: &Path) -> PreparedScope {
+    let (sock, helper_sock) = net::socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::empty(),
+        None,
+    )
+    .expect("socketpair");
+    let mut helper = Command::new("python3");
+    helper
+        .args(["-c", program])
         .arg(marker)
-        .stdin(Stdio::from(child_sock))
-        .spawn()
-        .expect("spawn fake scope helper");
-    let boundary = Boundary::inherited_with_requested_limit(cgroup.clone(), false, None);
+        .stdin(Stdio::from(helper_sock));
+    fake_scope(sock, helper)
+}
+
+/// Contact with this helper is lost after Cede told it to start: nothing listens at
+/// the other end of the socket, so sending works and the next read fails.
+fn scope_that_loses_contact(helper: Command) -> PreparedScope {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let closed = UdpSocket::bind("127.0.0.1:0").and_then(|other| other.local_addr());
+    sock.connect(closed.expect("address")).expect("connect");
+    fake_scope(sock.into(), helper)
+}
+
+fn fake_scope(sock: OwnedFd, mut helper: Command) -> PreparedScope {
+    let cgroup = current_cgroup_path().expect("current cgroup");
+    let helper = helper.spawn().expect("spawn fake scope helper");
     let memory = make_memory_sample(&cgroup, 128, None, 8).memory;
-    PreparedScope::fake_for_test(parent_sock, helper, boundary, memory)
+    let boundary = Boundary::inherited_with_requested_limit(cgroup, false, None);
+    PreparedScope::fake_for_test(sock, helper, boundary, memory)
 }
 
 #[test]
 fn helper_that_ends_without_reading_go_is_a_failed_launch() {
-    let helper = "import select; select.select([0], [], [])";
-    let outcome = fake_scope(helper, Path::new("unused"), SocketFlags::empty()).launch(None);
+    let program = "import select; select.select([0], [], [])";
+    let outcome = python_scope(program, Path::new("unused")).launch(None);
     assert!(matches!(
         outcome.expect("nothing started, and Cede knows it"),
-        crate::linux::scope::ScopeOutcome::LaunchFailed { .. }
+        ScopeOutcome::LaunchFailed { .. }
     ));
+}
+
+#[test]
+fn service_does_not_wait_for_a_command_after_lost_contact() {
+    let mut command = Command::new("sleep");
+    command.arg("60");
+    let prepared = scope_that_loses_contact(command);
+    let wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).expect("eventfd");
+    let mut stop = LaunchStop {
+        wake: &wake,
+        client: None,
+        client_lost: &mut || {},
+        requested: &mut || false,
+        give_up: None,
+    };
+    let started = Instant::now();
+    assert!(prepared.launch(Some(&mut stop)).is_err());
+    assert!(started.elapsed() < Duration::from_secs(30));
 }
 
 /// Give the job thread `commands`, then close its channel as a dead scheduler does.
@@ -642,7 +684,7 @@ fn job_that_started_never_reports_that_nothing_started() {
     let watch = JobCommand::WatchPidfd {
         cancel_requested: Arc::default(),
     };
-    let prepared = fake_scope(GOOD_HELPER, &marker, SocketFlags::empty());
+    let prepared = python_scope(GOOD_HELPER, &marker);
     let result = drive_until_scheduler_is_gone(prepared, vec![JobCommand::ReleaseGo, watch], None);
     assert!(marker.exists());
     assert_eq!(result.expect("the result is unknown, not refused"), None);
@@ -650,8 +692,7 @@ fn job_that_started_never_reports_that_nothing_started() {
 
 #[test]
 fn lost_contact_after_go_never_reports_that_nothing_started() {
-    // The first read fails, because it does not wait for the helper.
-    let prepared = fake_scope("", Path::new("unused"), SocketFlags::NONBLOCK);
+    let prepared = scope_that_loses_contact(Command::new("true"));
     let result = drive_until_scheduler_is_gone(prepared, vec![JobCommand::ReleaseGo], None);
     let error = format!("{:#}", result.expect_err("nobody knows the result"));
     assert!(
@@ -666,7 +707,7 @@ fn buffered_release_go_after_owner_death_aborts_without_launching() {
     let marker = dir.path().join("unexpected-go-ran");
     // The owner dies before the connection reads the buffered command.
     let err = drive_until_scheduler_is_gone(
-        fake_scope(GOOD_HELPER, &marker, SocketFlags::empty()),
+        python_scope(GOOD_HELPER, &marker),
         vec![JobCommand::ReleaseGo],
         Some("The service scheduler thread died. Stopping the service."),
     )

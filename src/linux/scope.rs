@@ -1006,7 +1006,11 @@ impl PreparedScope {
             Err(error) => {
                 drop(sock);
                 drop(dir_pin);
-                let _ = child.into_inner().wait();
+                // The service stops the whole job after this, so it must not wait for
+                // the command to end by itself.
+                if stop.is_none() {
+                    let _ = child.into_inner().wait();
+                }
                 Err(error).context(
                     "Cede lost contact with the scope launcher. Check the command before you retry.",
                 )
