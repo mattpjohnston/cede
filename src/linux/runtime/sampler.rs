@@ -3,7 +3,9 @@ use super::{DiskTarget, OwnerMessage, RuntimeHealth, SamplerMessage, ScopeTarget
 use crate::{
     linux::{
         MemorySample,
-        host::{DiskProber, HostObservation, read_host_observation, read_job_disks},
+        host::{
+            DiskProber, HostObservation, read_host_observation, read_job_disks, read_jobs_pressure,
+        },
         memory_with_cgroup_for_service,
         process::process_identity,
         read_cgroup_limits, try_acquire_shared_slot,
@@ -137,12 +139,14 @@ fn sample_host_and_disks(
     state_dir: &Path,
     disk_targets: &[DiskTarget],
     disk_prober: Option<&DiskProber>,
+    work_group: Option<&WorkGroup>,
 ) -> (
     Option<Box<HostObservation>>,
     BTreeMap<JobId, cede::DiskReading>,
 ) {
     if let Some(prober) = disk_prober {
-        let obs = read_host_observation(state_dir, prober);
+        let jobs_pressure = || read_jobs_pressure(work_group?.cgroup());
+        let obs = read_host_observation(state_dir, prober, jobs_pressure);
         let disks = read_job_disks(&obs, disk_targets, prober);
         (Some(Box::new(obs)), disks)
     } else {
@@ -210,7 +214,8 @@ fn sampler_loop_inner(
         // Measure running jobs before reading free memory so memory allocated
         // between the two readings cannot count as free twice.
         let scope_usage = measure_targets(&targets, work_group);
-        let (host_obs, job_disks) = sample_host_and_disks(state_dir, &disk_targets, disk_prober);
+        let (host_obs, job_disks) =
+            sample_host_and_disks(state_dir, &disk_targets, disk_prober, work_group);
         let readings = host_obs
             .as_deref()
             .map_or_default(HostObservation::readings);
