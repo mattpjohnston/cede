@@ -5,6 +5,7 @@ pub mod host;
 mod host_memory;
 mod job_exit;
 mod keep_output;
+pub mod link;
 mod process;
 mod runtime;
 pub mod scope;

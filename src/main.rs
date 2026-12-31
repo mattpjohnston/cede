@@ -122,7 +122,11 @@ fn parse_wait_ms(input: &str) -> Result<u64, &'static str> {
 }
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    about,
+    after_help = "A link to cede with the name of another program, such as cargo, runs the heavy uses of that program as jobs."
+)]
 struct Cli {
     #[command(subcommand)]
     action: Action,
@@ -511,7 +515,20 @@ fn wants_json(action: &Action) -> bool {
     )
 }
 
+fn state_dir() -> Result<PathBuf> {
+    let root = env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::home_dir().map(|p| p.join(".local/state")))
+        .context("Cede cannot find the state directory. Set XDG_STATE_HOME.")?;
+    Ok(root.join("cede"))
+}
+
 fn execute(json_out: &mut bool) -> Result<u8> {
+    #[cfg(target_os = "linux")]
+    if let Some(link) = linux::link::Link::used() {
+        return Ok(link.run(&state_dir()?));
+    }
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
@@ -527,19 +544,14 @@ fn execute(json_out: &mut bool) -> Result<u8> {
     if matches!(cli.action, Action::Guard) {
         return execute_guard();
     }
-    let Some(state_root) = env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| env::home_dir().map(|p| p.join(".local/state")))
-    else {
-        let message = "Cede cannot find the state directory. Set XDG_STATE_HOME.";
-        if matches!(cli.action, Action::Serve { .. }) {
-            stderr::write_line(format_args!("cede: {message}"));
+    let state = match state_dir() {
+        Ok(state) => state,
+        Err(error) if matches!(cli.action, Action::Serve { .. }) => {
+            stderr::write_line(format_args!("cede: {error}"));
             return Ok(EXIT_CONFIG);
         }
-        anyhow::bail!("{message}");
+        Err(error) => return Err(error),
     };
-    let state = state_root.join("cede");
 
     match cli.action {
         Action::Doctor { json } => execute_doctor(&state, json),
@@ -628,7 +640,7 @@ fn execute_run(state: &Path, args: &RunArgs) -> Result<u8> {
             None => None,
         };
         if service {
-            use linux::service::{RunRequest, Submitted, submit};
+            use linux::service::{PrintId, RunRequest, Submitted, submit};
             let request = RunRequest {
                 bytes,
                 limit_bytes,
@@ -638,11 +650,12 @@ fn execute_run(state: &Path, args: &RunArgs) -> Result<u8> {
                 key: key.as_deref(),
                 label: label.as_deref(),
                 vm,
+                print_id: PrintId::AtStart,
                 command,
             };
             match (submit(state, &request)?, key) {
                 (Submitted::KeyHeldBy(id), Some(key)) => follow_first_job(state, id, key),
-                (Submitted::Ended(code), _) => Ok(code),
+                (Submitted::Ended(code) | Submitted::Refused(code), _) => Ok(code),
                 (Submitted::KeyHeldBy(_), None) => {
                     anyhow::bail!("The service named a job for a request that has no key.")
                 }
