@@ -556,7 +556,9 @@ fn connect_control(state: &Path, limit: Duration) -> Result<Option<OwnedFd>> {
     // Bound both connect() on a full listener backlog (SO_SNDTIMEO) and
     // subsequent send/recv calls so an unresponsive service cannot hang status.
     set_socket_timeout(&client, Timeout::Send, Some(CONNECT_TIMEOUT.min(limit)))?;
-    match net::connect(&client, &addr) {
+    // With a time limit on the socket, a signal such as a second Ctrl-C ends each of its
+    // calls early, also when a handler takes the signal.
+    match rustix::io::retry_on_intr(|| net::connect(&client, &addr)) {
         Ok(()) => Ok(Some(client)),
         Err(rustix::io::Errno::NOENT) => Ok(None),
         Err(error) => Err(error).context("Cannot reach the Cede service."),
@@ -601,7 +603,7 @@ fn send_control_within(
         packet.len() <= MAX_PACKET,
         "The control request exceeds 64 KiB."
     );
-    net::send(&client, &packet, SendFlags::NOSIGNAL)
+    rustix::io::retry_on_intr(|| net::send(&client, &packet, SendFlags::NOSIGNAL))
         .context("Cannot send the control request to the Cede service.")?;
     let mut response = Vec::new();
     let mut chunk = vec![0u8; MAX_PACKET];
@@ -611,6 +613,7 @@ fn send_control_within(
         set_socket_timeout(&client, Timeout::Recv, Some(remaining))?;
         let count = match rustix::io::read(&client, &mut chunk[..]) {
             Ok(count) => count,
+            Err(rustix::io::Errno::INTR) => continue,
             Err(rustix::io::Errno::AGAIN) => anyhow::bail!(Unanswered(no_answer())),
             Err(error) => return Err(error).context("Cede lost contact with the service."),
         };

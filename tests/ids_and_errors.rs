@@ -90,7 +90,7 @@ mod linux {
     use rustix::fs::{FlockOperation, Mode, OFlags, fcntl_getfl, fcntl_lock, fcntl_setfl};
     use rustix::net::sockopt::{Timeout, set_socket_timeout};
     use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
-    use rustix::process::Signal;
+    use rustix::process::{Pid, Resource, Rlimit, Signal, kill_process, prlimit};
     use std::{
         io::{PipeReader, Read, Write, pipe},
         os::{fd::OwnedFd, unix::process::ExitStatusExt},
@@ -410,7 +410,7 @@ mod linux {
     }
 
     fn send_signal(child: &Child, signal: Signal) {
-        rustix::process::kill_process(rustix::process::Pid::from_child(child), signal).unwrap();
+        kill_process(Pid::from_child(child), signal).unwrap();
     }
 
     fn interrupt(child: &Child) {
@@ -424,13 +424,21 @@ mod linux {
         u64::from_str_radix(&bits, 16).unwrap() & 2 != 0
     }
 
+    /// The ID of the client's Ctrl-C thread. None once it is gone.
+    fn ctrl_c_thread(child: &Child) -> Option<Pid> {
+        let tasks = std::fs::read_dir(format!("/proc/{}/task", child.id())).unwrap();
+        let ids = tasks.filter_map(|task| task.ok()?.file_name().to_str()?.parse().ok());
+        ids.filter_map(Pid::from_raw)
+            .find(|id| *id != Pid::from_child(child))
+    }
+
     /// How often the client's Ctrl-C thread has gone to sleep. None while it is
     /// awake, and `u64::MAX` once it is gone.
     fn sleeps(child: &Child) -> Option<u64> {
-        let main = child.id().to_string();
-        let mut tasks = std::fs::read_dir(format!("/proc/{main}/task")).unwrap();
-        let task = tasks.find_map(|task| task.ok().filter(|task| *task.file_name() != *main));
-        let status = task.and_then(|t| std::fs::read_to_string(t.path().join("status")).ok());
+        let status = ctrl_c_thread(child).and_then(|thread| {
+            let path = format!("/proc/{}/task/{thread}/status", child.id());
+            std::fs::read_to_string(path).ok()
+        });
         let Some(status) = status else {
             return Some(u64::MAX);
         };
@@ -484,12 +492,17 @@ mod linux {
         /// Send one signal, and return when the client has acted on it and waits
         /// again, or has ended.
         fn signal(&self, signal: Signal) {
+            self.signal_to(Pid::from_child(&self.child), signal);
+        }
+
+        /// With the ID of a thread, Linux interrupts that thread.
+        fn signal_to(&self, id: Pid, signal: Signal) {
             let mut before = None;
             wait_until(|| {
                 before = sleeps(&self.child);
                 before.is_some()
             });
-            send_signal(&self.child, signal);
+            kill_process(id, signal).unwrap();
             wait_until(|| sleeps(&self.child) > before);
         }
 
@@ -587,6 +600,23 @@ mod linux {
     }
 
     #[test]
+    fn a_second_signal_does_not_cut_off_the_question_to_the_service() {
+        let client = Waiting::start(NO_LIMIT, false);
+        let id_line = format!("cede: receipt {LOST}");
+        client.send(id_line.as_bytes());
+        client.signal(Signal::INT);
+        let (question, _) = take_request(&client.listener);
+        client.signal_to(ctrl_c_thread(&client.child).unwrap(), Signal::INT);
+        let removed = br#"{"Inspect":null}"#;
+        net::send(&question, removed, net::SendFlags::NOSIGNAL).unwrap();
+        client.send(b"The command did not start.");
+        client.send(&[1]);
+        let (status, text) = client.end();
+        assert_eq!(text, format!("{id_line}\nThe command did not start.\n"));
+        assert_eq!(status.code(), Some(1));
+    }
+
+    #[test]
     fn ctrl_c_leaves_a_started_job_without_waiting() {
         let client = Waiting::start(NO_LIMIT, false);
         client.send(format!("cede: receipt {LOST}").as_bytes());
@@ -663,6 +693,20 @@ mod linux {
         let mut client = Waiting::start(EACH_SIGNAL_COUNTS, false);
         client.signal(Signal::INT);
         assert_eq!(client.child.try_wait().unwrap(), None);
+        client.signal_until_it_ends(Signal::INT);
+        let (status, text) = client.end();
+        assert_eq!((status.signal(), text.as_str()), (Some(2), ""));
+    }
+
+    #[test]
+    fn a_later_ctrl_c_ends_a_client_that_can_start_no_thread() {
+        let mut client = Waiting::start(NO_LIMIT, false);
+        let none = Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        };
+        prlimit(Some(Pid::from_child(&client.child)), Resource::Nproc, none).unwrap();
+        client.signal(Signal::INT);
         client.signal_until_it_ends(Signal::INT);
         let (status, text) = client.end();
         assert_eq!((status.signal(), text.as_str()), (Some(2), ""));

@@ -144,10 +144,15 @@ pub fn watch(state: PathBuf, client: Arc<OwnedFd>, stops_job: bool) -> io::Resul
     thread::Builder::new().spawn(move || {
         if wake.read_exact(&mut [0]).is_ok() {
             // On its own thread, because this one is about to wait.
-            let _ = thread::Builder::new().spawn(move || {
+            let over = Arc::clone(&later);
+            let timer = thread::Builder::new().spawn(move || {
                 thread::sleep(limit("CEDE_TEST_ONE_REQUEST_MS", ONE_REQUEST));
-                later.store(true, Ordering::SeqCst);
+                over.store(true, Ordering::SeqCst);
             });
+            if timer.is_err() {
+                // Without a timer, the next signal must work, however soon it comes.
+                later.store(true, Ordering::SeqCst);
+            }
             if stops_job {
                 stop_job(&client, &events);
             } else {
