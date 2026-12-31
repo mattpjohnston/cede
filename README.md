@@ -492,7 +492,8 @@ first. With more memory left, it stops nothing, and jobs stay paused until the s
 job works, each one waits until the memory that it would bring back from swap fits. No job
 waits for one that hardly uses the processor, like a development server. A job that was
 paused for 2 minutes goes first and resumes even if it does not fit, so a job that works
-for hours does not block the others. Repeated pauses soon after a thaw
+for hours does not block the others. While memory is short, Cede moves the memory of
+paused jobs to swap, so that the others get the RAM. Repeated pauses soon after a thaw
 back off the calm wait up to 12 s instead of stopping a job straight away.
 With normal 100 ms readings, 10 paused jobs that fit resume within 18 s once calm,
 though late readings can lengthen recovery. Adopted service

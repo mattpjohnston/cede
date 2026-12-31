@@ -12,8 +12,9 @@ outside the work group. A limit on the service's own scope bounds those
 processes. Limits on the work group's ancestors also bound the jobs.
 
 Cede sets runtime `MemoryMax` to total RAM minus the host reserve and
-`MemorySwapMax` to half of total swap. Linux limits are rounded down to whole
-pages. `cede serve --max-memory-mib N` can lower the RAM cap. On the next
+`MemorySwapMax` to four fifths of total swap, because the memory of paused jobs goes
+there. Linux limits are rounded down to whole pages. `cede serve --max-memory-mib N`
+can lower the RAM cap. On the next
 admission sample after a change in total RAM or swap, Cede updates the caps.
 It verifies the settings in cgroupfs and refuses to launch if it cannot verify
 them. If someone stops the group or loosens its limits, `status` and `doctor` say
@@ -545,7 +546,9 @@ holds a reservation. Stale samples from an earlier generation never admit work.
 One guard supervisor thread spawns and watches the hidden `cede __guard` child
 process off the owner thread, forwards job additions and removals over
 non-blocking pipes, thaws tracked job scopes if the guard dies, and restarts
-the guard under the per-minute cap.
+the guard under the per-minute cap. It also tells one parking thread which jobs are paused.
+That thread moves their memory to swap while RAM is short, which can take long on a slow
+disk and must not hold up the supervisor.
 
 Each socket connection runs on its own thread and carries out the I/O work that
 the owner thread requests: scope preparation, receipt saves, launch release,
@@ -793,6 +796,15 @@ thaw write succeeds.
   wait forever for a long job, one that was paused for 2 minutes moves to the front of the
   line and resumes even if it does not fit. The next such turn comes 2 minutes later at the
   earliest.
+- Memory of paused jobs: when `MemAvailable` is below the reserve, the service moves the
+  memory of paused jobs to swap, the last in line first, until a quarter of RAM is available.
+  It writes to `memory.reclaim` in their scopes, 64 MiB at a time. Otherwise the jobs that
+  run on would have to push that memory out themselves and stall meanwhile, and Linux would
+  take memory from agent sessions as well. The guard does not do this itself, because such a
+  write can take long. The service stops as soon as the job resumes, when nothing more can be
+  moved, or when only a fifth of swap is left. A virtual machine resumes first, so it keeps
+  its memory. A job with `--limit-mib` has no swap and keeps its memory too. File cache
+  stays, unless the kernel is too old to move only the other memory.
 - Relapse backoff: a pause within 10 s of a thaw never stops a job straight
   away. Instead, each relapse doubles the calm wait before the next thaw from
   3 s to 6 s and up to 12 s. Once no job has been paused for 60 s, the calm

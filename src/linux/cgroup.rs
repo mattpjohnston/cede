@@ -295,6 +295,22 @@ impl JobCgroup {
         own_bytes_in_stat(std::str::from_utf8(&buf[..n]).ok()?)
     }
 
+    /// Ask Linux to move this much of the job's memory to swap. Returns false when less than
+    /// that could be moved, or when this kernel cannot do it.
+    pub fn move_to_swap(&self, bytes: u64) -> bool {
+        let flags = OFlags::WRONLY | OFlags::CLOEXEC;
+        let Ok(reclaim) = openat(&self.dir, "memory.reclaim", flags, Mode::empty()) else {
+            return false;
+        };
+        // File cache counts as available memory, so it can stay. Older kernels do not know
+        // this option and take some of the cache too.
+        let only_swap = format!("{bytes} swappiness=max");
+        match write(&reclaim, only_swap.as_bytes()) {
+            Err(Errno::INVAL) => write(&reclaim, bytes.to_string().as_bytes()).is_ok(),
+            result => result.is_ok(),
+        }
+    }
+
     /// Best-effort thaw of this job's cgroup so SIGTERM or normal execution can proceed.
     pub fn thaw(&self) {
         if let Some(fd) = &self.freeze {
