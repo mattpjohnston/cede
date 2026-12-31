@@ -1729,7 +1729,7 @@ wait_owner_threads() {
   local want=$1
   test "$(find "/proc/$owner/task" -mindepth 1 -maxdepth 1 | wc -l)" = "$want"
 }
-wait_for wait_owner_threads 4
+wait_for wait_owner_threads 5
 base_fds=$(find "/proc/$owner/fd" -mindepth 1 -maxdepth 1 | wc -l)
 
 fifo_id='22222222-2222-4222-8222-222222222201'
@@ -1759,7 +1759,7 @@ for bad_id in "$fifo_id" "$sym_fifo_id" "$sym_valid_id" "$dir_id"; do
     grep -F "$bad_id.json" store-bad.err >/dev/null
   done
 done
-wait_for wait_owner_threads 4
+wait_for wait_owner_threads 5
 test "$(find "/proc/$owner/fd" -mindepth 1 -maxdepth 1 | wc -l)" = "$base_fds"
 
 # Live status and doctor report the bad entries without hiding valid receipts,
