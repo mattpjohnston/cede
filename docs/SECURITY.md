@@ -48,7 +48,8 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
 - Job keys. With `--key`, the receipt holds the key and a SHA-256 of the working
   directory and the command. The hash does not show the command, but someone who has
   the receipt can check a guess. Do not share such a receipt if the command held a
-  short or common password.
+  short or common password. A `--label` is saved as written. Cede never makes one from
+  the command.
 - Memory-limit enforcement. Cede refuses to start a command when it cannot
   verify a finite `memory.max` hard limit or preserved ancestor ceilings. That
   covers the finite memory limits on the client's own cgroups, not its CPU, I/O,

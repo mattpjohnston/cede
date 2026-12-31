@@ -204,6 +204,7 @@ pub(super) enum OwnerMessage {
         work_dir: Option<(Arc<PinnedDir>, PathBuf)>,
         stop_fd: Option<Arc<OwnedFd>>,
         key: Option<JobKey>,
+        label: Option<String>,
         vm: bool,
         job_tx: mpsc::Sender<JobCommand>,
     },

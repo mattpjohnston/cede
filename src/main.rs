@@ -151,6 +151,9 @@ struct RunArgs {
     /// Name this request. The same key and command find the first job, and never start a second copy. Requires --service.
     #[arg(long, value_parser = job_key::parse_name, conflicts_with = "stop_on_disconnect")]
     key: Option<String>,
+    /// Name the kind of job, for example cargo-test. Many jobs can share a label. Requires --service.
+    #[arg(long, value_parser = job_key::parse_label)]
+    label: Option<String>,
     /// Mark the command as a virtual machine. The memory guard pauses it last and never stops it. Requires --service.
     #[arg(long)]
     vm: bool,
@@ -590,6 +593,7 @@ fn execute_run(state: &Path, args: &RunArgs) -> Result<u8> {
         stop_on_disconnect,
         keep_output,
         ref key,
+        ref label,
         vm,
         wait,
         ref command,
@@ -600,6 +604,7 @@ fn execute_run(state: &Path, args: &RunArgs) -> Result<u8> {
         (stop_on_disconnect, "Stopping on disconnect"),
         (keep_output, "Keeping the output"),
         (key.is_some(), "A key"),
+        (label.is_some(), "A label"),
         (vm, "Marking a virtual machine"),
     ];
     if !service && let Some((_, what)) = for_service.iter().find(|(used, _)| *used) {
@@ -631,6 +636,7 @@ fn execute_run(state: &Path, args: &RunArgs) -> Result<u8> {
                 stop_on_disconnect,
                 keep_output,
                 key: key.as_deref(),
+                label: label.as_deref(),
                 vm,
                 command,
             };
@@ -661,6 +667,7 @@ fn execute_run(state: &Path, args: &RunArgs) -> Result<u8> {
             stop_on_disconnect,
             keep_output,
             key,
+            label,
             vm,
             wait_ms,
         );

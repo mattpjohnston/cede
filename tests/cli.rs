@@ -3391,6 +3391,21 @@ fn termination_receipts_reject_inconsistent_fields() {
         let output = run_cede(state.path(), &["inspect", ID, "--json"]);
         assert_eq!(output.status.success(), valid, "{output:?}");
     }
+
+    // A label belongs to a service job and has the form that `--label` accepts.
+    for (service, label, valid) in [
+        (true, "cargo-test", true),
+        (true, "two words", false),
+        (true, "", false),
+        (false, "cargo-test", false),
+    ] {
+        let mut receipt = base.clone();
+        receipt["service"] = service.into();
+        receipt["label"] = label.into();
+        std::fs::write(&file, receipt.to_string()).unwrap();
+        let output = run_cede(state.path(), &["inspect", ID, "--json"]);
+        assert_eq!(output.status.success(), valid, "{output:?}");
+    }
 }
 
 #[cfg(target_os = "linux")]

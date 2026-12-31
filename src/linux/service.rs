@@ -12,7 +12,7 @@ use super::{
     workload::InspectReply,
 };
 use crate::{
-    job_key::JobKey,
+    job_key::{self, JobKey},
     receipt::{
         BindingLimit, GroupLimit, MAX_RECEIPTS, MAX_STATUS_UNRESOLVED, NonRegularReceipt, Receipt,
         UnsupportedSchema, is_non_canonical_uuid_filename, now_unix_ms,
@@ -78,6 +78,7 @@ const RUN_FLAG_STOP_ON_DISCONNECT: u8 = 1 << 0;
 const RUN_FLAG_KEEP_OUTPUT: u8 = 1 << 1;
 const RUN_FLAG_KEY: u8 = 1 << 2;
 const RUN_FLAG_VM: u8 = 1 << 3;
+const RUN_FLAG_LABEL: u8 = 1 << 4;
 /// Starts the reply that names the job a key belongs to. No text starts with NUL.
 const REPLY_HELD_BY: u8 = 0;
 const UNSUPPORTED_VERSION_PREFIX: &str = "The service request version is unsupported.";
@@ -298,6 +299,7 @@ pub struct RunRequest<'a> {
     pub stop_on_disconnect: bool,
     pub keep_output: bool,
     pub key: Option<&'a str>,
+    pub label: Option<&'a str>,
     pub vm: bool,
     pub command: &'a [OsString],
 }
@@ -323,7 +325,8 @@ fn run_packet(
     let flags = (u8::from(request.stop_on_disconnect) * RUN_FLAG_STOP_ON_DISCONNECT)
         | (u8::from(request.keep_output) * RUN_FLAG_KEEP_OUTPUT)
         | (u8::from(request.key.is_some()) * RUN_FLAG_KEY)
-        | (u8::from(request.vm) * RUN_FLAG_VM);
+        | (u8::from(request.vm) * RUN_FLAG_VM)
+        | (u8::from(request.label.is_some()) * RUN_FLAG_LABEL);
     let limit = request.limit_bytes.map_or(0, NonZeroU64::get);
     let mut packet = vec![VERSION_RUN, flags];
     packet.extend_from_slice(&request.bytes.get().to_be_bytes());
@@ -335,7 +338,8 @@ fn run_packet(
     packet.push(0);
     packet.extend_from_slice(cgroup.as_bytes());
     let command = request.command.iter().map(OsString::as_os_str);
-    for field in request.key.map(OsStr::new).into_iter().chain(command) {
+    let names = [request.key, request.label].into_iter().flatten();
+    for field in names.map(OsStr::new).chain(command) {
         packet.push(0);
         packet.extend_from_slice(field.as_bytes());
     }
@@ -1263,7 +1267,12 @@ fn handle_run(
         .split_first()
         .context("The service request is missing run flags.")?;
     ensure!(
-        flags & !(RUN_FLAG_STOP_ON_DISCONNECT | RUN_FLAG_KEEP_OUTPUT | RUN_FLAG_KEY | RUN_FLAG_VM)
+        flags
+            & !(RUN_FLAG_STOP_ON_DISCONNECT
+                | RUN_FLAG_KEEP_OUTPUT
+                | RUN_FLAG_KEY
+                | RUN_FLAG_VM
+                | RUN_FLAG_LABEL)
             == 0,
         "The service request contains unsupported flags. Nothing started."
     );
@@ -1302,13 +1311,14 @@ fn handle_run(
         .and_then(OsStr::to_str)
         .context("The service request is missing the caller cgroup.")?;
     let caller = Caller::verify(peer_pid, stated_cgroup, start_ticks)?;
-    let key_name = (flags & RUN_FLAG_KEY != 0)
-        .then(|| {
-            fields
-                .next()
-                .and_then(OsStr::to_str)
-                .context("The service request is missing a key.")
-        })
+    let mut name = |flag, missing| {
+        (flags & flag != 0)
+            .then(|| fields.next().and_then(OsStr::to_str).context(missing))
+            .transpose()
+    };
+    let key_name = name(RUN_FLAG_KEY, "The service request is missing a key.")?;
+    let label = name(RUN_FLAG_LABEL, "The service request is missing a label.")?
+        .map(job_key::parse_label)
         .transpose()?;
     let mut command: Vec<_> = fields.map(OsStr::to_os_string).collect();
     ensure!(
@@ -1354,6 +1364,7 @@ fn handle_run(
         wait_ms,
         stop_on_disconnect,
         vm: flags & RUN_FLAG_VM != 0,
+        label,
     };
     drop(packet);
     let client_conn = stop_on_disconnect.then_some(connection);
