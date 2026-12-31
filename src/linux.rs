@@ -9,6 +9,7 @@ mod process;
 mod runtime;
 pub mod scope;
 pub mod service;
+pub mod starter;
 mod usage;
 pub mod wait;
 mod work_group;
@@ -1123,21 +1124,9 @@ fn supervise_direct(
         finish_launch_failed(state, &mut receipt, None)?;
         return Err(error);
     }
-    let env = match spec.env.map(|env| env.vars()).transpose() {
-        Ok(env) => env,
-        Err(error) => {
-            finish_launch_failed(state, &mut receipt, None)?;
-            return Err(error);
-        }
-    };
 
     let mut command = Command::new(&spec.program);
-    command.args(&spec.args);
-    if let Some(env) = env {
-        command.env_clear().envs(env);
-    } else {
-        command.envs(caller::disk_temp_dir());
-    }
+    command.args(&spec.args).envs(caller::disk_temp_dir());
     if let Some(pin) = &spec.dir_pin {
         // Resolve the child working directory through the pinned O_PATH fd so
         // a concurrent directory swap after verify_path cannot redirect spawn.

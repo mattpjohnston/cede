@@ -732,9 +732,7 @@ pub(super) fn drive_job_commands(
                         }
                     }
                     Ok(scope::ScopeOutcome::LaunchFailed { message, .. }) => {
-                        last_error = Some(format!(
-                            "Cede could not launch the command.\n\nCaused by:\n    {message}"
-                        ));
+                        last_error = Some(format!("Cede could not launch the command. {message}"));
                         send_launch_failed(
                             owner_tx,
                             health,

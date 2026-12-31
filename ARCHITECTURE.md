@@ -281,13 +281,23 @@ finite `memory.max` or `memory.high` must also be above the command.
 Otherwise the command would escape a limit, so Cede refuses it. Cede checks
 again just before launch, because a limit can change while a request waits.
 If the client's cgroup has gone, Cede checks the ancestors that remain. Cede
-does not carry over the client's CPU, I/O, process count or swap limits.
+does not carry over the CPU, I/O, process count or swap limits of a cgroup.
 
 The client sends its environment in a sealed memory file, which nothing can
 change afterwards. The command gets exactly that environment and none of the
 service's own. For a new scope, Cede passes the file to the helper inside the
 scope, not to `systemd-run`. Cede never puts the environment in a receipt, a
 log or an error.
+
+The same file holds the client's umask, nice value and `ulimit` limits. The parent
+process of a job does not take them on, because a low limit could stop it from saving
+the output or the exit. It starts `cede __start`, which reads the file, takes them on and
+then becomes the command. That process says when it is ready. If it fails before that,
+the job counts as not started, unless something was already stopping the job. Its own
+environment is empty, because every program acts on variables such as `LD_PRELOAD` as it
+starts, and here only the command may do so. If the service may not give a high limit,
+the command gets the highest that it may give. If it may not give a high priority, the
+command keeps the priority of the service.
 
 There is one addition. If `/tmp` is a `tmpfs`, `/var/tmp` is writable and not a
 `tmpfs`, and the caller set no `TMPDIR`, the job gets `TMPDIR=/var/tmp`. Files
@@ -382,8 +392,8 @@ the job, but its answer still arrives. If the receipt then says that the job die
 got itself, as the command would have. In every other case it exits with the code that
 the service sent. After 10 seconds without an answer it says that the job may still run.
 
-The service accepts only run protocol version 9 and control protocol version 6.
-Run version 9 carries a 1 byte flags field after the version byte. Bit 0
+The service accepts only run protocol version 10 and control protocol version 6.
+Run version 10 carries a 1 byte flags field after the version byte. Bit 0
 selects `--stop-on-disconnect`, and the service refuses unknown flag bits. Any
 other version receives a version mismatch error from either endpoint.
 
