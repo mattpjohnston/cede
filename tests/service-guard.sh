@@ -746,15 +746,30 @@ above_resumed() {
 }
 wait_for above_resumed
 assert_advancing "$state/guard-above.ticks" "$above_id"
+# Another program stalls and the jobs do not, as when a web service reaches its own memory
+# limit. With memory to spare, pausing the jobs would only cost time.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":77,"guard_jobs_stall_pct":0,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+sleep 1.5
+"$bin" status --json | jq -e --arg id "$above_id" 'any(.workloads[]; .id == $id and (.paused // false) == false)' >/dev/null
+assert_advancing "$state/guard-above.ticks" "$above_id"
+# When memory is short, the same stall is a reason to pause.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":77,"guard_jobs_stall_pct":0,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+wait_for above_paused
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":77,"guard_jobs_stall_pct":0,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+above_resumed_twice() {
+  test "$(grep -cFx 'cede: Resumed.' guard-above.err)" = 2
+}
+wait_for above_resumed_twice
+assert_advancing "$state/guard-above.ticks" "$above_id"
 touch "$state/guard-above-rel"
 wait_for test -e "$state/guard-above-done"
 wait "$r1"
 r1=''
-"$bin" inspect "$above_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .guard.stopped == false and .guard.pause_count == 1' >/dev/null
+"$bin" inspect "$above_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .guard.stopped == false and .guard.pause_count == 2' >/dev/null
 kill_owner
 assert_no_frozen_scopes
 export CEDE_TEST_HOST_READINGS="$quiet_host"
-echo 'PASS: guard uses 5 s window at 20% above reserve, holds through 1 s dips and stops nothing'
+echo 'PASS: guard uses 5 s window at 20% above reserve, holds through 1 s dips, stops nothing and ignores other programs'
 
 # Service runs keep child SIGPIPE and exit code on a broken pipe; cancel exits
 # quietly on broken pipe and reports non-pipe stdout write errors with exit 1.

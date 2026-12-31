@@ -568,7 +568,8 @@ impl Runtime {
         if self.health.is_exiting() {
             return Err(self.control_error());
         }
-        let host_obs = read_host_observation(&self.state_dir, &self.disk_prober);
+        let jobs_group = self.work_group.as_deref().map(WorkGroup::cgroup);
+        let host_obs = read_host_observation(&self.state_dir, &self.disk_prober, jobs_group);
         let reply = ReplyId(self.next_reply_id.fetch_add(1, Ordering::Relaxed) + 1);
         let (control_tx, control_rx) = mpsc::channel();
         self.owner_tx

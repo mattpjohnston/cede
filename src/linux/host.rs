@@ -2,7 +2,8 @@
 use super::PinnedDir;
 use crate::receipt::read_pause_file;
 use cede::{
-    ActiveHold, DiskReading, DiskSpace, HoldState, HostReadings, PauseReading, scheduler::JobId,
+    ActiveHold, DiskReading, DiskSpace, HoldState, HostReadings, PauseReading, guard::MemoryLevel,
+    scheduler::JobId,
 };
 use rustix::time::{ClockId, clock_gettime};
 use std::{
@@ -43,6 +44,8 @@ pub struct HostObservation {
     pub observed_ns: u64,
     pub pause: Result<Option<u64>, String>,
     pub mem_pressure: Result<u16, String>,
+    /// Memory pressure of Cede's jobs. Set only if it counts instead of `mem_pressure`.
+    pub jobs_mem_pressure: Option<u16>,
     pub io_pressure: Result<u16, String>,
     pub state_disk: Option<DiskSpace>,
     pub state_disk_error: Option<String>,
@@ -56,7 +59,9 @@ impl HostObservation {
                 Ok(Some(ts)) => PauseReading::Paused(Some(*ts)),
                 Err(_) => PauseReading::Paused(None),
             },
-            mem_pressure_bps: self.mem_pressure.as_ref().ok().copied(),
+            mem_pressure_bps: self
+                .jobs_mem_pressure
+                .or_else(|| self.mem_pressure.as_ref().ok().copied()),
             io_pressure_bps: self.io_pressure.as_ref().ok().copied(),
             state_disk: self.state_disk,
         }
@@ -89,6 +94,16 @@ fn read_psi_file(path: &Path) -> Result<u16, String> {
     })?;
     parse_psi_full_avg10_bps(&text)
         .ok_or_else(|| format!("Unexpected PSI format in {}.", path.display()))
+}
+
+/// Memory pressure of the group that holds Cede's jobs, or `None` if it cannot be read.
+/// Without a group, no other job runs.
+fn read_jobs_pressure(jobs_group: Option<&str>) -> Option<u16> {
+    let Some(group) = jobs_group else {
+        return Some(0);
+    };
+    let group = Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'));
+    read_psi_file(&group.join("memory.pressure")).ok()
 }
 
 fn statvfs_space(path: &Path) -> ProbeResult {
@@ -253,6 +268,7 @@ mod test_override {
     #[derive(Deserialize, Default)]
     pub struct Overrides {
         pub memory_pressure: Option<Val<f64>>,
+        pub jobs_memory_pressure: Option<Val<f64>>,
         pub disk_pressure: Option<Val<f64>>,
         pub state_disk: Option<Val<DiskVal>>,
         pub working_dir_disk: Option<Val<DiskVal>>,
@@ -312,16 +328,21 @@ pub(super) fn test_host_memory() -> Option<(u64, u64)> {
     None
 }
 
-pub fn read_host_observation(state_dir: &Path, prober: &DiskProber) -> HostObservation {
+pub fn read_host_observation(
+    state_dir: &Path,
+    prober: &DiskProber,
+    jobs_group: Option<&str>,
+) -> HostObservation {
     let observed_ns = next_observed_ns();
     let pause = read_pause_file(state_dir);
     #[cfg(debug_assertions)]
-    let (mem_ov, io_ov, disk_ov) = match test_override::load() {
+    let (mem_ov, jobs_ov, io_ov, disk_ov) = match test_override::load() {
         Some(Err(e)) => {
             return HostObservation {
                 observed_ns,
                 pause,
                 mem_pressure: Err(e.clone()),
+                jobs_mem_pressure: None,
                 io_pressure: Err(e.clone()),
                 state_disk: None,
                 state_disk_error: Some(e),
@@ -330,15 +351,26 @@ pub fn read_host_observation(state_dir: &Path, prober: &DiskProber) -> HostObser
         }
         Some(Ok(o)) => (
             o.memory_pressure.as_ref().map(test_override::psi),
+            // A test that sets only the pressure of the PC means that the jobs stall too.
+            (o.memory_pressure.as_ref())
+                .map(|_| test_override::psi(o.jobs_memory_pressure.as_ref()?).ok()),
             o.disk_pressure.as_ref().map(test_override::psi),
             o.state_disk.as_ref().map(test_override::disk),
         ),
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
     #[cfg(not(debug_assertions))]
-    let (mem_ov, io_ov, disk_ov) = (None, None, None);
+    let (mem_ov, jobs_ov, io_ov, disk_ov) = (None, None, None, None);
 
     let mem_pressure = mem_ov.unwrap_or_else(|| read_psi_file(Path::new("/proc/pressure/memory")));
+    let jobs_mem_pressure = mem_pressure.as_ref().ok().and_then(|&pc| {
+        let level = super::read_host_meminfo().map_or(MemoryLevel::Low, |(available, total, _)| {
+            MemoryLevel::new(available, total)
+        });
+        let jobs = jobs_ov.unwrap_or_else(|| read_jobs_pressure(jobs_group));
+        let counts = level.stall(pc, jobs);
+        (counts < pc).then_some(counts)
+    });
     let io_pressure = io_ov.unwrap_or_else(|| read_psi_file(Path::new("/proc/pressure/io")));
     let state_dev = disk_ov.is_none().then_some(prober.state_dev).flatten();
     let (state_disk, state_disk_error) = match disk_ov {
@@ -354,6 +386,7 @@ pub fn read_host_observation(state_dir: &Path, prober: &DiskProber) -> HostObser
         observed_ns,
         pause,
         mem_pressure,
+        jobs_mem_pressure,
         io_pressure,
         state_disk,
         state_disk_error,
@@ -408,7 +441,7 @@ pub fn check_direct_hold(
     work_dir: &Path,
 ) -> (Option<ActiveHold>, Option<String>) {
     let prober = DiskProber::new(None);
-    let obs = read_host_observation(state_dir, &prober);
+    let obs = read_host_observation(state_dir, &prober, None);
     let pause_error = obs.pause.as_ref().err().cloned();
     let mut state = HoldState::default();
     state.update(obs.readings());

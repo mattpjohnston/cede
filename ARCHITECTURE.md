@@ -580,8 +580,13 @@ starting carry on.
   atomically like a receipt. `cede resume` removes that file.
 - The emergency memory guard has paused at least one running job. New work
   stays held with `hold.kind` set to `memory_guard` until no job is paused.
-- Host memory pressure in `/proc/pressure/memory` (`full avg10`) rises above
-  20.00%, and stays held until it falls below 10.00%.
+- Memory pressure (`full avg10`) rises above 20.00%, and stays held until it falls
+  below 10.00%. This is the pressure of the whole PC in `/proc/pressure/memory`. Linux
+  counts a program that waits at its own memory limit there too, although the PC may
+  have plenty left. So while `MemAvailable` is at or above the 15% host reserve, Cede
+  uses the pressure of the work group around its jobs instead, if that is lower. If it
+  cannot read that, the pressure of the PC counts. Beside a direct run there is no other
+  job, so pressure holds one only when memory is below the reserve.
 - Host disk pressure in `/proc/pressure/io` (`full avg10`) rises above 60.00%,
   and stays held until it falls below 30.00%.
 - Free disk space on the state directory filesystem or the job's working
@@ -684,11 +689,11 @@ command was reaped, so a cancel arriving during the `removed` wait never marks
 an already exited command as cancelled.
 
 Every 100 ms on Linux `CLOCK_BOOTTIME`, the guard reads the `full` `total`
-counter from an already open `/proc/pressure/memory` file and `MemTotal` and
-`MemAvailable` from an already open `/proc/meminfo` file, then runs the pure
-state machine in `src/guard.rs`. If `/proc/meminfo` cannot be opened, read, or
-parsed, the guard treats memory as below reserve so protection never weakens.
-If the gap since the previous sample is more
+counter from an already open `/proc/pressure/memory` file, the same counter of the
+work group around the jobs, and `MemTotal` and `MemAvailable` from an already open
+`/proc/meminfo` file, then runs the pure state machine in `src/guard.rs`. If
+`/proc/meminfo` cannot be opened, read, or parsed, the guard treats memory as below
+reserve so protection never weakens. If the gap since the previous sample is more
 than 1.5 s, the guard computes the stall share over the whole gap and restarts
 the 1 s window for later normal ticks. A high late reading pauses jobs as
 normal. One late reading alone never stops a job, and a second high late
@@ -709,7 +714,11 @@ thaw write succeeds.
   higher stall over the last 1 s freezes every tracked job except virtual machines
   at once. When
   `MemAvailable` is at or above that 15% reserve, the guard measures the same
-  20% threshold over the last 5 s. A short 1 s refault burst from Cede jobs
+  20% threshold over the last 5 s, and uses the stall of the work group if that is lower
+  than that of the PC. So a program at its own memory limit pauses nothing. A paused job
+  cannot stall, so jobs do not wait for such a program either. For up to 1 s after its
+  first job, the guard does not know the stall of the group yet and waits. If it cannot
+  read it, the stall of the PC counts. A short 1 s refault burst from Cede jobs
   averages below 20% over 5 s. A sustained 20% or higher stall still pauses
   within 5 s, and a 100% stall reaches 20% of the 5 s window in about 1 s.
   Memory counts as short until every reading of the last second was at or above the
@@ -723,14 +732,12 @@ thaw write succeeds.
   others are already paused is frozen at once when registered, and the 3 s
   stop timer waits for 3 s of high 1 s stall after every job is paused. Virtual
   machines do not count here, and below.
-- Stop: the guard stops a job only while memory is short in this sense. Linux also
-  counts a program that waits at its own memory limit as a stall of the whole PC.
-  Stopping another job does not help that program, and a paused job cannot cause a
-  stall. So with enough memory left, jobs stay paused until the stall ends. When memory is short and the 1 s stall reading stays at 20%
-  or more for 3 s after every job is paused, the guard picks the newest eligible
-  paused job holding at least 64 MiB. It writes `cgroup.kill` first and sends `stopped <id>` only if that
-  write succeeds, repeating every 3 s while the 1 s reading stays at 20% or
-  more. It never stops a job that was not paused first, never stops a parent
+- Stop: the guard stops a job only while memory is short in this sense. With memory to
+  spare, a stall is a reason to pause jobs, but not to lose the work of one. When memory
+  is short and the 1 s stall reading stays at 20% or more for 3 s after every job is
+  paused, the guard picks the newest eligible paused job holding at least 64 MiB. It
+  writes `cgroup.kill` first and sends `stopped <id>` only if that write succeeds,
+  repeating every 3 s while the 1 s reading stays at 20% or more. It never stops a job that was not paused first, never stops a parent
   job before its tracked children, and never stops an adopted job with unknown
   parentage. Order of `add` sets age.
 - Virtual machines: a job started with `--vm` has its turn when the stall that pauses

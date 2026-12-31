@@ -822,13 +822,14 @@ impl HoldRecord {
                     .to_owned()
             }
             Self::MemoryPressure(r) | Self::DiskPressure(r) => {
+                // The figure for memory can be that of the jobs, see `MemoryLevel::stall`.
                 let kind = if matches!(self, Self::MemoryPressure(_)) {
-                    "memory"
+                    "Memory"
                 } else {
-                    "disk"
+                    "Host disk"
                 };
                 format!(
-                    "Host {kind} pressure {verb} {} full avg10. Cede holds new work above {} and resumes below {}.",
+                    "{kind} pressure {verb} {} full avg10. Cede holds new work above {} and resumes below {}.",
                     r.avg10, r.hold_above, r.resume_below
                 )
             }

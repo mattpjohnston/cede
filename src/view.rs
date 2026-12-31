@@ -98,6 +98,9 @@ impl WorkloadState {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct HostChecks {
     pub memory_pressure_avg10: Option<PressurePct>,
+    /// Pressure of Cede's jobs. Set only if it counts instead of that of the whole PC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs_memory_pressure_avg10: Option<PressurePct>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_pressure_error: Option<String>,
     pub disk_pressure_avg10: Option<PressurePct>,
@@ -116,6 +119,7 @@ impl HostChecks {
         let disk = obs.state_disk;
         Self {
             memory_pressure_avg10: obs.mem_pressure.as_ref().ok().map(|&b| PressurePct(b)),
+            jobs_memory_pressure_avg10: obs.jobs_mem_pressure.map(PressurePct),
             memory_pressure_error: obs.mem_pressure.as_ref().err().cloned(),
             disk_pressure_avg10: obs.io_pressure.as_ref().ok().map(|&b| PressurePct(b)),
             disk_pressure_error: obs.io_pressure.as_ref().err().cloned(),
@@ -132,10 +136,15 @@ impl HostChecks {
         } else {
             "is carrying"
         };
-        let mut psi = |name, val, err: Option<&str>, hold, resume| match val {
+        let jobs = self
+            .jobs_memory_pressure_avg10
+            .map_or_else(String::new, |pct| {
+                format!(" Cede's jobs have {pct}. That counts, because the PC has memory to spare.")
+            });
+        let mut psi = |name, val, jobs: &str, err: Option<&str>, hold, resume| match val {
             Some(pct) if include_readable => writeln!(
                 f,
-                "Host {name} pressure is {pct} full avg10. Hold starts above {} and stops below {}.",
+                "Host {name} pressure is {pct} full avg10.{jobs} Hold starts above {} and stops below {}.",
                 PressurePct(hold),
                 PressurePct(resume)
             ),
@@ -149,6 +158,7 @@ impl HostChecks {
         psi(
             "memory",
             self.memory_pressure_avg10,
+            &jobs,
             self.memory_pressure_error.as_deref(),
             cede::MEM_HOLD_BPS,
             cede::MEM_RESUME_BPS,
@@ -156,6 +166,7 @@ impl HostChecks {
         psi(
             "disk",
             self.disk_pressure_avg10,
+            "",
             self.disk_pressure_error.as_deref(),
             cede::IO_HOLD_BPS,
             cede::IO_RESUME_BPS,

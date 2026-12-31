@@ -2725,6 +2725,19 @@ grep -F 'New work is held. Running jobs carry on.' hold-idle.out >/dev/null
 grep -F '25.00%' hold-idle.out >/dev/null
 grep -F 'above 20.00%' hold-idle.out >/dev/null
 "$bin" status --json | jq -e '.holds | length == 1 and .[0].kind == "memory_pressure"' >/dev/null
+# Another program stalls and the jobs do not. That holds nothing while memory is free.
+set_host '{"memory_pressure":77.0,"jobs_memory_pressure":0.5,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+"$bin" doctor >hold-other.out
+grep -F "Host memory pressure is 77.00% full avg10. Cede's jobs have 0.50%." hold-other.out >/dev/null
+"$bin" status --json | jq -e '
+  (.holds // []) == []
+  and .host_checks.memory_pressure_avg10 == 77
+  and .host_checks.jobs_memory_pressure_avg10 == 0.5
+' >/dev/null
+"$bin" run --service --need-mib 4 -- true 2>hold-other.err
+XDG_STATE_HOME="$state/direct" "$bin" run --need-mib 4 -- true 2>hold-other.err
+set_host '{"memory_pressure":77.0,"jobs_memory_pressure":0.5,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"host_memory":{"available_bytes":14000000000,"total_bytes":100000000000}}'
+"$bin" status --json | jq -e '.holds | length == 1 and .[0].avg10_percent == 77' >/dev/null
 set_host '{"memory_pressure":0,"disk_pressure":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 "$bin" run --service --need-mib 12 -- sh -c "
   touch '$state/hold-p-ready'
