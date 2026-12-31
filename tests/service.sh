@@ -365,12 +365,13 @@ starter_of() { # ID
 }
 has_starter() { [[ -n $(starter_of "$1" 2>/dev/null) ]]; }
 for how in dies cancel; do
+  err="start-$how-err" # Each its own file, or the next round could still read the last one.
   touch start-hold
   CEDE_TEST_START_HOLD="$state/start-hold" "$bin" run --service --need-mib 1 --key "start-$how" -- \
-    touch "started-$how" 2>start-err &
+    touch "started-$how" 2>"$err" &
   client=$!
-  wait_for grep -q '^cede: receipt ' start-err
-  start_id=$(awk '/^cede: receipt / {print $3}' start-err)
+  wait_for grep -q '^cede: receipt ' "$err"
+  start_id=$(awk '/^cede: receipt / {print $3}' "$err")
   wait_for has_starter "$start_id"
   if [[ $how == dies ]]; then kill -KILL "$(starter_of "$start_id")"; else "$bin" cancel "$start_id" >/dev/null; fi
   rc=0
@@ -380,9 +381,9 @@ for how in dies cancel; do
   test ! -e "started-$how"
   if [[ $how == dies ]]; then
     test "$rc" = 1
-    grep -F 'The process that starts the command ended too early. signal: 9 (SIGKILL)' start-err >/dev/null
+    grep -F 'The process that starts the command ended too early. signal: 9 (SIGKILL)' "$err" >/dev/null
     "$bin" inspect "$start_id" --json | jq -e '.outcome.kind == "launch_failed"' >/dev/null
-    "$bin" run --service --need-mib 1 --key start-dies -- touch started-dies 2>start-err
+    "$bin" run --service --need-mib 1 --key start-dies -- touch started-dies 2>"$err"
     test -e started-dies
   else
     test "$rc" = 143
