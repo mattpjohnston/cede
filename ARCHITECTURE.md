@@ -284,11 +284,10 @@ If the client's cgroup has gone, Cede checks the ancestors that remain. Cede
 does not carry over the client's CPU, I/O, process count or swap limits.
 
 A command would also escape the client's sandbox. So the service refuses a client
-whose namespaces or root directory are not its own, or that has `no_new_privs` or
-a seccomp filter that the service lacks. It also refuses a client that it cannot
-check. The kernel hides a client that has a capability the service lacks, so the
-client first drops its capabilities. [docs/SECURITY.md](docs/SECURITY.md) says what
-this check misses.
+that seems to be in another sandbox or container, or that it cannot check.
+[docs/SECURITY.md](docs/SECURITY.md) says what it compares and what that can miss.
+The kernel hides a client that has a capability the service lacks, so the client
+first drops its capabilities.
 
 The client sends its environment in a sealed memory file, which nothing can
 change afterwards. The command gets exactly that environment and none of the

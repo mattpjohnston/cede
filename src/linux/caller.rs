@@ -6,22 +6,19 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use rustix::{
     fs::{
-        Access, FsWord, MemfdFlags, SealFlags, access, fcntl_add_seals, fcntl_get_seals,
-        memfd_create, statfs,
+        Access, AtFlags, CWD, FsWord, MemfdFlags, SealFlags, StatxFlags, access, fcntl_add_seals,
+        fcntl_get_seals, memfd_create, statfs, statx,
     },
     process::getpid,
     thread::{CapabilitySet, CapabilitySets, set_capabilities},
 };
 use std::{
     ffi::{OsStr, OsString},
-    fs::{File, metadata, read_dir, read_to_string},
+    fs::{File, read_dir, read_to_string},
     io::Write,
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{FileExt, MetadataExt},
-        },
+        unix::{ffi::OsStrExt, fs::FileExt},
     },
     path::Path,
 };
@@ -118,12 +115,19 @@ impl Caller {
 /// are folders in `/proc`.
 fn is_elsewhere(caller: &Path, service: &Path) -> std::io::Result<bool> {
     // Every kind of namespace that this kernel has. After a chroot, only `root` differs.
-    let mut links = vec!["root".into()];
+    let mut links = Vec::new();
     for namespace in read_dir(service.join("ns"))? {
         links.push(Path::new("ns").join(namespace?.file_name()));
     }
+    links.push("root".into());
     for link in links {
-        let id = |process: &Path| metadata(process.join(&link)).map(|to| (to.dev(), to.ino()));
+        // A bind mount shows the same inode in another place, so the mount counts too.
+        let id = |process: &Path| {
+            let fields = StatxFlags::BASIC_STATS | StatxFlags::MNT_ID;
+            let to = statx(CWD, process.join(&link), AtFlags::empty(), fields)?;
+            let device = (to.stx_dev_major, to.stx_dev_minor);
+            Ok::<_, std::io::Error>((device, to.stx_ino, to.stx_mnt_id))
+        };
         if id(caller)? != id(service)? {
             return Ok(true);
         }
