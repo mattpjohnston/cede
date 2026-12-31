@@ -60,9 +60,10 @@ Build these parts in order:
      or stops an agent session that runs outside Cede.
    - Done. `status` shows the largest groups and what they hold, including agent sessions
      and other work that never came through Cede.
-   - Done. A virtual machine started with `cede run --service --vm` waits until it fits.
-     Its memory stays counted until it stops. The guard pauses it last and never stops
-     it. Cede also counts the full size of a QEMU machine that the system libvirt runs.
+   - Done. A virtual machine started with `cede run --service --vm` starts only if it
+     fits, and can queue with `--wait`. Its memory stays counted until it stops. The
+     guard pauses it last and never stops it. Cede also counts the full size of a QEMU
+     machine that the system libvirt runs.
    - Done for jobs. If `/tmp` is in memory and the caller set no `TMPDIR`, a job gets
      `TMPDIR=/var/tmp`. Cede cannot do that for an agent session.
    - Next. Replay the freeze of 27 December in a virtual machine, and fix what it shows.
