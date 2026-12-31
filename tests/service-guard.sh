@@ -940,7 +940,36 @@ wait "$client" || rc=$?
 client=''
 test "$rc" = 1
 test "$(cat early.err)" = 'cede: The client disconnected before launch. Nothing started.'
+
+# The client of a parent goes away while the first receipt of a child waits for this lock.
+rm -f early-ready early-go
+# shellcheck disable=SC2016 # The job shell expands these.
+"$bin" run --service --stop-on-disconnect --need-mib 8 -- sh -c '
+  trap "" TERM
+  touch early-ready
+  while ! test -e early-go; do sleep .01; done
+  "$1" run --service --need-mib 4 -- touch disc-early 2>early.err
+' _ "$bin" 2>early-parent.err &
+client=$!
+wait_for test -e early-ready
+exec {receipts_lock}<"$state/cede"
+flock "$receipts_lock"
+touch early-go
+is_starting() {
+  "$bin" status --json | jq -e 'any(.workloads[]; .state == "starting")' >/dev/null
+}
+wait_for is_starting
+kill -TERM "$client"
+is_stopping() {
+  "$bin" status --json | jq -e 'any(.workloads[]; .state == "cancel_pending")' >/dev/null
+}
+wait_for is_stopping
+exec {receipts_lock}<&-
+wait "$client" || true
+client=''
+test "$(cat early.err)" = 'cede: The client disconnected before launch. Nothing started.'
 test ! -e disc-early
+wait_for no_live_workloads
 echo 'PASS: a client that was told to stop showed how its job ended'
 
 # 2. A SIGTERM-ignoring job receives grace then cgroup.kill (signal 9) on disconnect.
@@ -1375,9 +1404,6 @@ echo 'PASS: a stopping service finished a cancel that was under way'
 launch_hold=$state/launch-hold
 rm -f hung-ran
 CEDE_TEST_LAUNCH_HOLD=$launch_hold start
-is_starting() {
-  "$bin" status --json | jq -e 'any(.workloads[]; .state == "starting")' >/dev/null
-}
 no_job_starting() { ! is_starting; }
 for how in cancel client client-then-stop; do
   touch "$launch_hold"

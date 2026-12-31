@@ -3228,15 +3228,34 @@ fn stop_on_disconnect_covers_all_phases_and_leaves_default_alone() {
         d.st.jobs()[&JobId(2)].cancel_source(),
         Some(CancelSource::ClientDisconnect)
     );
-    // Only the client that stops its job hears how it ended.
-    for id in [1, 2] {
-        d.exited(id);
-        d.torn_down(id);
-        let fx = d.save_ok(id, SavePhase::Final);
-        let told = fx.iter().any(|e| {
-            matches!(e, Effect::NotifyClient(_, ClientNotice::Finished(job, _)) if *job == JobId(id))
-        });
-        assert_eq!(told, id == 2);
+}
+
+#[test]
+fn a_client_that_was_told_to_stop_hears_how_its_job_ended() {
+    let s = pool(200 * MIB, 0);
+    // A stopping service still finishes a job that is ending.
+    for service_stops in [false, true] {
+        let mut d = Driver::default();
+        d.submit(1, req_stop(1, None, 20 * MIB, 0));
+        assert!(prepared(&d.reply(s.clone(), 1_000), 1));
+        d.run_prepared(1, 10, &s, 1_100);
+        if service_stops {
+            d.exited(1);
+            d.step(Event::ServiceStopRequested);
+            d.step(Event::ClientDisconnected(ConnId(1)));
+        } else {
+            d.step(Event::ClientDisconnected(ConnId(1)));
+            d.exited(1);
+        }
+        d.torn_down(1);
+        let fx = d.save_ok(1, SavePhase::Final);
+        let told = |e: &Effect| {
+            let Effect::NotifyClient(ConnId(1), ClientNotice::Finished(id, _)) = e else {
+                return false;
+            };
+            *id == JobId(1)
+        };
+        assert!(fx.iter().any(told), "service stops: {service_stops}");
     }
 }
 

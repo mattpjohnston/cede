@@ -916,7 +916,12 @@ fn finish_job(
                     already_announced_id: announced_id,
                 });
             }
-            let message = last_error.unwrap_or("Cede could not launch the command.");
+            let client_left = last_saved_receipt.is_some_and(|r| r.stopped_on_disconnect);
+            let message = last_error.unwrap_or(if client_left {
+                CLIENT_LEFT
+            } else {
+                "Cede could not launch the command."
+            });
             anyhow::bail!("{message}");
         }
         SchedOutcome::Aborted => {

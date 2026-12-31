@@ -160,9 +160,9 @@ IDs.
   The job may still run, unless Cede says that nothing started. If an answer
   arrives first, its own code applies, such as `1` for a job that Ctrl-C removed
   from the queue. Ctrl-C during `cede wait` ends only the waiting.
-- `130` or `143` with `--stop-on-disconnect`: Ctrl-C or `SIGTERM` ended the job. If
-  Cede says that the job may still run, or if you sent a second signal, the client
-  left before the job had ended.
+- `130` or `143` with `--stop-on-disconnect`: Ctrl-C or `SIGTERM` ended the job, or
+  Cede says that nothing started. If Cede says that the job may still run, or if you
+  sent a second signal, the client left before the job had ended.
 - Child exit code (`0` to `255`) or `128 + signal`: The command started and
   finished with that status or signal. `cede wait` exits with the same code as
   `cede run`. Retry with a higher `--limit-mib` only when `termination.cause` is `job_limit`.
