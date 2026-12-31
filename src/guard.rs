@@ -13,6 +13,9 @@ pub const NO_USABLE_PSI_THAW_MS: u64 = 5_000;
 pub const PAUSE_PCT: u8 = 20;
 pub const RESUME_BELOW_PCT: u8 = 5;
 pub const STOP_DELAY_MS: u64 = 3_000;
+/// Memory counts as short until every reading of this long was above the reserve. So a
+/// value that goes back and forth does not start the stop timer again.
+pub const LOW_MEMORY_HOLD_MS: u64 = 1_000;
 pub const STOP_REPEAT_MS: u64 = 3_000;
 pub const RESUME_CALM_MS: u64 = 3_000;
 pub const RESUME_BACKOFF_MAX_MS: u64 = 12_000;
@@ -265,6 +268,8 @@ pub struct GuardState {
     /// When the last step before pausing virtual machines happened: another job was
     /// paused or stopped, or a paused job left and gave its memory back.
     last_step_ms: Option<u64>,
+    /// Last reading with memory below the reserve.
+    last_low_ms: Option<u64>,
     stopped_in_high: bool,
     prev_high_late: bool,
     calm_since_ms: Option<u64>,
@@ -296,6 +301,7 @@ impl GuardState {
             high_since_ms: None,
             vm_stall_since_ms: None,
             last_step_ms: None,
+            last_low_ms: None,
             stopped_in_high: false,
             prev_high_late: false,
             calm_since_ms: None,
@@ -423,6 +429,7 @@ impl GuardState {
         if clock_back {
             self.vm_stall_since_ms = None;
             self.last_step_ms = None;
+            self.last_low_ms = None;
             self.clear_active_timers();
             self.prev_high_late = false;
         }
@@ -434,14 +441,16 @@ impl GuardState {
                 self.psi_fail_since_ms = None;
                 self.psi_unhealthy = false;
                 self.last_usable_pct_ms = Some(now_ms);
-                let pause_pct = match memory {
-                    MemoryLevel::Low => short,
-                    MemoryLevel::AboveReserve => long,
-                };
+                if memory == MemoryLevel::Low {
+                    self.last_low_ms = Some(now_ms);
+                }
+                let short_of_memory = (self.last_low_ms)
+                    .is_some_and(|last| now_ms.saturating_sub(last) < LOW_MEMORY_HOLD_MS);
+                let pause_pct = if short_of_memory { short } else { long };
                 let stalled = short >= PAUSE_PCT;
                 // Linux also counts a program that waits at its own memory limit as a
                 // stall. Stopping a job helps only if the PC itself is short of memory.
-                let stop_high = stalled && memory == MemoryLevel::Low;
+                let stop_high = stalled && short_of_memory;
                 let pause_high = pause_pct >= PAUSE_PCT;
                 if !pause_high {
                     self.vm_stall_since_ms = None;
@@ -1721,6 +1730,7 @@ mod tests {
         below_since: Option<u64>,
         vm_stall_since: Option<u64>,
         last_step: Option<u64>,
+        last_low: Option<u64>,
         /// The PC itself is short of memory.
         short_of_memory: bool,
     }
@@ -1923,11 +1933,16 @@ mod tests {
             };
             let mut pct = |(low, width): (u64, u64)| u8::try_from(low + next() % width).unwrap();
             let (short, long) = (pct(short_range), pct(long_range));
-            let pause_pct = match memory {
-                MemoryLevel::Low => short,
-                MemoryLevel::AboveReserve => long,
+            // Some readings are on the other side of the reserve.
+            let memory = match (memory, next().is_multiple_of(10)) {
+                (MemoryLevel::Low, false) | (MemoryLevel::AboveReserve, true) => MemoryLevel::Low,
+                _ => MemoryLevel::AboveReserve,
             };
-            m.short_of_memory = memory == MemoryLevel::Low;
+            if memory == MemoryLevel::Low {
+                m.last_low = Some(now_ms);
+            }
+            m.short_of_memory = (m.last_low).is_some_and(|t| now_ms - t < LOW_MEMORY_HOLD_MS);
+            let pause_pct = if m.short_of_memory { short } else { long };
             m.step_input(now_ms, short, pause_pct);
             for action in g.tick(now_ms, StallReading::Pct { short, long }, memory, &mut ops) {
                 m.check_action(action, now_ms, short, pause_pct, &mut ops);
@@ -2123,6 +2138,50 @@ mod tests {
                 (5_000, GuardAction::Pause(J2))
             ]
         );
+    }
+
+    #[test]
+    fn free_memory_around_the_reserve_does_not_restart_the_stop_timer() {
+        // One reading in ten is above the reserve, also the one when the stop is due.
+        let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+        g.add_job(J1, None, JobKind::Ordinary, &mut ops);
+        g.add_job(J2, None, JobKind::Vm, &mut ops);
+        let mut events = Vec::new();
+        for t in (1_100..=4_100).step_by(100) {
+            let memory = if t % 1_000 == 100 && t > 1_100 {
+                MemoryLevel::AboveReserve
+            } else {
+                MemoryLevel::Low
+            };
+            for action in g.tick(t, StallReading::steady(30), memory, &mut ops) {
+                events.push((t, action));
+            }
+        }
+        assert_eq!(
+            events,
+            vec![
+                (1_100, GuardAction::Pause(J1)),
+                (4_100, GuardAction::Stop(J1))
+            ]
+        );
+    }
+
+    #[test]
+    fn one_reading_below_the_reserve_does_not_stop_a_job() {
+        let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+        g.add_job(J1, None, JobKind::Ordinary, &mut ops);
+        let mut events = Vec::new();
+        for t in (1_000..=60_000).step_by(100) {
+            let memory = if t % 10_000 == 0 {
+                MemoryLevel::Low
+            } else {
+                MemoryLevel::AboveReserve
+            };
+            for action in g.tick(t, StallReading::steady(30), memory, &mut ops) {
+                events.push((t, action));
+            }
+        }
+        assert_eq!(events, vec![(1_000, GuardAction::Pause(J1))]);
     }
 
     #[test]

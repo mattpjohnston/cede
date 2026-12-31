@@ -400,10 +400,9 @@ cede run --service --need-mib 8192 --vm -- qemu-system-x86_64 -m 7680 disk.qcow2
 ```
 
 If the memory guard stopped it, that would be like pulling its power plug. So when the
-PC stalls, the guard tries to pause all other jobs first, then to stop them one at a
-time. If the PC still stalls 3 s after the last of these steps, and no other job can be
-stopped, it pauses the virtual machine too. If a stop could still help, but the stall
-comes and goes too fast for one, the virtual machine is paused after 10 s. The guard
+PC stalls, the guard pauses all other jobs first. If the PC is also short of memory, it
+then stops them one at a time. If the PC still stalls 3 s after the last of these steps,
+and the guard has no other job to stop, it pauses the virtual machine too. The guard
 never stops a virtual machine, and resumes it before all other jobs.
 
 - All limits still apply, and so does `cede cancel`. If memory runs out completely, Linux

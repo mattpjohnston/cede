@@ -692,6 +692,8 @@ thaw write succeeds.
   20% threshold over the last 5 s. A short 1 s refault burst from Cede jobs
   averages below 20% over 5 s. A sustained 20% or higher stall still pauses
   within 5 s, and a 100% stall reaches 20% of the 5 s window in about 1 s.
+  Memory counts as short until every reading of the last second was at or above the
+  reserve, so a value that goes back and forth does not change the rule each time.
   Before 5 s of history exist after startup or a late gap, the guard spreads
   observed stall over 5 s so a 100% stall still pauses in 1 s while a short
   burst stays quiet. A late reading itself uses the stall share over the whole
@@ -701,11 +703,10 @@ thaw write succeeds.
   others are already paused is frozen at once when registered, and the 3 s
   stop timer waits for 3 s of high 1 s stall after every job is paused. Virtual
   machines do not count here, and below.
-- Stop: the guard stops a job only while `MemAvailable` is below the 15% host
-  reserve or cannot be read. Linux also counts a program that waits at its own memory
-  limit as a stall of the whole PC. Stopping another job does not help that program,
-  and a paused job cannot cause a stall. So with enough memory left, jobs stay paused
-  until the stall ends. When memory is short and the 1 s stall reading stays at 20%
+- Stop: the guard stops a job only while memory is short in this sense. Linux also
+  counts a program that waits at its own memory limit as a stall of the whole PC.
+  Stopping another job does not help that program, and a paused job cannot cause a
+  stall. So with enough memory left, jobs stay paused until the stall ends. When memory is short and the 1 s stall reading stays at 20%
   or more for 3 s after every job is paused, the guard picks the newest eligible
   paused job holding at least 64 MiB. It writes `cgroup.kill` first and sends `stopped <id>` only if that
   write succeeds, repeating every 3 s while the 1 s reading stays at 20% or
