@@ -12,7 +12,7 @@ Service mode submits commands to `cede serve` over a private Linux Unix socket a
 - `service-wait` ends `cede wait --timeout` with exit `124` while the job runs, and returns the job's own exit code once it has ended.
 - `service-keep-output` prints a kept output again with `cede output`, and keeps it out of the receipt. `tests/keep-output.sh` covers a client that goes away.
 - `service-job-key` gives the output and exit code of the first job to a second request with the same `--key`, and refuses another command. `tests/job-key.sh` covers a caller that dies, many callers at once and a service crash.
-- `service-job-label` shows the `--label` of a job in `status`, `inspect` and the receipt. `tests/job-key.sh` covers a service crash.
+- `service-job-label` shows the `--label` of a job in `inspect` and the receipt. `tests/job-key.sh` covers `status` and a service crash.
 - `service-vm-mark` shows the `--vm` mark of a job in `inspect` and the receipt. `tests/vm-jobs.sh` covers what the memory guard does with it.
 - `service-stop-on-disconnect` stops an admitted `--stop-on-disconnect` workload on client `SIGKILL`, releases its reservation, and writes `stopped_on_disconnect: true` without `termination`.
 - `service-stop-on-disconnect-queued` removes a queued `--stop-on-disconnect` request on client `SIGKILL` before it can start and writes `outcome.kind` as `cancelled` with `stopped_on_disconnect: true`.
