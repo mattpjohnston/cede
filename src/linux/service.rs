@@ -352,7 +352,7 @@ fn run_packet(
 
 pub fn submit(state: &Path, request: &RunRequest<'_>) -> Result<Submitted> {
     let client = Arc::new(pre_delivery(socket())?);
-    let ctrl_c = interrupt::watch(state.to_owned(), client.clone())
+    let ctrl_c = interrupt::watch(state.to_owned(), client.clone(), request.stop_on_disconnect)
         .context("Cannot set up Ctrl-C handling. Nothing started.")?;
     let pressed = Arc::clone(&ctrl_c.pressed);
     let pressed = || pressed.load(Ordering::SeqCst);
@@ -449,11 +449,8 @@ pub fn submit(state: &Path, request: &RunRequest<'_>) -> Result<Submitted> {
             rustix::stdio::dup2_stdout(&stdout).context("Cannot print to stdout again.")?;
         }
     }
-    if result.is_err() && pressed() {
-        ctrl_c.leave(&receipt_id.map_or_else(
-            || "Disconnected before a job ID arrived, so the command may still run. Run cede status to check.".to_owned(),
-            |id| format!("Disconnected from job {id}. The service did not confirm that it was removed, so it may still run. Run cede inspect {id} to check, or cede cancel {id} to stop it."),
-        ));
+    if pressed() {
+        return ctrl_c.finish(state, receipt_id, result);
     }
     result
 }

@@ -139,10 +139,12 @@ struct RunArgs {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     limit_mib: Option<u64>,
     /// Let a running Cede service collect the exit even if this client disconnects.
-    /// Ctrl-C removes a waiting job. Once the job starts, Ctrl-C only disconnects.
+    /// Ctrl-C removes a waiting job. Once the job starts, Ctrl-C only disconnects, unless
+    /// you add --stop-on-disconnect.
     #[arg(long)]
     service: bool,
     /// Stop the job or remove it from the queue if this client disconnects. Requires --service.
+    /// On Ctrl-C or SIGTERM, the client then stays until the job has ended.
     #[arg(long)]
     stop_on_disconnect: bool,
     /// Save what the command prints, for cede output. Keeps the last 7 to 8 MiB. Requires --service.
