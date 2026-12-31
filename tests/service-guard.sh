@@ -858,8 +858,15 @@ for sig in TERM INT KILL; do
   kill -0 "$main_pid"
   kill -0 "$child_pid"
   kill "-$sig" "$client"
-  wait "$client" 2>/dev/null || true
+  rc=0
+  wait "$client" 2>/dev/null || rc=$?
   client=''
+  if [[ $sig != KILL ]]; then
+    # The client ends from its own signal, but only after the whole job has ended.
+    test "$rc" = "$((128 + $(kill -l "$sig")))"
+    if kill -0 "$main_pid" 2>/dev/null || kill -0 "$child_pid" 2>/dev/null; then exit 1; fi
+    if grep -F 'may still run' "disc-$sig.err"; then exit 1; fi
+  fi
   wait_pid_gone "$main_pid"
   wait_pid_gone "$child_pid"
   disc_done() {
@@ -871,7 +878,6 @@ for sig in TERM INT KILL; do
     ' >/dev/null
   }
   wait_for disc_done
-  test "$sig" != INT || grep -F "Disconnected from job $disc_id." "disc-$sig.err" >/dev/null
   "$bin" inspect "$disc_id" | grep -F 'Cede told this job to stop because its client disconnected.' >/dev/null
   if "$bin" inspect "$disc_id" | grep -F 'owner cancelled' >/dev/null; then exit 1; fi
   "$bin" explain "$disc_id" --json | jq -e '.stopped_on_disconnect == true and .termination == null' >/dev/null
@@ -879,6 +885,31 @@ for sig in TERM INT KILL; do
   wait_for no_live_workloads
 done
 echo 'PASS: --stop-on-disconnect stopped the whole job on client TERM, INT, and KILL'
+
+# The command gets time to clean up. Its last output and its exit code still arrive.
+# shellcheck disable=SC2016 # The job shell expands these.
+cleans_up='trap "sleep .3; echo cleaned up; exit 5" TERM; echo ready; while :; do sleep .02; done'
+for sig in TERM INT; do
+  start_client_with_int "$bin" run --service --stop-on-disconnect --need-mib 4 -- \
+    sh -c "$cleans_up" >"clean-$sig.out" 2>"clean-$sig.err" &
+  client=$!
+  wait_for grep -q ready "clean-$sig.out"
+  kill "-$sig" "$client"
+  rc=0
+  wait "$client" || rc=$?
+  client=''
+  test "$rc" = 5
+  test "$(cat "clean-$sig.out")" = "$(printf 'ready\ncleaned up')"
+  clean_id=$(awk '/^cede: receipt / {print $3}' "clean-$sig.err")
+  "$bin" inspect "$clean_id" --json | jq -e '
+    .outcome == {kind:"exited", code:5} and .stopped_on_disconnect == true' >/dev/null
+done
+rc=0
+timeout 1 "$bin" run --service --stop-on-disconnect --need-mib 4 -- sh -c "$cleans_up" >clean.out 2>&1 || rc=$?
+test "$rc" = 124
+grep -Fx 'cleaned up' clean.out >/dev/null
+no_live_workloads
+echo 'PASS: a client that was told to stop showed how its job ended'
 
 # 2. A SIGTERM-ignoring job receives grace then cgroup.kill (signal 9) on disconnect.
 rm -f disc-ign.pids disc-ign.err

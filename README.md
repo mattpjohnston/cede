@@ -159,7 +159,9 @@ IDs.
 - `130`: Ctrl-C ended `run --service` before the service gave a final answer.
   The job may still run, unless Cede says that nothing started. If an answer
   arrives first, its own code applies, such as `1` for a job that Ctrl-C removed
-  from the queue. Ctrl-C during `cede wait` ends only the waiting.
+  from the queue. With `--stop-on-disconnect`, `130` with no such message means that
+  Ctrl-C ended the job, and `143` that `SIGTERM` did. Ctrl-C during `cede wait`
+  ends only the waiting.
 - Child exit code (`0` to `255`) or `128 + signal`: The command started and
   finished with that status or signal. `cede wait` exits with the same code as
   `cede run`. Retry with a higher `--limit-mib` only when `termination.cause` is `job_limit`.
@@ -327,11 +329,16 @@ a queued request from the queue so it never starts. Receipts record
 never records a job that finishes on its own as stopped on disconnect. Without
 `--stop-on-disconnect`, a client disconnect leaves the job running.
 
+With `--stop-on-disconnect`, Ctrl-C and `SIGTERM` stop the job as they would stop
+the command without Cede. The client stays until the job has ended, so you still
+see its last output and get its exit code, and `timeout 60 cede run` returns only
+when the command is gone.
+
 Ctrl-C while a job waits removes it from the queue, because it never started.
-A job that has started keeps running, and the client leaves without waiting for
-it. After Ctrl-C the client waits a few seconds for the service's answer. If
-none arrives, it says that the job may still run and how to check. A second
-Ctrl-C ends the client at once.
+Without `--stop-on-disconnect`, a job that has started keeps running, and the
+client leaves without waiting for it. After Ctrl-C the client waits a few seconds
+for the service's answer. If none arrives, it says that the job may still run and
+how to check. A second Ctrl-C ends the client at once.
 
 `cede wait <id>` waits until a service job has ended, then exits with the code
 that `cede run` uses for it. Use it from any terminal after a client has gone, or

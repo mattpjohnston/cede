@@ -143,6 +143,7 @@ struct RunArgs {
     #[arg(long)]
     service: bool,
     /// Stop the job or remove it from the queue if this client disconnects. Requires --service.
+    /// On Ctrl-C or SIGTERM, the client then stays until the job has ended.
     #[arg(long)]
     stop_on_disconnect: bool,
     /// Save what the command prints, for cede output. Keeps the last 7 to 8 MiB. Requires --service.

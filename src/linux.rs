@@ -111,21 +111,25 @@ pub struct LaunchSpec {
     pub label: Option<String>,
 }
 
+/// Wakes a poll when the peer closes the connection, or only its sending half. A client
+/// that is told to stop does the latter, so that it still gets the final answer.
+pub(super) fn disconnect_poll_fd(fd: &OwnedFd) -> rustix::event::PollFd<'_> {
+    rustix::event::PollFd::new(fd, rustix::event::PollFlags::RDHUP)
+}
+
 pub(super) fn is_peer_disconnected(fd: &OwnedFd) -> bool {
     let zero = rustix::time::Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     loop {
-        let mut fds = [rustix::event::PollFd::new(
-            fd,
-            rustix::event::PollFlags::empty(),
-        )];
+        let mut fds = [disconnect_poll_fd(fd)];
         match rustix::event::poll(&mut fds, Some(&zero)) {
             Err(rustix::io::Errno::INTR) => {}
             Ok(n) if n > 0 => {
                 return fds[0].revents().intersects(
-                    rustix::event::PollFlags::HUP
+                    rustix::event::PollFlags::RDHUP
+                        | rustix::event::PollFlags::HUP
                         | rustix::event::PollFlags::ERR
                         | rustix::event::PollFlags::NVAL,
                 );

@@ -2,9 +2,9 @@
 use super::{
     LaunchSpec, PinnedDir,
     caller::{CallerEnv, disk_temp_dir},
-    current_cgroup_path, ensure_limits_preserved, format_recheck_refusal, is_peer_disconnected,
-    job_exit, memory_with_cgroup, parse_cgroup_limit_file, read_cgroup_limits,
-    read_limits_for_cgroup_path,
+    current_cgroup_path, disconnect_poll_fd, ensure_limits_preserved, format_recheck_refusal,
+    is_peer_disconnected, job_exit, memory_with_cgroup, parse_cgroup_limit_file,
+    read_cgroup_limits, read_limits_for_cgroup_path,
     work_group::WorkGroup,
 };
 use crate::receipt::{Boundary, GroupLimit, Memory, Reserved};
@@ -887,7 +887,7 @@ fn wait_for_launch(sock: &OwnedFd, stop: Option<&mut LaunchStop<'_>>) -> rustix:
             fds.push(PollFd::new(stop.wake, PollFlags::IN));
         }
         if let Some(client) = stop.client {
-            fds.push(PollFd::new(client, PollFlags::empty()));
+            fds.push(disconnect_poll_fd(client));
         }
         match poll(&mut fds, timeout.as_ref()) {
             Ok(_) if !fds[0].revents().is_empty() => return Ok(true),
