@@ -82,9 +82,12 @@ wait_ticks_started() {
   wait_for ticks_started_check
 }
 
+# The guard says that a job is paused once it has told the kernel. The kernel then needs
+# a moment to stop every process of the job, and longer on a busy PC.
 assert_stopped_progress() {
-  local f="$1" t1 t2
-  sleep 0.08
+  local f="$1" id="$2" events t1 t2
+  events="/sys/fs/cgroup$(jq -r .boundary.cgroup "cede/$id.json")/cgroup.events"
+  wait_for grep -Fxq 'frozen 1' "$events"
   t1=$(<"$f")
   sleep 0.4
   t2=$(<"$f")
@@ -170,7 +173,7 @@ pr_paused() {
   "$bin" status --json | jq -e --arg id "$pr_id" 'any(.workloads[]; .id == $id and .state == "running" and .paused == true) and any(.holds[]; .kind == "memory_guard")' >/dev/null
 }
 wait_for pr_paused
-assert_stopped_progress "$state/guard-pr.ticks"
+assert_stopped_progress "$state/guard-pr.ticks" "$pr_id"
 "$bin" inspect "$pr_id" --json | jq -e '.view.state == "running" and .view.paused == true' >/dev/null
 "$bin" explain "$pr_id" --json | jq -e '.state == "running" and .paused == true' >/dev/null
 "$bin" status >guard-status.txt
@@ -301,8 +304,8 @@ gk_paused() {
   "$bin" status --json | jq -e --arg a "$gk1_id" --arg b "$gk2_id" 'any(.workloads[]; .id == $a and .paused == true) and any(.workloads[]; .id == $b and .paused == true)' >/dev/null
 }
 wait_for gk_paused
-assert_stopped_progress "$state/guard-kill-1.ticks"
-assert_stopped_progress "$state/guard-kill-2.ticks"
+assert_stopped_progress "$state/guard-kill-1.ticks" "$gk1_id"
+assert_stopped_progress "$state/guard-kill-2.ticks" "$gk2_id"
 old_guard_pid=$(guard_pid_of "$owner")
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 touch "$state/guard-kill-rel-1" "$state/guard-kill-rel-2"
@@ -380,7 +383,7 @@ psi_paused() {
   "$bin" status --json | jq -e --arg id "$psi_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
 wait_for psi_paused
-assert_stopped_progress "$state/guard-psi.ticks"
+assert_stopped_progress "$state/guard-psi.ticks" "$psi_id"
 
 # Lose PSI readings while paused: must thaw after ~1 s and report guard cannot act.
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":{"error":"PSI read failed"},"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
@@ -400,7 +403,7 @@ wait_for psi_recovered
 "$bin" doctor --json | jq -e '.guard.running == true and .guard.detail == null' >/dev/null
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 wait_for psi_paused
-assert_stopped_progress "$state/guard-psi.ticks"
+assert_stopped_progress "$state/guard-psi.ticks" "$psi_id"
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 psi_resumed_twice() {
   test "$(grep -Fxc 'cede: Resumed.' guard-psi.err)" -ge 2
@@ -481,7 +484,7 @@ assert_advancing "$state/guard-adopt.ticks" "$ad_id"
 # Adopted service job (unknown parent) may pause under pressure but must never be stopped.
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"guard_min_stop_bytes":1048576,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 wait_for ad_paused
-assert_stopped_progress "$state/guard-adopt.ticks"
+assert_stopped_progress "$state/guard-adopt.ticks" "$ad_id"
 sleep 3.4
 "$bin" status --json | jq -e --arg id "$ad_id" 'any(.workloads[]; .id == $id and .state == "running" and .paused == true)' >/dev/null
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
@@ -591,7 +594,7 @@ int_paused() {
   "$bin" status --json | jq -e --arg id "$int_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
 wait_for int_paused
-assert_stopped_progress "$state/guard-int.ticks"
+assert_stopped_progress "$state/guard-int.ticks" "$int_id"
 touch "$state/guard-int-rel"
 kill -INT -- "-$fg_pgid"
 wait "$owner" 2>/dev/null || true
@@ -728,7 +731,7 @@ above_paused() {
   "$bin" status --json | jq -e --arg id "$above_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
 wait_for above_paused
-assert_stopped_progress "$state/guard-above.ticks"
+assert_stopped_progress "$state/guard-above.ticks" "$above_id"
 # The PC has memory left, so stopping a job would not help.
 sleep 4
 above_paused
@@ -736,7 +739,7 @@ above_paused
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_stall_5s_pct":22,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 sleep 3.3
 "$bin" status --json | jq -e --arg id "$above_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
-assert_stopped_progress "$state/guard-above.ticks"
+assert_stopped_progress "$state/guard-above.ticks" "$above_id"
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_stall_5s_pct":0,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 above_resumed() {
   grep -Fx 'cede: Resumed.' guard-above.err >/dev/null
@@ -1138,7 +1141,7 @@ dg_paused() {
   "$bin" status --json | jq -e --arg id "$dg_id" 'any(.workloads[]; .id == $id and .paused == true)' >/dev/null
 }
 wait_for dg_paused
-assert_stopped_progress "$state/disc-guard.ticks"
+assert_stopped_progress "$state/disc-guard.ticks" "$dg_id"
 kill -TERM "$client"
 rc=0
 wait "$client" 2>/dev/null || rc=$?
