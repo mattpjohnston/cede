@@ -479,6 +479,33 @@ the caller. If the caller goes away, only the second step stops.
 With `--label`, the receipt holds the label as the caller wrote it (bit 4 of the run
 flags). Admission does not use it yet. It is there to learn what each kind of job needs.
 
+Agents forget to type `cede run`. On one PC they started 1,021 heavy commands without it
+in three days. So `cede` can also be a link with the name of another program, early in
+`PATH`, as `ccache` can. A link would have caught 86% of those commands, and also the
+heavy ones inside scripts. We did not use a hook that rewrites the agent's command. Such
+a hook has to parse shell code, breaks the permission rules that match the command, does
+not know whether the agent's shell is in a sandbox, and differs for each agent.
+
+- `src/linux/link/uses.rs` lists the heavy uses of programs that agents often use for light
+  work too. A use that Cede is not sure about is light. Missing a heavy one changes nothing,
+  but a quick question must not wait for a long build. The list is short on purpose. A link
+  with any other name is heavy, except with `--help`, `--version` or `--watch`, so people
+  can add a program without a change to Cede.
+- The label comes from that list and the name of the link, never from other arguments.
+- A light use replaces the process with the real program, about 1 ms later than without
+  the link.
+- The link checks first whether a job would lose something that its caller has: a sandbox,
+  a memory limit, or a file that Bash made for `<(command)`. Then the program runs in
+  place, where these still hold. In every other case, Cede never falls back to a run
+  outside its control. It refuses and names the real program.
+- Inside a job, the outer job already counts all memory, so the program runs in place.
+- The real program is the first one after the link in `PATH`. Version managers such as
+  pyenv then look for the program after themselves by its name, and find the link again.
+  So a link leaves a count for the links below it in `CEDE_LINK_VISITS`. If the same
+  command line keeps coming back, the link goes on to the next program in `PATH`. It does
+  not do so the first time, because a script can start itself again on purpose. If there
+  are 50 links above it, it stops with exit 126.
+
 With `--key`, the receipt holds the key and the SHA-256 of the working directory and
 the command. There is no other list of keys, so a key and its job cannot disagree, and
 a key goes when Cede deletes the receipt.

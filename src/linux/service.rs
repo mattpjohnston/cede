@@ -255,6 +255,8 @@ fn disconnect_message(pre_send: bool, receipt_id: Option<Uuid>, after: AfterLoss
 #[derive(Debug)]
 pub enum Submitted {
     Ended(u8),
+    /// The service said no before there was a job.
+    Refused(u8),
     /// The key belongs to this job, which got the same request before.
     KeyHeldBy(Uuid),
 }
@@ -263,11 +265,13 @@ fn read_replies(
     client: &OwnedFd,
     pre_send: bool,
     after: AfterLoss,
+    print_id: PrintId,
     mut on_id: impl FnMut(Uuid),
     out: &mut impl Write,
 ) -> Result<Submitted> {
     let mut reply = vec![0; MAX_PACKET];
     let mut receipt_id = None;
+    let mut unprinted_id = None;
     loop {
         let count = match rustix::io::read(client, &mut reply[..]) {
             Ok(count) => count,
@@ -277,6 +281,7 @@ fn read_replies(
         };
         match &reply[..count] {
             [] => anyhow::bail!("{}", disconnect_message(pre_send, receipt_id, after)),
+            [code] if receipt_id.is_none() => return Ok(Submitted::Refused(*code)),
             [code] => return Ok(Submitted::Ended(*code)),
             [REPLY_HELD_BY, id @ ..] if let Ok(id) = Uuid::from_slice(id) => {
                 return Ok(Submitted::KeyHeldBy(id));
@@ -286,6 +291,14 @@ fn read_replies(
                 if !pre_send && receipt_id.is_none() {
                     receipt_id = parse_receipt_id(&text);
                     receipt_id.into_iter().for_each(&mut on_id);
+                    let only_id = receipt_id.is_some() && text.lines().count() == 1;
+                    if only_id && print_id == PrintId::WithNews {
+                        unprinted_id = Some(text.into_owned());
+                        continue;
+                    }
+                }
+                if let Some(id) = unprinted_id.take() {
+                    let _ = writeln!(out, "{id}");
                 }
                 let _ = writeln!(out, "{text}");
             }
@@ -294,6 +307,14 @@ fn read_replies(
 }
 
 const NOTHING_SENT: &str = "Stopped before sending the request. Nothing started.";
+
+/// When the client prints the receipt ID of its job.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PrintId {
+    AtStart,
+    /// Only together with something else about the job.
+    WithNews,
+}
 
 pub struct RunRequest<'a> {
     pub bytes: NonZeroU64,
@@ -304,6 +325,7 @@ pub struct RunRequest<'a> {
     pub key: Option<&'a str>,
     pub label: Option<&'a str>,
     pub vm: bool,
+    pub print_id: PrintId,
     pub command: &'a [OsString],
 }
 
@@ -413,7 +435,7 @@ pub fn submit(state: &Path, request: &RunRequest<'_>) -> Result<Submitted> {
             rustix::io::Errno::PIPE | rustix::io::Errno::CONNRESET
         ) {
             // The service rejected or closed the socket before reading the request.
-            let result = read_replies(&client, true, after, |_| {}, err);
+            let result = read_replies(&client, true, after, request.print_id, |_| {}, err);
             if result.is_err() && pressed() {
                 ctrl_c.leave(NOTHING_SENT);
             }
@@ -443,7 +465,7 @@ pub fn submit(state: &Path, request: &RunRequest<'_>) -> Result<Submitted> {
         receipt_id = Some(id);
         let _ = ctrl_c.events.send(interrupt::Event::Id(id));
     };
-    let result = read_replies(&client, false, after, on_id, err);
+    let result = read_replies(&client, false, after, request.print_id, on_id, err);
     if let Ok(Submitted::KeyHeldBy(id)) = result {
         if ctrl_c.stop_handling() {
             ctrl_c.leave(&format!("Stopped. Cede left job {id} alone."));
@@ -467,6 +489,15 @@ mod client_tests {
         msgs: &[&[u8]],
         leave_unread: bool,
     ) -> (Result<Submitted>, String) {
+        replies(pre_send, PrintId::AtStart, msgs, leave_unread)
+    }
+
+    fn replies(
+        pre_send: bool,
+        print_id: PrintId,
+        msgs: &[&[u8]],
+        leave_unread: bool,
+    ) -> (Result<Submitted>, String) {
         let (client, server) = net::socketpair(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
@@ -482,7 +513,14 @@ mod client_tests {
         }
         drop(server);
         let mut out = Vec::new();
-        let res = read_replies(&client, pre_send, AfterLoss::MayRun, |_| {}, &mut out);
+        let res = read_replies(
+            &client,
+            pre_send,
+            AfterLoss::MayRun,
+            print_id,
+            |_| {},
+            &mut out,
+        );
         (res, String::from_utf8(out).unwrap())
     }
 
@@ -491,7 +529,7 @@ mod client_tests {
         let id = "11111111-1111-4111-8111-111111111111";
 
         let (res, out) = socketpair_reply(true, &[b"cede: busy", &[1]], false);
-        assert!(matches!(res, Ok(Submitted::Ended(1))));
+        assert!(matches!(res, Ok(Submitted::Refused(1))));
         assert_eq!(out, "cede: busy\n");
 
         for unread in [false, true] {
@@ -526,6 +564,22 @@ mod client_tests {
         let inner = Err(anyhow::anyhow!("Env exceeds 4 MiB. Nothing started."));
         let msg = format!("{:#}", pre_delivery::<(), _>(inner).unwrap_err());
         assert!(msg.contains("Cede service") && msg.matches("Nothing started.").count() == 1);
+    }
+
+    #[test]
+    fn a_client_can_print_the_id_only_with_news() {
+        let id = b"cede: receipt 11111111-1111-4111-8111-111111111111".as_slice();
+        for (msgs, expected) in [
+            (&[id, &[7]][..], ""),
+            (
+                &[id, b"cede: Paused.", b"cede: Resumed.", &[7]],
+                "cede: receipt 11111111-1111-4111-8111-111111111111\ncede: Paused.\ncede: Resumed.\n",
+            ),
+        ] {
+            let (res, out) = replies(false, PrintId::WithNews, msgs, false);
+            assert!(matches!(res, Ok(Submitted::Ended(7))));
+            assert_eq!(out, expected);
+        }
     }
 }
 

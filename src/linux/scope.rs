@@ -346,13 +346,17 @@ fn stop_stranded_scope(unit: &str, expected_cgroup: &str, child_killed: bool) {
 
 fn stop_stranded_scope_for_cgroup(cgroup: &str, child_killed: bool) {
     if let Some(unit) = cgroup.rsplit('/').next()
-        && unit
-            .strip_prefix("cede-")
-            .and_then(|rest| rest.strip_suffix(".scope"))
-            .is_some_and(|id| Uuid::parse_str(id).is_ok())
+        && job_of_unit(unit).is_some()
     {
         stop_stranded_scope(unit, cgroup, child_killed);
     }
+}
+
+/// The job that a scope belongs to, if Cede made the scope.
+pub fn job_of_unit(unit: &str) -> Option<Uuid> {
+    let name = unit.strip_prefix("cede-")?.strip_suffix(".scope")?;
+    let id = Uuid::try_parse(name).ok()?;
+    (id.hyphenated().to_string() == name).then_some(id)
 }
 
 pub fn is_job_scope_cgroup(cgroup_path: &str, uid: u32, id: Uuid) -> bool {

@@ -156,6 +156,8 @@ IDs.
 - `124`: The `--timeout` of `cede wait` ran out before Cede saw the job end. Cede
   left the job alone. A command can also exit 124 itself, and stderr tells which
   happened.
+- `126` or `127`: A link to `cede` could not start the real program, or found none in
+  `PATH`. A program that cannot start as a job gives `1`, as with `cede run`.
 - `130`: Ctrl-C ended `run --service` before the service gave a final answer.
   The job may still run, unless Cede says that nothing started. If an answer
   arrives first, its own code applies, such as `1` for a job that Ctrl-C removed
@@ -418,8 +420,8 @@ cede run --service --need-mib 2048 --label cargo-test -- cargo test
 ```
 
 A label changes nothing about how a job runs. It has the same form as a key, and the
-receipt shows it too, so do not put a secret in it. Cede never makes a label from the
-command, because arguments can hold secrets.
+receipt shows it too, so do not put a secret in it. `cede run` never makes a label from
+the command, because arguments can hold secrets.
 
 Add `--vm` with `--service` when the command is a virtual machine:
 
@@ -513,6 +515,69 @@ without adding a new state value, and saved receipts record `guard` (`stopped`,
 Closing a terminal can still close a pipe or stop the service itself.
 This test does not install a login service or support terminal reattachment.
 Use `scripts/check --linux` for a repeatable test without timing the disconnect.
+
+## Let agents use Cede without telling them
+
+An agent has to remember to type `cede run`. A link does that for it. This works on
+Linux, and needs `cede` in your `PATH` and a running `cede serve`. Make links to `cede`
+with the names of the build and test programs that you have, in a folder of their own:
+
+```sh
+mkdir -p ~/.local/share/cede/links
+for name in cargo go make npm npx pnpm pytest python3 uv; do
+  command -v $name >/dev/null && ln -sf "$(command -v cede)" ~/.local/share/cede/links/$name
+done
+```
+
+Then put that folder first in `PATH` for your agents. For Claude Code, add this to
+`~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'export PATH=\"$HOME/.local/share/cede/links:$PATH\"' >> \"$CLAUDE_ENV_FILE\""
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The agent still types `cargo test`, and the tests now run as a job. Its permission rules
+still match, because the command did not change. Links also work inside scripts.
+
+- Heavy uses become jobs, such as `cargo test`, `go build`, `npm run lint` and
+  `uv run pytest`. Cede runs them as `cede run --service --stop-on-disconnect --wait 1h
+  --need-mib 512` would, with a label such as `cargo-test`. It prints the receipt ID only
+  if it has something else to say about the job.
+- Other uses run as if there were no link, such as `cargo fmt`, `npm install` and
+  `python3 script.py`. So do uses that Cede is not sure about, such as `make deploy`, and
+  anything with `--watch`, which would never end.
+- You can make links for other programs too, such as `ninja` or `gradle`. For a name that
+  Cede does not know, every use is a job, except with `--help`, `--version` or `--watch`.
+  So choose programs that do heavy work and then end.
+- A link inside a job starts no second job. So to ask for more memory, type
+  `cede run --service --need-mib 4096 -- cargo test` as before.
+- If the agent runs commands in a sandbox, as Claude Code and Codex can, or has a memory
+  limit of its own, the program stays inside it and Cede does not manage it. The service
+  refuses some other sandboxes.
+- If the service refuses a heavy use or is not running, nothing starts. The message names
+  the real program, so the agent can choose to run it without Cede.
+- While Cede holds new jobs back, such as after `cede pause`, a heavy use waits for up to
+  an hour and then exits `75`.
+
+These do not go through a link:
+
+- A program that is started by its path, such as `./gradlew` or `.venv/bin/pytest`.
+- A program from a folder that comes earlier in `PATH`, such as that of a virtual
+  environment that the agent activates later.
+- A link with a name that starts with `cede`. That is Cede itself.
 
 ## Measure responsiveness
 

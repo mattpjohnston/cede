@@ -58,8 +58,13 @@ account can alter receipts or bypass the launcher. A receipt ID grants no access
 - Job keys. With `--key`, the receipt holds the key and a SHA-256 of the working
   directory and the command. The hash does not show the command, but someone who has
   the receipt can check a guess. Do not share such a receipt if the command held a
-  short or common password. A `--label` is saved as written. Cede never makes one from
-  the command.
+  short or common password. A `--label` is saved as written. Cede never puts an
+  argument in one. A link to `cede` uses its own name and words from a fixed list.
+- Links. A link to `cede`, such as `cargo`, runs the real program itself instead of a job
+  if the caller has `no_new_privs` or a memory limit that a job would leave. So an agent
+  in a sandbox stays in it. If the service refuses the caller because of another kind of
+  sandbox, the link starts nothing. It finds the real program in the caller's own `PATH`,
+  as the caller's shell would.
 - Memory-limit enforcement. Cede refuses to start a command when it cannot
   verify a finite `memory.max` hard limit or preserved ancestor ceilings. That
   covers the finite memory limits on the client's own cgroups, not its CPU, I/O,
