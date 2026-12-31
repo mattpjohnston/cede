@@ -626,22 +626,22 @@ impl GuardState {
         self.jobs.iter().any(|j| j.parent == Some(id))
     }
 
+    /// Paused jobs that the guard may stop.
+    fn can_stop(&self) -> impl Iterator<Item = &GuardJob> {
+        self.jobs.iter().filter(|j| {
+            j.paused && !j.thaw_pending && j.kind == JobKind::Ordinary && !self.has_children(j.id)
+        })
+    }
+
+    /// The newest job that would free a tenth of what all these jobs hold in RAM, or else the
+    /// newest one. A job whose memory is in swap frees little.
     fn select_stop_victim(&self, ops: &mut impl GuardOps) -> Option<JobId> {
-        let mut best: Option<(u64, JobId)> = None;
-        for job in &self.jobs {
-            if !job.paused
-                || job.thaw_pending
-                || job.kind != JobKind::Ordinary
-                || self.has_children(job.id)
-                || ops.memory_bytes(job.id) < self.min_stop_bytes
-            {
-                continue;
-            }
-            if best.is_none_or(|(seq, _)| job.added_seq > seq) {
-                best = Some((job.added_seq, job.id));
-            }
-        }
-        best.map(|(_, id)| id)
+        let all = (self.can_stop()).fold(0u64, |sum, j| sum.saturating_add(ops.memory_bytes(j.id)));
+        self.can_stop()
+            .map(|j| (ops.memory_bytes(j.id), j))
+            .filter(|(bytes, _)| *bytes >= self.min_stop_bytes)
+            .max_by_key(|(bytes, j)| (*bytes >= all / 10, j.added_seq))
+            .map(|(_, j)| j.id)
     }
 
     fn stop_victim(&mut self, now_ms: u64, ops: &mut impl GuardOps, out: &mut Vec<GuardAction>) {
@@ -1479,6 +1479,30 @@ mod tests {
     }
 
     #[test]
+    fn a_job_that_frees_memory_stops_before_a_newer_one_in_swap() {
+        let high = StallReading::steady(25);
+        let (mut g, mut ops) = two_paused(1_000);
+        ops.mem
+            .extend([(J1, 11 * MIN_STOP_BYTES), (J2, MIN_STOP_BYTES)]);
+        assert_eq!(
+            run_ticks(&mut g, &mut ops, 1_100, 7_000, high),
+            vec![(4_100, GuardAction::Stop(J1))]
+        );
+        assert_eq!(
+            tick_low(&mut g, 7_100, high, &mut ops),
+            vec![GuardAction::Stop(J2)]
+        );
+        // The newer one goes first as soon as it holds a tenth.
+        let (mut g, mut ops) = two_paused(1_000);
+        ops.mem
+            .extend([(J1, 9 * MIN_STOP_BYTES), (J2, MIN_STOP_BYTES)]);
+        assert_eq!(
+            run_ticks(&mut g, &mut ops, 1_100, 7_000, high),
+            vec![(4_100, GuardAction::Stop(J2))]
+        );
+    }
+
+    #[test]
     fn a_stall_pauses_the_last_jobs_in_line_and_more_only_if_it_goes_on() {
         let (j4, j5) = (JobId(4), JobId(5));
         let (mut g, mut ops) = (GuardState::default(), FakeOps::default());
@@ -2188,8 +2212,8 @@ mod tests {
                     1 => JobKind::Vm,
                     _ => JobKind::Ordinary,
                 };
-                ops.mem
-                    .insert(id, if next().is_multiple_of(2) { BIG } else { SMALL });
+                let sizes = [SMALL, SMALL, BIG, 20 * BIG];
+                ops.mem.insert(id, sizes[(next() % 4) as usize]);
                 ops.swapped.insert(id, (next() % 100) << 20);
                 let same =
                     |j: &JobId| parent.is_some() && [Some(*j), self.meta[j].0].contains(&parent);
@@ -2394,7 +2418,11 @@ mod tests {
                     assert!(stop_high, "short={short} pause_pct={pause_pct}");
                     assert!(self.others_paused());
                     assert!(now_ms - self.high_since.unwrap() >= STOP_DELAY_MS);
-                    assert!(self.can_stop(id, ops));
+                    // The newest one that frees a tenth goes first. A newer job has a higher number.
+                    let all = self.meta.keys().filter(|&&id| self.can_stop(id, ops));
+                    let bytes = all.clone().map(|id| ops.mem[id]).sum::<u64>();
+                    let first = all.max_by_key(|&id| (ops.mem[id] >= bytes / 10, id));
+                    assert_eq!(first, Some(&id));
                     self.paused.remove(&id);
                     ops.mem.remove(&id);
                     self.meta.remove(&id);
