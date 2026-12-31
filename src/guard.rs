@@ -424,6 +424,8 @@ impl GuardState {
                 .is_some_and(|prev| now_ms - prev > MAX_TICK_GAP_MS);
         self.last_tick_ms = Some(now_ms);
         if clock_back {
+            self.vm_stall_since_ms = None;
+            self.last_step_ms = None;
             self.clear_active_timers();
             self.prev_high_late = false;
         }
@@ -738,7 +740,6 @@ impl GuardState {
     }
 
     fn step_filling(&mut self, now_ms: u64, ops: &mut impl GuardOps, out: &mut Vec<GuardAction>) {
-        self.vm_stall_since_ms = None;
         self.psi_fail_since_ms = None;
         self.psi_unhealthy = false;
         if self.no_usable_pct_expired(now_ms) {
@@ -2149,18 +2150,40 @@ mod tests {
             vec![(6_900, GuardAction::Pause(J2))]
         );
 
-        // One reading is missing, so the time before it does not count.
-        for missing in [StallReading::Failed, StallReading::Filling] {
-            let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
-            g.add_job(J1, None, JobKind::Adopted, &mut ops);
-            g.add_job(J2, None, JobKind::Vm, &mut ops);
-            assert_eq!(run_ticks(&mut g, &mut ops, 1_000, 2_900, high).len(), 1);
-            assert_eq!(tick_low(&mut g, 3_000, missing, &mut ops), vec![]);
-            assert_eq!(
-                run_ticks(&mut g, &mut ops, 3_100, 9_000, high),
-                vec![(6_100, GuardAction::Pause(J2))]
-            );
+        // One reading failed, so the time before it does not count.
+        let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+        g.add_job(J1, None, JobKind::Adopted, &mut ops);
+        g.add_job(J2, None, JobKind::Vm, &mut ops);
+        assert_eq!(run_ticks(&mut g, &mut ops, 1_000, 2_900, high).len(), 1);
+        assert_eq!(
+            tick_low(&mut g, 3_000, StallReading::Failed, &mut ops),
+            vec![]
+        );
+        assert_eq!(
+            run_ticks(&mut g, &mut ops, 3_100, 9_000, high),
+            vec![(6_100, GuardAction::Pause(J2))]
+        );
+    }
+
+    #[test]
+    fn vm_is_paused_even_if_the_guard_is_held_up_again_and_again() {
+        let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+        g.add_job(J1, None, JobKind::Adopted, &mut ops);
+        g.add_job(J2, None, JobKind::Vm, &mut ops);
+        let (mut window, mut events) = (PsiWindow::new(), Vec::new());
+        // A steady 30% stall. The guard runs for 2 s, then not at all for 2 s.
+        for t in (0..=20_000).step_by(100).filter(|t| t % 4_000 <= 2_000) {
+            for action in tick_low(&mut g, t, window.push(t, t * 300), &mut ops) {
+                events.push((t, action));
+            }
         }
+        assert_eq!(
+            events,
+            vec![
+                (1_000, GuardAction::Pause(J1)),
+                (5_000, GuardAction::Pause(J2))
+            ]
+        );
     }
 
     #[test]
