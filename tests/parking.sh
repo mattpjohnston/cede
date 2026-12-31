@@ -58,12 +58,17 @@ owner=$!
 wait_for grep -q '^cede: service ready' owner.log
 
 "$bin" run --service --need-mib 120 -- python3 -c '
-import os, time
+import hashlib, os, time
 data = bytes(range(256)) * 4096 * 100
+digest = hashlib.sha256(data).digest()
 print("ready", flush=True)
 while not os.path.exists("go"):
     time.sleep(0.02)
-print(data == bytes(range(256)) * 4096 * 100)
+more = b"x" * (60 << 20)
+time.sleep(1.2) # Cede reads the use about once a second.
+del more
+print(hashlib.sha256(data).digest() == digest)
+time.sleep(1.2)
 ' >out 2>err &
 client=$!
 wait_for grep -qx ready out
@@ -88,3 +93,8 @@ touch go
 wait "$client"
 test "$(tail -n 1 out)" = True
 echo 'PASS: the memory of a paused job moved to swap only while memory was short, and the job went on'
+
+# It held 100 MiB in swap and 60 MiB in RAM. Then it read the 100 MiB back, but Linux kept
+# them in swap as well.
+jq -e '.peak.own_bytes | . >= 167772160 and . < 199229440' "cede/$id.json" >/dev/null
+echo 'PASS: a receipt counts the memory of a job in RAM and in swap, each part once'

@@ -191,9 +191,13 @@ it misses the last reading, it saves the one before with `at_least: true`.
 Adopted jobs get only the last reading. None of this delays the exit code.
 Linux keeps no peak without file cache, so the same readings also take `anon`,
 `shmem`, `sock` and `kernel` less `slab_reclaimable` from `memory.stat`. The
-highest sum is saved as `own_bytes`. It is always a minimum. It leaves swap out,
-because a page that moves between two reads would count twice. An adopted job has
-none, because its group is empty by then. `memory.peak` is the highest memory
+highest sum is saved as `own_bytes`. It is always a minimum. Swap is part of it:
+`memory.swap.current` less `swapcached`, because a page can be in RAM and in swap
+at once. Linux keeps the copy in swap when a job reads a page back, and it can keep
+a page in RAM after it wrote it to swap. `anon` leaves the second kind out, so Cede
+takes `active_anon` plus `inactive_anon` if that is more. It reads the swap before
+and after and uses the lower figure, so a page that moves in between never counts
+twice. An adopted job has none, because its group is empty by then. `memory.peak` is the highest memory
 charged to that group, including private memory, file cache, shared memory, and
 kernel memory. Cede saves those byte counts in the optional `peak` field of
 schema 3 receipts so older builds ignore the unknown field and earlier schema 3
@@ -791,7 +795,8 @@ thaw write succeeds.
   cannot delay a due thaw.
 - Which job resumes next: the first paused one in line if no other job works. Otherwise it
   is the first one that fits. Its memory in swap and that of all jobs that work must fit into
-  `MemAvailable` minus half of the reserve, because all of it could come back to RAM. If
+  `MemAvailable` minus half of the reserve, because all of it could come back to RAM. What a
+  job has read back does not count, although Linux often keeps a copy of it in swap. If
   no paused job fits, they wait until a job ends, needs less, or is idle. So that they never
   wait forever for a long job, one that was paused for 2 minutes moves to the front of the
   line and resumes even if it does not fit. The next such turn comes 2 minutes later at the

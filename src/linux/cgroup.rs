@@ -179,6 +179,7 @@ pub struct JobCgroup {
     // [0] = memory.peak, [1] = memory.swap.peak
     peak_fds: [Option<OwnedFd>; 2],
     stat: Option<OwnedFd>,
+    swap: Option<OwnedFd>,
     base_events: [MemoryEventCounts; 2],
     parent_events: Option<OwnedFd>,
     base_parent_events: MemoryEventCounts,
@@ -232,6 +233,7 @@ impl JobCgroup {
             open_ctl("memory.swap.peak", OFlags::RDONLY).ok(),
         ];
         let stat = open_ctl("memory.stat", OFlags::RDONLY).ok();
+        let swap = open_ctl("memory.swap.current", OFlags::RDONLY).ok();
         let base_events = memory_events
             .each_ref()
             .map(|file| read_memory_events_opt(file.as_ref()));
@@ -258,6 +260,7 @@ impl JobCgroup {
             memory_events,
             peak_fds,
             stat,
+            swap,
             base_events,
             parent_events,
             base_parent_events,
@@ -287,12 +290,14 @@ impl JobCgroup {
         })
     }
 
-    /// The RAM that the job holds right now without file cache. Swap is left out: it
-    /// is in another file, so a page that moves between two reads would count twice.
+    /// The memory that the job holds right now without file cache, in RAM and swap together.
     fn read_own_bytes(&self) -> Option<u64> {
+        let swap = || self.swap.as_ref().and_then(read_u64_fd).unwrap_or(0);
+        let before = swap();
         let mut buf = [0u8; 16 * 1024];
         let n = pread(self.stat.as_ref()?, &mut buf, 0).ok()?;
-        own_bytes_in_stat(std::str::from_utf8(&buf[..n]).ok()?)
+        // A page that comes back to RAM between the reads must not count twice.
+        own_bytes(std::str::from_utf8(&buf[..n]).ok()?, before.min(swap()))
     }
 
     /// Whether Linux has stopped every process of the job.
@@ -555,22 +560,24 @@ impl JobCgroup {
     }
 }
 
-fn own_bytes_in_stat(stat: &str) -> Option<u64> {
-    let field = |name: &str| {
-        stat.lines().find_map(|line| {
-            let (key, value) = line.split_once(' ')?;
-            (key == name).then(|| value.parse::<u64>().ok())?
-        })
-    };
+fn own_bytes(stat: &str, swap: u64) -> Option<u64> {
+    let field = |name| parse_kv_u64(stat, name);
+    // A page can be in RAM and in swap: Linux has just written it and not dropped it yet, or
+    // the job has read it back. `anon` misses the first kind, but the page lists have both.
+    let used = field("anon")?.saturating_add(field("shmem")?);
+    let lists = ["active_anon", "inactive_anon"].map(|name| field(name).unwrap_or(0));
+    let in_ram = used.max(lists[0].saturating_add(lists[1]));
+    // An old kernel does not say how much is in both, so there the swap does not count.
+    let only_in_swap = field("swapcached").map_or(0, |both| swap.saturating_sub(both));
     // Linux before 5.18 has no `kernel` line.
     let kernel = field("kernel")
         .unwrap_or(0)
         .saturating_sub(field("slab_reclaimable").unwrap_or(0));
     Some(
-        field("anon")?
-            .saturating_add(field("shmem")?)
+        in_ram
             .saturating_add(field("sock").unwrap_or(0))
-            .saturating_add(kernel),
+            .saturating_add(kernel)
+            .saturating_add(only_in_swap),
     )
 }
 
@@ -647,7 +654,7 @@ fn collect_tree_pids(root: &OwnedFd) -> Result<Vec<u32>> {
     Ok(pids)
 }
 
-fn parse_kv_u64(text: &str, name: &str) -> Option<u64> {
+pub(super) fn parse_kv_u64(text: &str, name: &str) -> Option<u64> {
     text.lines().find_map(|line| {
         let (key, value) = line.split_once(' ')?;
         (key == name).then(|| value.trim().parse::<u64>().ok())?
@@ -1180,7 +1187,24 @@ mod tests {
         let mut late = MemoryWatch::new(&live);
         late.sample(&live);
         assert_eq!(own(&late), None, "too late to tell");
-        assert_eq!(own_bytes_in_stat("anon 5\n"), None);
-        assert_eq!(own_bytes_in_stat("anon 5\nshmem 1\n"), Some(6));
+    }
+
+    #[test]
+    fn own_memory_counts_each_page_once_wherever_it_is() {
+        // Read from a real job with 203 MiB, which took 60 MiB more while it was in swap.
+        for (state, [anon, lists, both, swap], expected) in [
+            ("in RAM", [203, 202, 0, 0], 203),
+            ("moved to swap", [0, 116, 116, 203], 203),
+            ("60 MiB more", [60, 176, 116, 203], 263),
+            ("read back", [200, 200, 200, 203], 203),
+        ] {
+            let stat = format!(
+                "anon {anon}\nshmem 0\nswapcached {both}\ninactive_anon {lists}\nactive_anon 0\n"
+            );
+            assert_eq!(own_bytes(&stat, swap), Some(expected), "{state}");
+        }
+        assert_eq!(own_bytes("anon 5\n", 9), None);
+        // An old kernel does not say how much is in both.
+        assert_eq!(own_bytes("anon 5\nshmem 1\n", 9), Some(6));
     }
 }
