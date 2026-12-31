@@ -68,6 +68,10 @@ while not rel_path.exists():
     next_path = ticks_path.with_suffix(".next")
     next_path.write_text(f"{n}\n")
     next_path.replace(ticks_path)
+    # Use a tenth of a processor, so that the guard does not take this for an idle job.
+    busy_until = time.process_time() + 0.002
+    while time.process_time() < busy_until:
+        pass
     time.sleep(0.02)
 if label:
     print(label, flush=True)
@@ -231,6 +235,19 @@ r2=$!
 wait_ticks_started "$state/guard-new.ticks"
 wait_for grep -q '^cede: receipt ' guard-new.err
 new_id=$(awk '/^cede: receipt / {print $3}' guard-new.err)
+
+# A stall pauses the newest job first, and the oldest one goes on with its work for 5 s more.
+# By then the stall is below 20% over 5 s. That neither pauses nor resumes anything, however
+# long the checks take.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_jobs_stall_pct":25,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+only_newest_paused() {
+  "$bin" status --json | jq -e --arg id "$new_id" '[.workloads[] | select(.paused) | .id] == [$id]' >/dev/null
+}
+wait_for only_newest_paused
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_stall_5s_pct":10,"guard_jobs_stall_pct":25,"guard_mem_low":false,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+assert_stopped_progress "$state/guard-new.ticks" "$new_id"
+assert_advancing "$state/guard-old.ticks" "$old_id"
+only_newest_paused
 
 # The first stop ends the synthetic stall, even if the client is slow to report its exit.
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"guard_min_stop_bytes":2097152,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}' "$state/guard-new-stopped"

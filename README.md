@@ -474,10 +474,13 @@ If a job's scope is already empty or gone, `cede serve` holds nothing for it and
 uncollected or unreadable receipt, it exits `1` without changing any receipt.
 
 `cede serve` also runs an emergency memory guard child process. Every 100 ms it reads how
-much the PC and Cede's jobs stall on memory, and how much is available. It pauses running
-service jobs at 20% memory stall, measured over 1 s when `MemAvailable` is
-below the 15% host reserve or unreadable, and over 5 s when `MemAvailable` is
-at or above that reserve. In the second case a stall counts only as far as the jobs feel
+much the PC and Cede's jobs stall on memory, and how much is available. It pauses the
+newest service jobs at 20% memory stall, and more of them while the stall goes on, so
+the oldest job gets on with its work for as long as possible. The stall is measured over
+1 s when `MemAvailable` is below the 15% host reserve or unreadable, and over 5 s when
+`MemAvailable` is at or above that reserve. The last job that works is paused only when the
+stall over 5 s is at 20% too, and not within 5 s of the last pause or resume. With memory
+above the reserve, a stall counts only as far as the jobs feel
 it too, so a program that waits at its own memory limit does not pause them. The same
 goes for the memory pressure that holds new work. While jobs are paused, Cede holds new
 starts until they resume and notifies waiting clients on stderr while keeping command
@@ -485,9 +488,13 @@ stdout intact. If `MemAvailable` is below that reserve, or unreadable, and the 1
 stays at 20% or more for 3 s after every job except virtual machines is paused, it stops
 the newest eligible paused job holding at least 64 MiB (exit `137` with `guard.stopped`
 set to `true` in the receipt). With more memory left, it stops nothing, and jobs stay
-paused until the stall ends. It resumes jobs in growing batches once pressure drops. Repeated pauses soon after a thaw
+paused until the stall ends. It resumes jobs in growing batches once pressure drops, the oldest first. While another
+job works, each one waits until the memory that it would bring back from swap fits. No job
+waits for one that hardly uses the processor, like a development server. A job that was
+paused for 2 minutes goes first and resumes even if it does not fit, so a job that works
+for hours does not block the others. Repeated pauses soon after a thaw
 back off the calm wait up to 12 s instead of stopping a job straight away.
-With normal 100 ms readings, 10 paused jobs resume within 18 s once calm,
+With normal 100 ms readings, 10 paused jobs that fit resume within 18 s once calm,
 though late readings can lengthen recovery. Adopted service
 jobs may be paused and resumed, never stopped. A job started with `--vm` is
 never stopped either, and its turn to be paused comes after the other jobs. If pressure readings fail for
