@@ -107,10 +107,7 @@ bin=$1 disk=$2 kind=$3
 # Linux charges cache to the group that first reads or writes the file.
 write_blob() { rm -f "$disk/blob"; head -c 80M /dev/zero >"$disk/blob"; sync "$disk/blob"; }
 case $kind in
-  clean)
-    write_blob
-    # Linux may have dropped some of it already if the PC is short of memory.
-    cat "$disk/blob" >/dev/null ;;
+  clean) cat "$disk/blob" >/dev/null ;;
   mapped)
     write_blob
     python3 -c '
@@ -136,8 +133,15 @@ exit "$rc"
 SH
 for kind in clean mapped shared; do
   want=75
-  if [[ $kind == clean ]]; then want=0; fi
   rm -f "$disk/mapped" "$disk/release"
+  if [[ $kind == clean ]]; then
+    want=0
+    # The job reads the file once, just before the check. Linux has little time to drop
+    # the cache then, and does not see it as cache in regular use.
+    head -c 80M /dev/zero >"$disk/blob"
+    sync "$disk/blob"
+    dd if="$disk/blob" iflag=nocache count=0 status=none
+  fi
   rc=0
   "${scope[@]}" --unit="$unit-cache-$kind" -- sh "$state/cache.sh" "$bin" "$disk" "$kind" 2>"$state/err" || rc=$?
   if [[ $rc != "$want" ]]; then
@@ -1928,10 +1932,16 @@ if XDG_STATE_HOME="$peak_state" "$bin" inspect "$pinh_id" | grep -F 'used up to 
 echo 'PASS: direct scoped runs record 5 MiB and 40 MiB peak memory and inherited runs omit it'
 
 # File cache counts in the peak, but not in what the job holds itself. A file in
-# memory would be neither, so keep this one on disk.
+# memory would be neither, so keep this one on disk. The job reads it last, because
+# Linux may drop the cache when the PC is short of memory.
+cached_py='import mmap, sys, time
+m = mmap.mmap(-1, 40 << 20); m[0::4096] = b"x" * 10240
+with open(sys.argv[1], "rb", buffering=0) as f:
+    while f.read(1 << 20): pass
+time.sleep(1.1)'
 cache_file=$(mktemp "$(dirname "$bin")/cede-cache.XXXXXX")
 # shellcheck disable=SC2016 # The job shell expands this.
-XDG_STATE_HOME="$peak_state" "$bin" run --need-mib 16 --limit-mib 256 -- sh -c 'dd if=/dev/zero of="$1" bs=1M count=64 conv=fsync 2>/dev/null; cat "$1" >/dev/null; exec python3 -S -c "$2" 40' sh "$cache_file" "$alloc_py" 2>"$peak_state/cache.err"
+XDG_STATE_HOME="$peak_state" "$bin" run --need-mib 16 --limit-mib 256 -- sh -c 'dd if=/dev/zero of="$1" bs=1M count=64 conv=fsync 2>/dev/null; exec python3 -S -c "$2" "$1"' sh "$cache_file" "$cached_py" 2>"$peak_state/cache.err"
 rm "$cache_file"
 cache_id=$(awk '/^cede: receipt / {print $3}' "$peak_state/cache.err")
 XDG_STATE_HOME="$peak_state" "$bin" inspect "$cache_id" --json | jq -e '.peak | .memory_bytes >= 104857600 and .own_bytes >= 41943040 and .own_bytes <= 73400320' >/dev/null
