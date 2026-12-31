@@ -189,11 +189,18 @@ removes an empty scope at once and often wins that race, so Cede also reads the
 files while the job runs: after 50 ms, then less often, up to once a second. If
 it misses the last reading, it saves the one before with `at_least: true`.
 Adopted jobs get only the last reading. None of this delays the exit code.
-Linux keeps no peak without file cache, so the same readings also take `anon`,
-`shmem`, `sock` and `kernel` less `slab_reclaimable` from `memory.stat`. The
-highest sum is saved as `own_bytes`. It is always a minimum. It leaves swap out,
-because a page that moves between two reads would count twice. An adopted job has
-none, because its group is empty by then. `memory.peak` is the highest memory
+Linux keeps no peak without file cache, so the same readings also add up what the
+job holds itself, and the highest sum is saved as `own_bytes`. It is a minimum,
+because a short spike can fall between two readings. In RAM that is `anon` plus
+`shmem` from `memory.stat`, or `active_anon` plus `inactive_anon` if that is more,
+and then `sock` and `kernel` less `slab_reclaimable`. In swap it is
+`memory.swap.current` less `swapcached`, because a page can be in RAM and in swap
+at once. Linux keeps the copy in swap when a job reads a page back, and it can keep
+a page in RAM after it wrote it to swap. Only the two page lists count the second
+kind. Linux cannot show both files at one moment. So Cede reads the swap before and
+after and uses the lower figure. The sum can still be a little too high if a job swaps
+out and in at that moment. An adopted job has no `own_bytes`, because its group is
+empty by then. `memory.peak` is the highest memory
 charged to that group, including private memory, file cache, shared memory, and
 kernel memory. Cede saves those byte counts in the optional `peak` field of
 schema 3 receipts so older builds ignore the unknown field and earlier schema 3
@@ -701,7 +708,7 @@ never registers a job while the scope helper still waits for `GO`. When a job
 cancels, tears down, or exits, the worker or cancel thread sends `remove <id>`.
 The guard accepts only verified `cede-<id>.scope` paths under the user's slice
 tree and opens `cgroup.freeze`, `cgroup.kill`, `memory.current`,
-`memory.swap.current`, and `cpu.stat` once per scope. It skips a scope that already ended without logging an error. It never
+`memory.swap.current`, `memory.stat`, and `cpu.stat` once per scope. It skips a scope that already ended without logging an error. It never
 touches agent sessions, virtual machines that Cede did not start, or anything
 else outside those scopes. When
 a job is added and should not be paused, the guard writes `0` to `cgroup.freeze`
@@ -824,7 +831,8 @@ thaw write succeeds.
   cannot delay a due thaw.
 - Which job resumes next: the first paused one in line if no other job works. Otherwise it
   is the first one that fits. Its memory in swap and that of all jobs that work must fit into
-  `MemAvailable` minus half of the reserve, because all of it could come back to RAM. If
+  `MemAvailable` minus half of the reserve, because all of it could come back to RAM. What a
+  job has read back does not count, although Linux often keeps a copy of it in swap. If
   no paused job fits, they wait until a job ends, needs less, or is idle. So that they never
   wait forever for a long job, one that was paused for 2 minutes moves to the front of the
   line and resumes even if it does not fit. The next such turn comes 2 minutes later at the

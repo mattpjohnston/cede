@@ -1,7 +1,7 @@
 //! Hidden single-threaded `cede __guard` child process.
 //! Locks memory before reporting ready, reads `/proc/pressure/memory` every
 //! 100 ms, and controls only verified Cede job scopes.
-use super::scope;
+use super::{cgroup::parse_kv_u64, scope};
 use anyhow::Result;
 use cede::{
     guard::{
@@ -157,6 +157,7 @@ struct JobHandles {
     mem_current: OwnedFd,
     /// `None` on a kernel that does not count this.
     swap_current: Option<OwnedFd>,
+    stat: Option<OwnedFd>,
     processor: Option<OwnedFd>,
     /// The group around the job. `None` if its stall cannot be read.
     group: Option<u64>,
@@ -173,6 +174,8 @@ struct JobGroup {
 struct GuardHandles {
     jobs: Vec<JobHandles>,
     room_bytes: u64,
+    /// It is here from the start, so that the guard needs no new memory during a stall.
+    stat_buf: [u8; 4096],
     /// The group of the job that came last.
     group: Option<JobGroup>,
     #[cfg(debug_assertions)]
@@ -188,6 +191,7 @@ impl GuardHandles {
         Self {
             jobs: Vec::with_capacity(MAX_GUARD_JOBS),
             room_bytes: 0,
+            stat_buf: [0u8; 4096],
             group: None,
             #[cfg(debug_assertions)]
             jobs_stall: None,
@@ -250,6 +254,7 @@ impl GuardHandles {
             return Ok(false);
         };
         let swap_current = (ctl("memory.swap.current", OFlags::RDONLY, "").ok()).flatten();
+        let stat = ctl("memory.stat", OFlags::RDONLY, "").ok().flatten();
         let processor = ctl("cpu.stat", OFlags::RDONLY, "").ok().flatten();
         let pressure = ctl("../memory.pressure", OFlags::RDONLY, "").ok().flatten();
         let pressure = pressure.and_then(|file| Some((fstat(&file).ok()?.st_ino, file)));
@@ -269,6 +274,7 @@ impl GuardHandles {
             kill,
             mem_current,
             swap_current,
+            stat,
             processor,
             group,
         });
@@ -322,7 +328,23 @@ impl GuardOps for GuardHandles {
         read_bytes(self.find(id).map(|job| &job.mem_current))
     }
     fn swapped_bytes(&mut self, id: JobId) -> u64 {
-        read_bytes(self.find(id).and_then(|job| job.swap_current.as_ref()))
+        let Some(job) = self.jobs.iter().find(|job| job.id == id) else {
+            return 0;
+        };
+        let swap = || read_bytes(job.swap_current.as_ref());
+        let before = swap();
+        if before == 0 {
+            return 0;
+        }
+        // Linux keeps a copy in swap of much that a job has read back. Only the rest can
+        // still come back to RAM.
+        let in_both = (job.stat.as_ref())
+            .and_then(|file| pread(file, &mut self.stat_buf, 0).ok())
+            .and_then(|n| std::str::from_utf8(&self.stat_buf[..n]).ok())
+            .and_then(|stat| parse_kv_u64(stat, "swapcached"));
+        // More can go to swap between the reads. A figure that is too low would let a job
+        // resume that does not fit.
+        before.max(swap()).saturating_sub(in_both.unwrap_or(0))
     }
     fn room_bytes(&mut self) -> u64 {
         self.room_bytes
@@ -1008,7 +1030,7 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let mut h = GuardHandles::new();
-        for (id, has_both) in [(1, true), (2, false)] {
+        for (id, has_both) in [(1, true), (2, false), (3, true)] {
             let job = root.path().join(format!("{id}.scope"));
             fs::create_dir(&job).unwrap();
             for name in ["cgroup.freeze", "cgroup.kill", "memory.current"] {
@@ -1017,6 +1039,9 @@ mod tests {
             if has_both {
                 fs::write(job.join("memory.swap.current"), "73400320\n").unwrap();
                 fs::write(job.join("cpu.stat"), "usage_usec 81\nuser_usec 7\n").unwrap();
+            }
+            if id == 3 {
+                fs::write(job.join("memory.stat"), "anon 9\nswapcached 73400000\n").unwrap();
             }
             let path = format!("/{id}.scope");
             let opened = h.open_and_insert(root.path(), JobId(id), &path);
@@ -1027,6 +1052,7 @@ mod tests {
         assert_eq!(h.processor_us(JobId(1)), Some(81));
         assert_eq!(h.swapped_bytes(JobId(2)), 0);
         assert_eq!(h.processor_us(JobId(2)), None);
+        assert_eq!(h.swapped_bytes(JobId(3)), 320, "the rest is back in RAM");
     }
 
     #[test]
