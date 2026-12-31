@@ -10,10 +10,11 @@ use rustix::{
         memfd_create, statfs,
     },
     process::getpid,
+    thread::{CapabilitySet, CapabilitySets, set_capabilities},
 };
 use std::{
     ffi::{OsStr, OsString},
-    fs::{File, read_link, read_to_string},
+    fs::{File, read_dir, read_link, read_to_string},
     io::Write,
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
@@ -28,8 +29,24 @@ pub struct Caller {
     pub cgroup: String,
 }
 
+const GONE: &str = "The caller exited or changed cgroup during the request. Nothing started.";
+const ELSEWHERE: &str = "This command and the Cede service are not in the same sandbox or container. Nothing started. Run the command without Cede, or start it where the service runs.";
+const HIDDEN: &str = "Cede cannot check whether this command was started in a sandbox. Nothing started. This also happens in a shell that newgrp or sg started.";
+
 impl Caller {
+    /// What a client says about itself. It gives up its capabilities first. The kernel
+    /// hides a process from the service if it has one that the service lacks, and
+    /// systemd can give one to a login at the PC itself.
     pub fn current() -> Result<(String, u64)> {
+        let none = CapabilitySet::empty();
+        let _ = set_capabilities(
+            None,
+            CapabilitySets {
+                effective: none,
+                permitted: none,
+                inheritable: none,
+            },
+        );
         let (_, start_ticks) = process_identity_for_raw_pid(getpid().as_raw_pid())
             .context("Cede cannot read its own process start time. Nothing started.")?;
         Ok((current_cgroup_path()?, start_ticks))
@@ -38,28 +55,24 @@ impl Caller {
     /// Compare what the client said about itself with what the kernel reports
     /// now. A mismatch means it exited, its ID was reused or it moved.
     pub fn verify(pid: i32, stated_cgroup: &str, stated_start_ticks: u64) -> Result<Self> {
-        let identity = process_identity_for_raw_pid(pid).filter(|_| !has_exited(pid));
-        let sandboxed = is_sandboxed(pid);
-        // Reading about a caller that has exited fails, and the check below says why.
-        if identity.is_some() && process_identity_for_raw_pid(pid) == identity {
-            ensure!(
-                !sandboxed.context(
-                    "Cede cannot check whether the caller is in a sandbox. Nothing started."
-                )?,
-                "This command was started inside a sandbox or container, and the Cede service would run it outside. Nothing started. Start it from outside to use Cede."
-            );
-        }
+        // The kernel reports 0 for a process outside the service's PID namespace.
+        ensure!(pid != 0, ELSEWHERE);
+        let identity = process_identity_for_raw_pid(pid).context(GONE)?;
+        let elsewhere = is_elsewhere(pid);
         let cgroup = process_cgroup_path(&pid.to_string()).ok();
-        let unchanged = identity.is_some_and(|(_, ticks)| ticks == stated_start_ticks)
-            && cgroup.as_deref() == Some(stated_cgroup)
-            && process_identity_for_raw_pid(pid) == identity;
-        identity
-            .filter(|_| unchanged)
-            .map(|identity| Self {
-                identity,
-                cgroup: stated_cgroup.to_owned(),
-            })
-            .context("The caller exited or changed cgroup during the request. Nothing started.")
+        // Only now is it certain that all of this was about the caller.
+        let still_there = !has_exited(pid) && process_identity_for_raw_pid(pid) == Some(identity);
+        ensure!(still_there, GONE);
+        // A sandbox can also change what the caller sees of its cgroup and start time.
+        ensure!(!elsewhere.context(HIDDEN)?, ELSEWHERE);
+        ensure!(
+            identity.1 == stated_start_ticks && cgroup.as_deref() == Some(stated_cgroup),
+            GONE
+        );
+        Ok(Self {
+            identity,
+            cgroup: stated_cgroup.to_owned(),
+        })
     }
 
     /// Refuse to place a command where one of the caller's limits would stop
@@ -94,20 +107,26 @@ impl Caller {
     }
 }
 
-/// Whether a process has a namespace or a restriction that the service does not. A
+/// Whether a process sees another system than the service, or is more restricted. A
 /// command runs beside the service, so it would leave the caller's sandbox.
-fn is_sandboxed(pid: i32) -> std::io::Result<bool> {
-    for name in ["mnt", "user", "pid", "net", "ipc", "uts", "cgroup"] {
-        let namespace = |process: &str| read_link(format!("/proc/{process}/ns/{name}"));
-        if namespace(&pid.to_string())? != namespace("self")? {
+fn is_elsewhere(pid: i32) -> std::io::Result<bool> {
+    // Every kind of namespace that this kernel has. After a chroot, only `root` differs.
+    let mut links = vec!["root".into()];
+    for namespace in read_dir("/proc/self/ns")? {
+        links.push(Path::new("ns").join(namespace?.file_name()));
+    }
+    let caller = Path::new("/proc").join(pid.to_string());
+    for link in links {
+        if read_link(caller.join(&link))? != read_link(Path::new("/proc/self").join(&link))? {
             return Ok(true);
         }
     }
     // A program that sandboxes itself without root, with seccomp or Landlock, must
     // first set `no_new_privs`. A process can never drop either of the two again.
-    let caller = read_to_string(format!("/proc/{pid}/status"))?;
+    let caller = read_to_string(caller.join("status"))?;
     let service = read_to_string("/proc/self/status")?;
-    Ok(["NoNewPrivs:", "Seccomp:"].iter().any(|name| {
+    let restrictions = ["NoNewPrivs:", "Seccomp:", "Seccomp_filters:"];
+    Ok(restrictions.iter().any(|name| {
         let value = |status: &str| {
             let line = status.lines().find_map(|line| line.strip_prefix(name))?;
             line.trim().parse::<u32>().ok()

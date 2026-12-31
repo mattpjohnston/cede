@@ -29,6 +29,7 @@ use cede::{
     MAX_WAIT_MS, constant_time_eq, is_same_or_descendant,
     scheduler::{MAX_NESTED_EXTRA, MAX_WAITING},
 };
+use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use rustix::{
     event::{PollFd, PollFlags, poll},
     fs::{FlockOperation, fcntl_lock},
@@ -36,7 +37,7 @@ use rustix::{
         self, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
         SendAncillaryBuffer, SendAncillaryMessage, SendFlags, Shutdown, SocketAddrUnix,
         SocketFlags, SocketType,
-        sockopt::{Timeout, set_socket_timeout, socket_peercred},
+        sockopt::{Timeout, set_socket_timeout},
     },
     process::{Flock, FlockType, Uid, fcntl_getlk, getuid},
 };
@@ -184,14 +185,12 @@ fn listener_socket() -> Result<OwnedFd> {
     )?)
 }
 
+/// The process ID of a peer that belongs to this user, or 0 if the peer is outside this
+/// PID namespace. `rustix` cannot hold that 0.
 fn peer_uid(connection: &OwnedFd) -> Result<i32> {
-    // A peer outside this PID namespace has no process ID here. The kernel reports 0,
-    // which rustix cannot hold, so it returns an unrelated error number.
-    let credentials = socket_peercred(connection).map_err(|_| {
-        anyhow::anyhow!("The Cede service is not in the same sandbox or container as this command.")
-    })?;
-    ensure_same_user(credentials.uid)?;
-    Ok(credentials.pid.as_raw_pid())
+    let credentials = getsockopt(connection, PeerCredentials)?;
+    ensure_same_user(Uid::from_raw(credentials.uid()))?;
+    Ok(credentials.pid())
 }
 
 fn ensure_same_user(peer: Uid) -> Result<()> {

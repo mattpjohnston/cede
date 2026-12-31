@@ -284,8 +284,10 @@ If the client's cgroup has gone, Cede checks the ancestors that remain. Cede
 does not carry over the client's CPU, I/O, process count or swap limits.
 
 A command would also escape the client's sandbox. So the service compares the
-client's namespaces, `no_new_privs` and seccomp mode with its own, and refuses a
-client that has other namespaces or is more restricted.
+client's namespaces, root directory, `no_new_privs` and seccomp state with its
+own. It refuses a client that differs in the first two or is more restricted, and
+one that it cannot check. The kernel hides a client that has a capability the
+service lacks, so the client first drops its capabilities.
 
 The client sends its environment in a sealed memory file, which nothing can
 change afterwards. The command gets exactly that environment and none of the
