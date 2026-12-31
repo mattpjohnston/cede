@@ -389,6 +389,7 @@ pub(super) fn run_job(
             work_dir,
             stop_fd: Some(Arc::clone(&wake_fd)),
             key: key.as_ref().map(|claimed| claimed.key.clone()),
+            label: spec.label.clone(),
             vm: spec.vm,
             job_tx,
         })

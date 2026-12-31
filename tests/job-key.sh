@@ -287,3 +287,44 @@ rc=0
 test "$rc" = 2
 test ! -e direct
 echo 'PASS: unclear keys and unreadable receipts start nothing'
+
+# Jobs can share a label. It changes nothing about them.
+rm -f go-label
+for n in 1 2; do
+  "$bin" run --service --need-mib 1 --label cargo-test --key "label-$n" -- \
+    sh -c 'until test -e go-label; do sleep .02; done; exit 6' 2>"label.$n" &
+  clients[n]=$!
+  wait_for grep -qs '^cede: receipt ' "label.$n"
+done
+one=$(id_in label.1)
+two=$(id_in label.2)
+labels() { "$bin" status --json >status.json && jq -e --arg one "$one" --arg two "$two" '[.workloads[] | select(.id == $one or .id == $two) | select(.state == "running").label] == ["cargo-test", "cargo-test"]' status.json >/dev/null; }
+wait_for labels
+"$bin" status >status.txt
+test "$(grep -cx 'The job label is cargo-test.' status.txt)" = 2
+"$bin" inspect "$one" --json | jq -e '.label == "cargo-test" and .view.label == "cargo-test"' >/dev/null
+# The label is still there after the service was killed.
+kill -KILL "$owner"
+wait "$owner" 2>/dev/null || true
+start_service
+wait_for labels
+touch go-label
+rc=0
+"$bin" wait "$one" 2>/dev/null || rc=$?
+test "$rc" = 6
+"$bin" inspect "$one" >seen
+grep -qx 'The job label is cargo-test.' seen
+jq -e '.label == "cargo-test"' "cede/$one.json" >/dev/null
+for client in "${clients[@]:1:2}"; do wait "$client" 2>/dev/null || true; done
+"$bin" run --service --need-mib 1 -- true 2>err
+jq -e 'has("label") | not' "cede/$(id_in err).json" >/dev/null
+rc=0
+"$bin" run --need-mib 1 --label l -- touch direct 2>err || rc=$?
+test "$rc" = 2
+grep -q 'A label requires --service. Nothing started.' err
+rc=0
+"$bin" run --service --need-mib 1 --label 'two words' -- touch direct 2>err || rc=$?
+test "$rc" = 2
+grep -q 'A label has 1 to 100 ASCII letters' err
+test ! -e direct
+echo 'PASS: status and the receipt show the label of a job, also after a service crash'

@@ -136,7 +136,7 @@ IDs.
   error while running.
 - `2`: Invalid CLI arguments, such as `--need-mib 0`, `--limit-mib 0`,
   `--max-running` outside `1` to `64`, `--wait` with a nonzero duration without
-  `--service`, `--stop-on-disconnect`, `--keep-output`, `--key` or `--vm` without
+  `--service`, `--stop-on-disconnect`, `--keep-output`, `--key`, `--label` or `--vm` without
   `--service`, `--key` with `--stop-on-disconnect`, `--recent 0`, or a malformed ID
   or one shorter than 8 characters.
 - `75`: Admission was deferred for `memory`, `busy`, `queue`, or `timeout` with
@@ -392,6 +392,18 @@ of the first build.
 - Without `--keep-output` on the first request, you get only the exit code.
 - A key has 1 to 100 ASCII letters, digits or symbols, and no spaces. The receipt shows
   it, so do not put a secret in it. You cannot combine it with `--stop-on-disconnect`.
+
+Add `--label` with `--service` to say what kind of job this is, such as `cargo-test`.
+Many jobs can share a label. `status`, `inspect` and the receipt show it, so you can
+see what runs and compare the memory use of jobs of one kind:
+
+```sh
+cede run --service --need-mib 2048 --label cargo-test -- cargo test
+```
+
+A label changes nothing about how a job runs. It has the same form as a key, and the
+receipt shows it too, so do not put a secret in it. Cede never makes a label from the
+command, because arguments can hold secrets.
 
 Add `--vm` with `--service` when the command is a virtual machine:
 

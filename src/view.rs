@@ -265,8 +265,11 @@ impl GuardHealth {
 const SCOPE_GONE_MSG: &str =
     "The job scope is empty or gone, so the job is no longer running. Its exit status was lost.";
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkloadFacts {
+    /// The kind of job, in the caller's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub adopted: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -279,20 +282,24 @@ pub struct WorkloadFacts {
 impl WorkloadFacts {
     fn from_receipt(receipt: &Receipt) -> Self {
         Self {
+            label: receipt.label.clone(),
             vm: receipt.vm,
             ..Self::default()
         }
     }
 }
 
-/// Say what the memory guard may do to a job and what it did.
-fn write_guard_lines(
+/// Say what the caller told about a job, and what the memory guard may do and did.
+fn write_facts(
     f: &mut fmt::Formatter<'_>,
-    facts: WorkloadFacts,
+    facts: &WorkloadFacts,
     state: WorkloadState,
     paused: Option<bool>,
     guard: Option<GuardRecord>,
 ) -> fmt::Result {
+    if let Some(label) = &facts.label {
+        write!(f, "\nThe job label is {label}.")?;
+    }
     if facts.vm {
         write!(f, "\nThis job is marked as a virtual machine.")?;
         if !state.is_final() {
@@ -474,7 +481,7 @@ impl fmt::Display for InspectOutput {
             write!(f, "\nThis reading is live.")?;
         }
         let guard = view.guard.filter(|_| self.receipt.guard.is_none());
-        write_guard_lines(f, view.facts, view.state, view.paused, guard)?;
+        write_facts(f, &view.facts, view.state, view.paused, guard)?;
         if let (Some(pid), Some(start)) = (view.pid, view.start_time_ticks) {
             write!(
                 f,
@@ -1382,7 +1389,7 @@ fn fmt_workload_view(
             "\nAdopted after a service restart. {live}Cede will record its exit status if it can."
         )?;
     }
-    write_guard_lines(f, w.facts, w.state, w.paused, w.guard)?;
+    write_facts(f, &w.facts, w.state, w.paused, w.guard)?;
     if let Some(q) = &w.queue {
         write!(
             f,
@@ -1725,7 +1732,7 @@ impl ExplainReport {
             observed_at_unix_ms: view.observed_at_unix_ms,
             stale: view.stale,
             state: view.state,
-            facts: view.facts,
+            facts: view.facts.clone(),
             paused: view.paused,
             permissions: view.permissions.clone(),
             requested_bytes: receipt.requested_bytes,

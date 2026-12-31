@@ -450,6 +450,9 @@ the caller. If the caller goes away, only the second step stops.
   says that the end may be missing. A failed write does not stop the job.
 - Bit 1 of the run flags asks for this. An older service refuses the request.
 
+With `--label`, the receipt holds the label as the caller wrote it (bit 4 of the run
+flags). Admission does not use it yet. It is there to learn what each kind of job needs.
+
 With `--key`, the receipt holds the key and the SHA-256 of the working directory and
 the command. There is no other list of keys, so a key and its job cannot disagree, and
 a key goes when Cede deletes the receipt.

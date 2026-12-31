@@ -1,4 +1,4 @@
-use crate::job_key::JobKey;
+use crate::job_key::{self, JobKey};
 use anyhow::{Result, ensure};
 use cede::{
     Budget, Decision, EffectiveLimits, GroupMemory, HeadroomBound, MemoryLimitKind, StaticBound,
@@ -1112,6 +1112,9 @@ pub struct Receipt {
     pub service: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<JobKey>,
+    /// The kind of job, in the caller's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// The caller marked the command as a virtual machine.
     #[serde(default, skip_serializing_if = "is_false")]
     pub vm: bool,
@@ -2110,6 +2113,10 @@ impl Receipt {
         if let Some(key) = &self.key {
             ensure!(self.service, "The job key disagrees with the receipt.");
             key.validate()?;
+        }
+        if let Some(label) = &self.label {
+            ensure!(self.service, "The job label disagrees with the receipt.");
+            job_key::parse_label(label)?;
         }
         ensure!(
             self.service || !self.vm,
