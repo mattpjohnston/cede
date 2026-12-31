@@ -98,12 +98,12 @@ fn write_exit(path: &Path, outcome: &Outcome) -> Result<()> {
 /// command ends. Then record how, and end the same way.
 pub fn run_as_parent(
     mut command: Command,
-    env: CallerEnv,
+    env: &CallerEnv,
     exit_file: &Path,
     keep_output: Option<(u32, u64)>,
     oom_score_before: Option<i32>,
     started: impl FnOnce(),
-) -> io::Result<u8> {
+) -> Result<u8> {
     // A cancel or a Ctrl-C reaches every process of the job. The parent must outlive
     // the command to record its exit. The command does not inherit a handler, but it
     // does inherit an ignored signal, so leave those alone.
@@ -125,12 +125,23 @@ pub fn run_as_parent(
         .map(|client| Copies::start(&mut command, &output_file, client))
         .transpose()
         .map_err(|error| io::Error::other(format!("Cede cannot save the output. {error}")))?;
-    let mut child = starter::spawn(command, env).inspect_err(|_| {
-        // Nothing ran, so there is no output to keep.
-        if copies.is_some() {
-            let _ = fs::remove_file(&output_file);
+    let mut child = match starter::spawn(command, env) {
+        Ok(child) => child,
+        Err(error) => {
+            // Nothing ran, so there is no output to keep.
+            if copies.is_some() {
+                let _ = fs::remove_file(&output_file);
+            }
+            // A signal that stopped the starter was meant for the whole job.
+            for (signal, _) in early
+                .iter()
+                .filter(|(_, seen)| seen.load(Ordering::Relaxed))
+            {
+                let _ = emulate_default_handler(signal.as_raw());
+            }
+            return Err(error);
         }
-    })?;
+    };
     if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
         // Pass on what came before the command existed.
         for (signal, seen) in early {

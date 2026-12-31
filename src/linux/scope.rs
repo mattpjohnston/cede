@@ -1410,7 +1410,7 @@ fn start_command(sock: OwnedFd, req: &ScopeRequest, env: Option<CallerEnv>) -> R
         // Dropping the socket tells the service that the command has started.
         (Some(path), Some(env)) => job_exit::run_as_parent(
             starter::starter(&program, &args),
-            env,
+            &env,
             Path::new(OsStr::from_bytes(path)),
             req.keep_output,
             raised.ok().flatten(),
@@ -1421,12 +1421,13 @@ fn start_command(sock: OwnedFd, req: &ScopeRequest, env: Option<CallerEnv>) -> R
             .args(&args)
             .envs(disk_temp_dir())
             .env_remove(SCOPE_SOCK_ENV)
-            .exec()),
+            .exec()
+            .into()),
     };
     run.or_else(|error| {
         // Without the socket the command has started, so this is no launch failure.
         let Some(sock) = sock else {
-            return Err(error.into());
+            return Err(error);
         };
         let _ = net::send(&sock, format!("{error:#}").as_bytes(), SendFlags::NOSIGNAL);
         Ok(1)

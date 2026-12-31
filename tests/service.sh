@@ -340,6 +340,43 @@ cmp settings-expected settings-actual || diff <(head -c 2000 settings-expected) 
 "$bin" output "$(sed -n 's/^cede: receipt //p' settings-err)" | cmp - settings-expected
 echo 'PASS: the command used the umask, nice value and limits of the caller'
 
+# The process that starts the command can end before it gets there. Then nothing started,
+# so the same key can try again.
+starter_of() { # ID
+  local pid
+  for pid in $(cat "/sys/fs/cgroup$(jq -r .boundary.cgroup "cede/$1.json")/cgroup.procs"); do
+    if [[ $(tr '\0' ' ' <"/proc/$pid/cmdline") == *' __start '* ]]; then echo "$pid"; fi
+  done
+}
+has_starter() { [[ -n $(starter_of "$1" 2>/dev/null) ]]; }
+for how in dies cancel; do
+  touch start-hold
+  CEDE_TEST_START_HOLD="$state/start-hold" "$bin" run --service --need-mib 1 --key "start-$how" -- \
+    touch "started-$how" 2>start-err &
+  client=$!
+  wait_for grep -q '^cede: receipt ' start-err
+  start_id=$(awk '/^cede: receipt / {print $3}' start-err)
+  wait_for has_starter "$start_id"
+  if [[ $how == dies ]]; then kill -KILL "$(starter_of "$start_id")"; else "$bin" cancel "$start_id" >/dev/null; fi
+  rc=0
+  wait "$client" || rc=$?
+  client=''
+  rm start-hold
+  test ! -e "started-$how"
+  if [[ $how == dies ]]; then
+    test "$rc" = 1
+    grep -F 'The process that starts the command ended too early. signal: 9 (SIGKILL)' start-err >/dev/null
+    "$bin" inspect "$start_id" --json | jq -e '.outcome.kind == "launch_failed"' >/dev/null
+    "$bin" run --service --need-mib 1 --key start-dies -- touch started-dies 2>start-err
+    test -e started-dies
+  else
+    test "$rc" = 143
+    "$bin" inspect "$start_id" --json | jq -e '
+      .outcome == {kind:"signaled", signal:15} and .termination.cause == "owner_cancel"' >/dev/null
+  fi
+done
+echo 'PASS: a job whose start was cut short did not count as a command that ran'
+
 # A caller with a tighter limit of its own must not escape it.
 rc=0
 caller_scope -p MemoryMax=64M -p MemorySwapMax=0 -- "${run[@]}" touch unexpected 2>sibling || rc=$?

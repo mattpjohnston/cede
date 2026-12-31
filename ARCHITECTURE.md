@@ -292,8 +292,10 @@ log or an error.
 The same file holds the client's umask, nice value and `ulimit` limits. The parent
 process of a job does not take them on, because a low limit could stop it from saving
 the output or the exit. It starts `cede __start`, which takes them on and then becomes
-the command. If the service may not give a high limit or priority, the command gets the
-highest that it may give.
+the command. That process says when it is ready, so if it dies before that, Cede knows
+that the command did not start. If the service may not give a high limit, the command
+gets the highest that it may give. If it may not give a high priority, the command keeps
+the priority of the service.
 
 There is one addition. If `/tmp` is a `tmpfs`, `/var/tmp` is writable and not a
 `tmpfs`, and the caller set no `TMPDIR`, the job gets `TMPDIR=/var/tmp`. Files
