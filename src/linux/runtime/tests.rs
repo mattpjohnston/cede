@@ -1612,10 +1612,15 @@ fn cancel_during_removed_wait_does_not_mark_exited_job_owner_cancel() {
     }
     assert!(remove_started.exists(), "guard remove did not start");
 
+    let (after_claim_tx, after_claim_rx) = mpsc::channel();
+    job.lifecycle.on_after_claim_owner_cancel(after_claim_tx);
     let cancel_rt = Arc::clone(&runtime);
     let cancel_thread =
         thread::spawn(move || cancel_rt.cancel(uuid, ANY_JOB, "test-host", 1000, 5_000));
-    thread::sleep(Duration::from_millis(120));
+    // Deterministically wait for both owner dispatch and Runtime::cancel
+    // (ControlAction::SignalScope) to evaluate claim_owner_cancel() == false.
+    assert_eq!(after_claim_rx.recv_timeout(TIMEOUT), Ok(false));
+    assert_eq!(after_claim_rx.recv_timeout(TIMEOUT), Ok(false));
     assert!(!job_exit::has_owner_cancel(state_dir.path(), uuid));
 
     // Simulate restart before final receipt save: recovery must NOT report owner_cancel.
@@ -1630,6 +1635,92 @@ fn cancel_during_removed_wait_does_not_mark_exited_job_owner_cancel() {
     assert_eq!(receipt.outcome, ReceiptOutcome::Exited { code: 0 });
     assert_eq!(receipt.termination, None);
     assert!(!job_exit::has_owner_cancel(state_dir.path(), uuid));
+
+    let _ = job.owner_tx.send(OwnerMessage::ReceiptSaved {
+        id: job.id,
+        phase: SavePhase::Final,
+        result: Ok(()),
+    });
+    let _ = job.owner_tx.send(OwnerMessage::ServiceStop);
+    drop(runtime);
+    drop(job.owner_tx);
+    assert_eq!(
+        job.owner_done.recv_timeout(TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    job.owner_thread.join().unwrap();
+    let _ = job.guard_done.recv_timeout(Duration::from_secs(3));
+}
+
+#[test]
+fn cancel_at_reap_boundary_does_not_win_after_child_reap() {
+    use crate::linux::{job_exit, settle_from_recorded_exit};
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let fake_root = tempfile::tempdir().unwrap();
+    let guard_body = "printf 'ready locked=false psi=ok\\n'\n\
+         while IFS= read -r line; do\n\
+           case \"$line\" in\n\
+             remove\\ *) printf 'removed %s\\n' \"${line#remove }\" ;;\n\
+           esac\n\
+         done";
+    let (mut job, uncollected, health) = start_guarded_test_job_in_state(
+        fake_root.path(),
+        Some(state_dir.path()),
+        guard_body,
+        "exit 0",
+    );
+    let uncollected = uncollected.unwrap();
+    let uuid = job.uuid;
+    fs::write(
+        job_exit::exit_path(state_dir.path(), uuid),
+        serde_json::json!({"kind": "exited", "code": 0}).to_string(),
+    )
+    .unwrap();
+
+    let (reaped_tx, reaped_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (before_claim_tx, before_claim_rx) = mpsc::channel();
+    let (after_claim_tx, after_claim_rx) = mpsc::channel();
+    job.lifecycle.pause_after_next_reap(reaped_tx, release_rx);
+    job.lifecycle.on_before_claim_owner_cancel(before_claim_tx);
+    job.lifecycle.on_after_claim_owner_cancel(after_claim_tx);
+
+    let runtime = runtime_for_guarded_job(state_dir.path(), &job, health);
+    let (dummy_tx, dummy_rx) = mpsc::channel();
+    drop(dummy_tx);
+    let real_job_rx = std::mem::replace(&mut job.job_rx, dummy_rx);
+    let watch_thread = spawn_guarded_watcher_thread(state_dir.path(), &mut job, real_job_rx);
+
+    // Watcher has just reaped the child via try_wait() and is paused before
+    // completing the ExitCollected transition.
+    assert_eq!(reaped_rx.recv_timeout(TIMEOUT), Ok(()));
+
+    let cancel_rt = Arc::clone(&runtime);
+    let cancel_thread =
+        thread::spawn(move || cancel_rt.cancel(uuid, ANY_JOB, "test-host", 1000, 5_000));
+
+    // Owner dispatch has entered claim_owner_cancel() at the reap boundary and
+    // must stay blocked until the reap transition finishes.
+    assert_eq!(before_claim_rx.recv_timeout(TIMEOUT), Ok(()));
+    assert_eq!(after_claim_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert!(!job_exit::has_owner_cancel(state_dir.path(), uuid));
+
+    release_tx.send(()).unwrap();
+    // Both owner dispatch and Runtime::cancel must lose the race.
+    assert_eq!(after_claim_rx.recv_timeout(TIMEOUT), Ok(false));
+    assert_eq!(after_claim_rx.recv_timeout(TIMEOUT), Ok(false));
+
+    assert!(cancel_thread.join().unwrap().is_ok());
+    let receipt = watch_thread.join().unwrap();
+    assert_eq!(receipt.outcome, ReceiptOutcome::Exited { code: 0 });
+    assert_eq!(receipt.termination, None);
+    assert!(!job_exit::has_owner_cancel(state_dir.path(), uuid));
+
+    let mut recovered = uncollected;
+    assert!(settle_from_recorded_exit(state_dir.path(), &mut recovered));
+    assert_eq!(recovered.outcome, ReceiptOutcome::Exited { code: 0 });
+    assert_eq!(recovered.termination, None);
 
     let _ = job.owner_tx.send(OwnerMessage::ReceiptSaved {
         id: job.id,
@@ -1689,6 +1780,297 @@ fn cancel_before_exit_persists_owner_cancel_and_marker() {
     assert_eq!(
         recovered.termination,
         Some(Termination::new(TerminationCause::OwnerCancel))
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_full_stderr_cancel_child(coord: &Path) {
+    use crate::linux::{job_exit, process::process_identity};
+    use rustix::fs::{FileType, Mode, mknodat};
+    use std::process::Stdio;
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let fake_root = tempfile::tempdir().unwrap();
+    let mut mock = start_mock_runtime();
+    mock.runtime.state_dir = state_dir.path().to_path_buf();
+    let uuid = Uuid::new_v4();
+    let scope = format!("/user.slice/cede-{uuid}.scope");
+    let cgroup = make_fake_empty_cgroup(fake_root.path(), &scope);
+    let (id, job_rx) = submit_job(&mock.runtime.owner_tx, 1, uuid, 16, 0, "/user.slice");
+    let sgen = recv_sample_gen(&mock.sampler_rx);
+    send_sample(
+        &mock.runtime.owner_tx,
+        sgen,
+        make_memory_sample("/user.slice", 128, None, 0),
+        true,
+        1_000,
+    );
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::PrepareScope { .. }
+    ));
+
+    let ready = fake_root.path().join("child-ready");
+    let caught = fake_root.path().join("child-caught");
+    let script = format!(
+        "trap 'touch \"{}\"; exit 0' TERM; touch \"{}\"; while :; do sleep 0.05; done",
+        caught.display(),
+        ready.display()
+    );
+    let child = Command::new("sh")
+        .args(["-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let (_, start_ticks) = process_identity(pid).unwrap();
+    let pidfd = Arc::new(
+        pidfd_open(
+            Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
+            PidfdFlags::empty(),
+        )
+        .unwrap(),
+    );
+    let stop_fd = Arc::new(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap());
+    mock.runtime
+        .owner_tx
+        .send(OwnerMessage::ScopePrepared(Box::new(
+            PreparedScopePayload {
+                id,
+                live: ScopeInfo {
+                    scope: scope.clone(),
+                    pid,
+                    start_ticks,
+                },
+                boundary: Boundary::inherited(scope, false),
+                cgroup: Arc::clone(&cgroup),
+                pidfd: Arc::clone(&pidfd),
+                stop_fd: Some(Arc::clone(&stop_fd)),
+            },
+        )))
+        .unwrap();
+    let JobCommand::SaveReceipt {
+        phase: SavePhase::Uncollected,
+        receipt,
+        ..
+    } = job_rx.recv_timeout(TIMEOUT).unwrap()
+    else {
+        panic!("expected uncollected SaveReceipt");
+    };
+    crate::linux::save(state_dir.path(), &receipt).unwrap();
+    mock.runtime
+        .owner_tx
+        .send(OwnerMessage::ReceiptSaved {
+            id,
+            phase: SavePhase::Uncollected,
+            result: Ok(()),
+        })
+        .unwrap();
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::Notify(ClientNotice::Admitted(_))
+    ));
+    assert!(matches!(
+        job_rx.recv_timeout(TIMEOUT).unwrap(),
+        JobCommand::ReleaseGo
+    ));
+    mock.runtime
+        .owner_tx
+        .send(OwnerMessage::LaunchStarted(id))
+        .unwrap();
+    let JobCommand::WatchPidfd { lifecycle } = job_rx.recv_timeout(TIMEOUT).unwrap() else {
+        panic!("expected WatchPidfd");
+    };
+
+    // Place a FIFO at the cancel marker path so write_owner_cancel fails and
+    // must emit its diagnostic without blocking SIGTERM on the full stderr pipe.
+    let fifo_path = job_exit::cancel_path(state_dir.path(), uuid);
+    mknodat(
+        rustix::fs::CWD,
+        &fifo_path,
+        FileType::Fifo,
+        Mode::RUSR | Mode::WUSR,
+        0,
+    )
+    .unwrap();
+
+    let ready_dl = Instant::now() + TIMEOUT;
+    while !ready.exists() && Instant::now() < ready_dl {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ready.exists(), "child workload did not become ready");
+
+    let watch_state = state_dir.path().to_path_buf();
+    let watch_owner = mock.runtime.owner_tx.clone();
+    let watch_thread = thread::spawn(move || {
+        let mut pending = VecDeque::new();
+        let mut announce = |_: crate::linux::RunNotice<'_>| {};
+        let mut disconnect_sent = false;
+        assert!(
+            watch_running_job(
+                &watch_state,
+                id,
+                uuid,
+                ConnId(1),
+                child,
+                &pidfd,
+                &cgroup,
+                &stop_fd,
+                None,
+                &mut disconnect_sent,
+                None,
+                &lifecycle,
+                &job_rx,
+                &watch_owner,
+                None,
+                &mut pending,
+                &mut announce,
+            )
+            .is_ok()
+        );
+        loop {
+            let cmd = pending
+                .pop_front()
+                .unwrap_or_else(|| job_rx.recv_timeout(TIMEOUT).unwrap());
+            if let JobCommand::SaveReceipt {
+                phase: SavePhase::Final,
+                receipt,
+                ..
+            } = cmd
+            {
+                break *receipt;
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let report = mock
+        .runtime
+        .cancel(uuid, ANY_JOB, "test-host", 1000, 5_000)
+        .unwrap();
+    assert!(report.is_some());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "cancel blocked on full stderr pipe: {:?}",
+        started.elapsed()
+    );
+    let receipt = watch_thread.join().unwrap();
+    assert!(caught.exists(), "workload did not receive SIGTERM");
+    assert_eq!(receipt.outcome, ReceiptOutcome::Exited { code: 0 });
+    fs::write(coord.join("sigterm_caught"), "").unwrap();
+
+    // Hold the process alive briefly until the parent drains stderr so the
+    // queued diagnostic is observed on the pipe.
+    let drain_dl = Instant::now() + Duration::from_secs(3);
+    while !coord.join("parent_drained").exists() && Instant::now() < drain_dl {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = mock.runtime.owner_tx.send(OwnerMessage::ReceiptSaved {
+        id,
+        phase: SavePhase::Final,
+        result: Ok(()),
+    });
+    let _ = mock.runtime.owner_tx.send(OwnerMessage::ServiceStop);
+    drop(mock.runtime);
+}
+
+#[test]
+fn cancel_marker_failure_with_full_stderr_pipe_still_delivers_sigterm_promptly() {
+    use rustix::{
+        fs::{OFlags, fcntl_getfl, fcntl_setfl},
+        io::{Errno, read, write},
+    };
+    use std::process::Stdio;
+
+    const ENV_KEY: &str = "CEDE_TEST_FULL_STDERR_CANCEL_DIR";
+    if let Ok(dir) = std::env::var(ENV_KEY) {
+        run_full_stderr_cancel_child(Path::new(&dir));
+        return;
+    }
+
+    let coord = tempfile::tempdir().unwrap();
+    let (rd, wr) = std::io::pipe().unwrap();
+    let orig = fcntl_getfl(&wr).unwrap();
+    fcntl_setfl(&wr, orig | OFlags::NONBLOCK).unwrap();
+    let mut fill_bytes = 0usize;
+    while let Ok(n) = write(&wr, &[b'x'; 4096]) {
+        fill_bytes += n;
+    }
+    assert!(fill_bytes > 0);
+    fcntl_setfl(&wr, orig).unwrap();
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "linux::runtime::tests::cancel_marker_failure_with_full_stderr_pipe_still_delivers_sigterm_promptly",
+            "--nocapture",
+        ])
+        .env(ENV_KEY, coord.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(wr))
+        .spawn()
+        .unwrap();
+
+    // Keep `rd` completely unread while verifying that cancel delivers SIGTERM
+    // promptly before any escalation despite the full stderr pipe.
+    let caught_marker = coord.path().join("sigterm_caught");
+    let wait_dl = Instant::now() + Duration::from_secs(5);
+    while !caught_marker.exists() && Instant::now() < wait_dl {
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "child exited early ({status}) before SIGTERM marker; stdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !caught_marker.exists() {
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
+        panic!(
+            "cancel blocked on full unread stderr pipe and did not deliver SIGTERM promptly; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // Now drain stderr and verify the queued marker diagnostic arrives.
+    fcntl_setfl(&rd, fcntl_getfl(&rd).unwrap() | OFlags::NONBLOCK).unwrap();
+    let mut received = Vec::new();
+    let mut buf = [0u8; 4096];
+    let drain_dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < drain_dl {
+        match read(&rd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                received.extend_from_slice(&buf[..n]);
+                if received.len() > fill_bytes
+                    && String::from_utf8_lossy(&received[fill_bytes..])
+                        .contains("Could not record the cancel marker")
+                {
+                    break;
+                }
+            }
+            Err(Errno::AGAIN | Errno::INTR) => thread::sleep(Duration::from_millis(5)),
+            Err(err) => panic!("read stderr pipe: {err}"),
+        }
+    }
+    let _ = fs::write(coord.path().join("parent_drained"), "");
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "child failed ({}): stdout={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let tail = String::from_utf8_lossy(&received[fill_bytes.min(received.len())..]);
+    assert!(
+        tail.contains("Could not record the cancel marker"),
+        "expected queued marker diagnostic on stderr after drain, got: {tail:?}"
     );
 }
 

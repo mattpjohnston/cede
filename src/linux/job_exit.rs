@@ -143,32 +143,75 @@ pub fn has_owner_cancel(state: &Path, id: Uuid) -> bool {
 }
 
 /// How and when the command ended, as its parent recorded it. Only trust this once
-/// that parent is gone. Until then it may still be writing.
-pub fn read_exit(state: &Path, id: Uuid) -> Option<RecordedExit> {
-    let file = File::options()
+/// that parent is gone. Until then it may still be writing. Returns `Ok(None)`
+/// only when no `.exit` file exists; read, validation, and parse failures return
+/// `Err` so callers do not confuse a transient failure with an absent exit file.
+pub fn read_exit(state: &Path, id: Uuid) -> Result<Option<RecordedExit>> {
+    let path = exit_path(state, id);
+    let file = match File::options()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
-        .open(exit_path(state, id))
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_EXIT_BYTES {
-        return None;
-    }
-    let ended_at = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Cannot open recorded exit file {}", path.display()));
+        }
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Cannot inspect recorded exit file {}", path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "Recorded exit file {} is not a regular file.",
+        path.display()
+    );
+    ensure!(
+        meta.len() <= MAX_EXIT_BYTES,
+        "Recorded exit file {} exceeds the {} byte limit.",
+        path.display(),
+        MAX_EXIT_BYTES
+    );
+    let ended_at = meta
+        .modified()
+        .with_context(|| format!("Cannot read modified time for {}", path.display()))?
+        .duration_since(UNIX_EPOCH)
+        .with_context(|| format!("Recorded exit file {} predates Unix epoch.", path.display()))?;
+    let ended_at_unix_ms = u64::try_from(ended_at.as_millis())
+        .with_context(|| format!("Recorded exit timestamp overflows for {}", path.display()))?;
     let mut bytes = Vec::new();
-    file.take(MAX_EXIT_BYTES).read_to_end(&mut bytes).ok()?;
-    let payload: RawExitPayload = serde_json::from_slice(&bytes).ok()?;
+    file.take(MAX_EXIT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Cannot read recorded exit file {}", path.display()))?;
+    ensure!(
+        bytes.len() as u64 <= MAX_EXIT_BYTES,
+        "Recorded exit file {} exceeds the {} byte limit.",
+        path.display(),
+        MAX_EXIT_BYTES
+    );
+    let payload: RawExitPayload = serde_json::from_slice(&bytes)
+        .with_context(|| format!("Cannot parse recorded exit file {}", path.display()))?;
     let termination = payload
         .termination
         .and_then(|value| serde_json::from_value::<Termination>(value).ok());
     match payload.outcome {
-        Outcome::Signaled { signal } if !(1..=MAX_SIGNAL).contains(&signal) => None,
-        outcome @ (Outcome::Exited { .. } | Outcome::Signaled { .. }) => Some(RecordedExit {
+        Outcome::Signaled { signal } if !(1..=MAX_SIGNAL).contains(&signal) => {
+            anyhow::bail!(
+                "Recorded exit file {} has invalid signal {signal}.",
+                path.display()
+            )
+        }
+        outcome @ (Outcome::Exited { .. } | Outcome::Signaled { .. }) => Ok(Some(RecordedExit {
             outcome,
-            ended_at_unix_ms: u64::try_from(ended_at.as_millis()).ok()?,
+            ended_at_unix_ms,
             termination,
-        }),
-        _ => None,
+        })),
+        _ => anyhow::bail!(
+            "Recorded exit file {} does not contain a final outcome.",
+            path.display()
+        ),
     }
 }
 
@@ -378,7 +421,9 @@ mod tests {
             r#"{"kind":"exited","code":42,"termination":{"cause":"future_reason"}}"#,
         )
         .unwrap();
-        let rec = read_exit(dir.path(), id_unknown).expect("valid outcome preserved");
+        let rec = read_exit(dir.path(), id_unknown)
+            .unwrap()
+            .expect("valid outcome preserved");
         assert_eq!(rec.outcome, Outcome::Exited { code: 42 });
         assert_eq!(rec.termination, None);
 
@@ -388,7 +433,9 @@ mod tests {
             r#"{"kind":"signaled","signal":9,"termination":"not-an-object"}"#,
         )
         .unwrap();
-        let rec = read_exit(dir.path(), id_malformed).expect("valid signal preserved");
+        let rec = read_exit(dir.path(), id_malformed)
+            .unwrap()
+            .expect("valid signal preserved");
         assert_eq!(rec.outcome, Outcome::Signaled { signal: 9 });
         assert_eq!(rec.termination, None);
 
@@ -398,11 +445,47 @@ mod tests {
             r#"{"kind":"signaled","signal":9,"termination":{"cause":"memory"}}"#,
         )
         .unwrap();
-        let rec = read_exit(dir.path(), id_valid).expect("valid payload parsed");
+        let rec = read_exit(dir.path(), id_valid)
+            .unwrap()
+            .expect("valid payload parsed");
         assert_eq!(rec.outcome, Outcome::Signaled { signal: 9 });
         assert_eq!(
             rec.termination,
             Some(Termination::new(TerminationCause::Memory))
         );
+    }
+
+    #[test]
+    fn read_exit_distinguishes_missing_from_read_and_parse_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing_id = Uuid::new_v4();
+        assert!(read_exit(dir.path(), missing_id).unwrap().is_none());
+
+        let corrupt_id = Uuid::new_v4();
+        fs::write(exit_path(dir.path(), corrupt_id), "{truncated").unwrap();
+        assert!(read_exit(dir.path(), corrupt_id).is_err());
+
+        let dir_id = Uuid::new_v4();
+        fs::create_dir(exit_path(dir.path(), dir_id)).unwrap();
+        assert!(read_exit(dir.path(), dir_id).is_err());
+
+        let link_id = Uuid::new_v4();
+        let target = dir.path().join("target-exit.json");
+        fs::write(&target, r#"{"kind":"exited","code":0}"#).unwrap();
+        std::os::unix::fs::symlink(&target, exit_path(dir.path(), link_id)).unwrap();
+        assert!(read_exit(dir.path(), link_id).is_err());
+
+        if getuid().as_raw() != 0 {
+            let denied_id = Uuid::new_v4();
+            let denied_path = exit_path(dir.path(), denied_id);
+            fs::write(&denied_path, r#"{"kind":"exited","code":0}"#).unwrap();
+            fs::set_permissions(&denied_path, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(read_exit(dir.path(), denied_id).is_err());
+            fs::set_permissions(&denied_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let rec = read_exit(dir.path(), denied_id).unwrap().unwrap();
+            assert_eq!(rec.outcome, Outcome::Exited { code: 0 });
+        }
     }
 }

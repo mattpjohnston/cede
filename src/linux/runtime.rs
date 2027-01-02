@@ -47,7 +47,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -123,14 +123,45 @@ pub(super) enum SamplerMessage {
     PanicForTest,
 }
 
-const LIFECYCLE_ACTIVE: u8 = 0;
-const LIFECYCLE_OWNER_CANCELLED: u8 = 1;
-const LIFECYCLE_EXIT_COLLECTED: u8 = 2;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LifecycleState {
+    Active,
+    OwnerCancelled,
+    ExitCollected,
+}
 
-/// Serializes owner cancellation acceptance against command exit collection so
-/// a late cancellation arriving after exit collection cannot claim
+pub(super) enum CollectOutcome<T> {
+    Pending,
+    Collected { value: T, owner_cancelled: bool },
+    Failed { owner_cancelled: bool },
+}
+
+#[cfg(test)]
+struct LifecycleTestHooks {
+    before_claim_owner_cancel: Option<mpsc::Sender<()>>,
+    after_claim_owner_cancel: Option<mpsc::Sender<bool>>,
+    after_reap: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+}
+
+#[cfg(test)]
+impl LifecycleTestHooks {
+    const fn new() -> Self {
+        Self {
+            before_claim_owner_cancel: None,
+            after_claim_owner_cancel: None,
+            after_reap: None,
+        }
+    }
+}
+
+/// Serializes owner cancellation acceptance against nonblocking child reap and
+/// exit collection so a late cancellation arriving after the reap cannot claim
 /// `owner_cancel` or persist a `.cancel` marker that recovery would trust.
-pub(super) struct CancelExitLifecycle(AtomicU8);
+pub(super) struct CancelExitLifecycle {
+    state: Mutex<LifecycleState>,
+    #[cfg(test)]
+    hooks: Mutex<LifecycleTestHooks>,
+}
 
 impl Default for CancelExitLifecycle {
     fn default() -> Self {
@@ -140,40 +171,137 @@ impl Default for CancelExitLifecycle {
 
 impl CancelExitLifecycle {
     pub(super) const fn new() -> Self {
-        Self(AtomicU8::new(LIFECYCLE_ACTIVE))
+        Self {
+            state: Mutex::new(LifecycleState::Active),
+            #[cfg(test)]
+            hooks: Mutex::new(LifecycleTestHooks::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn on_before_claim_owner_cancel(&self, tx: mpsc::Sender<()>) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .before_claim_owner_cancel = Some(tx);
+    }
+
+    #[cfg(test)]
+    pub(super) fn on_after_claim_owner_cancel(&self, tx: mpsc::Sender<bool>) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .after_claim_owner_cancel = Some(tx);
+    }
+
+    #[cfg(test)]
+    pub(super) fn pause_after_next_reap(
+        &self,
+        reaped_tx: mpsc::Sender<()>,
+        release_rx: mpsc::Receiver<()>,
+    ) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .after_reap = Some((reaped_tx, release_rx));
+    }
+
+    #[cfg(test)]
+    fn run_after_reap_hook(&self) {
+        let hook = self
+            .hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .after_reap
+            .take();
+        if let Some((reaped_tx, release_rx)) = hook {
+            let _ = reaped_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        }
     }
 
     /// Claim owner cancellation before exit collection. Returns `true` if
     /// owner cancellation owns the lifecycle (newly claimed or already
     /// owner-cancelled), or `false` if exit collection already won.
     pub(super) fn claim_owner_cancel(&self) -> bool {
-        match self.0.compare_exchange(
-            LIFECYCLE_ACTIVE,
-            LIFECYCLE_OWNER_CANCELLED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) | Err(LIFECYCLE_OWNER_CANCELLED) => true,
-            Err(_) => false,
+        #[cfg(test)]
+        if let Some(tx) = self
+            .hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .before_claim_owner_cancel
+            .clone()
+        {
+            let _ = tx.send(());
+        }
+        let claimed = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match *state {
+                LifecycleState::Active => {
+                    *state = LifecycleState::OwnerCancelled;
+                    true
+                }
+                LifecycleState::OwnerCancelled => true,
+                LifecycleState::ExitCollected => false,
+            }
+        };
+        #[cfg(test)]
+        if let Some(tx) = self
+            .hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .after_claim_owner_cancel
+            .clone()
+        {
+            let _ = tx.send(claimed);
+        }
+        claimed
+    }
+
+    /// Run a nonblocking child reap (`try_wait`) and transition to exit-collected
+    /// inside one short critical section serialized with `claim_owner_cancel()`.
+    pub(super) fn collect_nonblocking<T, E>(
+        &self,
+        reap: impl FnOnce() -> std::result::Result<Option<T>, E>,
+    ) -> CollectOutcome<T> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match reap() {
+            Ok(Some(value)) => {
+                #[cfg(test)]
+                self.run_after_reap_hook();
+                let owner_cancelled = *state == LifecycleState::OwnerCancelled;
+                if *state == LifecycleState::Active {
+                    *state = LifecycleState::ExitCollected;
+                }
+                CollectOutcome::Collected {
+                    value,
+                    owner_cancelled,
+                }
+            }
+            Ok(None) => CollectOutcome::Pending,
+            Err(_) => {
+                let owner_cancelled = *state == LifecycleState::OwnerCancelled;
+                if *state == LifecycleState::Active {
+                    *state = LifecycleState::ExitCollected;
+                }
+                CollectOutcome::Failed { owner_cancelled }
+            }
         }
     }
 
     /// Claim exit collection and return whether owner cancellation had already
     /// been accepted beforehand.
     pub(super) fn claim_exit_collected(&self) -> bool {
-        matches!(
-            self.0.compare_exchange(
-                LIFECYCLE_ACTIVE,
-                LIFECYCLE_EXIT_COLLECTED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ),
-            Err(LIFECYCLE_OWNER_CANCELLED)
-        )
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let owner_cancelled = *state == LifecycleState::OwnerCancelled;
+        if *state == LifecycleState::Active {
+            *state = LifecycleState::ExitCollected;
+        }
+        owner_cancelled
     }
 
     pub(super) fn is_owner_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire) == LIFECYCLE_OWNER_CANCELLED
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner) == LifecycleState::OwnerCancelled
     }
 }
 

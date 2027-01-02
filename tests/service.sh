@@ -2082,7 +2082,8 @@ rm -f td-crash.pid
   and .view.state == "unknown"
   and .view.confirmed_not_running == true
 ' >/dev/null
-test ! -e "cede/$id.cancel"
+# Preserve the cancel marker while the receipt remains uncollected.
+test -e "cede/$id.cancel"
 "$bin" explain "$id" --json | jq -e '.state == "unknown" and .confirmed_not_running == true' >/dev/null
 "$bin" status --json | jq -e --arg id "$id" 'any(.workloads[]; .id == $id and .confirmed_not_running == true)' >/dev/null
 exp_gone=$("$bin" explain "$id")
@@ -2198,7 +2199,7 @@ wait_for has_outcome "$cancel_id" '{"kind":"exited","code":3}'
   .outcome == {kind:"exited", code:3}
   and .termination == {cause:"owner_cancel"}
 ' >/dev/null
-no_exit_files() { ! compgen -G 'cede/*.exit' >/dev/null && ! compgen -G 'cede/*.cancel' >/dev/null; }
+no_exit_files() { ! compgen -G 'cede/*.exit' >/dev/null && test ! -e "cede/$cancel_id.cancel"; }
 wait_for no_exit_files
 wait "${exit_clients[@]}" || true
 # Linux ends a command on SIGIO, which few programs know.
@@ -2750,7 +2751,7 @@ rm -f "cede/$adopt_after_id.json" "cede/$adopt_before_id.json" "cede/$na_id.json
 echo 'PASS: adopted watcher tore down leftover children through owner while preserving working jobs'
 
 # Refuse startup untouched when Cede cannot verify a receipt: non-scope or bad JSON.
-rm -f "cede/$id.json" "cede/$alone_id.json"
+rm -f "cede/$id.json" "cede/$id.cancel" "cede/$alone_id.json"
 nonscope_id='33333333-3333-4333-8333-333333333333'
 nonscope_file="$state/cede/$nonscope_id.json"
 after_alone_id=$(awk '/^cede: receipt / {print $3}' after-alone.err)

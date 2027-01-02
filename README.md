@@ -192,15 +192,19 @@ ended:
   Cede's signal ended the command. The command may have exited on its own,
   caught `SIGTERM`, or died from another process's signal.
 - `guard.stopped` set to `true`: The memory guard sent `SIGKILL` to the
-  paused job's scope through `cgroup.kill` after host `MemAvailable` stayed
-  below the 15% reserve, or could not be read, for 3 s with every non-VM job
-  paused. The guard triggers that stop either when 1 s host memory stalls
-  stay at 20% or higher for 3 s, or when swap exists and free swap stays at
-  or below one fifth of total swap for 3 s while an eligible paused job
-  remains. `guard.stopped` does not prove sustained 20% memory stalls on its
-  own, and it does not prove that no other signal or exit raced with
-  `cgroup.kill`. Cede leaves `termination` absent for a guard stop so older
-  builds still read the receipt.
+  paused job's scope through `cgroup.kill` after every non-VM job was paused
+  and the shared 3 s stop timer expired while the guard stayed in its
+  low-memory state. The guard enters that low-memory state when `MemAvailable`
+  drops below the 15% reserve or cannot be read, and leaves it only after every
+  `MemAvailable` reading stays at or above the reserve for 1 s. The shared 3 s
+  stop timer advances while either 1 s host memory stalls are at 20% or higher,
+  or swap exists with free swap at or below one fifth of total swap and an
+  eligible paused victim. Those two conditions share one timer, and a recovery
+  under 1 s does not clear the low-memory state. Because of that,
+  `guard.stopped` does not prove 3 s of 20% memory stalls on its own or a
+  below-reserve reading on the stop tick. It also does not prove that no other
+  signal or exit raced with `cgroup.kill`. Cede leaves `termination` absent for
+  a guard stop so older builds still read the receipt.
 - `stopped_on_disconnect` set to `true`: For a started job, Cede began to
   stop it before it exited, because a `--stop-on-disconnect` client
   disconnected. That client may belong to this job or to any job above it in
@@ -499,24 +503,28 @@ above the reserve, a stall counts only as far as the jobs feel
 it too, so a program that waits at its own memory limit does not pause them. The same
 goes for the memory pressure that holds new work. While jobs are paused, Cede holds new
 starts until they resume and notifies waiting clients on stderr while keeping command
-stdout intact. If `MemAvailable` is below that reserve, or unreadable, and the 1 s stall
-stays at 20% or more for 3 s after every job except virtual machines is paused, it stops
-the newest eligible paused job holding at least 64 MiB (exit `137` with `guard.stopped`
-set to `true` in the receipt). When `MemAvailable` is below that reserve, swap exists,
-free swap is at or below a fifth of total swap, every non-VM job is paused, and an
-eligible stop victim remains, the guard keeps that 3 s stop timer running even if stalls
-drop instead of resuming jobs into the same shortage. Swapless hosts, partial pauses with
-another non-VM job still running, and states with no eligible stop victim do not enter
-that full-swap stop path and follow the normal recovery rules instead. Jobs that hold a
-tenth of the RAM of all eligible victims come first. With more memory left, the guard
-stops nothing, and jobs stay paused until the stall ends. Once pressure drops and the
-full-swap stop path is not active, the guard resumes jobs in growing batches, preferring
-virtual machines first and then the first paused job whose swapped memory fits available
-room. When no job works and `MemAvailable` is at or above the reserve, the first paused
-job resumes even if its swapped memory exceeds that room. No job waits for one that
-hardly uses the processor, like a development server. A job that has waited 2 minutes
-moves to the front and resumes even if it does not fit, both while another job works and
-when no job works under low memory, so no paused job stays frozen forever. While memory
+stdout intact. The guard enters its low-memory state when `MemAvailable` drops below
+that reserve or cannot be read, and leaves it only after every reading stays at or above
+the reserve for 1 s. Once every job except virtual machines is paused in that low-memory
+state, the guard runs one shared 3 s stop timer while either the 1 s stall is at 20% or
+more, or swap exists with free swap at or below a fifth of total swap and an eligible
+stop victim remains. Because both conditions share that timer, high stalls followed by
+calm stalls with full swap keep the timer running instead of resetting it or resuming
+jobs into the same shortage. When the timer reaches 3 s, the guard stops the newest
+eligible paused job holding at least 64 MiB (exit `137` with `guard.stopped` set to
+`true` in the receipt). Swapless hosts, partial pauses with another non-VM job still
+running, and states with no eligible stop victim do not enter that full-swap stop path
+and follow the normal recovery rules instead. Jobs that hold a tenth of the RAM of all
+eligible victims come first. Outside the low-memory state, the guard stops nothing, and
+jobs stay paused until the stall ends. Once pressure drops and the full-swap stop path
+is not active, the guard resumes jobs in growing batches. It resumes virtual machines
+first and then the first paused job whose swapped memory fits available room. When no
+job works, no paused job fits, and the guard has left its low-memory state, the first
+paused job resumes even if its swapped memory exceeds that room. No job waits for one
+that hardly uses the processor, like a development server. A job that has waited 2
+minutes moves to the front and resumes even if it does not fit, both while another job
+works and when no job works in the low-memory state, so no paused job stays frozen
+forever. While memory
 is short and swap is above the one-fifth floor, Cede moves the memory of paused jobs to
 swap so other jobs keep RAM. Repeated pauses soon after a thaw back off the calm wait up
 to 12 s instead of stopping a job straight away. With normal 100 ms readings, 10 paused

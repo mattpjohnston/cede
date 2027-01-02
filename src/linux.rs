@@ -507,12 +507,13 @@ pub(super) fn try_acquire_shared_slot(state: &Path) -> Result<Option<File>> {
 /// Creating the marker before checking whether the receipt is still uncollected
 /// pairs with `save_locked` (which persists the final receipt before removing
 /// the marker) so `cede cancel` never stalls on a slow disk and no stale marker
-/// can outlive a finalized receipt. Persistence failures are reported on stderr
-/// without blocking SIGTERM, and the marker is removed only after confirming a
-/// finalized or absent receipt (never on a transient receipt read failure).
+/// can outlive a finalized receipt. Persistence failures are queued on a bounded
+/// nonblocking stderr writer so a full stderr pipe never delays SIGTERM, and the
+/// marker is removed only after confirming a finalized or absent receipt (never
+/// on a transient receipt read failure).
 pub(super) fn record_owner_cancel(state: &Path, id: Uuid) {
     if let Err(error) = job_exit::write_owner_cancel(state, id) {
-        crate::stderr::write_line(format_args!(
+        crate::stderr::write_line_nonblocking(format_args!(
             "cede: Could not record the cancel marker for job {id}: {error:#} Continuing to stop the job."
         ));
         return;
@@ -560,8 +561,9 @@ fn settle_adopted(
     // receipt saves. Preserve validated lifetime OOM evidence captured by the
     // job parent in `.exit`; consult adoption cgroup observations only when
     // parent evidence is absent or does not validate against the receipt.
-    let recorded = job_exit::read_exit(state, id);
-    let need_live_fallback = recorded.as_ref().is_some_and(|rec| {
+    let recorded_exit = job_exit::read_exit(state, id);
+    let recorded = recorded_exit.as_ref().ok().and_then(Option::as_ref);
+    let need_live_fallback = recorded.is_some_and(|rec| {
         let Some(ref parent_term) = rec.termination else {
             return true;
         };
@@ -575,7 +577,7 @@ fn settle_adopted(
         }
     });
     let live_termination = if need_live_fallback {
-        recorded.as_ref().and_then(|rec| {
+        recorded.and_then(|rec| {
             cgroup_watch.and_then(|(cg, watch)| cg.classify_memory_termination(watch, &rec.outcome))
         })
     } else {
@@ -589,27 +591,32 @@ fn settle_adopted(
         let _ = job_exit::remove_owner_cancel_if_regular(state, id);
         return Ok(());
     };
-    let settled = if receipt.service && matches!(receipt.outcome, Outcome::Uncollected) {
-        if let Some(rec) = recorded {
-            receipt.outcome = rec.outcome;
-            receipt.process = None;
-            receipt.recorded_at_unix_ms = rec.ended_at_unix_ms.max(receipt.sampled_at_unix_ms);
-            let cancelled = pre_cancelled || job_exit::has_owner_cancel(state, id);
-            apply_termination_if_valid(&mut receipt, rec.termination, live_termination, cancelled);
-            true
-        } else {
-            false
+    if !receipt.service || !matches!(receipt.outcome, Outcome::Uncollected) {
+        if peak.is_none() {
+            let _ = job_exit::remove_owner_cancel_if_regular(state, id);
+            return Ok(());
         }
+        receipt.peak = peak.or(receipt.peak);
+        save_locked(&directory, state, &receipt)?;
+        if !receipt.service {
+            let _ = job_exit::remove_owner_cancel_if_regular(state, id);
+        }
+        return Ok(());
+    }
+    let settled = if let Ok(Some(rec)) = recorded_exit {
+        receipt.outcome = rec.outcome;
+        receipt.process = None;
+        receipt.recorded_at_unix_ms = rec.ended_at_unix_ms.max(receipt.sampled_at_unix_ms);
+        let cancelled = pre_cancelled || job_exit::has_owner_cancel(state, id);
+        apply_termination_if_valid(&mut receipt, rec.termination, live_termination, cancelled);
+        true
     } else {
         false
     };
-    if !settled {
-        // The scope is empty and no recorded exit exists, so this job's result
-        // is permanently uncollected and any cancel marker can be removed.
-        let _ = job_exit::remove_owner_cancel_if_regular(state, id);
-        if peak.is_none() {
-            return Ok(());
-        }
+    if !settled && peak.is_none() {
+        // The receipt remains uncollected because no recorded exit was read;
+        // keep any `.cancel` marker until a final receipt is persisted or absent.
+        return Ok(());
     }
     receipt.peak = peak.or(receipt.peak);
     save_locked(&directory, state, &receipt)
@@ -621,7 +628,7 @@ fn settle_from_recorded_exit(state: &Path, receipt: &mut Receipt) -> bool {
     if !receipt.service || !matches!(receipt.outcome, Outcome::Uncollected) {
         return false;
     }
-    let Some(rec) = job_exit::read_exit(state, receipt.id) else {
+    let Ok(Some(rec)) = job_exit::read_exit(state, receipt.id) else {
         return false;
     };
     receipt.outcome = rec.outcome;
@@ -1481,6 +1488,53 @@ mod tests {
     }
 
     #[test]
+    fn settle_adopted_preserves_cancel_marker_across_unresolved_and_transient_exit_read_failure() {
+        let state = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let scope = format!("/s.slice/cede-{id}.scope");
+        save(state.path(), &adopted_test_receipt(id, &scope, None)).unwrap();
+        record_owner_cancel(state.path(), id);
+        assert!(job_exit::has_owner_cancel(state.path(), id));
+
+        // Missing `.exit` leaves the receipt uncollected and preserves `.cancel`.
+        settle_adopted(state.path(), id, None, None, false).unwrap();
+        let still_uncollected = read_receipt_file_if_present(&receipt_path(state.path(), id), id)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(still_uncollected.outcome, Outcome::Uncollected));
+        assert!(job_exit::has_owner_cancel(state.path(), id));
+
+        // Transient `.exit` read/parse error also leaves the receipt uncollected
+        // and preserves `.cancel`.
+        let exit_file = job_exit::exit_path(state.path(), id);
+        fs::write(&exit_file, "{partial").unwrap();
+        settle_adopted(state.path(), id, None, None, false).unwrap();
+        assert!(job_exit::has_owner_cancel(state.path(), id));
+
+        fs::write(&exit_file, r#"{"kind":"signaled","signal":15}"#).unwrap();
+        if getuid().as_raw() != 0 {
+            fs::set_permissions(&exit_file, fs::Permissions::from_mode(0o000)).unwrap();
+            settle_adopted(state.path(), id, None, None, false).unwrap();
+            assert!(job_exit::has_owner_cancel(state.path(), id));
+            fs::set_permissions(&exit_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Once `.exit` is readable again, settlement recovers `owner_cancel`
+        // and removes both `.exit` and `.cancel` after persisting the final receipt.
+        settle_adopted(state.path(), id, None, None, false).unwrap();
+        let settled = read_receipt_file_if_present(&receipt_path(state.path(), id), id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.outcome, Outcome::Signaled { signal: 15 });
+        assert_eq!(
+            settled.termination,
+            Some(Termination::new(TerminationCause::OwnerCancel))
+        );
+        assert!(!job_exit::cancel_path(state.path(), id).exists());
+        assert!(!exit_file.exists());
+    }
+
+    #[test]
     fn settle_adopted_restores_own_limit_oom_cause_and_validates_recorded_exit() {
         let state = tempfile::tempdir().unwrap();
         let cg_root = tempfile::tempdir().unwrap();
@@ -1580,6 +1634,67 @@ mod tests {
         .unwrap();
         assert!(settle_from_recorded_exit(state.path(), &mut bad));
         assert_eq!(bad.termination, None);
+    }
+
+    #[test]
+    fn settle_adopted_retains_captured_oom_when_scope_vanishes_before_watch() {
+        let state = tempfile::tempdir().unwrap();
+        let cg_root = tempfile::tempdir().unwrap();
+        let vanish_id = Uuid::new_v4();
+        let vanish_scope = format!("/s.slice/cede-{vanish_id}.scope");
+        save(
+            state.path(),
+            &adopted_test_receipt(vanish_id, &vanish_scope, Some(33_554_432)),
+        )
+        .unwrap();
+        let vanish_leaf = cg_root.path().join(vanish_scope.trim_start_matches('/'));
+        fs::create_dir_all(&vanish_leaf).unwrap();
+        fs::write(
+            cg_root.path().join("s.slice/memory.events.local"),
+            "oom 0\noom_kill 0\n",
+        )
+        .unwrap();
+        for (name, value) in [
+            ("cgroup.events", "populated 1\n"),
+            ("cgroup.kill", ""),
+            ("cgroup.procs", ""),
+            ("memory.events", "oom 1\noom_kill 1\n"),
+            ("memory.events.local", "oom 1\noom_kill 1\n"),
+            ("memory.max", "33554432\n"),
+        ] {
+            fs::write(vanish_leaf.join(name), value).unwrap();
+        }
+        let vanish_cg = cgroup::JobCgroup::open_adopted_at(cg_root.path(), &vanish_scope).unwrap();
+        fs::write(vanish_leaf.join("memory.events"), "").unwrap();
+        fs::write(vanish_leaf.join("memory.events.local"), "").unwrap();
+        fs::remove_dir_all(&vanish_leaf).unwrap();
+        let mut vanish_watch = cgroup::MemoryWatch::new(&vanish_cg);
+        fs::write(
+            job_exit::exit_path(state.path(), vanish_id),
+            r#"{"kind":"signaled","signal":9}"#,
+        )
+        .unwrap();
+        settle_adopted(
+            state.path(),
+            vanish_id,
+            Some((&vanish_cg, &mut vanish_watch)),
+            None,
+            false,
+        )
+        .unwrap();
+        let settled_vanish =
+            read_receipt_file_if_present(&receipt_path(state.path(), vanish_id), vanish_id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(settled_vanish.outcome, Outcome::Signaled { signal: 9 });
+        assert_eq!(
+            settled_vanish.termination,
+            Some(Termination::limit(
+                TerminationCause::JobLimit,
+                Some(vanish_scope),
+                Some(33_554_432),
+            ))
+        );
     }
 
     #[test]

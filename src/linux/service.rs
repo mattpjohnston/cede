@@ -1968,10 +1968,9 @@ fn scan_recovery_in_root(
             }
             Ok(false) => {
                 // The job ended while no service was there to collect its exit.
+                // Keep any `.cancel` marker if the receipt stays uncollected.
                 if settle_from_recorded_exit(state, &mut saved) {
                     settled.push(saved);
-                } else {
-                    stale_cancels.push(saved.id);
                 }
             }
             Err(error) => {
@@ -1998,7 +1997,7 @@ fn complete_recovery_in_root(
         directory,
         populated,
         mut settled,
-        mut stale_cancels,
+        stale_cancels,
     } = plan;
     let mut adopted = Vec::with_capacity(populated.len());
     for (mut saved, path, scope) in populated {
@@ -2010,8 +2009,6 @@ fn complete_recovery_in_root(
             Ok(ScopeProbe::EmptyOrGone) => {
                 if settle_from_recorded_exit(state, &mut saved) {
                     settled.push(saved);
-                } else {
-                    stale_cancels.push(saved.id);
                 }
             }
             Err(error) => {
@@ -2763,6 +2760,106 @@ mod tests {
         .unwrap();
         assert!(adopted.is_empty());
         assert!(!super::super::job_exit::cancel_path(state_dir.path(), done_id).exists());
+    }
+
+    #[test]
+    fn recovery_preserves_cancel_marker_across_transient_exit_read_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let cgroup_root = tempfile::tempdir().unwrap();
+        fs::write(cgroup_root.path().join("cgroup.controllers"), "memory\n").unwrap();
+        let slice_dir = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+        let service_cgroup = format!("{slice_dir}/svc.scope");
+
+        let id = Uuid::new_v4();
+        let scope = format!("{slice_dir}/cede-{id}.scope");
+        let file = write_uncollected_receipt(state_dir.path(), id, "test-host", 1000, &scope);
+        let mut saved = read_receipt_file_if_present(&file, id).unwrap().unwrap();
+        saved.service = true;
+        fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+        super::super::job_exit::write_owner_cancel(state_dir.path(), id).unwrap();
+
+        // Missing `.exit` leaves receipt uncollected and keeps `.cancel`.
+        assert!(
+            check_recovery_in_root(
+                state_dir.path(),
+                cgroup_root.path(),
+                "test-host",
+                1000,
+                &service_cgroup,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(super::super::job_exit::has_owner_cancel(
+            state_dir.path(),
+            id
+        ));
+
+        // Transient unreadable `.exit` leaves receipt uncollected and keeps `.cancel`.
+        let exit_file = super::super::job_exit::exit_path(state_dir.path(), id);
+        fs::write(&exit_file, r#"{"kind":"exited","code":0}"#).unwrap();
+        if getuid().as_raw() != 0 {
+            fs::set_permissions(&exit_file, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(
+                check_recovery_in_root(
+                    state_dir.path(),
+                    cgroup_root.path(),
+                    "test-host",
+                    1000,
+                    &service_cgroup,
+                )
+                .unwrap()
+                .is_empty()
+            );
+            assert!(super::super::job_exit::has_owner_cancel(
+                state_dir.path(),
+                id
+            ));
+            fs::set_permissions(&exit_file, fs::Permissions::from_mode(0o600)).unwrap();
+        } else {
+            fs::write(&exit_file, "{partial").unwrap();
+            assert!(
+                check_recovery_in_root(
+                    state_dir.path(),
+                    cgroup_root.path(),
+                    "test-host",
+                    1000,
+                    &service_cgroup,
+                )
+                .unwrap()
+                .is_empty()
+            );
+            assert!(super::super::job_exit::has_owner_cancel(
+                state_dir.path(),
+                id
+            ));
+            fs::write(&exit_file, r#"{"kind":"exited","code":0}"#).unwrap();
+        }
+
+        // Next recovery reads `.exit`, recovers `owner_cancel`, and removes `.exit` + `.cancel`.
+        assert!(
+            check_recovery_in_root(
+                state_dir.path(),
+                cgroup_root.path(),
+                "test-host",
+                1000,
+                &service_cgroup,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let settled = read_receipt_file_if_present(&file, id).unwrap().unwrap();
+        assert_eq!(settled.outcome, Outcome::Exited { code: 0 });
+        assert_eq!(
+            settled.termination,
+            Some(crate::receipt::Termination::new(
+                crate::receipt::TerminationCause::OwnerCancel
+            ))
+        );
+        assert!(!super::super::job_exit::cancel_path(state_dir.path(), id).exists());
+        assert!(!exit_file.exists());
     }
 
     #[test]

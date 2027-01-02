@@ -1,6 +1,7 @@
 //! Connection-side job driver and scope preparation guards.
 use super::{
-    CancelExitLifecycle, ClaimedKey, JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth,
+    CancelExitLifecycle, ClaimedKey, CollectOutcome, JobCommand, OwnerMessage,
+    PreparedScopePayload, RuntimeHealth,
     cleanup::teardown_cgroup,
     guard::{GuardHandle, RemoveWait, remove_and_wait_opt},
     present::receipt_outcome_from_scheduler,
@@ -87,13 +88,16 @@ impl Drop for PreparingScopeGuard {
     }
 }
 
-/// Collect the parent's exit if it has ended. Something can kill the parent after it
-/// recorded how the command ended. It keeps its name until this collects it.
+/// Collect the parent's exit if it has ended, serializing the nonblocking reap
+/// and lifecycle transition against `claim_owner_cancel()`. Something can kill
+/// the parent after it recorded how the command ended. It keeps its name until
+/// this collects it.
 fn collect(
     parent: &mut Child,
     pidfd: &OwnedFd,
     ended: &mut Option<ReceiptOutcome>,
-) -> std::io::Result<Option<ExitStatus>> {
+    lifecycle: &CancelExitLifecycle,
+) -> CollectOutcome<ExitStatus> {
     let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
     let now = Timespec {
         tv_sec: 0,
@@ -101,12 +105,50 @@ fn collect(
     };
     // It can also end just after this look. Then the next look collects it.
     if matches!(poll(&mut fds, Some(&now)), Ok(0)) {
-        return Ok(None);
+        return CollectOutcome::Pending;
     }
     if ended.is_none() {
         *ended = job_exit::exit_from_name(parent.id());
     }
-    parent.try_wait()
+    lifecycle.collect_nonblocking(|| parent.try_wait())
+}
+
+/// Collect the parent's exit once the cgroup is already empty without holding
+/// the lifecycle mutex across a blocking wait.
+fn wait_and_collect_after_empty(
+    parent: &mut Child,
+    pidfd: &OwnedFd,
+    ended: &mut Option<ReceiptOutcome>,
+    lifecycle: &CancelExitLifecycle,
+) -> (Option<ExitStatus>, bool) {
+    if ended.is_none() {
+        *ended = job_exit::exit_from_name(parent.id());
+    }
+    match lifecycle.collect_nonblocking(|| parent.try_wait()) {
+        CollectOutcome::Collected {
+            value,
+            owner_cancelled,
+        } => return (Some(value), owner_cancelled),
+        CollectOutcome::Failed { owner_cancelled } => return (None, owner_cancelled),
+        CollectOutcome::Pending => {}
+    }
+    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+    while matches!(poll(&mut fds, None), Err(rustix::io::Errno::INTR)) {}
+    if ended.is_none() {
+        *ended = job_exit::exit_from_name(parent.id());
+    }
+    match lifecycle.collect_nonblocking(|| parent.try_wait()) {
+        CollectOutcome::Collected {
+            value,
+            owner_cancelled,
+        } => (Some(value), owner_cancelled),
+        CollectOutcome::Failed { owner_cancelled } => (None, owner_cancelled),
+        CollectOutcome::Pending => {
+            let status = parent.wait().ok();
+            let owner_cancelled = lifecycle.claim_exit_collected();
+            (status, owner_cancelled)
+        }
+    }
 }
 
 /// How the command ended, from the exit of its parent. A teardown can kill the
@@ -1067,9 +1109,11 @@ pub(super) fn watch_running_job(
             }
         }
         if !exit_sent {
-            match collect(&mut child, child_pidfd, &mut ended) {
-                Ok(Some(status)) => {
-                    let owner_cancelled = lifecycle.claim_exit_collected();
+            match collect(&mut child, child_pidfd, &mut ended, lifecycle) {
+                CollectOutcome::Collected {
+                    value: status,
+                    owner_cancelled,
+                } => {
                     report(
                         Some(status),
                         ended.as_ref(),
@@ -1080,9 +1124,8 @@ pub(super) fn watch_running_job(
                     )?;
                     exit_sent = true;
                 }
-                Ok(None) => {}
-                Err(_) => {
-                    let owner_cancelled = lifecycle.claim_exit_collected();
+                CollectOutcome::Pending => {}
+                CollectOutcome::Failed { owner_cancelled } => {
                     return report(
                         None,
                         ended.as_ref(),
@@ -1106,9 +1149,11 @@ pub(super) fn watch_running_job(
             // command that finished by itself before SIGTERM is never marked as
             // stopped on disconnect.
             if !exit_sent {
-                match collect(&mut child, child_pidfd, &mut ended) {
-                    Ok(Some(status)) => {
-                        let owner_cancelled = lifecycle.claim_exit_collected();
+                match collect(&mut child, child_pidfd, &mut ended, lifecycle) {
+                    CollectOutcome::Collected {
+                        value: status,
+                        owner_cancelled,
+                    } => {
                         report(
                             Some(status),
                             ended.as_ref(),
@@ -1119,9 +1164,10 @@ pub(super) fn watch_running_job(
                         )?;
                         exit_sent = true;
                     }
-                    Ok(None) => {}
-                    Err(_) => {
-                        let owner_cancelled = lifecycle.claim_exit_collected();
+                    CollectOutcome::Pending => {}
+                    CollectOutcome::Failed {
+                        owner_cancelled, ..
+                    } => {
                         return report(
                             None,
                             ended.as_ref(),
@@ -1195,9 +1241,12 @@ pub(super) fn watch_running_job(
                     .map_err(|_| WatchError::SchedulerStopped)?;
                 if !exit_sent {
                     // A killed parent keeps its name until this collects it.
-                    ended = ended.or_else(|| job_exit::exit_from_name(child.id()));
-                    let status = child.wait().ok();
-                    let owner_cancelled = lifecycle.claim_exit_collected();
+                    let (status, owner_cancelled) = wait_and_collect_after_empty(
+                        &mut child,
+                        child_pidfd,
+                        &mut ended,
+                        lifecycle,
+                    );
                     report(
                         status,
                         ended.as_ref(),

@@ -166,8 +166,9 @@ fn classify_leaf_oom(
         return Termination::new(TerminationCause::Memory);
     };
     // The kernel counts `oom` before it picks a victim, so a job can reach its
-    // own limit, recover, and later be killed for a shared limit.
-    if events_oom_rose && !shared_hits.is_empty() {
+    // own limit, recover, and later be killed for a shared limit. Treat either
+    // observed leaf OOM counter alongside shared ancestor activity as ambiguous.
+    if (events_oom_rose || local_oom_rose) && !shared_hits.is_empty() {
         return Termination::new(TerminationCause::Memory);
     }
     // systemd can remove the scope after the first file is read and before the
@@ -201,9 +202,14 @@ pub struct MemoryWatch {
 
 impl MemoryWatch {
     pub fn new(cgroup: &JobCgroup) -> Self {
+        let peak = if cgroup.adopted {
+            cgroup.adopted_leaf_events.map(Option::unwrap_or_default)
+        } else {
+            cgroup.base_events
+        };
         Self {
             alive: cgroup.memory_events.each_ref().map(Option::is_some),
-            peak: cgroup.base_events,
+            peak,
             emptied: false,
             usage: None,
             usage_every: Duration::from_millis(25),
@@ -1572,6 +1578,109 @@ mod tests {
                 Some(clean_path),
                 Some(33_554_432),
             ))
+        );
+    }
+
+    #[test]
+    fn adopted_watch_retains_captured_oom_counts_when_scope_vanishes_before_first_sample() {
+        let root = tempfile::tempdir().unwrap();
+        let sig9 = Outcome::Signaled { signal: 9 };
+        let slice = root.path().join("vanish.slice");
+        fs::create_dir_all(&slice).unwrap();
+        fs::write(slice.join("memory.events.local"), "oom 0\noom_kill 0\n").unwrap();
+        fs::write(slice.join("memory.max"), "67108864\n").unwrap();
+
+        // 1. Pre-adoption own-limit kill captured in open_in_root, then scope vanishes
+        // before MemoryWatch::new and before any watcher poll can read the fds again.
+        let own_unit = "cede-77777777-7777-4777-8777-777777777777.scope";
+        let own_path = format!("/vanish.slice/{own_unit}");
+        let own_leaf = slice.join(own_unit);
+        write_fake_leaf(
+            &own_leaf,
+            "oom 1\noom_kill 1\n",
+            "oom 1\noom_kill 1\n",
+            "33554432\n",
+        );
+        let own_cg = JobCgroup::open_adopted_at(root.path(), &own_path).unwrap();
+        fs::write(own_leaf.join("memory.events"), "").unwrap();
+        fs::write(own_leaf.join("memory.events.local"), "").unwrap();
+        fs::remove_dir_all(&own_leaf).unwrap();
+        let mut own_watch = MemoryWatch::new(&own_cg);
+        own_watch.alive = [false, false];
+        own_watch.sample_events(&own_cg);
+        assert_eq!(
+            own_cg.classify_memory_termination(&mut own_watch, &sig9),
+            Some(Termination::limit(
+                TerminationCause::JobLimit,
+                Some(own_path),
+                Some(33_554_432),
+            ))
+        );
+
+        // 2. Pre-adoption shared-limit kill captured in open_in_root, then scope vanishes
+        // before the first watcher poll -> retains ambiguous `memory` instead of `None`.
+        fs::write(slice.join("memory.events.local"), "oom 1\noom_kill 1\n").unwrap();
+        let shared_unit = "cede-88888888-8888-4888-8888-888888888888.scope";
+        let shared_path = format!("/vanish.slice/{shared_unit}");
+        let shared_leaf = slice.join(shared_unit);
+        write_fake_leaf(
+            &shared_leaf,
+            "oom 0\noom_kill 1\n",
+            "oom 0\noom_kill 1\n",
+            "33554432\n",
+        );
+        let shared_cg = JobCgroup::open_adopted_at(root.path(), &shared_path).unwrap();
+        fs::write(shared_leaf.join("memory.events"), "").unwrap();
+        fs::write(shared_leaf.join("memory.events.local"), "").unwrap();
+        fs::remove_dir_all(&shared_leaf).unwrap();
+        let mut shared_watch = MemoryWatch::new(&shared_cg);
+        shared_watch.alive = [false, false];
+        shared_watch.sample_events(&shared_cg);
+        assert_eq!(
+            shared_cg.classify_memory_termination(&mut shared_watch, &sig9),
+            Some(Termination::new(TerminationCause::Memory))
+        );
+    }
+
+    #[test]
+    fn unreadable_memory_events_with_local_oom_and_shared_delta_is_ambiguous() {
+        let root = tempfile::tempdir().unwrap();
+        let sig9 = Outcome::Signaled { signal: 9 };
+        let memory = Termination::new(TerminationCause::Memory);
+        let slice = root.path().join("partial.slice");
+        fs::create_dir_all(&slice).unwrap();
+        fs::write(slice.join("memory.events.local"), "oom 0\noom_kill 0\n").unwrap();
+        fs::write(slice.join("memory.max"), "67108864\n").unwrap();
+
+        let unit = "cede-99999999-9999-4999-8999-999999999999.scope";
+        let path = format!("/partial.slice/{unit}");
+        let leaf = slice.join(unit);
+        write_fake_leaf(
+            &leaf,
+            "oom 0\noom_kill 0\n",
+            "oom 0\noom_kill 0\n",
+            "33554432\n",
+        );
+
+        // 1. Job-parent ExitOomBaseline path with unreadable memory.events,
+        // positive memory.events.local, and a shared ancestor delta -> `memory`.
+        let baseline = ExitOomBaseline::capture_in_root(root.path(), &path).unwrap();
+        fs::remove_file(leaf.join("memory.events")).unwrap();
+        fs::write(leaf.join("memory.events.local"), "oom 1\noom_kill 1\n").unwrap();
+        fs::write(slice.join("memory.events.local"), "oom 1\noom_kill 1\n").unwrap();
+        assert_eq!(baseline.classify_after_exit(), Some(memory.clone()));
+
+        // 2. Service-side JobCgroup watcher path with missing/unreadable memory.events,
+        // positive memory.events.local, and a shared ancestor delta -> `memory`.
+        fs::write(slice.join("memory.events.local"), "oom 0\noom_kill 0\n").unwrap();
+        fs::write(leaf.join("memory.events.local"), "oom 0\noom_kill 0\n").unwrap();
+        let cgroup = JobCgroup::open_at(root.path(), &path).unwrap();
+        let mut watch = MemoryWatch::new(&cgroup);
+        fs::write(leaf.join("memory.events.local"), "oom 1\noom_kill 1\n").unwrap();
+        fs::write(slice.join("memory.events.local"), "oom 1\noom_kill 1\n").unwrap();
+        assert_eq!(
+            cgroup.classify_memory_termination(&mut watch, &sig9),
+            Some(memory)
         );
     }
 }

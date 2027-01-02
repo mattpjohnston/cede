@@ -115,6 +115,65 @@ pub(crate) mod stderr {
         let mut err = io::stderr().lock();
         let _ = writeln!(err, "{args}");
     }
+
+    #[cfg(target_os = "linux")]
+    const NONBLOCKING_QUEUE_CAP: usize = 32;
+
+    /// Bounded queue backed by one detached writer thread so callers on
+    /// time-critical paths (guard supervision and cancellation) never block on
+    /// a full stderr pipe or alter fd 2 flags.
+    #[cfg(target_os = "linux")]
+    pub(crate) struct StderrQueue {
+        tx: std::sync::mpsc::SyncSender<String>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl StderrQueue {
+        pub(crate) fn spawn(
+            cap: usize,
+            mut write_line: impl FnMut(String) + Send + 'static,
+        ) -> Option<Self> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(cap);
+            std::thread::Builder::new()
+                .name("cede-stderr".to_owned())
+                .spawn(move || {
+                    while let Ok(line) = rx.recv() {
+                        write_line(line);
+                    }
+                })
+                .ok()?;
+            Some(Self { tx })
+        }
+
+        pub(crate) fn push(&self, line: String) -> bool {
+            self.tx.try_send(line).is_ok()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn push_stderr_slot(
+        slot: &std::sync::Mutex<Option<StderrQueue>>,
+        line: String,
+        spawn: impl FnOnce() -> Option<StderrQueue>,
+    ) -> bool {
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = spawn();
+        }
+        guard.as_ref().is_some_and(|queue| queue.push(line))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn write_line_nonblocking(args: fmt::Arguments<'_>) {
+        static QUEUE: std::sync::Mutex<Option<StderrQueue>> = std::sync::Mutex::new(None);
+        let _ = push_stderr_slot(&QUEUE, format!("{args}"), || {
+            StderrQueue::spawn(NONBLOCKING_QUEUE_CAP, |line| {
+                write_line(format_args!("{line}"));
+            })
+        });
+    }
 }
 
 fn parse_wait_ms(input: &str) -> Result<u64, &'static str> {

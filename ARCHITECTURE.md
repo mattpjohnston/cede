@@ -790,9 +790,10 @@ thaw write succeeds.
   gap for both windows, so a guard that is held up still pauses jobs. While any
   job is paused, the service holds new starts
   with `hold.kind` set to `memory_guard`. A job that finishes launching while
-  others are already paused is frozen at once when registered, and the 3 s
-  stop timer waits for 3 s of high 1 s stall after every job is paused. Virtual
-  machines do not count here, and below.
+  others are already paused is frozen at once when registered. The shared 3 s
+  stop timer starts only after every non-VM job is paused while memory is
+  short and either the 1 s stall is 20% or more or the full-swap stop path is
+  active. Virtual machines do not count here, and below.
 - Idle jobs: a job is idle when it uses less than 2% of one processor for 5 s. A development
   server that waits for a request is one, and so is a job that waits for another job it
   started. The guard only looks at time without a memory stall, because a job that waits for
@@ -806,20 +807,24 @@ thaw write succeeds.
   at least 5 s after the last pause or resume, because no work gets done once it is paused.
   Idle jobs pause together with it. After a late reading, the guard pauses all jobs at once.
   Virtual machines do not count here. They have their own rule below.
-- Stop: the guard stops a job only while memory is short in this sense. With memory to
-  spare, a stall is a reason to pause jobs, but not to lose the work of one. When memory
-  is short and the 1 s stall reading stays at 20% or more for 3 s after every non-VM job
-  is paused, the guard picks the newest eligible paused job holding at least 64 MiB. When
-  memory is short, swap exists (`SwapTotal > 0`), free swap is at or below one fifth of
-  total swap, every non-VM job is paused, and at least one eligible stop victim remains,
-  pausing freed nothing. In that state, the guard keeps that 3 s stop timer running even
-  if the stall reading drops, and does not resume paused jobs into the same shortage.
-  Swapless hosts (`SwapTotal == 0`), partial pauses where another non-VM job still runs,
-  and states where no eligible stop victim remains do not enter that full-swap stop path
-  and follow the normal calm and middle-pressure recovery rules instead. Because either
-  sustained 20% stalls or the full-swap stop path can trigger a stop, `guard.stopped`
-  records that the guard sent `cgroup.kill` under low memory rather than proving
-  sustained 20% stalls on its own. Jobs that hold a tenth of the RAM of all eligible
+- Stop: the guard stops a job only while memory is short in this sense, including the
+  1 s recovery hold after `MemAvailable` rises back to the reserve. With memory to
+  spare, a stall is a reason to pause jobs, but not to lose the work of one. Once every
+  non-VM job is paused while memory is short, one shared 3 s stop timer runs whenever
+  either the 1 s stall reading is 20% or more, or the full-swap stop path is active. The
+  full-swap stop path is active when swap exists (`SwapTotal > 0`), free swap is at or
+  below one fifth of total swap, every non-VM job is paused, and at least one eligible
+  stop victim remains, because pausing freed nothing. In that state, the guard keeps the
+  shared 3 s stop timer running even if the stall reading drops, and does not resume
+  paused jobs into the same shortage. When the shared timer reaches 3 s, the guard picks
+  the newest eligible paused job holding at least 64 MiB. Swapless hosts
+  (`SwapTotal == 0`), partial pauses where another non-VM job still runs, and states
+  where no eligible stop victim remains do not enter that full-swap stop path and follow
+  the normal calm and middle-pressure recovery rules instead. Because both conditions
+  share one timer and a recovery under 1 s does not clear the low-memory state,
+  `guard.stopped` records that the guard sent `cgroup.kill` under that state rather than
+  proving 3 s of 20% stalls on its own or a below-reserve reading on the stop tick. Jobs
+  that hold a tenth of the RAM of all eligible
   victims come first, because stopping a job whose memory is in swap frees little. The
   guard writes `cgroup.kill` first and sends `stopped <id>` only if that write succeeds,
   repeating every 3 s while the 1 s reading stays at 20% or more, or while the full-swap
@@ -866,9 +871,10 @@ thaw write succeeds.
   the front of the line and resumes first even if it does not fit, at most once
   every 2 minutes. Otherwise the first paused job in line that fits resumes.
   When no non-VM job works, the first paused job in line that fits resumes
-  first. If none fits and `MemAvailable` is at or above the 15% reserve, the
-  first paused job in line resumes immediately. If none fits and `MemAvailable`
-  is below the reserve while the full-swap stop path is inactive, for example
+  first. If none fits and memory is no longer short after 1 s of readings at or
+  above the 15% reserve, the first paused job in line resumes immediately. If
+  none fits while memory is still short and the full-swap stop path is inactive,
+  for example
   when swap is above the floor or no eligible stop victim remains, the
   longest-paused job moves to the front of the line and resumes once it has
   waited 2 minutes, at most once every 2 minutes, so no job stays frozen

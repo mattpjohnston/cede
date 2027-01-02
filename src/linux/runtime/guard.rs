@@ -15,7 +15,6 @@ use rustix::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
-    fmt,
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -32,55 +31,6 @@ const RESTART_BACKOFF: Duration = Duration::from_millis(100);
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 const REMOVE_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
-const STDERR_QUEUE_CAP: usize = 32;
-
-/// Bounded queue backed by one detached writer thread so the guard supervisor
-/// and timeout handlers never write to stderr directly or alter fd 2 flags.
-struct StderrQueue {
-    tx: mpsc::SyncSender<String>,
-}
-
-impl StderrQueue {
-    fn spawn(cap: usize, mut write_line: impl FnMut(String) + Send + 'static) -> Option<Self> {
-        let (tx, rx) = mpsc::sync_channel::<String>(cap);
-        thread::Builder::new()
-            .name("cede-guard-err".to_owned())
-            .spawn(move || {
-                while let Ok(line) = rx.recv() {
-                    write_line(line);
-                }
-            })
-            .ok()?;
-        Some(Self { tx })
-    }
-
-    fn push(&self, line: String) -> bool {
-        self.tx.try_send(line).is_ok()
-    }
-}
-
-fn push_stderr_slot(
-    slot: &Mutex<Option<StderrQueue>>,
-    line: String,
-    spawn: impl FnOnce() -> Option<StderrQueue>,
-) -> bool {
-    let mut guard = slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.is_none() {
-        *guard = spawn();
-    }
-    guard.as_ref().is_some_and(|queue| queue.push(line))
-}
-
-fn write_stderr_nonblocking(args: fmt::Arguments<'_>) {
-    static QUEUE: Mutex<Option<StderrQueue>> = Mutex::new(None);
-    let _ = push_stderr_slot(&QUEUE, format!("{args}"), || {
-        StderrQueue::spawn(STDERR_QUEUE_CAP, |line| {
-            crate::stderr::write_line(format_args!("{line}"));
-        })
-    });
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RemoveWait {
@@ -132,7 +82,7 @@ impl GuardHandle {
         }
         seen.push_back(id);
         drop(seen);
-        write_stderr_nonblocking(format_args!(
+        crate::stderr::write_line_nonblocking(format_args!(
             "cede: The memory guard did not confirm removing job {uuid} within 1 s."
         ));
         true
@@ -410,7 +360,7 @@ fn handle_guard_line(
             }
         }
     } else if let Some(msg) = line.strip_prefix("error ") {
-        write_stderr_nonblocking(format_args!("cede: guard: {}", msg.trim()));
+        crate::stderr::write_line_nonblocking(format_args!("cede: guard: {}", msg.trim()));
     }
 }
 
@@ -643,7 +593,7 @@ fn supervisor_loop(
             } else {
                 disabled = true;
                 let msg = "It stopped too many times, so the service is carrying on without it.";
-                write_stderr_nonblocking(format_args!(
+                crate::stderr::write_line_nonblocking(format_args!(
                     "cede: The memory guard is not running. {msg}"
                 ));
                 health = GuardHealth {
@@ -785,6 +735,7 @@ pub(super) fn fake_guard_script(dir: &Path, body: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stderr::{StderrQueue, push_stderr_slot};
     use std::fs;
 
     fn fake_cgroup(root: &Path, name: &str) -> Arc<JobCgroup> {
