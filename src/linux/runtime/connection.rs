@@ -1,6 +1,7 @@
 //! Connection-side job driver and scope preparation guards.
 use super::{
-    ClaimedKey, JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth,
+    CancelExitLifecycle, ClaimedKey, CollectOutcome, JobCommand, OwnerMessage,
+    PreparedScopePayload, RuntimeHealth,
     cleanup::teardown_cgroup,
     guard::{GuardHandle, RemoveWait, remove_and_wait_opt},
     present::receipt_outcome_from_scheduler,
@@ -33,7 +34,6 @@ use std::{
     process::{Child, ExitStatus},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
         mpsc::{self, TryRecvError},
     },
     thread,
@@ -88,13 +88,16 @@ impl Drop for PreparingScopeGuard {
     }
 }
 
-/// Collect the parent's exit if it has ended. Something can kill the parent after it
-/// recorded how the command ended. It keeps its name until this collects it.
+/// Collect the parent's exit if it has ended, serializing the nonblocking reap
+/// and lifecycle transition against `claim_owner_cancel()`. Something can kill
+/// the parent after it recorded how the command ended. It keeps its name until
+/// this collects it.
 fn collect(
     parent: &mut Child,
     pidfd: &OwnedFd,
     ended: &mut Option<ReceiptOutcome>,
-) -> std::io::Result<Option<ExitStatus>> {
+    lifecycle: &CancelExitLifecycle,
+) -> CollectOutcome<ExitStatus> {
     let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
     let now = Timespec {
         tv_sec: 0,
@@ -102,12 +105,50 @@ fn collect(
     };
     // It can also end just after this look. Then the next look collects it.
     if matches!(poll(&mut fds, Some(&now)), Ok(0)) {
-        return Ok(None);
+        return CollectOutcome::Pending;
     }
     if ended.is_none() {
         *ended = job_exit::exit_from_name(parent.id());
     }
-    parent.try_wait()
+    lifecycle.collect_nonblocking(|| parent.try_wait())
+}
+
+/// Collect the parent's exit once the cgroup is already empty without holding
+/// the lifecycle mutex across a blocking wait.
+fn wait_and_collect_after_empty(
+    parent: &mut Child,
+    pidfd: &OwnedFd,
+    ended: &mut Option<ReceiptOutcome>,
+    lifecycle: &CancelExitLifecycle,
+) -> (Option<ExitStatus>, bool) {
+    if ended.is_none() {
+        *ended = job_exit::exit_from_name(parent.id());
+    }
+    match lifecycle.collect_nonblocking(|| parent.try_wait()) {
+        CollectOutcome::Collected {
+            value,
+            owner_cancelled,
+        } => return (Some(value), owner_cancelled),
+        CollectOutcome::Failed { owner_cancelled } => return (None, owner_cancelled),
+        CollectOutcome::Pending => {}
+    }
+    let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+    while matches!(poll(&mut fds, None), Err(rustix::io::Errno::INTR)) {}
+    if ended.is_none() {
+        *ended = job_exit::exit_from_name(parent.id());
+    }
+    match lifecycle.collect_nonblocking(|| parent.try_wait()) {
+        CollectOutcome::Collected {
+            value,
+            owner_cancelled,
+        } => (Some(value), owner_cancelled),
+        CollectOutcome::Failed { owner_cancelled } => (None, owner_cancelled),
+        CollectOutcome::Pending => {
+            let status = parent.wait().ok();
+            let owner_cancelled = lifecycle.claim_exit_collected();
+            (status, owner_cancelled)
+        }
+    }
 }
 
 /// How the command ended, from the exit of its parent. A teardown can kill the
@@ -747,7 +788,7 @@ pub(super) fn drive_job_commands(
                     Err(error) => return Err(error),
                 }
             }
-            JobCommand::WatchPidfd { cancel_requested } => {
+            JobCommand::WatchPidfd { lifecycle } => {
                 let Some(child) = driver.running_child.take() else {
                     continue;
                 };
@@ -757,6 +798,7 @@ pub(super) fn drive_job_commands(
                     continue;
                 };
                 match watch_running_job(
+                    state_dir,
                     job_id,
                     uuid,
                     connection_id,
@@ -767,7 +809,7 @@ pub(super) fn drive_job_commands(
                     client_conn,
                     &mut disconnect_sent,
                     guard,
-                    &cancel_requested,
+                    &lifecycle,
                     job_rx,
                     owner_tx,
                     pending_teardown.take(),
@@ -848,6 +890,7 @@ pub(super) fn drive_job_commands(
                 return finish_job(
                     finished_outcome,
                     rejected_reason,
+                    health.max_waiting(),
                     announced_id,
                     last_saved_receipt.as_ref(),
                     last_error.as_deref(),
@@ -861,6 +904,7 @@ pub(super) fn drive_job_commands(
 fn finish_job(
     finished_outcome: Option<SchedOutcome>,
     rejected_reason: Option<&'static str>,
+    max_waiting: usize,
     announced_id: bool,
     last_saved_receipt: Option<&Receipt>,
     last_error: Option<&str>,
@@ -868,9 +912,13 @@ fn finish_job(
 ) -> Result<Option<u8>> {
     if let Some(reason) = rejected_reason {
         if reason == "queue full" {
+            if max_waiting == 0 {
+                anyhow::bail!(
+                    "The service cannot queue waiting requests under its open file descriptor limit. Nothing started."
+                );
+            }
             anyhow::bail!(
-                "The service already has {} requests waiting. Nothing started.",
-                cede::scheduler::MAX_WAITING
+                "The service already has {max_waiting} requests waiting. Nothing started."
             );
         }
         let message = match reason {
@@ -984,6 +1032,7 @@ fn report_child_exit(
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn watch_running_job(
+    state_dir: &Path,
     job_id: JobId,
     uuid: Uuid,
     connection_id: ConnId,
@@ -994,7 +1043,7 @@ pub(super) fn watch_running_job(
     client_conn: Option<&OwnedFd>,
     disconnect_sent: &mut bool,
     guard: Option<&GuardHandle>,
-    cancel_requested: &AtomicBool,
+    lifecycle: &CancelExitLifecycle,
     job_rx: &mpsc::Receiver<JobCommand>,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     initial_teardown: Option<(bool, bool)>,
@@ -1060,9 +1109,11 @@ pub(super) fn watch_running_job(
             }
         }
         if !exit_sent {
-            match collect(&mut child, child_pidfd, &mut ended) {
-                Ok(Some(status)) => {
-                    let owner_cancelled = cancel_requested.load(Ordering::Acquire);
+            match collect(&mut child, child_pidfd, &mut ended, lifecycle) {
+                CollectOutcome::Collected {
+                    value: status,
+                    owner_cancelled,
+                } => {
                     report(
                         Some(status),
                         ended.as_ref(),
@@ -1073,9 +1124,8 @@ pub(super) fn watch_running_job(
                     )?;
                     exit_sent = true;
                 }
-                Ok(None) => {}
-                Err(_) => {
-                    let owner_cancelled = cancel_requested.load(Ordering::Acquire);
+                CollectOutcome::Pending => {}
+                CollectOutcome::Failed { owner_cancelled } => {
                     return report(
                         None,
                         ended.as_ref(),
@@ -1099,9 +1149,11 @@ pub(super) fn watch_running_job(
             // command that finished by itself before SIGTERM is never marked as
             // stopped on disconnect.
             if !exit_sent {
-                match collect(&mut child, child_pidfd, &mut ended) {
-                    Ok(Some(status)) => {
-                        let owner_cancelled = cancel_requested.load(Ordering::Acquire);
+                match collect(&mut child, child_pidfd, &mut ended, lifecycle) {
+                    CollectOutcome::Collected {
+                        value: status,
+                        owner_cancelled,
+                    } => {
                         report(
                             Some(status),
                             ended.as_ref(),
@@ -1112,9 +1164,10 @@ pub(super) fn watch_running_job(
                         )?;
                         exit_sent = true;
                     }
-                    Ok(None) => {}
-                    Err(_) => {
-                        let owner_cancelled = cancel_requested.load(Ordering::Acquire);
+                    CollectOutcome::Pending => {}
+                    CollectOutcome::Failed {
+                        owner_cancelled, ..
+                    } => {
                         return report(
                             None,
                             ended.as_ref(),
@@ -1132,6 +1185,12 @@ pub(super) fn watch_running_job(
                 }
                 if disconnect && !exit_sent && ended.is_none() {
                     disconnect_signaled = true;
+                } else if !disconnect
+                    && !exit_sent
+                    && ended.is_none()
+                    && lifecycle.is_owner_cancelled()
+                {
+                    crate::linux::record_owner_cancel(state_dir, uuid);
                 }
                 cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
                 if guard.is_some() && !exit_sent {
@@ -1182,9 +1241,12 @@ pub(super) fn watch_running_job(
                     .map_err(|_| WatchError::SchedulerStopped)?;
                 if !exit_sent {
                     // A killed parent keeps its name until this collects it.
-                    ended = ended.or_else(|| job_exit::exit_from_name(child.id()));
-                    let status = child.wait().ok();
-                    let owner_cancelled = cancel_requested.load(Ordering::Acquire);
+                    let (status, owner_cancelled) = wait_and_collect_after_empty(
+                        &mut child,
+                        child_pidfd,
+                        &mut ended,
+                        lifecycle,
+                    );
                     report(
                         status,
                         ended.as_ref(),

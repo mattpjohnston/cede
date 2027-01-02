@@ -152,7 +152,8 @@ IDs.
   `XDG_STATE_HOME` and home directory, running `cede serve` outside Linux, bad
   state directory ownership or mode other than `0700`, a lock file that Cede may
   not open, another `cede serve` holding `owner.lock`, a non-socket at
-  `owner.sock`, and a socket path over the Linux Unix socket limit.
+  `owner.sock`, a socket path over the Linux Unix socket limit, and an open file
+  descriptor limit too low to run the service.
 - `124`: The `--timeout` of `cede wait` ran out before Cede saw the job end. Cede
   left the job alone. A command can also exit 124 itself, and stderr tells which
   happened.
@@ -191,10 +192,23 @@ ended:
   Cede's signal ended the command. The command may have exited on its own,
   caught `SIGTERM`, or died from another process's signal.
 - `guard.stopped` set to `true`: The memory guard sent `SIGKILL` to the
-  paused job's scope through `cgroup.kill` after host 1 s memory stalls
-  stayed at 20% or higher for 3 s. Cede leaves `termination` absent for a
-  guard stop so older builds still read the receipt. This field does not
-  prove that no other signal or exit raced with `cgroup.kill`.
+  paused job's scope through `cgroup.kill` after the shared 3 s stop timer
+  expired while the guard stayed in its low-memory state. The guard enters that
+  low-memory state when `MemAvailable` drops below the 15% reserve or cannot be
+  read, and leaves it only after every `MemAvailable` reading stays at or above
+  the reserve for 1 s. The shared 3 s stop timer runs under two paths. On the
+  high-stall path, 1 s host memory stalls are at 20% or higher, at least one
+  job is paused, and no remaining non-VM job can be paused. That happens once
+  every non-VM job is paused, or when freezing a remaining non-VM job fails
+  after its 5 s turn if it is still working or after a late reading. On the
+  full-swap path, every non-VM job is paused, swap exists with free swap at or
+  below one fifth of total swap, and an eligible paused victim remains. Those
+  two paths share one timer, and a recovery under 1 s does not clear the
+  low-memory state. Because of that, `guard.stopped` does not prove that every
+  non-VM job was paused or that a below-reserve reading occurred on the stop
+  tick. It also does not prove 3 s of 20% memory stalls on its own, or that no
+  other signal or exit raced with `cgroup.kill`. Cede leaves `termination`
+  absent for a guard stop so older builds still read the receipt.
 - `stopped_on_disconnect` set to `true`: For a started job, Cede began to
   stop it before it exited, because a `--stop-on-disconnect` client
   disconnected. That client may belong to this job or to any job above it in
@@ -241,7 +255,11 @@ waiting, Cede refuses another request that would wait with exit code 1 without
 starting anything. When the PC itself lacks memory, Cede also names what holds the
 most of it now, such as agent sessions, virtual machines or files in `/tmp`.
 `cede serve --max-running N` sets the running bound from 1 to
-64 (default 16); memory still decides first. Early deferral from a tightened
+64 (default 16); memory still decides first. At startup, `cede serve` raises its
+soft open file descriptor limit up to the hard limit to cover its running,
+nested, and waiting bounds together with any surviving jobs it must adopt.
+If the hard limit is lower, it caps new concurrency bounds to fit or exits
+78 if safe startup and adoption cannot fit. Early deferral from a tightened
 limit records `wait.resolution: "deferred"` instead of `"expired"`. Once the
 service scheduler admits a job, Cede does not refuse it if free memory dips
 before launch, though it still checks the scope boundary and fixed limits. The
@@ -470,8 +488,10 @@ already lost their client connection.
 
 Each service job has a small Cede process that records how the command ended. If the
 service was gone at that moment, `cede inspect <id>` still shows the exit code or
-signal. If that process was killed too, for example with the whole job or by a power
-cut, Cede says that the result is lost. It never guesses.
+signal, along with `owner_cancel` after an accepted `cede cancel` and `job_limit`
+when the job hit its own memory limit. If that process was killed too, for example
+with the whole job or by a power cut, Cede says that the result is lost. It never
+guesses.
 
 If a job's scope is already empty or gone, `cede serve` holds nothing for it and starts. If `cede serve` cannot verify an
 uncollected or unreadable receipt, it exits `1` without changing any receipt.
@@ -487,19 +507,40 @@ above the reserve, a stall counts only as far as the jobs feel
 it too, so a program that waits at its own memory limit does not pause them. The same
 goes for the memory pressure that holds new work. While jobs are paused, Cede holds new
 starts until they resume and notifies waiting clients on stderr while keeping command
-stdout intact. If `MemAvailable` is below that reserve, or unreadable, and the 1 s stall
-stays at 20% or more for 3 s after every job except virtual machines is paused, it stops
-the newest eligible paused job holding at least 64 MiB (exit `137` with `guard.stopped`
-set to `true` in the receipt). Jobs that hold a tenth of the RAM of all such jobs come
-first. With more memory left, it stops nothing, and jobs stay paused until the stall ends. It resumes jobs in growing batches once pressure drops, the oldest first. While another
-job works, each one waits until the memory that it would bring back from swap fits. No job
-waits for one that hardly uses the processor, like a development server. A job that was
-paused for 2 minutes goes first and resumes even if it does not fit, so a job that works
-for hours does not block the others. While memory is short, Cede moves the memory of
-paused jobs to swap, so that the others get the RAM. Repeated pauses soon after a thaw
-back off the calm wait up to 12 s instead of stopping a job straight away.
-With normal 100 ms readings, 10 paused jobs that fit resume within 18 s once calm,
-though late readings can lengthen recovery. Adopted service
+stdout intact. The guard enters its low-memory state when `MemAvailable` drops below
+that reserve or cannot be read, and leaves it only after every reading stays at or above
+the reserve for 1 s. In that low-memory state, the guard runs one shared 3 s stop timer
+under two paths. On the high-stall path, the timer runs while the 1 s stall is at 20% or
+more, at least one job is paused, and no remaining non-VM job can be paused. That covers
+states where every non-VM job is paused and states where freezing a remaining non-VM job
+fails after its 5 s turn if it is still working or after a late reading. On the
+full-swap path, the timer runs only when every non-VM job is paused, swap exists with
+free swap at or below a fifth of total swap, and an eligible stop victim remains. Because
+both paths share that timer, high stalls followed by calm stalls with full swap keep the
+timer running instead of resetting it or resuming jobs into the same shortage. When the
+timer reaches 3 s, the guard stops the newest eligible paused job holding at least
+64 MiB. That job exits `137` with `guard.stopped` set to `true` in the receipt. Swapless
+hosts, partial pauses where another non-VM job still runs, and states with no eligible
+stop victim do not enter the full-swap stop path and follow the normal recovery rules
+instead. Jobs that hold a tenth of the RAM of all
+eligible victims come first. Outside the low-memory state, the guard stops nothing, and
+jobs stay paused until the stall ends. Once pressure drops and the full-swap stop path
+is not active, the guard resumes jobs in growing batches. It resumes virtual machines
+first and then the first paused job whose swapped memory fits available room. When no
+job works, no paused job fits, and the guard has left its low-memory state, the first
+paused job resumes even if its swapped memory exceeds that room. No job waits for one
+that hardly uses the processor, like a development server. While another job works, a
+job that has waited 2 minutes moves to the front and resumes even if it does not fit.
+When no job works in the low-memory state and the full-swap stop path is not active, a
+fitting paused job still resumes first. Only when no paused job fits does the
+longest-paused job move to the front and resume after 2 minutes, so no paused job stays
+frozen forever. While memory
+is short and swap is above the one-fifth floor, Cede moves the memory of paused jobs to
+swap so other jobs keep RAM. Repeated pauses soon after a thaw back off the calm wait up
+to 12 s instead of stopping a job straight away. With normal 100 ms readings, 10 paused
+jobs that fit resume within 18 s once calm when the full-swap stop path is not active.
+Late readings, swapped memory that does not fit available room, or an active full-swap
+stop path can lengthen or replace that recovery. Adopted service
 jobs may be paused and resumed, never stopped. A job started with `--vm` is
 never stopped either, and its turn to be paused comes after the other jobs. If pressure readings fail for
 1 s, or no usable reading arrives for 5 s while jobs are paused, the guard

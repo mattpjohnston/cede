@@ -159,16 +159,28 @@ impl Budget {
         self.reserved_bytes.saturating_sub(self.reserved_used_bytes)
     }
 
+    /// Shared headroom outside a job's own leaf scope, accounting for the host
+    /// reserve, held VM memory, shared ancestor limits, and competing reservations.
     #[must_use]
-    pub fn headroom(self) -> u64 {
+    pub fn shared_headroom(self) -> u64 {
         let spare = self
             .available_bytes
             .saturating_sub(self.reserve_bytes)
             .saturating_sub(self.vm_held_bytes);
-        if let Some(shared_free) = self.shared_free_bytes {
-            let shared_headroom = shared_free.min(spare).saturating_sub(self.held_back());
-            self.cgroup_free_bytes.min(shared_headroom)
+        self.shared_free_bytes
+            .map_or(spare, |shared| shared.min(spare))
+            .saturating_sub(self.held_back())
+    }
+
+    #[must_use]
+    pub fn headroom(self) -> u64 {
+        if self.shared_free_bytes.is_some() {
+            self.cgroup_free_bytes.min(self.shared_headroom())
         } else {
+            let spare = self
+                .available_bytes
+                .saturating_sub(self.reserve_bytes)
+                .saturating_sub(self.vm_held_bytes);
             self.cgroup_free_bytes
                 .min(spare)
                 .saturating_sub(self.held_back())

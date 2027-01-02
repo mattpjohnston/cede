@@ -277,6 +277,62 @@ assert_no_frozen_scopes
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
 echo 'PASS: guard stopped newest job with exit 137 and guard receipt while keeping oldest alive'
 
+# 2b. Full swap with low RAM: pausing every job makes PSI drop to 0%, but the
+# guard must not clear the 3 s stop timer or resume paused jobs into the same
+# shortage. It stops the newest eligible job so the oldest can survive and resume.
+kill_owner
+start
+"$bin" run --service --need-mib 8 -- python3 "$state/guard-tick.py" 4 "$state/guard-fs-old.ticks" "$state/guard-fs-old-release" "$state/guard-fs-old-done" normal fs-oldest-ok >guard-fs-old.out 2>guard-fs-old.err &
+r1=$!
+wait_ticks_started "$state/guard-fs-old.ticks"
+wait_for grep -q '^cede: receipt ' guard-fs-old.err
+fs_old_id=$(awk '/^cede: receipt / {print $3}' guard-fs-old.err)
+
+"$bin" run --service --need-mib 8 -- python3 "$state/guard-tick.py" 4 "$state/guard-fs-new.ticks" "$state/guard-fs-new-release" "$state/guard-fs-new-done" normal fs-newest-should-stop >guard-fs-new.out 2>guard-fs-new.err &
+r2=$!
+wait_ticks_started "$state/guard-fs-new.ticks"
+wait_for grep -q '^cede: receipt ' guard-fs-new.err
+fs_new_id=$(awk '/^cede: receipt / {print $3}' guard-fs-new.err)
+
+# Pause both jobs under low memory and full swap (using a high min_stop_bytes first
+# so neither is stopped before we drop PSI to 0%).
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":25,"guard_mem_low":true,"guard_swap_full":true,"guard_room_bytes":0,"guard_min_stop_bytes":1073741824,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+both_fs_paused() {
+  "$bin" status --json | jq -e --arg a "$fs_old_id" --arg b "$fs_new_id" '
+    any(.workloads[]; .id == $a and .paused == true)
+    and any(.workloads[]; .id == $b and .paused == true)
+  ' >/dev/null
+}
+wait_for both_fs_paused
+assert_stopped_progress "$state/guard-fs-old.ticks" "$fs_old_id"
+assert_stopped_progress "$state/guard-fs-new.ticks" "$fs_new_id"
+
+# Drop PSI to 0% while RAM stays low and swap stays at the floor. The guard
+# must keep the stop timer running and stop the newest job instead of resuming.
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_mem_low":true,"guard_swap_full":true,"guard_room_bytes":0,"guard_min_stop_bytes":2097152,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}' "$state/guard-fs-stopped"
+wait_for grep -Fxsq "$fs_new_id" "$state/guard-fs-stopped"
+rc=0
+wait "$r2" || rc=$?
+r2=''
+test "$rc" = 137
+"$bin" inspect "$fs_new_id" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == null and .guard.stopped == true and .guard.pause_count >= 1' >/dev/null
+
+# The stop marker ends the synthetic shortage; the oldest job resumes and finishes.
+fs_old_resumed() {
+  grep -Fx 'cede: Resumed.' guard-fs-old.err >/dev/null
+}
+wait_for fs_old_resumed
+assert_advancing "$state/guard-fs-old.ticks" "$fs_old_id"
+touch "$state/guard-fs-old-release"
+wait_for test -e "$state/guard-fs-old-done"
+wait "$r1"
+r1=''
+printf 'before\nfs-oldest-ok\n' | cmp - guard-fs-old.out
+"$bin" inspect "$fs_old_id" --json | jq -e '.outcome == {kind:"exited", code:0} and .guard.stopped == false and .guard.pause_count == 1' >/dev/null
+assert_no_frozen_scopes
+set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}'
+echo 'PASS: full swap with low memory stopped newest job on calm PSI instead of resuming'
+
 # 3. Cancel of a paused job whose SIGTERM handler must finish (under active 25% stall).
 cat >"$state/guard-cancel.sh" <<'SH'
 #!/bin/sh

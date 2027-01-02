@@ -2,8 +2,8 @@
 #[cfg(test)]
 use super::cleanup::CleanupTestConfig;
 use super::{
-    ActiveKey, AdoptedJob, CancelIf, ControlAction, DiskTarget, JobCommand, OwnerMessage,
-    RuntimeHealth, SamplerMessage, ScopeTarget, StartupAdoption, boottime_nanos,
+    ActiveKey, AdoptedJob, CancelExitLifecycle, CancelIf, ControlAction, DiskTarget, JobCommand,
+    OwnerMessage, RuntimeHealth, SamplerMessage, ScopeTarget, StartupAdoption, boottime_nanos,
     cleanup::{AdoptedSaver, spawn_detached_cleanup},
     guard::{GuardCommand, GuardHandle},
     present::{
@@ -38,7 +38,6 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -87,7 +86,7 @@ pub(super) struct OwnerJob {
     pub launch_error: Option<String>,
     pub termination: Option<Termination>,
     pub stopped_on_disconnect: bool,
-    pub cancel_requested: Arc<AtomicBool>,
+    pub lifecycle: Arc<CancelExitLifecycle>,
     pub guard_added: bool,
     pub guard_paused_since_ms: Option<u64>,
     pub guard_pause_count: u32,
@@ -276,7 +275,7 @@ impl Owner {
                     launch_error: None,
                     termination: None,
                     stopped_on_disconnect: false,
-                    cancel_requested: Arc::new(AtomicBool::new(false)),
+                    lifecycle: Arc::clone(&saver.lifecycle),
                     guard_added: false,
                     guard_paused_since_ms: None,
                     guard_pause_count: 0,
@@ -509,16 +508,20 @@ impl Owner {
             );
         }
         // Publish owner-cancel state before dispatching SignalScope or TeardownScope
-        // so watch_running_job observes the exact state at child reap time.
+        // so watch_running_job, Runtime::cancel, and AdoptedSaver serialize cancel
+        // acceptance against exit collection through one shared lifecycle state.
         for (&id, job) in self.state.jobs() {
             if job.cancel_source() == Some(CancelSource::Owner)
                 && matches!(
                     job.phase,
-                    JobPhase::Running { cancel: true, .. } | JobPhase::AwaitingExit
+                    JobPhase::Starting { cancel: true, .. }
+                        | JobPhase::Running { cancel: true, .. }
+                        | JobPhase::AwaitingExit
+                        | JobPhase::Adopted { cancel: true, .. }
                 )
                 && let Some(meta) = self.jobs.get(&id)
             {
-                meta.cancel_requested.store(true, Ordering::Release);
+                let _ = meta.lifecycle.claim_owner_cancel();
             }
         }
         let mut pending_sample: Option<u64> = None;
@@ -537,6 +540,9 @@ impl Owner {
                         (reading, snapshot.memory_sample.cgroup.clone())
                     });
                     if let Some(meta) = self.jobs.get_mut(&id) {
+                        // Once admitted, the job leaves the queue and no longer needs a
+                        // pinned working directory FD for disk-space polling.
+                        meta.work_dir = None;
                         if let Some(queued_at) = meta.queued_at_unix_ms {
                             let now_ms = now_unix_ms().unwrap_or(queued_at);
                             meta.wait_record = Some(WaitRecord {
@@ -636,6 +642,7 @@ impl Owner {
                                 live,
                                 cgroup: Arc::clone(cgroup),
                                 pidfd: meta.pidfd.clone(),
+                                lifecycle: Arc::clone(&meta.lifecycle),
                             });
                         } else {
                             no_handle = true;
@@ -713,7 +720,7 @@ impl Owner {
                         Self::wake_job(
                             meta,
                             JobCommand::WatchPidfd {
-                                cancel_requested: Arc::clone(&meta.cancel_requested),
+                                lifecycle: Arc::clone(&meta.lifecycle),
                             },
                         );
                     }
@@ -796,15 +803,21 @@ impl Owner {
         for id in removed {
             self.remove_from_guard(id);
             if let Some(meta) = self.jobs.remove(&id) {
-                let (job_tx, stop_fd, error_detail) = {
+                let (job_tx, stop_fd, error_detail, adopted_saver) = {
                     let OwnerJob {
                         job_tx,
                         stop_fd,
                         launch_error,
+                        adopted_saver,
                         ..
                     } = meta;
-                    (job_tx, stop_fd, launch_error)
+                    (job_tx, stop_fd, launch_error, adopted_saver)
                 };
+                // Save adopted job receipts from the owner removal point so
+                // CancelRequested and ScopeTornDown are serialized on this thread.
+                if let Some(saver) = adopted_saver {
+                    saver.save_in_background();
+                }
                 let _ = job_tx.send(JobCommand::JobDone { error_detail });
                 if let Some(fd) = stop_fd {
                     let _ = rustix::io::write(&fd, &1u64.to_ne_bytes());
@@ -883,7 +896,7 @@ impl Owner {
                         launch_error: None,
                         termination: None,
                         stopped_on_disconnect: false,
-                        cancel_requested: Arc::new(AtomicBool::new(false)),
+                        lifecycle: Arc::new(CancelExitLifecycle::new()),
                         guard_added: false,
                         guard_paused_since_ms: None,
                         guard_pause_count: 0,
@@ -940,7 +953,12 @@ impl Owner {
                 }
                 // Mock runtime tests omit `work_dir`; real requests always pin one.
                 for (&id, meta) in &self.jobs {
-                    if meta.work_dir.is_none() {
+                    if meta.work_dir.is_none()
+                        && matches!(
+                            self.state.jobs().get(&id).map(|job| &job.phase),
+                            Some(JobPhase::Pending(_) | JobPhase::Queued(_))
+                        )
+                    {
                         sample
                             .job_disks
                             .entry(id)
@@ -1287,15 +1305,12 @@ pub(super) fn owner_loop(
     self_tx: mpsc::Sender<OwnerMessage>,
     sampler_tx: mpsc::Sender<SamplerMessage>,
     health: Arc<RuntimeHealth>,
-    max_running: usize,
+    config: SchedulerConfig,
     startup: Option<StartupAdoption>,
     #[cfg(test)] cleanup_test: CleanupTestConfig,
 ) {
     let mut owner = Owner {
-        state: SchedulerState::new(SchedulerConfig {
-            max_running,
-            ..SchedulerConfig::default()
-        }),
+        state: SchedulerState::new(config),
         host,
         uid,
         armed_timer: None,

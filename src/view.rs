@@ -1960,15 +1960,7 @@ fn memory_refusal_next_step(receipt: &Receipt, deferred_after_wait: bool) -> Str
         scope_overhead_exceeds_leaf_max(&receipt.memory, receipt.boundary.as_ref(), requested);
     let shared_also_blocks = if scope_overhead_blocks {
         let budget = receipt.memory.budget(receipt.boundary.as_ref());
-        let spare = receipt
-            .memory
-            .available_bytes
-            .saturating_sub(receipt.memory.reserve_bytes);
-        let shared_headroom = budget
-            .shared_free_bytes
-            .map_or(spare, |shared| shared.min(spare))
-            .saturating_sub(budget.held_back());
-        requested > shared_headroom
+        requested > budget.shared_headroom()
     } else {
         false
     };

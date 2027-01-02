@@ -2519,6 +2519,67 @@ fn private_scope_overhead_does_not_blame_unrelated_reservations() {
 }
 
 #[test]
+fn scope_overhead_advice_counts_held_vm_memory() {
+    let state = tempdir().unwrap();
+    let dir = state.path().join("cede");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(format!("{ID}.json"));
+    let mib = 1024u64 * 1024;
+
+    // 32 MiB scope with 1 MiB overhead (31 MiB free) when host memory minus
+    // reserve alone (1536 MiB) would fit 32 MiB, but a running VM holds back
+    // 1516 MiB so shared host headroom is only 20 MiB: both scope overhead and
+    // held VM memory block the request, so explain must advise waiting too.
+    let mut vm_and_overhead = scope_overhead_receipt();
+    vm_and_overhead["memory"]["reserved_bytes"] = serde_json::json!(0);
+    vm_and_overhead["memory"]["vms"] = serde_json::json!({
+        "count": 1,
+        "held_bytes": 1_516 * mib
+    });
+    vm_and_overhead["memory"]["headroom_bytes"] = serde_json::json!(20 * mib);
+    vm_and_overhead["memory"]["binding_limit"] = serde_json::json!({
+        "kind": "host_memory",
+        "limit_bytes": 20 * mib
+    });
+    std::fs::write(&file, vm_and_overhead.to_string()).unwrap();
+    let vm_imm_out = run_cede(state.path(), &["explain", ID]);
+    assert!(
+        vm_imm_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&vm_imm_out.stderr)
+    );
+    let vm_imm = String::from_utf8(vm_imm_out.stdout).unwrap();
+    assert!(
+        vm_imm.contains(
+            "Lower --need-mib, or raise --limit-mib to leave room for scope overhead and wait for memory or reservations to free up before submitting a new request. Cede did not queue this request."
+        ),
+        "unexpected VM+overhead immediate explain:\n{vm_imm}"
+    );
+    vm_and_overhead["wait"] = wait_block(
+        1_700_000_000_000,
+        1_700_000_010_000,
+        10_000,
+        1_700_000_005_000,
+        "memory",
+        "deferred",
+    );
+    std::fs::write(&file, vm_and_overhead.to_string()).unwrap();
+    let vm_wait_out = run_cede(state.path(), &["explain", ID]);
+    assert!(
+        vm_wait_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&vm_wait_out.stderr)
+    );
+    let vm_wait = String::from_utf8(vm_wait_out.stdout).unwrap();
+    assert!(
+        vm_wait.contains(
+            "Lower --need-mib, or raise --limit-mib to leave room for scope overhead and wait for memory or reservations to free up before submitting a new request."
+        ),
+        "unexpected VM+overhead post-wait explain:\n{vm_wait}"
+    );
+}
+
+#[test]
 fn inspect_and_explain_report_final_recheck_memory_failure() {
     let state = tempdir().unwrap();
     let dir = state.path().join("cede");
