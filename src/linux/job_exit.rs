@@ -3,15 +3,20 @@
 //! The service collects the exit of this parent as it would the command's own. If
 //! the service has gone by then, the file written here still says how it ended.
 use super::{
-    keep_output::Copies, process::signal_ignored, scope::write_oom_score_adj, starter::Starter,
+    cgroup::ExitOomBaseline, keep_output::Copies, process::signal_ignored,
+    scope::write_oom_score_adj, starter::Starter,
 };
-use crate::{output, receipt::Outcome};
+use crate::{
+    output,
+    receipt::{Outcome, Termination},
+};
 use anyhow::Result;
 use rustix::{
-    fs::OFlags,
+    fs::{Mode, OFlags, open},
     process::{DumpableBehavior, Pid, Signal, kill_process, set_dumpable_behavior},
     stdio::{dup2_stderr, dup2_stdin, dup2_stdout},
 };
+use serde::{Deserialize, Serialize};
 use signal_hook::{
     consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM},
     flag,
@@ -30,7 +35,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAX_EXIT_BYTES: u64 = 256;
+const MAX_EXIT_BYTES: u64 = 4096;
 /// The last Linux signal number.
 const MAX_SIGNAL: i32 = 64;
 /// The parent takes one of these process names, with the number, before it records
@@ -38,13 +43,54 @@ const MAX_SIGNAL: i32 = 64;
 const EXITED_NAME: &str = "cede-exit-";
 const SIGNALED_NAME: &str = "cede-signal-";
 
+pub struct RecordedExit {
+    pub outcome: Outcome,
+    pub ended_at_unix_ms: u64,
+    pub termination: Option<Termination>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ExitPayload {
+    #[serde(flatten)]
+    outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    termination: Option<Termination>,
+}
+
 pub fn exit_path(state: &Path, id: Uuid) -> PathBuf {
     state.join(format!("{id}.exit"))
 }
 
+pub fn cancel_path(state: &Path, id: Uuid) -> PathBuf {
+    state.join(format!("{id}.cancel"))
+}
+
+/// Record that the owner accepted `cede cancel` for this job so a restart or
+/// offline reader does not lose that cause before the final receipt is saved.
+pub fn write_owner_cancel(state: &Path, id: Uuid) {
+    let _ = open(
+        cancel_path(state, id),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    );
+}
+
+/// Whether the owner accepted `cede cancel` for this job before it settled.
+pub fn has_owner_cancel(state: &Path, id: Uuid) -> bool {
+    open(
+        cancel_path(state, id),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()
+    .map(File::from)
+    .and_then(|file| file.metadata().ok())
+    .is_some_and(|meta| meta.is_file())
+}
+
 /// How and when the command ended, as its parent recorded it. Only trust this once
 /// that parent is gone. Until then it may still be writing.
-pub fn read_exit(state: &Path, id: Uuid) -> Option<(Outcome, u64)> {
+pub fn read_exit(state: &Path, id: Uuid) -> Option<RecordedExit> {
     let file = File::options()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
@@ -57,11 +103,14 @@ pub fn read_exit(state: &Path, id: Uuid) -> Option<(Outcome, u64)> {
     let ended_at = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_EXIT_BYTES).read_to_end(&mut bytes).ok()?;
-    match serde_json::from_slice(&bytes).ok()? {
+    let payload: ExitPayload = serde_json::from_slice(&bytes).ok()?;
+    match payload.outcome {
         Outcome::Signaled { signal } if !(1..=MAX_SIGNAL).contains(&signal) => None,
-        outcome @ (Outcome::Exited { .. } | Outcome::Signaled { .. }) => {
-            Some((outcome, u64::try_from(ended_at.as_millis()).ok()?))
-        }
+        outcome @ (Outcome::Exited { .. } | Outcome::Signaled { .. }) => Some(RecordedExit {
+            outcome,
+            ended_at_unix_ms: u64::try_from(ended_at.as_millis()).ok()?,
+            termination: payload.termination,
+        }),
         _ => None,
     }
 }
@@ -82,13 +131,17 @@ pub fn exit_from_name(parent: u32) -> Option<Outcome> {
 
 /// Without a sync, a power cut can leave this empty. That reads as a lost result,
 /// and saves every job a disk sync.
-fn write_exit(path: &Path, outcome: &Outcome) -> Result<()> {
+fn write_exit(path: &Path, outcome: &Outcome, termination: Option<Termination>) -> Result<()> {
     let file = File::options()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    serde_json::to_writer(file, outcome)?;
+    let payload = ExitPayload {
+        outcome: outcome.clone(),
+        termination,
+    };
+    serde_json::to_writer(file, &payload)?;
     Ok(())
 }
 
@@ -117,6 +170,7 @@ pub fn run_as_parent(
             early.push((signal, seen));
         }
     }
+    let oom_baseline = ExitOomBaseline::capture();
     let output_file = exit_file.with_extension(output::EXTENSION);
     let copies = keep_output
         .map(|client| Copies::start(&mut starter.process, &output_file, client))
@@ -155,6 +209,9 @@ pub fn run_as_parent(
     tell_service();
     let status = child.wait()?;
     let outcome = super::outcome_from_status(status).ok();
+    let termination = oom_baseline
+        .as_ref()
+        .and_then(ExitOomBaseline::classify_after_exit);
     let name = match outcome {
         Some(Outcome::Exited { code }) => format!("{EXITED_NAME}{code}"),
         Some(Outcome::Signaled { signal }) => format!("{SIGNALED_NAME}{signal}"),
@@ -169,7 +226,7 @@ pub fn run_as_parent(
         }
     }
     if let Some(outcome) = outcome {
-        let _ = write_exit(exit_file, &outcome);
+        let _ = write_exit(exit_file, &outcome, termination);
     }
     // A slow caller can hold this up, so the exit is on record first.
     if let Some(copies) = copies {

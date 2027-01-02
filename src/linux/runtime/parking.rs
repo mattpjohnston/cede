@@ -79,7 +79,7 @@ fn is_short(
     } else {
         reserve_bytes
     };
-    available_bytes < enough && swap_free_bytes > swap_total_bytes / 5
+    available_bytes < enough && !cede::guard::swap_at_floor(swap_free_bytes, swap_total_bytes)
 }
 
 #[cfg(test)]

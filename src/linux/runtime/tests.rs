@@ -16,7 +16,7 @@ use crate::{
 };
 use cede::DiskSpace;
 use cede::scheduler::{
-    ClientNotice, ConnId, DEFAULT_MAX_RUNNING, JobId, QueryKind, ReplyId, SavePhase, ScopeInfo,
+    ClientNotice, ConnId, JobId, QueryKind, ReplyId, SavePhase, SchedulerConfig, ScopeInfo,
 };
 use rustix::{
     event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll},
@@ -75,7 +75,7 @@ pub(super) fn start_mock_runtime() -> MockRuntime {
                 owner_self_tx,
                 owner_sampler_tx,
                 owner_health,
-                DEFAULT_MAX_RUNNING,
+                SchedulerConfig::default(),
                 None,
                 owner_cleanup_test,
             );
@@ -802,7 +802,15 @@ fn views_stay_stale_on_owner_and_refresh_on_caller_thread() {
 fn owner_thread_death_wakes_shutdown_fd_fails_clients_and_refuses_new_work() {
     let dir = tempfile::tempdir().expect("tempdir");
     let dev = dir.path().metadata().unwrap().dev();
-    let runtime = Runtime::start(dir.path(), dev, None, Vec::new(), None, 16).expect("runtime");
+    let runtime = Runtime::start(
+        dir.path(),
+        dev,
+        None,
+        Vec::new(),
+        None,
+        SchedulerConfig::default(),
+    )
+    .expect("runtime");
     let uuid = Uuid::new_v4();
     let (_, job_rx) = submit_job(&runtime.owner_tx, 1, uuid, 16, 0, "/user.slice/test.slice");
 
@@ -839,7 +847,15 @@ fn owner_thread_death_wakes_shutdown_fd_fails_clients_and_refuses_new_work() {
 fn sampler_thread_death_wakes_shutdown_fd_stops_owner_and_refuses_new_work() {
     let dir = tempfile::tempdir().expect("tempdir");
     let dev = dir.path().metadata().unwrap().dev();
-    let runtime = Runtime::start(dir.path(), dev, None, Vec::new(), None, 16).expect("runtime");
+    let runtime = Runtime::start(
+        dir.path(),
+        dev,
+        None,
+        Vec::new(),
+        None,
+        SchedulerConfig::default(),
+    )
+    .expect("runtime");
     let uuid = Uuid::new_v4();
     let (_, job_rx) = submit_job(&runtime.owner_tx, 1, uuid, 16, 0, "/user.slice/test.slice");
 
@@ -1131,6 +1147,7 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
         let cancel_requested = AtomicBool::new(false);
         let mut disconnect_sent = false;
         let result = watch_running_job(
+            Path::new("unused"),
             JobId(1),
             Uuid::from_u128(1),
             ConnId(1),
@@ -1271,7 +1288,7 @@ fn spawn_guarded_owner(fake_root: &Path, guard_body: &str) -> GuardedOwner {
             owner_self_tx,
             sampler_tx,
             health,
-            DEFAULT_MAX_RUNNING,
+            SchedulerConfig::default(),
             Some(startup),
             CleanupTestConfig::default(),
         );
@@ -1391,6 +1408,7 @@ fn watch_and_finish_guarded_job(mut job: GuardedTestJob) -> crate::receipt::Rece
     let mut disconnect_sent = false;
     assert!(
         watch_running_job(
+            Path::new("unused"),
             job.id,
             job.uuid,
             ConnId(1),
@@ -1790,6 +1808,7 @@ fn disconnect_on_last_paused_job_releases_guard_hold_once_signaled() {
         let mut announce = |_: crate::linux::RunNotice<'_>| {};
         let mut disconnect_sent = false;
         let _ = watch_running_job(
+            Path::new("unused"),
             id,
             uuid,
             ConnId(1),
@@ -2192,6 +2211,7 @@ fn self_exit_before_disconnect_sigterm_never_marks_stopped_on_disconnect() {
     let mut disconnect_sent = false;
     assert!(
         watch_running_job(
+            Path::new("unused"),
             JobId(1),
             Uuid::from_u128(1),
             ConnId(1),

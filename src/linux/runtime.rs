@@ -31,7 +31,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use cede::scheduler::{
-    ClientNotice, ConnId, ExitOutcome, JobId, QueryKind, ReplyId, Sample, SavePhase, ScopeInfo,
+    ClientNotice, ConnId, ExitOutcome, JobId, QueryKind, ReplyId, Sample, SavePhase,
+    SchedulerConfig, ScopeInfo,
 };
 use rustix::{
     event::{EventfdFlags, eventfd},
@@ -46,7 +47,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -314,19 +315,53 @@ enum HealthState {
     Fatal(String),
 }
 
+pub(super) struct SettleGuard {
+    active_settles: Arc<AtomicUsize>,
+}
+
+impl Drop for SettleGuard {
+    fn drop(&mut self) {
+        self.active_settles.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub(super) struct RuntimeHealth {
     state: Mutex<HealthState>,
     shutdown_event: OwnedFd,
+    max_waiting: usize,
+    active_settles: Arc<AtomicUsize>,
 }
 
 impl RuntimeHealth {
+    #[cfg(test)]
     fn new() -> Result<Self> {
+        Self::with_max_waiting(cede::scheduler::MAX_WAITING)
+    }
+
+    fn with_max_waiting(max_waiting: usize) -> Result<Self> {
         let shutdown_event = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
             .context("Cannot create the service shutdown notifier.")?;
         Ok(Self {
             state: Mutex::new(HealthState::Running),
             shutdown_event,
+            max_waiting,
+            active_settles: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    pub(super) fn begin_settle(&self) -> SettleGuard {
+        self.active_settles.fetch_add(1, Ordering::AcqRel);
+        SettleGuard {
+            active_settles: Arc::clone(&self.active_settles),
+        }
+    }
+
+    pub(super) fn active_settles(&self) -> usize {
+        self.active_settles.load(Ordering::Acquire)
+    }
+
+    pub(super) const fn max_waiting(&self) -> usize {
+        self.max_waiting
     }
 
     fn transition(&self, next: HealthState) {
@@ -418,7 +453,7 @@ impl Runtime {
         work_group: Option<Arc<WorkGroup>>,
         adopted: Vec<AdoptedJob>,
         slot: Option<File>,
-        max_running: usize,
+        config: SchedulerConfig,
     ) -> Result<Self> {
         let state_dir = state_dir.to_owned();
         let host = hostname()?;
@@ -426,10 +461,10 @@ impl Runtime {
         for job in &adopted {
             job.cgroup.thaw();
         }
-        let health = Arc::new(RuntimeHealth::new()?);
+        let health = Arc::new(RuntimeHealth::with_max_waiting(config.max_waiting)?);
         let (owner_tx, owner_rx) = mpsc::channel();
         let (sampler_tx, sampler_rx) = mpsc::channel();
-        let (adopted_with_savers, watched) = cleanup::prepare_adopted(&state_dir, adopted);
+        let (adopted_with_savers, watched) = cleanup::prepare_adopted(&state_dir, &health, adopted);
         if let Some(file) = slot {
             let _ = sampler_tx.send(SamplerMessage::AdoptSlot(file));
         }
@@ -486,7 +521,7 @@ impl Runtime {
                     owner_self_tx,
                     sampler_tx,
                     owner_health,
-                    max_running,
+                    config,
                     Some(startup),
                     #[cfg(test)]
                     cleanup::CleanupTestConfig::default(),
@@ -550,6 +585,10 @@ impl Runtime {
 
     pub fn is_exiting(&self) -> bool {
         self.health.is_exiting()
+    }
+
+    pub fn active_settles(&self) -> usize {
+        self.health.active_settles()
     }
 
     pub fn request_stop(&self) {
@@ -688,6 +727,7 @@ impl Runtime {
                     cgroup,
                     pidfd,
                 } => {
+                    crate::linux::record_owner_cancel(&self.state_dir, uuid);
                     let _ = guard::remove_and_wait_opt(self.guard.as_ref(), job_id, uuid, &cgroup);
                     cleanup::signal_scope_once(live.as_ref(), &cgroup, pidfd.as_deref());
                     self.owner_tx

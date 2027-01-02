@@ -509,16 +509,21 @@ impl Owner {
             );
         }
         // Publish owner-cancel state before dispatching SignalScope or TeardownScope
-        // so watch_running_job observes the exact state at child reap time.
+        // so watch_running_job and AdoptedSaver observe the exact state before exit.
         for (&id, job) in self.state.jobs() {
             if job.cancel_source() == Some(CancelSource::Owner)
                 && matches!(
                     job.phase,
-                    JobPhase::Running { cancel: true, .. } | JobPhase::AwaitingExit
+                    JobPhase::Running { cancel: true, .. }
+                        | JobPhase::AwaitingExit
+                        | JobPhase::Adopted { cancel: true, .. }
                 )
                 && let Some(meta) = self.jobs.get(&id)
             {
                 meta.cancel_requested.store(true, Ordering::Release);
+                if let Some(saver) = &meta.adopted_saver {
+                    saver.mark_owner_cancelled();
+                }
             }
         }
         let mut pending_sample: Option<u64> = None;
@@ -537,6 +542,9 @@ impl Owner {
                         (reading, snapshot.memory_sample.cgroup.clone())
                     });
                     if let Some(meta) = self.jobs.get_mut(&id) {
+                        // Once admitted, the job leaves the queue and no longer needs a
+                        // pinned working directory FD for disk-space polling.
+                        meta.work_dir = None;
                         if let Some(queued_at) = meta.queued_at_unix_ms {
                             let now_ms = now_unix_ms().unwrap_or(queued_at);
                             meta.wait_record = Some(WaitRecord {
@@ -796,15 +804,21 @@ impl Owner {
         for id in removed {
             self.remove_from_guard(id);
             if let Some(meta) = self.jobs.remove(&id) {
-                let (job_tx, stop_fd, error_detail) = {
+                let (job_tx, stop_fd, error_detail, adopted_saver) = {
                     let OwnerJob {
                         job_tx,
                         stop_fd,
                         launch_error,
+                        adopted_saver,
                         ..
                     } = meta;
-                    (job_tx, stop_fd, launch_error)
+                    (job_tx, stop_fd, launch_error, adopted_saver)
                 };
+                // Save adopted job receipts from the owner removal point so
+                // CancelRequested and ScopeTornDown are serialized on this thread.
+                if let Some(saver) = adopted_saver {
+                    saver.save_in_background();
+                }
                 let _ = job_tx.send(JobCommand::JobDone { error_detail });
                 if let Some(fd) = stop_fd {
                     let _ = rustix::io::write(&fd, &1u64.to_ne_bytes());
@@ -940,7 +954,12 @@ impl Owner {
                 }
                 // Mock runtime tests omit `work_dir`; real requests always pin one.
                 for (&id, meta) in &self.jobs {
-                    if meta.work_dir.is_none() {
+                    if meta.work_dir.is_none()
+                        && matches!(
+                            self.state.jobs().get(&id).map(|job| &job.phase),
+                            Some(JobPhase::Pending(_) | JobPhase::Queued(_))
+                        )
+                    {
                         sample
                             .job_disks
                             .entry(id)
@@ -1287,15 +1306,12 @@ pub(super) fn owner_loop(
     self_tx: mpsc::Sender<OwnerMessage>,
     sampler_tx: mpsc::Sender<SamplerMessage>,
     health: Arc<RuntimeHealth>,
-    max_running: usize,
+    config: SchedulerConfig,
     startup: Option<StartupAdoption>,
     #[cfg(test)] cleanup_test: CleanupTestConfig,
 ) {
     let mut owner = Owner {
-        state: SchedulerState::new(SchedulerConfig {
-            max_running,
-            ..SchedulerConfig::default()
-        }),
+        state: SchedulerState::new(config),
         host,
         uid,
         armed_timer: None,

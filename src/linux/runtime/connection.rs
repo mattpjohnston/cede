@@ -757,6 +757,7 @@ pub(super) fn drive_job_commands(
                     continue;
                 };
                 match watch_running_job(
+                    state_dir,
                     job_id,
                     uuid,
                     connection_id,
@@ -848,6 +849,7 @@ pub(super) fn drive_job_commands(
                 return finish_job(
                     finished_outcome,
                     rejected_reason,
+                    health.max_waiting(),
                     announced_id,
                     last_saved_receipt.as_ref(),
                     last_error.as_deref(),
@@ -861,6 +863,7 @@ pub(super) fn drive_job_commands(
 fn finish_job(
     finished_outcome: Option<SchedOutcome>,
     rejected_reason: Option<&'static str>,
+    max_waiting: usize,
     announced_id: bool,
     last_saved_receipt: Option<&Receipt>,
     last_error: Option<&str>,
@@ -868,9 +871,13 @@ fn finish_job(
 ) -> Result<Option<u8>> {
     if let Some(reason) = rejected_reason {
         if reason == "queue full" {
+            if max_waiting == 0 {
+                anyhow::bail!(
+                    "The service cannot queue waiting requests under its open file descriptor limit. Nothing started."
+                );
+            }
             anyhow::bail!(
-                "The service already has {} requests waiting. Nothing started.",
-                cede::scheduler::MAX_WAITING
+                "The service already has {max_waiting} requests waiting. Nothing started."
             );
         }
         let message = match reason {
@@ -984,6 +991,7 @@ fn report_child_exit(
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn watch_running_job(
+    state_dir: &Path,
     job_id: JobId,
     uuid: Uuid,
     connection_id: ConnId,
@@ -1132,6 +1140,12 @@ pub(super) fn watch_running_job(
                 }
                 if disconnect && !exit_sent && ended.is_none() {
                     disconnect_signaled = true;
+                } else if !disconnect
+                    && !exit_sent
+                    && ended.is_none()
+                    && cancel_requested.load(Ordering::Acquire)
+                {
+                    crate::linux::record_owner_cancel(state_dir, uuid);
                 }
                 cgroup.send_sigterm(&cgroup.processes().unwrap_or_default());
                 if guard.is_some() && !exit_sent {

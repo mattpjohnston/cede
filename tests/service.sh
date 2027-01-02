@@ -2082,6 +2082,7 @@ rm -f td-crash.pid
   and .view.state == "unknown"
   and .view.confirmed_not_running == true
 ' >/dev/null
+test ! -e "cede/$id.cancel"
 "$bin" explain "$id" --json | jq -e '.state == "unknown" and .confirmed_not_running == true' >/dev/null
 "$bin" status --json | jq -e --arg id "$id" 'any(.workloads[]; .id == $id and .confirmed_not_running == true)' >/dev/null
 exp_gone=$("$bin" explain "$id")
@@ -2193,7 +2194,11 @@ wait_for has_outcome "$later_id" '{"kind":"exited","code":7}'
 wait_for has_outcome "$signal_id" '{"kind":"signaled","signal":9}'
 "$bin" cancel "$cancel_id" >/dev/null
 wait_for has_outcome "$cancel_id" '{"kind":"exited","code":3}'
-no_exit_files() { ! compgen -G 'cede/*.exit' >/dev/null; }
+"$bin" inspect "$cancel_id" --json | jq -e '
+  .outcome == {kind:"exited", code:3}
+  and .termination == {cause:"owner_cancel"}
+' >/dev/null
+no_exit_files() { ! compgen -G 'cede/*.exit' >/dev/null && ! compgen -G 'cede/*.cancel' >/dev/null; }
 wait_for no_exit_files
 wait "${exit_clients[@]}" || true
 # Linux ends a command on SIGIO, which few programs know.
@@ -2203,6 +2208,95 @@ test "$rc" = 157
 has_outcome "$(awk '/^cede: receipt / {print $3}' exit-io.err)" '{"kind":"signaled","signal":29}'
 kill_owner
 echo 'PASS: a job that outlives its service keeps its exit code or signal'
+
+# Service restart preserves owner_cancel across adoption (even when the restart
+# happens after cede cancel was accepted and before the command finishes), and
+# preserves job_limit OOM cause for adopted jobs that hit their own --limit-mib
+# either after restart or while no service is running.
+start
+# shellcheck disable=SC2016 # The job shell expands these.
+"$bin" run --service --need-mib 4 -- sh -c '
+  trap "touch \"$1/adopt-cancel-caught\"; while ! test -f \"$1/adopt-cancel-rel\"; do sleep .01; done; exit 0" TERM
+  touch "$1/adopt-cancel-ready"
+  while :; do sleep .05; done
+' _ "$state" 2>adopt-cancel.err &
+client=$!
+wait_for test -e adopt-cancel-ready
+wait_for grep -q '^cede: receipt ' adopt-cancel.err
+ac_id=$(awk '/^cede: receipt / {print $3}' adopt-cancel.err)
+"$bin" cancel "$ac_id" --json | jq -e '.state == "cancel_pending"' >/dev/null
+wait_for test -e adopt-cancel-caught
+test -e "cede/$ac_id.cancel"
+kill_owner
+wait "$client" 2>/dev/null || true
+client=''
+start
+touch adopt-cancel-rel
+wait_for adopted_released "$ac_id"
+ac_settled() { "$bin" inspect "$ac_id" --json | jq -e '.outcome == {kind:"exited", code:0}' >/dev/null; }
+wait_for ac_settled
+"$bin" inspect "$ac_id" --json | jq -e '
+  .outcome == {kind:"exited", code:0}
+  and .termination == {cause:"owner_cancel"}
+' >/dev/null
+test ! -e "cede/$ac_id.cancel"
+
+oom_py='import os, sys, time
+open(sys.argv[1], "w").close()
+while not os.path.exists(sys.argv[2]):
+    time.sleep(0.01)
+chunks = []
+while True:
+    b = bytearray(1 << 20)
+    b[0::4096] = b"x" * 256
+    chunks.append(b)
+'
+"$bin" run --service --need-mib 4 --limit-mib 32 -- python3 -S -c "$oom_py" "$state/adopt-oom-ready" "$state/adopt-oom-go" 2>adopt-oom.err &
+client=$!
+wait_for test -e adopt-oom-ready
+wait_for grep -q '^cede: receipt ' adopt-oom.err
+aoom_id=$(awk '/^cede: receipt / {print $3}' adopt-oom.err)
+kill_owner
+wait "$client" 2>/dev/null || true
+client=''
+start
+touch adopt-oom-go
+wait_for adopted_released "$aoom_id"
+aoom_settled() { "$bin" inspect "$aoom_id" --json | jq -e '.outcome == {kind:"signaled", signal:9}' >/dev/null; }
+wait_for aoom_settled
+"$bin" inspect "$aoom_id" --json | jq -e '
+  .outcome == {kind:"signaled", signal:9}
+  and .termination.cause == "job_limit"
+  and .termination.limit_bytes == 33554432
+  and (.termination.limit_cgroup | endswith(".scope"))
+' >/dev/null
+
+"$bin" run --service --need-mib 4 --limit-mib 32 -- python3 -S -c "$oom_py" "$state/adopt-oom-down-ready" "$state/adopt-oom-down-go" 2>adopt-oom-down.err &
+client=$!
+wait_for test -e adopt-oom-down-ready
+wait_for grep -q '^cede: receipt ' adopt-oom-down.err
+aoom_down_id=$(awk '/^cede: receipt / {print $3}' adopt-oom-down.err)
+kill_owner
+wait "$client" 2>/dev/null || true
+client=''
+touch adopt-oom-down-go
+wait_proc_gone "$(jq -r '.process.pid' "cede/$aoom_down_id.json")"
+"$bin" inspect "$aoom_down_id" --json | jq -e '
+  .outcome == {kind:"signaled", signal:9}
+  and .termination.cause == "job_limit"
+  and .termination.limit_bytes == 33554432
+  and (.termination.limit_cgroup | endswith(".scope"))
+' >/dev/null
+start
+jq -e '
+  .outcome == {kind:"signaled", signal:9}
+  and .termination.cause == "job_limit"
+  and .termination.limit_bytes == 33554432
+  and (.termination.limit_cgroup | endswith(".scope"))
+' "cede/$aoom_down_id.json" >/dev/null
+kill_owner
+rm -f "cede/$ac_id.json" "cede/$aoom_id.json" "cede/$aoom_down_id.json"
+echo 'PASS: service restart preserved owner_cancel and job_limit OOM cause for adopted jobs'
 
 # cede wait ends with the job's own exit code. Neither the end of the wait nor the
 # end of the service touches the job.
@@ -2997,6 +3091,60 @@ for pcmd in pause resume; do
 done
 rm -f "$state/cede/owner.sock"
 echo 'PASS: pause and resume worked across direct runs, children, dual holds, crash restart, and unreadable file'
+
+# Service raises soft RLIMIT_NOFILE for its default concurrency bounds, caps
+# bounds cleanly when hard RLIMIT_NOFILE is tighter, and exits 78 below minimum.
+: >owner.log
+(cd / && ulimit -Sn 200 && exec "$bin" serve) >owner.log 2>&1 &
+owner=$!
+wait_for grep -q 'ready' owner.log
+svc_nofile=$(awk '/^Max open files/ {print $4}' "/proc/$owner/limits")
+test "$svc_nofile" -ge 1888
+"$bin" status --json | jq -e '.max_running == 16' >/dev/null
+nofile_pids=()
+for i in $(seq 1 16); do
+  # shellcheck disable=SC2016
+  "$bin" run --service --need-mib 1 -- sh -c 'touch "$1/nofile-r-$2"; while ! test -f "$1/nofile-release"; do sleep .01; done' _ "$state" "$i" 2>"nofile-r-$i.err" &
+  nofile_pids+=("$!")
+  four_pids+=("$!")
+done
+for i in $(seq 1 16); do
+  wait_for test -e "nofile-r-$i"
+done
+for i in $(seq 1 8); do
+  "$bin" run --service --need-mib 1 --wait 30s -- true 2>"nofile-w-$i.err" &
+  nofile_pids+=("$!")
+  four_pids+=("$!")
+done
+nofile_queued_all() {
+  "$bin" status --json | jq -e '.running_jobs == 16 and ([.workloads[] | select(.state == "queued")] | length) == 8' >/dev/null
+}
+wait_for nofile_queued_all
+touch nofile-release
+for p in "${nofile_pids[@]}"; do
+  wait "$p"
+done
+four_pids=()
+nofile_idle() {
+  "$bin" status --json | jq -e '.running_jobs == 0 and .total_reserved_bytes == 0 and all(.workloads[]; .state == "unknown")' >/dev/null
+}
+wait_for nofile_idle
+kill_owner
+
+: >owner.log
+(cd / && ulimit -Sn 256 && ulimit -Hn 256 && exec "$bin" serve) >owner.log 2>&1 &
+owner=$!
+wait_for grep -q 'ready' owner.log
+grep -F 'Open file descriptor limit (256)' owner.log >/dev/null
+"$bin" status --json | jq -e '.max_running >= 1 and .max_running < 16' >/dev/null
+"$bin" run --service --need-mib 1 -- true 2>nofile-cap.err
+kill_owner
+
+rc=0
+(cd / && ulimit -Sn 64 && ulimit -Hn 64 && exec "$bin" serve) >nofile-low.log 2>&1 || rc=$?
+test "$rc" = 78
+grep -F 'open file descriptor limit (64)' nofile-low.log >/dev/null
+echo 'PASS: service raised soft RLIMIT_NOFILE, capped bounds when hard limit was tight, and exited 78 below minimum'
 
 # Permanent config refusals exit 78; NOTIFY_SOCKET sends READY=1 and STOPPING=1;
 # SIGTERM exits 0 and SIGINT keeps default signal termination.

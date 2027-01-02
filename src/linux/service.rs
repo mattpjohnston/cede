@@ -27,7 +27,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use cede::{
     MAX_WAIT_MS, constant_time_eq, is_same_or_descendant,
-    scheduler::{MAX_NESTED_EXTRA, MAX_WAITING},
+    scheduler::{MAX_NESTED_EXTRA, MAX_WAITING, SchedulerConfig},
 };
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use rustix::{
@@ -39,7 +39,7 @@ use rustix::{
         SocketFlags, SocketType,
         sockopt::{Timeout, set_socket_timeout},
     },
-    process::{Flock, FlockType, Uid, fcntl_getlk, getuid},
+    process::{Flock, FlockType, Resource, Rlimit, Uid, fcntl_getlk, getrlimit, getuid, setrlimit},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -86,11 +86,160 @@ const UNSUPPORTED_VERSION_PREFIX: &str = "The service request version is unsuppo
 const CONTROL_SLOTS: usize = 8;
 const EXTRA_RUN_HANDLERS: usize = 8;
 const EXIT_CONFIG: u8 = 78;
-const fn max_run_handlers(max_running: usize) -> usize {
-    max_running + MAX_NESTED_EXTRA + MAX_WAITING + EXTRA_RUN_HANDLERS
+/// Peak open file descriptors per active running job (connection, eventfd, pidfd,
+/// pinned cgroup files, plus transient scope-setup descriptors).
+const FDS_PER_RUNNING_JOB: usize = 24;
+/// Peak open file descriptors per queued or in-flight run request (connection,
+/// working directory pin, three stdio descriptors, environment memfd, eventfd).
+const FDS_PER_WAITING_JOB: usize = 8;
+const FDS_PER_CONTROL_HANDLER: usize = 4;
+const BASE_SERVICE_FDS: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ServiceLimits {
+    max_running: usize,
+    max_nested_extra: usize,
+    max_waiting: usize,
+    extra_run_handlers: usize,
+    capped_by_nofile: bool,
 }
-const fn max_handlers(max_running: usize) -> usize {
-    max_run_handlers(max_running) + CONTROL_SLOTS
+
+impl ServiceLimits {
+    const fn full(max_running: usize) -> Self {
+        Self {
+            max_running,
+            max_nested_extra: MAX_NESTED_EXTRA,
+            max_waiting: MAX_WAITING,
+            extra_run_handlers: EXTRA_RUN_HANDLERS,
+            capped_by_nofile: false,
+        }
+    }
+
+    const fn max_run_handlers(self) -> usize {
+        self.max_running + self.max_nested_extra + self.max_waiting + self.extra_run_handlers
+    }
+
+    const fn max_handlers(self) -> usize {
+        self.max_run_handlers() + CONTROL_SLOTS
+    }
+
+    const fn fd_budget(self) -> u64 {
+        let running = (self.max_running + self.max_nested_extra) * FDS_PER_RUNNING_JOB;
+        let waiting = (self.max_waiting + self.extra_run_handlers) * FDS_PER_WAITING_JOB;
+        let control = CONTROL_SLOTS * FDS_PER_CONTROL_HANDLER;
+        (BASE_SERVICE_FDS + running + waiting + control) as u64
+    }
+
+    fn scheduler_config(self) -> SchedulerConfig {
+        SchedulerConfig {
+            max_running: self.max_running,
+            max_nested_extra: self.max_nested_extra,
+            max_waiting: self.max_waiting,
+            ..SchedulerConfig::default()
+        }
+    }
+}
+
+/// Fit concurrency bounds within the open file descriptor limit so the service
+/// never exhausts descriptors before reaching its advertised limits. Returns
+/// the minimum required descriptors when even one job cannot fit safely.
+fn limits_for_nofile(
+    requested_max_running: usize,
+    nofile: Option<u64>,
+) -> std::result::Result<ServiceLimits, u64> {
+    let full = ServiceLimits::full(requested_max_running);
+    let Some(limit) = nofile else {
+        return Ok(full);
+    };
+    if limit >= full.fd_budget() {
+        return Ok(full);
+    }
+    let fixed = (BASE_SERVICE_FDS + CONTROL_SLOTS * FDS_PER_CONTROL_HANDLER) as u64;
+    let min_needed = fixed + (FDS_PER_RUNNING_JOB + FDS_PER_WAITING_JOB) as u64;
+    if limit < min_needed {
+        return Err(min_needed);
+    }
+    let avail = usize::try_from(limit - fixed).unwrap_or(usize::MAX);
+    let mut max_running = 1;
+    let mut extra_run_handlers = 1;
+    let mut max_waiting = 0;
+    let mut max_nested_extra = 0;
+    let mut rem = avail - FDS_PER_RUNNING_JOB - FDS_PER_WAITING_JOB;
+
+    let add_run = (requested_max_running - max_running).min((rem / 2) / FDS_PER_RUNNING_JOB);
+    max_running += add_run;
+    rem -= add_run * FDS_PER_RUNNING_JOB;
+
+    let add_wait = (MAX_WAITING - max_waiting).min(((rem * 2) / 3) / FDS_PER_WAITING_JOB);
+    max_waiting += add_wait;
+    rem -= add_wait * FDS_PER_WAITING_JOB;
+
+    let add_nested = (MAX_NESTED_EXTRA - max_nested_extra).min(rem / FDS_PER_RUNNING_JOB);
+    max_nested_extra += add_nested;
+    rem -= add_nested * FDS_PER_RUNNING_JOB;
+
+    let add_extra = (EXTRA_RUN_HANDLERS - extra_run_handlers).min(rem / FDS_PER_WAITING_JOB);
+    extra_run_handlers += add_extra;
+    rem -= add_extra * FDS_PER_WAITING_JOB;
+
+    let more_run = (requested_max_running - max_running).min(rem / FDS_PER_RUNNING_JOB);
+    max_running += more_run;
+    rem -= more_run * FDS_PER_RUNNING_JOB;
+
+    let more_wait = (MAX_WAITING - max_waiting).min(rem / FDS_PER_WAITING_JOB);
+    max_waiting += more_wait;
+    rem -= more_wait * FDS_PER_WAITING_JOB;
+
+    let more_nested = (MAX_NESTED_EXTRA - max_nested_extra).min(rem / FDS_PER_RUNNING_JOB);
+    max_nested_extra += more_nested;
+
+    Ok(ServiceLimits {
+        max_running,
+        max_nested_extra,
+        max_waiting,
+        extra_run_handlers,
+        capped_by_nofile: true,
+    })
+}
+
+fn configure_nofile_limits(
+    requested_max_running: usize,
+) -> std::result::Result<ServiceLimits, ServeError> {
+    let needed = ServiceLimits::full(requested_max_running).fd_budget();
+    let mut rlimit = getrlimit(Resource::Nofile);
+    if let Some(soft) = rlimit.current
+        && soft < needed
+    {
+        let target = rlimit.maximum.map_or(needed, |hard| needed.min(hard));
+        if target > soft
+            && setrlimit(
+                Resource::Nofile,
+                Rlimit {
+                    current: Some(target),
+                    maximum: rlimit.maximum,
+                },
+            )
+            .is_ok()
+        {
+            rlimit = getrlimit(Resource::Nofile);
+        }
+    }
+    let limits = limits_for_nofile(requested_max_running, rlimit.current).map_err(|min| {
+        ServeError::Permanent(anyhow::anyhow!(
+            "The open file descriptor limit ({}) is too low to run the service. Raise LimitNOFILE or ulimit -n to at least {min}.",
+            rlimit.current.unwrap_or(0),
+        ))
+    })?;
+    if limits.capped_by_nofile {
+        crate::stderr::write_line(format_args!(
+            "cede: Open file descriptor limit ({}) is below {needed}, so concurrency is capped at {} running, {} nested, and {} waiting jobs. Raise LimitNOFILE or ulimit -n for full limits.",
+            rlimit.current.unwrap_or(0),
+            limits.max_running,
+            limits.max_nested_extra,
+            limits.max_waiting,
+        ));
+    }
+    Ok(limits)
 }
 
 #[derive(Debug)]
@@ -1668,7 +1817,7 @@ fn check_recovery_in_root(
             bad.error
         );
     }
-    let (mut adopted, mut settled) = (Vec::new(), Vec::new());
+    let (mut adopted, mut settled, mut stale_cancels) = (Vec::new(), Vec::new(), Vec::new());
     for (_, path, id) in listing.files {
         let refusal = |reason: &str| {
             anyhow::anyhow!("Receipt file {} {reason} {RECOVERY_HINT}", path.display())
@@ -1708,6 +1857,8 @@ fn check_recovery_in_root(
                 // The job ended while no service was there to collect its exit.
                 if settle_from_recorded_exit(state, &mut saved) {
                     settled.push(saved);
+                } else {
+                    stale_cancels.push(saved.id);
                 }
             }
             Err(error) => {
@@ -1725,6 +1876,9 @@ fn check_recovery_in_root(
                 receipt.id
             ));
         }
+    }
+    for id in stale_cancels {
+        let _ = fs::remove_file(super::job_exit::cancel_path(state, id));
     }
     Ok(adopted)
 }
@@ -1890,7 +2044,7 @@ fn claim_locks(state: &Path) -> std::result::Result<(File, File), ServeError> {
 
 fn bind_service_socket(
     path: &Path,
-    max_running: usize,
+    max_handlers: usize,
 ) -> std::result::Result<OwnedFd, ServeError> {
     if let Ok(meta) = path.symlink_metadata() {
         if !meta.file_type().is_socket() {
@@ -1907,8 +2061,7 @@ fn bind_service_socket(
     })?;
     let listener = listener_socket().map_err(ServeError::Transient)?;
     net::bind(&listener, &addr).map_err(|e| ServeError::Transient(e.into()))?;
-    let backlog =
-        i32::try_from(max_handlers(max_running)).map_err(|e| ServeError::Transient(e.into()))?;
+    let backlog = i32::try_from(max_handlers).map_err(|e| ServeError::Transient(e.into()))?;
     net::listen(&listener, backlog).map_err(|e| ServeError::Transient(e.into()))?;
     Ok(listener)
 }
@@ -1959,6 +2112,7 @@ fn serve_inner(
     max_running: usize,
     max_memory: Option<NonZeroU64>,
 ) -> std::result::Result<u8, ServeError> {
+    let limits = configure_nofile_limits(max_running)?;
     let term = SigTermGuard::install().map_err(ServeError::Transient)?;
     let state_dev = prepare(state).map_err(classify_io_error)?;
     let (_owner, slot) = claim_locks(state)?;
@@ -1972,14 +2126,14 @@ fn serve_inner(
         .map_err(ServeError::Transient)?;
     let token = write_owner_token(state).map_err(ServeError::Transient)?;
     let sock_path = state.join(SOCKET);
-    let listener = bind_service_socket(&sock_path, max_running)?;
+    let listener = bind_service_socket(&sock_path, limits.max_handlers())?;
     let runtime = Runtime::start(
         state,
         state_dev,
         Some(Arc::new(work_group)),
         adopted,
         initial_slot,
-        max_running,
+        limits.scheduler_config(),
     )
     .map_err(ServeError::Transient)?;
     let service = Arc::new(ServiceState {
@@ -1987,21 +2141,31 @@ fn serve_inner(
         token,
         runtime,
         active_runs: AtomicUsize::new(0),
-        max_run_handlers: max_run_handlers(max_running),
+        max_run_handlers: limits.max_run_handlers(),
     });
     if term.triggered() {
         return stop_service(listener, &sock_path, &service);
     }
     notify_systemd("READY=1");
     crate::stderr::write_line(format_args!("cede: service ready"));
+    accept_loop(listener, &sock_path, &term, &service, limits.max_handlers())
+}
+
+fn accept_loop(
+    listener: OwnedFd,
+    sock_path: &Path,
+    term: &SigTermGuard,
+    service: &Arc<ServiceState>,
+    max_handlers: usize,
+) -> std::result::Result<u8, ServeError> {
     loop {
         if term.triggered() {
-            return stop_service(listener, &sock_path, &service);
+            return stop_service(listener, sock_path, service);
         }
         if let Some(error) = service.runtime.fatal_error() {
             notify_systemd("STOPPING=1");
             drop(listener);
-            wait_for_handlers(&service, Duration::from_secs(2));
+            wait_for_handlers(service, Duration::from_secs(2));
             return Err(ServeError::Transient(anyhow::anyhow!("{error}")));
         }
         let mut poll_fds = [
@@ -2037,7 +2201,7 @@ fn serve_inner(
             }
         };
         // Bound concurrent active commands, control requests and admission checks.
-        if Arc::strong_count(&service) > max_handlers(max_running) {
+        if Arc::strong_count(service) > max_handlers {
             reject(
                 &connection,
                 format!("cede: {CANNOT_ACCEPT} Nothing started.").as_bytes(),
@@ -2046,7 +2210,7 @@ fn serve_inner(
         }
         let connection = Arc::new(connection);
         let handler_connection = Arc::clone(&connection);
-        let service = Arc::clone(&service);
+        let service = Arc::clone(service);
         if let Err(error) = thread::Builder::new().spawn(move || {
             handle(&handler_connection, &service);
             drop(service);
@@ -2065,7 +2229,9 @@ fn serve_inner(
 
 fn wait_for_handlers(service: &Arc<ServiceState>, timeout: Duration) {
     let deadline = Instant::now() + timeout;
-    while Arc::strong_count(service) > 1 && Instant::now() < deadline {
+    while (Arc::strong_count(service) > 1 || service.runtime.active_settles() > 0)
+        && Instant::now() < deadline
+    {
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -2073,6 +2239,62 @@ fn wait_for_handlers(service: &Arc<ServiceState>, timeout: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nofile_budget_covers_advertised_limits_and_scales_cleanly_when_capped() {
+        let default_needed = ServiceLimits::full(cede::scheduler::DEFAULT_MAX_RUNNING).fd_budget();
+        assert!(
+            default_needed > 1024,
+            "default 16 running + 32 nested + 64 waiting exceeds Linux's 1024 soft limit: {default_needed}"
+        );
+        let max_needed = ServiceLimits::full(64).fd_budget();
+        assert!(max_needed > default_needed);
+
+        // Unlimited or sufficient nofile grants full requested limits without capping.
+        assert_eq!(
+            limits_for_nofile(16, None).unwrap(),
+            ServiceLimits::full(16)
+        );
+        assert_eq!(
+            limits_for_nofile(16, Some(default_needed)).unwrap(),
+            ServiceLimits::full(16)
+        );
+        assert_eq!(
+            limits_for_nofile(64, Some(max_needed)).unwrap(),
+            ServiceLimits::full(64)
+        );
+
+        // Impossibly low limits are rejected with the minimum viable descriptor count.
+        let min_err = limits_for_nofile(16, Some(64)).unwrap_err();
+        assert!(limits_for_nofile(16, Some(min_err - 1)).is_err());
+        let at_min = limits_for_nofile(16, Some(min_err)).unwrap();
+        assert_eq!(at_min.max_running, 1);
+        assert_eq!(at_min.extra_run_handlers, 1);
+        assert!(at_min.capped_by_nofile);
+        assert!(at_min.fd_budget() <= min_err);
+
+        // Every capped limit across all valid --max-running values stays within nofile.
+        for requested in [1, 4, 16, 32, 64] {
+            for limit in (min_err..=max_needed).step_by(37) {
+                let eff = limits_for_nofile(requested, Some(limit)).unwrap();
+                assert!(
+                    eff.fd_budget() <= limit,
+                    "requested={requested} limit={limit} budget={}",
+                    eff.fd_budget()
+                );
+                assert!(eff.max_running >= 1 && eff.max_running <= requested);
+                assert!(eff.max_nested_extra <= MAX_NESTED_EXTRA);
+                assert!(eff.max_waiting <= MAX_WAITING);
+                assert!(
+                    eff.extra_run_handlers >= 1 && eff.extra_run_handlers <= EXTRA_RUN_HANDLERS
+                );
+                assert_eq!(
+                    eff.capped_by_nofile,
+                    limit < ServiceLimits::full(requested).fd_budget()
+                );
+            }
+        }
+    }
 
     #[test]
     fn notify_socket_sends_pathname_and_abstract_datagrams() {

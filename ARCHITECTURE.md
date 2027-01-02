@@ -335,7 +335,13 @@ hours. Requests waiting for memory follow the ancestor rule above. The socket
 accept loop reserves 8 connection slots for control queries and cancellation
 above the run-handler cap
 (`max_running + 32 nested + 64 waiting + 8 margin`). Idle connections up to the
-combined handler cap still reach the socket limit. Each launch request sends the
+combined handler cap still reach the socket limit. At startup, `cede serve`
+raises its soft `RLIMIT_NOFILE` up to the hard limit so it holds the open file
+descriptor budget for those bounds (1,888 descriptors at the default 16 running
+places, up to 3,040 at 64). If the hard limit is lower, Cede reduces the
+running, nested, and waiting bounds to fit the open file descriptor limit and
+warns on stderr. If the limit is below 192 descriptors, `cede serve` refuses to
+start with exit code `78`. Each launch request sends the
 working directory, the client's cgroup and start time, the arguments and four
 file descriptors in one packet of at most 64 KiB. The environment can be up to 4
 MiB. Read-only `status` and `inspect` queries require the same user ID so a user
@@ -427,11 +433,15 @@ adopted jobs can still run up to the nested cap. `status`, `inspect`, `explain`,
 and `cancel` mark adopted jobs with `adopted: true` in JSON.
 Unfiltered `cancel` runs one `SIGTERM` round, grace period, and `cgroup.kill`,
 PID and start-time filters are refused, and requests from inside the scope run
-as its children. If the scope is empty or gone with cgroupfs mounted, Cede holds
-nothing and starts. Cede never replays a command. When an adopted job's scope
-empties, Cede saves its peak memory and the exit that the job's parent process recorded. If the job ended
-before the restart, the service saves that exit at startup. If there is no such
-record, the outcome stays `uncollected`. `status`, `inspect` and `explain` then
+as its children. Cede records an accepted `cede cancel` in `<id>.cancel` until
+the final receipt is saved, so a restart does not lose `owner_cancel`. If the
+scope is empty or gone with cgroupfs mounted, Cede holds nothing and starts.
+Cede never replays a command. When an adopted job's scope empties, Cede saves
+its peak memory, the exit that the job's parent process recorded, and any
+memory-limit kill shown by the scope's `memory.events` counters or recorded in
+`<id>.exit`. If the job ended before the restart, the service saves that exit
+and termination cause at startup. If there is no such record, the outcome stays
+`uncollected`. `status`, `inspect` and `explain` then
 report `confirmed_not_running: true` and say that the exit status was lost. While
 no service runs, they show a recorded exit without changing any file. Direct
 runs keep the unknown outcome text. If
@@ -799,11 +809,14 @@ thaw write succeeds.
 - Stop: the guard stops a job only while memory is short in this sense. With memory to
   spare, a stall is a reason to pause jobs, but not to lose the work of one. When memory
   is short and the 1 s stall reading stays at 20% or more for 3 s after every job is
-  paused, the guard picks the newest eligible paused job holding at least 64 MiB. Jobs that
+  paused, the guard picks the newest eligible paused job holding at least 64 MiB. When
+  memory is short and free swap is at or below one fifth of total swap after every job
+  is paused, pausing freed nothing, so the guard keeps that 3 s stop timer running even
+  if the stall reading drops and does not resume paused jobs into the same shortage. Jobs that
   hold a tenth of the RAM of all such jobs come first, because stopping a job whose memory
   is in swap frees little. It writes `cgroup.kill` first and sends `stopped <id>`
   only if that write succeeds, repeating every 3 s while the 1 s reading stays at 20% or
-  more. It never stops a job that was not paused first, never stops a parent job before its
+  more, or while memory stays short with swap at that floor. It never stops a job that was not paused first, never stops a parent job before its
   tracked children, and never stops an adopted job with unknown parentage. Order of `add` sets age.
 - Virtual machines: a job started with `--vm` has its turn when the stall that pauses
   jobs is still there 3 s after the last other step, and the guard has no other job to
@@ -829,14 +842,19 @@ thaw write succeeds.
   can lengthen either recovery bound.
   A calm tick also honors that elapsed below-20% timer so brief blips above 5%
   cannot delay a due thaw.
-- Which job resumes next: the first paused one in line if no other job works. Otherwise it
-  is the first one that fits. Its memory in swap and that of all jobs that work must fit into
-  `MemAvailable` minus half of the reserve, because all of it could come back to RAM. What a
+- Which job resumes next: the first paused one in line when memory is above the reserve
+  and no other job works. Otherwise it is the first one that fits. Its memory in swap and
+  that of all jobs that work must fit into `MemAvailable` minus half of the reserve,
+  because all of it could come back to RAM. That check applies even when every job is
+  paused while memory is below the reserve, so a large job cannot resume straight back into
+  a memory shortage. What a
   job has read back does not count, although Linux often keeps a copy of it in swap. If
-  no paused job fits, they wait until a job ends, needs less, or is idle. So that they never
-  wait forever for a long job, one that was paused for 2 minutes moves to the front of the
-  line and resumes even if it does not fit. The next such turn comes 2 minutes later at the
-  earliest.
+  no paused job fits, they wait until a job ends, needs less, or is idle. While memory is
+  below the reserve and free swap is at or below one fifth of total swap with every non-VM
+  job paused, calm stalls do not resume paused jobs; the stop timer runs instead. So that
+  they never wait forever for a long job, one that was paused for 2 minutes moves to the
+  front of the line and resumes even if it does not fit, once swap is above that floor or
+  memory is above the reserve. The next such turn comes 2 minutes later at the earliest.
 - Memory of paused jobs: when `MemAvailable` is below the reserve, the service moves the
   memory of paused jobs to swap, the newest job first, until a quarter of RAM is available.
   Otherwise the jobs that run on would have to push that memory out themselves and stall

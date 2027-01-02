@@ -1971,7 +1971,7 @@ impl Receipt {
         Ok(())
     }
 
-    fn validate_termination(&self) -> Result<()> {
+    pub(crate) fn validate_termination(&self) -> Result<()> {
         let Some(ref termination) = self.termination else {
             return Ok(());
         };

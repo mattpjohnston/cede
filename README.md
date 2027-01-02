@@ -152,7 +152,8 @@ IDs.
   `XDG_STATE_HOME` and home directory, running `cede serve` outside Linux, bad
   state directory ownership or mode other than `0700`, a lock file that Cede may
   not open, another `cede serve` holding `owner.lock`, a non-socket at
-  `owner.sock`, and a socket path over the Linux Unix socket limit.
+  `owner.sock`, a socket path over the Linux Unix socket limit, and an open file
+  descriptor limit too low to run the service.
 - `124`: The `--timeout` of `cede wait` ran out before Cede saw the job end. Cede
   left the job alone. A command can also exit 124 itself, and stderr tells which
   happened.
@@ -241,7 +242,9 @@ waiting, Cede refuses another request that would wait with exit code 1 without
 starting anything. When the PC itself lacks memory, Cede also names what holds the
 most of it now, such as agent sessions, virtual machines or files in `/tmp`.
 `cede serve --max-running N` sets the running bound from 1 to
-64 (default 16); memory still decides first. Early deferral from a tightened
+64 (default 16); memory still decides first. At startup, `cede serve` raises its
+soft open file descriptor limit up to the hard limit to cover its running,
+nested, and waiting bounds, or caps those bounds if the hard limit is lower. Early deferral from a tightened
 limit records `wait.resolution: "deferred"` instead of `"expired"`. Once the
 service scheduler admits a job, Cede does not refuse it if free memory dips
 before launch, though it still checks the scope boundary and fixed limits. The
@@ -470,8 +473,10 @@ already lost their client connection.
 
 Each service job has a small Cede process that records how the command ended. If the
 service was gone at that moment, `cede inspect <id>` still shows the exit code or
-signal. If that process was killed too, for example with the whole job or by a power
-cut, Cede says that the result is lost. It never guesses.
+signal, along with `owner_cancel` after an accepted `cede cancel` and `job_limit`
+when the job hit its own memory limit. If that process was killed too, for example
+with the whole job or by a power cut, Cede says that the result is lost. It never
+guesses.
 
 If a job's scope is already empty or gone, `cede serve` holds nothing for it and starts. If `cede serve` cannot verify an
 uncollected or unreadable receipt, it exits `1` without changing any receipt.
@@ -490,9 +495,14 @@ starts until they resume and notifies waiting clients on stderr while keeping co
 stdout intact. If `MemAvailable` is below that reserve, or unreadable, and the 1 s stall
 stays at 20% or more for 3 s after every job except virtual machines is paused, it stops
 the newest eligible paused job holding at least 64 MiB (exit `137` with `guard.stopped`
-set to `true` in the receipt). Jobs that hold a tenth of the RAM of all such jobs come
-first. With more memory left, it stops nothing, and jobs stay paused until the stall ends. It resumes jobs in growing batches once pressure drops, the oldest first. While another
-job works, each one waits until the memory that it would bring back from swap fits. No job
+set to `true` in the receipt). When `MemAvailable` is below that reserve and free swap is
+at or below a fifth of total swap after every non-VM job is paused, the guard keeps that
+3 s stop timer running even if stalls drop instead of resuming jobs into the same
+shortage. Jobs that hold a tenth of the RAM of all such jobs come first. With more memory
+left, it stops nothing, and jobs stay paused until the stall ends. It resumes jobs in
+growing batches once pressure drops, the oldest first. While another job works, or while
+`MemAvailable` is below the reserve, each paused job waits until the memory that it would
+bring back from swap fits. No job
 waits for one that hardly uses the processor, like a development server. A job that was
 paused for 2 minutes goes first and resumes even if it does not fit, so a job that works
 for hours does not block the others. While memory is short, Cede moves the memory of

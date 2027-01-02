@@ -21,9 +21,10 @@ use crate::{
     receipt::{
         BindingLimit, Boundary, CURRENT_SCHEMA, GroupLimit, HoldRecord, MAX_RECEIPT_BYTES,
         MAX_RECEIPTS, MAX_STATUS_UNRESOLVED, Memory, NonRegularReceipt, Outcome, PAUSE_FILE,
-        PauseFile, PeakUsage, Reason, Receipt, Reserved, UnsupportedSchema, effective_limits,
-        now_unix_ms, pause_hold_record, read_pause_file, read_receipt_file_if_present,
-        receipt_files, receipt_path, scan_status_receipts, scan_unresolved_ids,
+        PauseFile, PeakUsage, Reason, Receipt, Reserved, Termination, TerminationCause,
+        UnsupportedSchema, effective_limits, now_unix_ms, pause_hold_record, read_pause_file,
+        read_receipt_file_if_present, receipt_files, receipt_path, scan_status_receipts,
+        scan_unresolved_ids,
     },
     view::{ActionPermission, DoctorReport, HostChecks, PauseReport, ServiceHealth, StatusReport},
 };
@@ -502,18 +503,85 @@ pub(super) fn try_acquire_shared_slot(state: &Path) -> Result<Option<File>> {
     }
 }
 
+/// Persist an owner-cancel marker without blocking on the receipt directory lock.
+/// Creating the marker before checking whether the receipt is still uncollected
+/// pairs with `save_locked` (which persists the final receipt before removing
+/// the marker) so `cede cancel` never stalls on a slow disk and no stale marker
+/// can outlive a finalized receipt.
+pub(super) fn record_owner_cancel(state: &Path, id: Uuid) {
+    job_exit::write_owner_cancel(state, id);
+    let keep = matches!(
+        read_receipt_file_if_present(&receipt_path(state, id), id),
+        Ok(Some(receipt)) if receipt.service && matches!(receipt.outcome, Outcome::Uncollected)
+    );
+    if !keep {
+        let _ = fs::remove_file(job_exit::cancel_path(state, id));
+    }
+}
+
+fn apply_termination_if_valid(
+    receipt: &mut Receipt,
+    mem_termination: Option<Termination>,
+    owner_cancelled: bool,
+) {
+    if let Some(term) = mem_termination {
+        receipt.termination = Some(term);
+        if receipt.validate_termination().is_ok() {
+            return;
+        }
+        receipt.termination = None;
+    }
+    if owner_cancelled {
+        receipt.termination = Some(Termination::new(TerminationCause::OwnerCancel));
+    }
+}
+
 /// Finish the receipt of a job that outlived its service, once its scope is empty.
 /// Everything else stays as the last writer left it. A receipt that is gone stays
 /// gone.
-fn settle_adopted(state: &Path, id: Uuid, peak: Option<PeakUsage>) -> Result<()> {
+fn settle_adopted(
+    state: &Path,
+    id: Uuid,
+    cgroup_watch: Option<(&cgroup::JobCgroup, &mut cgroup::MemoryWatch)>,
+    peak: Option<PeakUsage>,
+    owner_cancelled: bool,
+) -> Result<()> {
+    // Read the exit file and classify any cgroup/journal OOM kill before
+    // locking the state directory so a slow journal query never stalls saves.
+    let recorded = job_exit::read_exit(state, id);
+    let mem_termination = recorded.as_ref().and_then(|rec| {
+        cgroup_watch
+            .and_then(|(cg, watch)| cg.classify_memory_termination(watch, &rec.outcome))
+            .or_else(|| rec.termination.clone())
+    });
+    let pre_cancelled = owner_cancelled || job_exit::has_owner_cancel(state, id);
+
     let directory = File::open(state)?;
     directory.lock()?;
     let Some(mut receipt) = read_receipt_file_if_present(&receipt_path(state, id), id)? else {
         return Ok(());
     };
-    let settled = settle_from_recorded_exit(state, &mut receipt);
-    if peak.is_none() && !settled {
-        return Ok(());
+    let settled = if receipt.service && matches!(receipt.outcome, Outcome::Uncollected) {
+        if let Some(rec) = recorded {
+            receipt.outcome = rec.outcome;
+            receipt.process = None;
+            receipt.recorded_at_unix_ms = rec.ended_at_unix_ms.max(receipt.sampled_at_unix_ms);
+            let cancelled = pre_cancelled || job_exit::has_owner_cancel(state, id);
+            apply_termination_if_valid(&mut receipt, mem_termination, cancelled);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !settled {
+        // The scope is empty and no recorded exit exists, so this job's result
+        // is permanently uncollected and any cancel marker can be removed.
+        let _ = fs::remove_file(job_exit::cancel_path(state, id));
+        if peak.is_none() {
+            return Ok(());
+        }
     }
     receipt.peak = peak.or(receipt.peak);
     save_locked(&directory, state, &receipt)
@@ -525,12 +593,14 @@ fn settle_from_recorded_exit(state: &Path, receipt: &mut Receipt) -> bool {
     if !receipt.service || !matches!(receipt.outcome, Outcome::Uncollected) {
         return false;
     }
-    let Some((outcome, ended_at_unix_ms)) = job_exit::read_exit(state, receipt.id) else {
+    let Some(rec) = job_exit::read_exit(state, receipt.id) else {
         return false;
     };
-    receipt.outcome = outcome;
+    receipt.outcome = rec.outcome;
     receipt.process = None;
-    receipt.recorded_at_unix_ms = ended_at_unix_ms.max(receipt.sampled_at_unix_ms);
+    receipt.recorded_at_unix_ms = rec.ended_at_unix_ms.max(receipt.sampled_at_unix_ms);
+    let cancelled = job_exit::has_owner_cancel(state, receipt.id);
+    apply_termination_if_valid(receipt, rec.termination, cancelled);
     true
 }
 
@@ -604,6 +674,7 @@ fn save_locked(directory: &File, state: &Path, receipt: &Receipt) -> Result<()> 
                 Ok(Some(old)) if !matches!(old.outcome, Outcome::Uncollected) => {
                     fs::remove_file(path)?;
                     let _ = fs::remove_file(output_path(state, id));
+                    let _ = fs::remove_file(job_exit::cancel_path(state, id));
                     remaining -= 1;
                 }
                 Ok(Some(_)) => {}
@@ -656,6 +727,7 @@ fn save_locked(directory: &File, state: &Path, receipt: &Receipt) -> Result<()> 
     if receipt.service && !matches!(receipt.outcome, Outcome::Uncollected) {
         // The receipt has the result now.
         let _ = fs::remove_file(job_exit::exit_path(state, receipt.id));
+        let _ = fs::remove_file(job_exit::cancel_path(state, receipt.id));
     }
     Ok(())
 }
@@ -1311,18 +1383,175 @@ mod tests {
             own_bytes: None,
         };
         // Only a job in its own scope can have a peak.
-        assert!(settle_adopted(state.path(), id, Some(peak)).is_err());
+        assert!(settle_adopted(state.path(), id, None, Some(peak), false).is_err());
         receipt.service = true;
         save(state.path(), &receipt).unwrap();
-        settle_adopted(state.path(), id, Some(peak)).unwrap();
+        settle_adopted(state.path(), id, None, Some(peak), false).unwrap();
         let saved = read_receipt_file_if_present(&receipt_path(state.path(), id), id);
         let saved = saved.unwrap().unwrap();
         assert_eq!(saved.outcome, Outcome::Exited { code: 3 });
         assert_eq!(saved.peak.unwrap().memory_bytes, 7);
         // A receipt that is gone stays gone.
         let gone = Uuid::new_v4();
-        settle_adopted(state.path(), gone, Some(peak)).unwrap();
+        settle_adopted(state.path(), gone, None, Some(peak), false).unwrap();
         assert!(!receipt_path(state.path(), gone).exists());
+    }
+
+    fn adopted_test_receipt(id: Uuid, scope: &str, limit: Option<u64>) -> Receipt {
+        let boundary = match limit {
+            Some(bytes) => {
+                Boundary::created_scope(scope.to_owned(), NonZeroU64::new(bytes).unwrap())
+            }
+            None => Boundary::inherited(scope.to_owned(), false),
+        };
+        serde_json::from_value(serde_json::json!({
+            "schema": 3, "id": id, "host": "test", "uid": 1000,
+            "sampled_at_unix_ms": 1, "recorded_at_unix_ms": 2, "requested_bytes": 1,
+            "memory": {
+                "available_bytes": 100, "reserve_bytes": 10, "ceiling_bytes": 64,
+                "cgroup_free_bytes": 64, "headroom_bytes": 64,
+                "limits": [{"path": "/s.slice", "max_bytes": 64, "current_bytes": 0}]
+            },
+            "boundary": boundary,
+            "outcome": {"kind": "uncollected"},
+            "service": true
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn settle_adopted_restores_owner_cancel_and_cleans_marker() {
+        let state = tempfile::tempdir().unwrap();
+        let cancel_id = Uuid::new_v4();
+        let cancel_scope = format!("/s.slice/cede-{cancel_id}.scope");
+        save(
+            state.path(),
+            &adopted_test_receipt(cancel_id, &cancel_scope, None),
+        )
+        .unwrap();
+        record_owner_cancel(state.path(), cancel_id);
+        assert!(job_exit::has_owner_cancel(state.path(), cancel_id));
+        fs::write(
+            job_exit::exit_path(state.path(), cancel_id),
+            r#"{"kind":"signaled","signal":15}"#,
+        )
+        .unwrap();
+        settle_adopted(state.path(), cancel_id, None, None, false).unwrap();
+        let settled =
+            read_receipt_file_if_present(&receipt_path(state.path(), cancel_id), cancel_id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(settled.outcome, Outcome::Signaled { signal: 15 });
+        assert_eq!(
+            settled.termination,
+            Some(Termination::new(TerminationCause::OwnerCancel))
+        );
+        assert!(!job_exit::cancel_path(state.path(), cancel_id).exists());
+        // Recording cancel on an already-final receipt must not leave a stale marker.
+        record_owner_cancel(state.path(), cancel_id);
+        assert!(!job_exit::cancel_path(state.path(), cancel_id).exists());
+    }
+
+    #[test]
+    fn settle_adopted_restores_own_limit_oom_cause_and_validates_recorded_exit() {
+        let state = tempfile::tempdir().unwrap();
+        let cg_root = tempfile::tempdir().unwrap();
+        let oom_id = Uuid::new_v4();
+        let oom_scope = format!("/s.slice/cede-{oom_id}.scope");
+        save(
+            state.path(),
+            &adopted_test_receipt(oom_id, &oom_scope, Some(33_554_432)),
+        )
+        .unwrap();
+        let leaf = cg_root.path().join(oom_scope.trim_start_matches('/'));
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(
+            cg_root.path().join("s.slice/memory.events.local"),
+            "oom 0\noom_kill 0\n",
+        )
+        .unwrap();
+        for (name, value) in [
+            ("cgroup.events", "populated 1\n"),
+            ("cgroup.kill", ""),
+            ("cgroup.procs", ""),
+            ("memory.events", "oom 0\noom_kill 0\n"),
+            ("memory.events.local", "oom 0\noom_kill 0\n"),
+            ("memory.max", "33554432\n"),
+        ] {
+            fs::write(leaf.join(name), value).unwrap();
+        }
+        let cg = cgroup::JobCgroup::open_adopted_at(cg_root.path(), &oom_scope).unwrap();
+        let mut watch = cgroup::MemoryWatch::new(&cg);
+        fs::write(leaf.join("memory.events"), "oom 1\noom_kill 1\n").unwrap();
+        fs::write(leaf.join("memory.events.local"), "oom 1\noom_kill 1\n").unwrap();
+        fs::write(
+            job_exit::exit_path(state.path(), oom_id),
+            r#"{"kind":"signaled","signal":9}"#,
+        )
+        .unwrap();
+        // Memory kill takes precedence over owner cancel.
+        settle_adopted(state.path(), oom_id, Some((&cg, &mut watch)), None, true).unwrap();
+        let settled_oom = read_receipt_file_if_present(&receipt_path(state.path(), oom_id), oom_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled_oom.outcome, Outcome::Signaled { signal: 9 });
+        assert_eq!(
+            settled_oom.termination,
+            Some(Termination::limit(
+                TerminationCause::JobLimit,
+                Some(oom_scope),
+                Some(33_554_432),
+            ))
+        );
+
+        // Recorded OOM cause in .exit is restored when scope vanished before restart,
+        // and an invalid termination in .exit is safely ignored.
+        let vanished_id = Uuid::new_v4();
+        let vanished_scope = format!("/s.slice/cede-{vanished_id}.scope");
+        let mut vanished = adopted_test_receipt(vanished_id, &vanished_scope, Some(16_777_216));
+        fs::write(
+            job_exit::exit_path(state.path(), vanished_id),
+            serde_json::json!({
+                "kind": "signaled",
+                "signal": 9,
+                "termination": {
+                    "cause": "job_limit",
+                    "limit_cgroup": vanished_scope,
+                    "limit_bytes": 16_777_216
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(settle_from_recorded_exit(state.path(), &mut vanished));
+        assert_eq!(
+            vanished.termination,
+            Some(Termination::limit(
+                TerminationCause::JobLimit,
+                Some(vanished_scope),
+                Some(16_777_216),
+            ))
+        );
+
+        let bad_id = Uuid::new_v4();
+        let bad_scope = format!("/s.slice/cede-{bad_id}.scope");
+        let mut bad = adopted_test_receipt(bad_id, &bad_scope, Some(16_777_216));
+        fs::write(
+            job_exit::exit_path(state.path(), bad_id),
+            serde_json::json!({
+                "kind": "signaled",
+                "signal": 9,
+                "termination": {
+                    "cause": "job_limit",
+                    "limit_cgroup": "/unrelated.slice",
+                    "limit_bytes": 16_777_216
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(settle_from_recorded_exit(state.path(), &mut bad));
+        assert_eq!(bad.termination, None);
     }
 
     #[test]

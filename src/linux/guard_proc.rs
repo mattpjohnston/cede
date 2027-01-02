@@ -5,8 +5,8 @@ use super::{cgroup::parse_kv_u64, scope};
 use anyhow::Result;
 use cede::{
     guard::{
-        GuardAction, GuardOps, GuardState, JobKind, MIN_STOP_BYTES, MemoryLevel, PsiWindow,
-        StallReading, TICK_MS, parse_meminfo, parse_psi_full_total_us,
+        GuardAction, GuardOps, GuardState, JobKind, MIN_STOP_BYTES, Meminfo, MemoryLevel,
+        PsiWindow, StallReading, TICK_MS, parse_meminfo, parse_psi_full_total_us,
     },
     scheduler::JobId,
 };
@@ -174,6 +174,7 @@ struct JobGroup {
 struct GuardHandles {
     jobs: Vec<JobHandles>,
     room_bytes: u64,
+    swap_at_floor: bool,
     /// It is here from the start, so that the guard needs no new memory during a stall.
     stat_buf: [u8; 4096],
     /// The group of the job that came last.
@@ -191,6 +192,7 @@ impl GuardHandles {
         Self {
             jobs: Vec::with_capacity(MAX_GUARD_JOBS),
             room_bytes: 0,
+            swap_at_floor: false,
             stat_buf: [0u8; 4096],
             group: None,
             #[cfg(debug_assertions)]
@@ -349,6 +351,9 @@ impl GuardOps for GuardHandles {
     fn room_bytes(&mut self) -> u64 {
         self.room_bytes
     }
+    fn swap_at_floor(&mut self) -> bool {
+        self.swap_at_floor
+    }
     fn processor_us(&mut self, id: JobId) -> Option<u64> {
         let mut buf = [0u8; 64];
         let len = pread(self.find(id)?.processor.as_ref()?, &mut buf, 0).ok()?;
@@ -418,6 +423,10 @@ mod test_override {
         jobs_stall_pct: Option<f64>,
         #[serde(rename = "guard_mem_low")]
         mem_low: Option<bool>,
+        #[serde(rename = "guard_swap_full")]
+        swap_full: Option<bool>,
+        #[serde(rename = "guard_room_bytes")]
+        room_bytes: Option<u64>,
         #[serde(rename = "guard_min_stop_bytes")]
         min_stop_bytes: Option<u64>,
         #[serde(rename = "guard_stop_marker")]
@@ -438,6 +447,8 @@ mod test_override {
         pub stall_5s_pct: Option<u8>,
         pub jobs_stall_pct: Option<u8>,
         pub mem_low: Option<bool>,
+        pub swap_full: Option<bool>,
+        pub room_bytes: Option<u64>,
         pub min_stop_bytes: Option<u64>,
         pub stop_marker: Option<PathBuf>,
         pub kill_self_after_kill: bool,
@@ -459,6 +470,7 @@ mod test_override {
             if parsed.stop_marker.as_ref().is_some_and(|p| p.is_file()) {
                 return GuardOverride {
                     stall: StallOverride::Pct(0),
+                    mem_low: Some(false),
                     ..GuardOverride::default()
                 };
             }
@@ -479,6 +491,8 @@ mod test_override {
                 stall_5s_pct: parsed.stall_5s_pct.and_then(parse_pct),
                 jobs_stall_pct: parsed.jobs_stall_pct.and_then(parse_pct),
                 mem_low: parsed.mem_low,
+                swap_full: parsed.swap_full,
+                room_bytes: parsed.room_bytes,
                 min_stop_bytes: parsed.min_stop_bytes,
                 stop_marker: parsed.stop_marker,
                 kill_self_after_kill: parsed.kill_self_after_kill,
@@ -548,12 +562,20 @@ impl PsiSource {
         )
     }
 
-    /// Whether memory is short, and how much paused jobs may take back from swap.
-    fn sample_memory(&mut self) -> (MemoryLevel, u64) {
+    /// Whether memory is short, how much paused jobs may take back from swap, and whether
+    /// free swap is at or below the parking floor.
+    fn sample_memory(&mut self) -> Meminfo {
         (self.meminfo_fd.as_ref())
             .and_then(|fd| pread(fd, &mut self.meminfo_buf, 0).ok())
             .and_then(|n| std::str::from_utf8(&self.meminfo_buf[..n]).ok())
-            .map_or((MemoryLevel::Low, 0), parse_meminfo)
+            .map_or(
+                Meminfo {
+                    level: MemoryLevel::Low,
+                    room_bytes: 0,
+                    swap_at_floor: false,
+                },
+                parse_meminfo,
+            )
     }
 
     fn sample(
@@ -570,51 +592,69 @@ impl PsiSource {
             handles.stop_marker = ov.stop_marker;
             handles.kill_self_after_kill = ov.kill_self_after_kill;
             handles.jobs_stall = ov.jobs_stall_pct.map(StallReading::steady);
-            let mem = ov.mem_low.map(|low| {
-                if low {
-                    (MemoryLevel::Low, u64::MAX)
-                } else {
-                    (MemoryLevel::AboveReserve, u64::MAX)
-                }
-            });
+            let mut info = ov.mem_low.map_or_else(
+                || self.sample_memory(),
+                |low| Meminfo {
+                    level: if low {
+                        MemoryLevel::Low
+                    } else {
+                        MemoryLevel::AboveReserve
+                    },
+                    room_bytes: u64::MAX,
+                    swap_at_floor: false,
+                },
+            );
+            if let Some(room) = ov.room_bytes {
+                info.room_bytes = room;
+            }
+            if let Some(swap_full) = ov.swap_full {
+                info.swap_at_floor = swap_full;
+            }
             match ov.stall {
-                test_override::StallOverride::None => mem,
+                test_override::StallOverride::None => Some(info),
                 test_override::StallOverride::Pct(p) => {
-                    let (level, room) = mem.unwrap_or_else(|| self.sample_memory());
-                    handles.room_bytes = room;
+                    handles.room_bytes = info.room_bytes;
+                    handles.swap_at_floor = info.swap_at_floor;
                     let long = ov.stall_5s_pct.unwrap_or(p);
-                    return (StallReading::Pct { short: p, long }, level, None);
+                    return (StallReading::Pct { short: p, long }, info.level, None);
                 }
                 test_override::StallOverride::Unavailable(msg) => {
                     window.reset();
                     return (
                         StallReading::Failed,
-                        mem.map_or(MemoryLevel::Low, |(level, _)| level),
+                        ov.mem_low.map_or(MemoryLevel::Low, |low| {
+                            if low {
+                                MemoryLevel::Low
+                            } else {
+                                MemoryLevel::AboveReserve
+                            }
+                        }),
                         Some(msg),
                     );
                 }
             }
         };
         #[cfg(not(debug_assertions))]
-        let mem_override: Option<(MemoryLevel, u64)> = {
+        let mem_override: Option<Meminfo> = {
             let _ = state;
             None
         };
-        let (level, room) = mem_override.unwrap_or_else(|| self.sample_memory());
-        handles.room_bytes = room;
+        let info = mem_override.unwrap_or_else(|| self.sample_memory());
+        handles.room_bytes = info.room_bytes;
+        handles.swap_at_floor = info.swap_at_floor;
         if let Some(ref fd) = self.fd {
             if let Some(total) = read_stall_total_us(fd) {
-                (window.push(tick_now, total), level, None)
+                (window.push(tick_now, total), info.level, None)
             } else {
                 window.reset();
                 (
                     StallReading::Failed,
-                    level,
+                    info.level,
                     Some("Cannot read /proc/pressure/memory.".to_owned()),
                 )
             }
         } else {
-            (StallReading::Failed, level, self.init_err.clone())
+            (StallReading::Failed, info.level, self.init_err.clone())
         }
     }
 }

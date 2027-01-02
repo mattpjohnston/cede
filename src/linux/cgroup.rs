@@ -63,6 +63,120 @@ struct AncestorLimit {
     base_local_oom: Option<u64>,
 }
 
+/// Lightweight ancestor OOM baseline captured before launching a service job's
+/// command, holding no open file descriptors.
+pub struct ExitOomBaseline {
+    root: PathBuf,
+    path: String,
+    leaf_max_bytes: Option<u64>,
+    ancestors: Vec<AncestorLimit>,
+}
+
+impl ExitOomBaseline {
+    /// Capture the current cgroup's memory limit and ancestor OOM baselines.
+    pub fn capture() -> Option<Self> {
+        let path = super::current_cgroup_path().ok()?;
+        Self::capture_in_root(Path::new("/sys/fs/cgroup"), &path)
+    }
+
+    fn capture_in_root(root: &Path, cgroup_path: &str) -> Option<Self> {
+        if !is_valid_cgroup_path(cgroup_path) {
+            return None;
+        }
+        let full = root.join(cgroup_path.trim_start_matches('/'));
+        let leaf_max_bytes = parse_cgroup_limit_file(&full.join("memory.max"))
+            .ok()
+            .flatten();
+        Some(Self {
+            root: root.to_path_buf(),
+            path: cgroup_path.to_owned(),
+            leaf_max_bytes,
+            ancestors: snapshot_ancestors(root, &full),
+        })
+    }
+
+    /// Inspect the job's cgroup immediately after the command exits while the
+    /// parent process still keeps the scope alive.
+    pub fn classify_after_exit(&self) -> Option<Termination> {
+        let full = self.root.join(self.path.trim_start_matches('/'));
+        if let Ok(dir) = open(
+            &full,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) && read_oomd_kill(&dir) > 0
+        {
+            return Some(Termination::new(TerminationCause::SystemdOomd));
+        }
+        let events = fs::read_to_string(full.join("memory.events"))
+            .ok()
+            .and_then(|text| parse_memory_events(&text));
+        let local = fs::read_to_string(full.join("memory.events.local"))
+            .ok()
+            .and_then(|text| parse_memory_events(&text));
+        let saw_kill =
+            events.is_some_and(|c| c.oom_kill > 0) || local.is_some_and(|c| c.oom_kill > 0);
+        if !saw_kill {
+            return None;
+        }
+        let shared_hits = ancestor_oom_hits(&self.ancestors);
+        Some(classify_leaf_oom(
+            &self.path,
+            self.leaf_max_bytes,
+            events.is_some_and(|c| c.oom > 0),
+            local.is_some_and(|c| c.oom > 0),
+            local.is_none(),
+            shared_hits.as_deref(),
+        ))
+    }
+}
+
+fn ancestor_oom_hits(ancestors: &[AncestorLimit]) -> Option<Vec<&AncestorLimit>> {
+    let mut hits = Vec::new();
+    for ancestor in ancestors {
+        let baseline = ancestor.base_local_oom?;
+        let text = fs::read_to_string(ancestor.dir.join("memory.events.local")).ok()?;
+        if parse_memory_events(&text)?.oom > baseline {
+            hits.push(ancestor);
+        }
+    }
+    Some(hits)
+}
+
+fn classify_leaf_oom(
+    path: &str,
+    leaf_max_bytes: Option<u64>,
+    events_oom_rose: bool,
+    local_oom_rose: bool,
+    local_unknown: bool,
+    shared_hits: Option<&[&AncestorLimit]>,
+) -> Termination {
+    let Some(shared_hits) = shared_hits else {
+        return Termination::new(TerminationCause::Memory);
+    };
+    // The kernel counts `oom` before it picks a victim, so a job can reach its
+    // own limit, recover, and later be killed for a shared limit.
+    if events_oom_rose && !shared_hits.is_empty() {
+        return Termination::new(TerminationCause::Memory);
+    }
+    // systemd can remove the scope after the first file is read and before the
+    // second, so a missing local count proves nothing.
+    if local_oom_rose || (local_unknown && events_oom_rose && leaf_max_bytes.is_some()) {
+        return Termination::limit(
+            TerminationCause::JobLimit,
+            Some(path.to_owned()),
+            leaf_max_bytes,
+        );
+    }
+    if events_oom_rose {
+        return Termination::new(TerminationCause::JobLimit);
+    }
+    match shared_hits {
+        [ancestor] => shared_limit(ancestor),
+        [] => Termination::new(TerminationCause::Memory),
+        _ => Termination::new(TerminationCause::SharedLimit),
+    }
+}
+
 /// Tracks live `memory.events` and `memory.events.local` peak counters.
 pub struct MemoryWatch {
     alive: [bool; 2],
@@ -94,13 +208,38 @@ impl MemoryWatch {
         (!self.emptied && self.usage.is_some()).then_some(self.usage_every)
     }
 
+    pub fn push_memory_event_poll_fds<'a>(
+        &self,
+        cgroup: &'a JobCgroup,
+        poll_fds: &mut Vec<PollFd<'a>>,
+    ) {
+        for (alive, fd) in self.alive.iter().zip(&cgroup.memory_events) {
+            if *alive && let Some(fd) = fd {
+                poll_fds.push(PollFd::new(fd, PollFlags::PRI | PollFlags::ERR));
+            }
+        }
+    }
+
     pub fn push_poll_fds<'a>(&self, cgroup: &'a JobCgroup, poll_fds: &mut Vec<PollFd<'a>>) {
         if !self.emptied {
             poll_fds.push(PollFd::new(&cgroup.events, PollFlags::PRI | PollFlags::ERR));
         }
-        for (alive, fd) in self.alive.iter().zip(&cgroup.memory_events) {
-            if *alive && let Some(fd) = fd {
-                poll_fds.push(PollFd::new(fd, PollFlags::PRI | PollFlags::ERR));
+        self.push_memory_event_poll_fds(cgroup, poll_fds);
+    }
+
+    pub fn sample_events(&mut self, cgroup: &JobCgroup) {
+        for index in 0..2 {
+            if self.alive[index]
+                && let Some(fd) = &cgroup.memory_events[index]
+            {
+                match read_memory_events_fd(fd) {
+                    Ok(Some(counts)) => {
+                        self.peak[index].oom = self.peak[index].oom.max(counts.oom);
+                        self.peak[index].oom_kill = self.peak[index].oom_kill.max(counts.oom_kill);
+                    }
+                    Err(Errno::NODEV) => self.alive[index] = false,
+                    Ok(None) | Err(_) => {}
+                }
             }
         }
     }
@@ -121,20 +260,7 @@ impl MemoryWatch {
             self.usage = PeakUsage::merge(self.usage, now);
             self.usage_every = (self.usage_every * 2).min(Duration::from_secs(1));
         }
-        for index in 0..2 {
-            if self.alive[index]
-                && let Some(fd) = &cgroup.memory_events[index]
-            {
-                match read_memory_events_fd(fd) {
-                    Ok(Some(counts)) => {
-                        self.peak[index].oom = self.peak[index].oom.max(counts.oom);
-                        self.peak[index].oom_kill = self.peak[index].oom_kill.max(counts.oom_kill);
-                    }
-                    Err(Errno::NODEV) => self.alive[index] = false,
-                    Ok(None) | Err(_) => {}
-                }
-            }
-        }
+        self.sample_events(cgroup);
     }
 }
 
@@ -159,7 +285,7 @@ pub fn probe_scope_in_root(cgroup_root: &Path, cgroup_path: &str) -> Result<Scop
     ) {
         return Ok(ScopeProbe::EmptyOrGone);
     }
-    match JobCgroup::open_in_root(cgroup_root, cgroup_path) {
+    match JobCgroup::open_in_root(cgroup_root, cgroup_path, true) {
         Ok(cgroup) if cgroup.is_empty()? => Ok(ScopeProbe::EmptyOrGone),
         Ok(cgroup) => Ok(ScopeProbe::Populated(cgroup)),
         Err(_) if !full_path.try_exists().unwrap_or(true) => Ok(ScopeProbe::EmptyOrGone),
@@ -193,15 +319,20 @@ pub struct JobCgroup {
 impl JobCgroup {
     /// Open and verify a job's cgroup directory and control files before launch.
     pub fn open(cgroup_path: &str) -> Result<Self> {
-        Self::open_in_root(Path::new("/sys/fs/cgroup"), cgroup_path)
+        Self::open_in_root(Path::new("/sys/fs/cgroup"), cgroup_path, false)
     }
 
     #[cfg(test)]
     pub fn open_at(root: &Path, cgroup_path: &str) -> Result<Self> {
-        Self::open_in_root(root, cgroup_path)
+        Self::open_in_root(root, cgroup_path, false)
     }
 
-    fn open_in_root(root: &Path, cgroup_path: &str) -> Result<Self> {
+    #[cfg(test)]
+    pub fn open_adopted_at(root: &Path, cgroup_path: &str) -> Result<Self> {
+        Self::open_in_root(root, cgroup_path, true)
+    }
+
+    fn open_in_root(root: &Path, cgroup_path: &str, adopted: bool) -> Result<Self> {
         ensure!(
             is_valid_cgroup_path(cgroup_path),
             "Cede received an invalid cgroup path {cgroup_path}. Nothing started."
@@ -234,9 +365,17 @@ impl JobCgroup {
         ];
         let stat = open_ctl("memory.stat", OFlags::RDONLY).ok();
         let swap = open_ctl("memory.swap.current", OFlags::RDONLY).ok();
-        let base_events = memory_events
-            .each_ref()
-            .map(|file| read_memory_events_opt(file.as_ref()));
+        // A transient cede-<id>.scope starts with zero leaf OOM counters when
+        // created for this job. When adopting it after a service restart, keep
+        // the leaf baseline at zero so an OOM kill that already happened before
+        // adoption is still reported.
+        let base_events = if adopted {
+            [MemoryEventCounts::default(); 2]
+        } else {
+            memory_events
+                .each_ref()
+                .map(|file| read_memory_events_opt(file.as_ref()))
+        };
         let parent_events = full.parent().and_then(|parent_dir| {
             open(
                 parent_dir.join("memory.events"),
@@ -247,9 +386,10 @@ impl JobCgroup {
         });
         let base_parent_events = read_memory_events_opt(parent_events.as_ref());
         let leaf_max = parse_cgroup_limit_file(&full.join("memory.max"));
+        let base_oomd_kill = if adopted { 0 } else { read_oomd_kill(&dir) };
         let cgroup = Self {
             path: cgroup_path.to_owned(),
-            base_oomd_kill: read_oomd_kill(&dir),
+            base_oomd_kill,
             leaf_unlimited: matches!(leaf_max, Ok(None)),
             leaf_max_bytes: leaf_max.ok().flatten(),
             ancestors: snapshot_ancestors(root, &full),
@@ -342,15 +482,7 @@ impl JobCgroup {
     /// List the limits above this job that ran out since launch, or `None` when
     /// Cede cannot read one of them and so cannot rule it out.
     fn ancestor_oom_hits(&self) -> Option<Vec<&AncestorLimit>> {
-        let mut hits = Vec::new();
-        for ancestor in &self.ancestors {
-            let baseline = ancestor.base_local_oom?;
-            let text = fs::read_to_string(ancestor.dir.join("memory.events.local")).ok()?;
-            if parse_memory_events(&text)?.oom > baseline {
-                hits.push(ancestor);
-            }
-        }
-        Some(hits)
+        ancestor_oom_hits(&self.ancestors)
     }
 
     fn refine_vanished_cause(
@@ -386,32 +518,16 @@ impl JobCgroup {
     fn classify_leaf_kill(&self, watch: &MemoryWatch) -> Termination {
         let events_oom_rose = watch.peak[0].oom > self.base_events[0].oom;
         let local_oom_rose = watch.peak[1].oom > self.base_events[1].oom;
-        let Some(shared_hits) = self.ancestor_oom_hits() else {
-            return Termination::new(TerminationCause::Memory);
-        };
-        // The kernel counts `oom` before it picks a victim, so a job can reach its
-        // own limit, recover, and later be killed for a shared limit.
-        if events_oom_rose && !shared_hits.is_empty() {
-            return Termination::new(TerminationCause::Memory);
-        }
-        // systemd can remove the scope after the first file is read and before the
-        // second, so a missing local count proves nothing.
         let local_unknown = self.memory_events[1].is_none() || !watch.alive[1];
-        if local_oom_rose || (local_unknown && events_oom_rose && self.leaf_max_bytes.is_some()) {
-            return Termination::limit(
-                TerminationCause::JobLimit,
-                Some(self.path.clone()),
-                self.leaf_max_bytes,
-            );
-        }
-        if events_oom_rose {
-            return Termination::new(TerminationCause::JobLimit);
-        }
-        match shared_hits.as_slice() {
-            [ancestor] => shared_limit(ancestor),
-            [] => Termination::new(TerminationCause::Memory),
-            _ => Termination::new(TerminationCause::SharedLimit),
-        }
+        let shared_hits = self.ancestor_oom_hits();
+        classify_leaf_oom(
+            &self.path,
+            self.leaf_max_bytes,
+            events_oom_rose,
+            local_oom_rose,
+            local_unknown,
+            shared_hits.as_deref(),
+        )
     }
 
     /// Classify a host-proven memory kill for this job's scope. Must run off
@@ -1207,5 +1323,48 @@ mod tests {
         assert_eq!(own_bytes("anon 5\n", 9), None);
         // An old kernel does not say how much is in both.
         assert_eq!(own_bytes("anon 5\nshmem 1\n", 9), Some(6));
+    }
+
+    #[test]
+    fn adopted_scope_and_exit_baseline_report_own_limit_oom() {
+        let root = tempfile::tempdir().unwrap();
+        let unit = "cede-22222222-2222-4222-8222-222222222222.scope";
+        let path = format!("/s.slice/{unit}");
+        let leaf = root.path().join("s.slice").join(unit);
+        fs::create_dir_all(&leaf).unwrap();
+        let zero = "oom 0\noom_kill 0\n";
+        let hit = "oom 1\noom_kill 1\n";
+        fs::write(root.path().join("s.slice/memory.events.local"), zero).unwrap();
+        for (name, value) in [
+            ("cgroup.events", "populated 1\n"),
+            ("cgroup.kill", ""),
+            ("cgroup.procs", ""),
+            ("memory.events", zero),
+            ("memory.events.local", zero),
+            ("memory.max", "33554432\n"),
+        ] {
+            fs::write(leaf.join(name), value).unwrap();
+        }
+        let baseline = ExitOomBaseline::capture_in_root(root.path(), &path).unwrap();
+        assert_eq!(baseline.classify_after_exit(), None);
+
+        // An OOM kill happens before adoption; open_adopted_at must keep zero leaf
+        // baselines so classify_memory_termination still reports JobLimit.
+        fs::write(leaf.join("memory.events"), hit).unwrap();
+        fs::write(leaf.join("memory.events.local"), hit).unwrap();
+        let want = Termination::limit(
+            TerminationCause::JobLimit,
+            Some(path.clone()),
+            Some(33_554_432),
+        );
+        assert_eq!(baseline.classify_after_exit(), Some(want.clone()));
+
+        let adopted = JobCgroup::open_adopted_at(root.path(), &path).unwrap();
+        let mut watch = MemoryWatch::new(&adopted);
+        let sig9 = Outcome::Signaled { signal: 9 };
+        assert_eq!(
+            adopted.classify_memory_termination(&mut watch, &sig9),
+            Some(want)
+        );
     }
 }
