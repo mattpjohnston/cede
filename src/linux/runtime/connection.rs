@@ -1,6 +1,6 @@
 //! Connection-side job driver and scope preparation guards.
 use super::{
-    ClaimedKey, JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth,
+    CancelExitLifecycle, ClaimedKey, JobCommand, OwnerMessage, PreparedScopePayload, RuntimeHealth,
     cleanup::teardown_cgroup,
     guard::{GuardHandle, RemoveWait, remove_and_wait_opt},
     present::receipt_outcome_from_scheduler,
@@ -33,7 +33,6 @@ use std::{
     process::{Child, ExitStatus},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
         mpsc::{self, TryRecvError},
     },
     thread,
@@ -747,7 +746,7 @@ pub(super) fn drive_job_commands(
                     Err(error) => return Err(error),
                 }
             }
-            JobCommand::WatchPidfd { cancel_requested } => {
+            JobCommand::WatchPidfd { lifecycle } => {
                 let Some(child) = driver.running_child.take() else {
                     continue;
                 };
@@ -768,7 +767,7 @@ pub(super) fn drive_job_commands(
                     client_conn,
                     &mut disconnect_sent,
                     guard,
-                    &cancel_requested,
+                    &lifecycle,
                     job_rx,
                     owner_tx,
                     pending_teardown.take(),
@@ -1002,7 +1001,7 @@ pub(super) fn watch_running_job(
     client_conn: Option<&OwnedFd>,
     disconnect_sent: &mut bool,
     guard: Option<&GuardHandle>,
-    cancel_requested: &AtomicBool,
+    lifecycle: &CancelExitLifecycle,
     job_rx: &mpsc::Receiver<JobCommand>,
     owner_tx: &mpsc::Sender<OwnerMessage>,
     initial_teardown: Option<(bool, bool)>,
@@ -1070,7 +1069,7 @@ pub(super) fn watch_running_job(
         if !exit_sent {
             match collect(&mut child, child_pidfd, &mut ended) {
                 Ok(Some(status)) => {
-                    let owner_cancelled = cancel_requested.load(Ordering::Acquire);
+                    let owner_cancelled = lifecycle.claim_exit_collected();
                     report(
                         Some(status),
                         ended.as_ref(),
@@ -1083,7 +1082,7 @@ pub(super) fn watch_running_job(
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    let owner_cancelled = cancel_requested.load(Ordering::Acquire);
+                    let owner_cancelled = lifecycle.claim_exit_collected();
                     return report(
                         None,
                         ended.as_ref(),
@@ -1109,7 +1108,7 @@ pub(super) fn watch_running_job(
             if !exit_sent {
                 match collect(&mut child, child_pidfd, &mut ended) {
                     Ok(Some(status)) => {
-                        let owner_cancelled = cancel_requested.load(Ordering::Acquire);
+                        let owner_cancelled = lifecycle.claim_exit_collected();
                         report(
                             Some(status),
                             ended.as_ref(),
@@ -1122,7 +1121,7 @@ pub(super) fn watch_running_job(
                     }
                     Ok(None) => {}
                     Err(_) => {
-                        let owner_cancelled = cancel_requested.load(Ordering::Acquire);
+                        let owner_cancelled = lifecycle.claim_exit_collected();
                         return report(
                             None,
                             ended.as_ref(),
@@ -1143,7 +1142,7 @@ pub(super) fn watch_running_job(
                 } else if !disconnect
                     && !exit_sent
                     && ended.is_none()
-                    && cancel_requested.load(Ordering::Acquire)
+                    && lifecycle.is_owner_cancelled()
                 {
                     crate::linux::record_owner_cancel(state_dir, uuid);
                 }
@@ -1198,7 +1197,7 @@ pub(super) fn watch_running_job(
                     // A killed parent keeps its name until this collects it.
                     ended = ended.or_else(|| job_exit::exit_from_name(child.id()));
                     let status = child.wait().ok();
-                    let owner_cancelled = cancel_requested.load(Ordering::Acquire);
+                    let owner_cancelled = lifecycle.claim_exit_collected();
                     report(
                         status,
                         ended.as_ref(),

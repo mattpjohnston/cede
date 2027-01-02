@@ -2233,13 +2233,16 @@ client=''
 start
 touch adopt-cancel-rel
 wait_for adopted_released "$ac_id"
-ac_settled() { "$bin" inspect "$ac_id" --json | jq -e '.outcome == {kind:"exited", code:0}' >/dev/null; }
+ac_settled() {
+  jq -e '.outcome == {kind:"exited", code:0} and .termination == {cause:"owner_cancel"}' "cede/$ac_id.json" >/dev/null \
+    && test ! -e "cede/$ac_id.cancel" \
+    && test ! -e "cede/$ac_id.exit"
+}
 wait_for ac_settled
 "$bin" inspect "$ac_id" --json | jq -e '
   .outcome == {kind:"exited", code:0}
   and .termination == {cause:"owner_cancel"}
 ' >/dev/null
-test ! -e "cede/$ac_id.cancel"
 
 oom_py='import os, sys, time
 open(sys.argv[1], "w").close()
@@ -3144,7 +3147,60 @@ rc=0
 (cd / && ulimit -Sn 64 && ulimit -Hn 64 && exec "$bin" serve) >nofile-low.log 2>&1 || rc=$?
 test "$rc" = 78
 grep -F 'open file descriptor limit (64)' nofile-low.log >/dev/null
-echo 'PASS: service raised soft RLIMIT_NOFILE, capped bounds when hard limit was tight, and exited 78 below minimum'
+
+# Restarting with surviving jobs above a reduced RLIMIT_NOFILE cap must include
+# those adopted jobs in descriptor budgeting: refuse cleanly with exit 78 when
+# safe adoption cannot fit, and adopt all surviving jobs while keeping control
+# requests working once the limit fits.
+start
+nofile_adopt_pids=()
+nofile_adopt_ids=()
+for i in $(seq 1 5); do
+  # shellcheck disable=SC2016
+  "$bin" run --service --need-mib 1 -- sh -c 'touch "$1/nofile-adopt-$2"; while ! test -f "$1/nofile-adopt-release"; do sleep .01; done' _ "$state" "$i" 2>"nofile-adopt-$i.err" &
+  nofile_adopt_pids+=("$!")
+  four_pids+=("$!")
+done
+for i in $(seq 1 5); do
+  wait_for test -e "nofile-adopt-$i"
+  wait_for grep -q '^cede: receipt ' "nofile-adopt-$i.err"
+  nofile_adopt_ids+=("$(awk '/^cede: receipt / {print $3}' "nofile-adopt-$i.err")")
+done
+kill_owner
+for p in "${nofile_adopt_pids[@]}"; do
+  wait "$p" 2>/dev/null || true
+done
+four_pids=()
+
+# 220 passes the 0-job floor (192) but cannot fit 5 surviving adopted jobs (272+).
+rc=0
+(cd / && ulimit -Sn 220 && ulimit -Hn 220 && exec "$bin" serve) >nofile-adopt-low.log 2>&1 || rc=$?
+test "$rc" = 78
+grep -F 'open file descriptor limit (220)' nofile-adopt-low.log >/dev/null
+grep -F '5 surviving jobs' nofile-adopt-low.log >/dev/null
+
+# 296 fits 5 surviving adopted jobs with control and cleanup reserve, while
+# capping new concurrency below the 5 adopted jobs.
+: >owner.log
+(cd / && ulimit -Sn 296 && ulimit -Hn 296 && exec "$bin" serve) >owner.log 2>&1 &
+owner=$!
+wait_for grep -q 'ready' owner.log
+grep -F '5 surviving jobs' owner.log >/dev/null
+"$bin" status --json | jq -e '.running_jobs == 5 and .max_running < 5' >/dev/null
+touch nofile-adopt-release
+wait_for nofile_idle
+nofile_adopt_settled() {
+  local id
+  for id in "${nofile_adopt_ids[@]}"; do
+    jq -e '.outcome == {kind:"exited", code:0}' "cede/$id.json" >/dev/null || return 1
+  done
+}
+wait_for nofile_adopt_settled
+for id in "${nofile_adopt_ids[@]}"; do
+  rm -f "cede/$id.json"
+done
+kill_owner
+echo 'PASS: service raised soft RLIMIT_NOFILE, capped bounds when hard limit was tight, budgeted surviving adopted jobs, and exited 78 below minimum'
 
 # Permanent config refusals exit 78; NOTIFY_SOCKET sends READY=1 and STOPPING=1;
 # SIGTERM exits 0 and SIGINT keeps default signal termination.

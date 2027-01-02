@@ -4,7 +4,7 @@
 use super::{
     LaunchSpec, Outcome, PinnedDir, RunNotice,
     caller::{Caller, CallerEnv},
-    cgroup::{ScopeProbe, probe_scope_in_root},
+    cgroup::{ScopeProbe, probe_scope_in_root, scope_populated_in_root},
     current_cgroup_path, hostname, is_scope_empty_for, observe_live_service_binding, prepare,
     runtime::{AdoptedJob, CancelIf, KeyClaim, Runtime, RuntimeStatus},
     save_locked, scope, settle_from_recorded_exit, settle_if_ended,
@@ -89,11 +89,20 @@ const EXIT_CONFIG: u8 = 78;
 /// Peak open file descriptors per active running job (connection, eventfd, pidfd,
 /// pinned cgroup files, plus transient scope-setup descriptors).
 const FDS_PER_RUNNING_JOB: usize = 24;
+/// Peak open file descriptors per adopted surviving job (up to 11 pinned cgroup
+/// files, 1 watcher pidfd, plus teardown and settlement headroom).
+const FDS_PER_ADOPTED_JOB: usize = 16;
+/// Descriptors kept free per adopted job at readiness for teardown and receipt
+/// settlement.
+const FDS_PER_ADOPTED_CLEANUP: usize = 4;
 /// Peak open file descriptors per queued or in-flight run request (connection,
 /// working directory pin, three stdio descriptors, environment memfd, eventfd).
 const FDS_PER_WAITING_JOB: usize = 8;
 const FDS_PER_CONTROL_HANDLER: usize = 4;
 const BASE_SERVICE_FDS: usize = 128;
+/// Descriptors kept free at readiness for transient runtime work (sampler,
+/// parking, receipt saves, and cgroup traversal).
+const RUNTIME_RESERVE_FDS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ServiceLimits {
@@ -123,11 +132,24 @@ impl ServiceLimits {
         self.max_run_handlers() + CONTROL_SLOTS
     }
 
+    const fn fd_budget_with(self, adopted_jobs: usize, extra_inherited_fds: usize) -> u64 {
+        let running =
+            ((self.max_running + self.max_nested_extra) as u64) * (FDS_PER_RUNNING_JOB as u64);
+        let waiting =
+            ((self.max_waiting + self.extra_run_handlers) as u64) * (FDS_PER_WAITING_JOB as u64);
+        let control = (CONTROL_SLOTS * FDS_PER_CONTROL_HANDLER) as u64;
+        let adopted = (adopted_jobs as u64).saturating_mul(FDS_PER_ADOPTED_JOB as u64);
+        (BASE_SERVICE_FDS as u64)
+            .saturating_add(extra_inherited_fds as u64)
+            .saturating_add(adopted)
+            .saturating_add(running)
+            .saturating_add(waiting)
+            .saturating_add(control)
+    }
+
+    #[cfg(test)]
     const fn fd_budget(self) -> u64 {
-        let running = (self.max_running + self.max_nested_extra) * FDS_PER_RUNNING_JOB;
-        let waiting = (self.max_waiting + self.extra_run_handlers) * FDS_PER_WAITING_JOB;
-        let control = CONTROL_SLOTS * FDS_PER_CONTROL_HANDLER;
-        (BASE_SERVICE_FDS + running + waiting + control) as u64
+        self.fd_budget_with(0, 0)
     }
 
     fn scheduler_config(self) -> SchedulerConfig {
@@ -140,22 +162,33 @@ impl ServiceLimits {
     }
 }
 
-/// Fit concurrency bounds within the open file descriptor limit so the service
-/// never exhausts descriptors before reaching its advertised limits. Returns
-/// the minimum required descriptors when even one job cannot fit safely.
+fn count_open_fds() -> io::Result<usize> {
+    let entries = fs::read_dir("/proc/self/fd")?;
+    Ok(entries.count().saturating_sub(1))
+}
+
+/// Fit concurrency bounds within the open file descriptor limit while reserving
+/// descriptors for surviving adopted jobs, inherited descriptors, control
+/// requests, and cleanup. Returns the minimum required descriptors when safe
+/// startup cannot fit.
 fn limits_for_nofile(
     requested_max_running: usize,
     nofile: Option<u64>,
+    adopted_jobs: usize,
+    extra_inherited_fds: usize,
 ) -> std::result::Result<ServiceLimits, u64> {
     let full = ServiceLimits::full(requested_max_running);
     let Some(limit) = nofile else {
         return Ok(full);
     };
-    if limit >= full.fd_budget() {
+    if limit >= full.fd_budget_with(adopted_jobs, extra_inherited_fds) {
         return Ok(full);
     }
-    let fixed = (BASE_SERVICE_FDS + CONTROL_SLOTS * FDS_PER_CONTROL_HANDLER) as u64;
-    let min_needed = fixed + (FDS_PER_RUNNING_JOB + FDS_PER_WAITING_JOB) as u64;
+    let fixed = (BASE_SERVICE_FDS as u64)
+        .saturating_add(extra_inherited_fds as u64)
+        .saturating_add((adopted_jobs as u64).saturating_mul(FDS_PER_ADOPTED_JOB as u64))
+        .saturating_add((CONTROL_SLOTS * FDS_PER_CONTROL_HANDLER) as u64);
+    let min_needed = fixed.saturating_add((FDS_PER_RUNNING_JOB + FDS_PER_WAITING_JOB) as u64);
     if limit < min_needed {
         return Err(min_needed);
     }
@@ -204,8 +237,12 @@ fn limits_for_nofile(
 
 fn configure_nofile_limits(
     requested_max_running: usize,
+    adopted_jobs: usize,
+    extra_inherited_fds: usize,
+    warn_if_capped: bool,
 ) -> std::result::Result<ServiceLimits, ServeError> {
-    let needed = ServiceLimits::full(requested_max_running).fd_budget();
+    let needed = ServiceLimits::full(requested_max_running)
+        .fd_budget_with(adopted_jobs, extra_inherited_fds);
     let mut rlimit = getrlimit(Resource::Nofile);
     if let Some(soft) = rlimit.current
         && soft < needed
@@ -224,22 +261,90 @@ fn configure_nofile_limits(
             rlimit = getrlimit(Resource::Nofile);
         }
     }
-    let limits = limits_for_nofile(requested_max_running, rlimit.current).map_err(|min| {
-        ServeError::Permanent(anyhow::anyhow!(
-            "The open file descriptor limit ({}) is too low to run the service. Raise LimitNOFILE or ulimit -n to at least {min}.",
-            rlimit.current.unwrap_or(0),
-        ))
+    let limits = limits_for_nofile(
+        requested_max_running,
+        rlimit.current,
+        adopted_jobs,
+        extra_inherited_fds,
+    )
+    .map_err(|min| {
+        let current = rlimit.current.unwrap_or(0);
+        let msg = if adopted_jobs > 0 {
+            let noun = if adopted_jobs == 1 { "job" } else { "jobs" };
+            format!(
+                "The open file descriptor limit ({current}) is too low to adopt {adopted_jobs} surviving {noun} and run the service. Raise LimitNOFILE or ulimit -n to at least {min}."
+            )
+        } else if extra_inherited_fds > 0 {
+            format!(
+                "The open file descriptor limit ({current}) is too low with {extra_inherited_fds} inherited open descriptors to run the service. Raise LimitNOFILE or ulimit -n to at least {min}."
+            )
+        } else {
+            format!(
+                "The open file descriptor limit ({current}) is too low to run the service. Raise LimitNOFILE or ulimit -n to at least {min}."
+            )
+        };
+        ServeError::Permanent(anyhow::anyhow!(msg))
     })?;
-    if limits.capped_by_nofile {
-        crate::stderr::write_line(format_args!(
-            "cede: Open file descriptor limit ({}) is below {needed}, so concurrency is capped at {} running, {} nested, and {} waiting jobs. Raise LimitNOFILE or ulimit -n for full limits.",
-            rlimit.current.unwrap_or(0),
-            limits.max_running,
-            limits.max_nested_extra,
-            limits.max_waiting,
-        ));
+    if warn_if_capped && limits.capped_by_nofile {
+        let current = rlimit.current.unwrap_or(0);
+        if adopted_jobs > 0 {
+            let noun = if adopted_jobs == 1 { "job" } else { "jobs" };
+            crate::stderr::write_line(format_args!(
+                "cede: Open file descriptor limit ({current}) is below {needed} with {adopted_jobs} surviving {noun} to adopt, so concurrency is capped at {} running, {} nested, and {} waiting jobs. Raise LimitNOFILE or ulimit -n for full limits.",
+                limits.max_running, limits.max_nested_extra, limits.max_waiting,
+            ));
+        } else {
+            crate::stderr::write_line(format_args!(
+                "cede: Open file descriptor limit ({current}) is below {needed}, so concurrency is capped at {} running, {} nested, and {} waiting jobs. Raise LimitNOFILE or ulimit -n for full limits.",
+                limits.max_running, limits.max_nested_extra, limits.max_waiting,
+            ));
+        }
     }
     Ok(limits)
+}
+
+fn verify_ready_fd_headroom(
+    limits: ServiceLimits,
+    adopted_jobs: usize,
+) -> std::result::Result<(), ServeError> {
+    let Some(limit) = getrlimit(Resource::Nofile).current else {
+        return Ok(());
+    };
+    let open_now = match count_open_fds() {
+        Ok(n) => n as u64,
+        Err(error) if error.raw_os_error() == Some(rustix::io::Errno::MFILE.raw_os_error()) => {
+            return Err(ServeError::Permanent(anyhow::anyhow!(
+                "The service exhausted its open file descriptor limit ({limit}) during startup before reserving control and cleanup capacity. Raise LimitNOFILE or ulimit -n."
+            )));
+        }
+        Err(error) => return Err(ServeError::Transient(error.into())),
+    };
+    let reserved_free = ((CONTROL_SLOTS * FDS_PER_CONTROL_HANDLER) as u64)
+        .saturating_add(RUNTIME_RESERVE_FDS as u64)
+        .saturating_add((adopted_jobs as u64).saturating_mul(FDS_PER_ADOPTED_CLEANUP as u64))
+        .saturating_add(
+            ((limits.max_running + limits.max_nested_extra) as u64) * (FDS_PER_RUNNING_JOB as u64),
+        )
+        .saturating_add(
+            ((limits.max_waiting + limits.extra_run_handlers) as u64)
+                * (FDS_PER_WAITING_JOB as u64),
+        );
+    let required = open_now.saturating_add(reserved_free);
+    if required > limit {
+        return Err(ServeError::Permanent(anyhow::anyhow!(
+            "The open file descriptor limit ({limit}) does not leave enough free descriptors for control requests and cleanup after startup ({open_now} open, {reserved_free} needed). Raise LimitNOFILE or ulimit -n to at least {required}."
+        )));
+    }
+    Ok(())
+}
+
+fn open_idle_fd() -> Option<OwnedFd> {
+    rustix::fs::open(
+        "/dev/null",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()
 }
 
 #[derive(Debug)]
@@ -1781,13 +1886,20 @@ fn write_owner_token(state: &Path) -> Result<String> {
 
 const RECOVERY_HINT: &str = "Check whether an earlier command is still running, then move this file out of the state directory before restarting the service.";
 
-fn check_recovery_in_root(
+struct RecoveryPlan {
+    directory: File,
+    populated: Vec<(Receipt, PathBuf, String)>,
+    settled: Vec<Receipt>,
+    stale_cancels: Vec<Uuid>,
+}
+
+fn scan_recovery_in_root(
     state: &Path,
     cgroup_root: &Path,
     host: &str,
     uid: u32,
     service_cgroup: &str,
-) -> Result<Vec<AdoptedJob>> {
+) -> Result<RecoveryPlan> {
     let directory = File::open(state)?;
     directory.lock()?;
     let mut non_canonical: Vec<PathBuf> = fs::read_dir(state)?
@@ -1817,7 +1929,7 @@ fn check_recovery_in_root(
             bad.error
         );
     }
-    let (mut adopted, mut settled, mut stale_cancels) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut populated, mut settled, mut stale_cancels) = (Vec::new(), Vec::new(), Vec::new());
     for (_, path, id) in listing.files {
         let refusal = |reason: &str| {
             anyhow::anyhow!("Receipt file {} {reason} {RECOVERY_HINT}", path.display())
@@ -1831,6 +1943,7 @@ fn check_recovery_in_root(
             Err(error) => return Err(refusal(&format!("could not be read. {error:#}"))),
         };
         if !matches!(saved.outcome, Outcome::Uncollected) {
+            stale_cancels.push(saved.id);
             continue;
         }
         let scope = saved
@@ -1848,12 +1961,12 @@ fn check_recovery_in_root(
         if is_same_or_descendant(service_cgroup, scope) {
             return Err(refusal("names a scope containing this service."));
         }
-        match probe_scope_in_root(cgroup_root, scope) {
-            Ok(ScopeProbe::Populated(cgroup)) => adopted.push(AdoptedJob {
-                receipt: saved,
-                cgroup: Arc::new(cgroup),
-            }),
-            Ok(ScopeProbe::EmptyOrGone) => {
+        match scope_populated_in_root(cgroup_root, scope) {
+            Ok(true) => {
+                let scope = scope.to_owned();
+                populated.push((saved, path, scope));
+            }
+            Ok(false) => {
                 // The job ended while no service was there to collect its exit.
                 if settle_from_recorded_exit(state, &mut saved) {
                     settled.push(saved);
@@ -1868,7 +1981,49 @@ fn check_recovery_in_root(
             }
         }
     }
-    // Only now, because a bad receipt must stop the start before any file changes.
+    Ok(RecoveryPlan {
+        directory,
+        populated,
+        settled,
+        stale_cancels,
+    })
+}
+
+fn complete_recovery_in_root(
+    state: &Path,
+    cgroup_root: &Path,
+    plan: RecoveryPlan,
+) -> Result<Vec<AdoptedJob>> {
+    let RecoveryPlan {
+        directory,
+        populated,
+        mut settled,
+        mut stale_cancels,
+    } = plan;
+    let mut adopted = Vec::with_capacity(populated.len());
+    for (mut saved, path, scope) in populated {
+        match probe_scope_in_root(cgroup_root, &scope) {
+            Ok(ScopeProbe::Populated(cgroup)) => adopted.push(AdoptedJob {
+                receipt: saved,
+                cgroup: Arc::from(cgroup),
+            }),
+            Ok(ScopeProbe::EmptyOrGone) => {
+                if settle_from_recorded_exit(state, &mut saved) {
+                    settled.push(saved);
+                } else {
+                    stale_cancels.push(saved.id);
+                }
+            }
+            Err(error) => {
+                anyhow::bail!(
+                    "Receipt file {} cannot be verified for {scope}. {error:#} {RECOVERY_HINT}",
+                    path.display()
+                );
+            }
+        }
+    }
+    // Only now, because a bad receipt or FD budget refusal must stop startup
+    // before any file changes.
     for receipt in settled {
         if let Err(error) = save_locked(&directory, state, &receipt) {
             crate::stderr::write_line(format_args!(
@@ -1878,9 +2033,21 @@ fn check_recovery_in_root(
         }
     }
     for id in stale_cancels {
-        let _ = fs::remove_file(super::job_exit::cancel_path(state, id));
+        let _ = super::job_exit::remove_owner_cancel_if_regular(state, id);
     }
     Ok(adopted)
+}
+
+#[cfg(test)]
+fn check_recovery_in_root(
+    state: &Path,
+    cgroup_root: &Path,
+    host: &str,
+    uid: u32,
+    service_cgroup: &str,
+) -> Result<Vec<AdoptedJob>> {
+    let plan = scan_recovery_in_root(state, cgroup_root, host, uid, service_cgroup)?;
+    complete_recovery_in_root(state, cgroup_root, plan)
 }
 
 enum ServeError {
@@ -1980,21 +2147,29 @@ impl Drop for SigTermGuard {
 
 /// Every failure here counts as brief, because a lack of memory or file handles
 /// can look like a bad receipt. systemd limits how often it tries again.
-fn check_recovery(
+fn scan_recovery(
     state: &Path,
     service_cgroup: &str,
-    slot: File,
-) -> std::result::Result<(Vec<AdoptedJob>, Option<File>), ServeError> {
+) -> std::result::Result<RecoveryPlan, ServeError> {
     let host = hostname().map_err(ServeError::Transient)?;
     let uid = getuid().as_raw();
-    let adopted = check_recovery_in_root(
+    scan_recovery_in_root(
         state,
         Path::new("/sys/fs/cgroup"),
         &host,
         uid,
         service_cgroup,
     )
-    .map_err(ServeError::Transient)?;
+    .map_err(ServeError::Transient)
+}
+
+fn complete_recovery(
+    state: &Path,
+    plan: RecoveryPlan,
+    slot: File,
+) -> std::result::Result<(Vec<AdoptedJob>, Option<File>), ServeError> {
+    let adopted = complete_recovery_in_root(state, Path::new("/sys/fs/cgroup"), plan)
+        .map_err(ServeError::Transient)?;
     if adopted.is_empty() {
         return Ok((adopted, None));
     }
@@ -2112,12 +2287,22 @@ fn serve_inner(
     max_running: usize,
     max_memory: Option<NonZeroU64>,
 ) -> std::result::Result<u8, ServeError> {
-    let limits = configure_nofile_limits(max_running)?;
+    let extra_inherited_fds = count_open_fds().unwrap_or(3).saturating_sub(3);
+    // Raise soft RLIMIT_NOFILE and reject impossible limits before touching state.
+    let _ = configure_nofile_limits(max_running, 0, extra_inherited_fds, false)?;
     let term = SigTermGuard::install().map_err(ServeError::Transient)?;
     let state_dev = prepare(state).map_err(classify_io_error)?;
     let (_owner, slot) = claim_locks(state)?;
     let service_cgroup = current_cgroup_path().map_err(ServeError::Transient)?;
-    let (adopted, initial_slot) = check_recovery(state, &service_cgroup, slot)?;
+    let recovery_plan = scan_recovery(state, &service_cgroup)?;
+    let limits = configure_nofile_limits(
+        max_running,
+        recovery_plan.populated.len(),
+        extra_inherited_fds,
+        true,
+    )?;
+    let (adopted, initial_slot) = complete_recovery(state, recovery_plan, slot)?;
+    let adopted_count = adopted.len();
     if term.triggered() {
         notify_systemd("STOPPING=1");
         return Ok(0);
@@ -2127,6 +2312,7 @@ fn serve_inner(
     let token = write_owner_token(state).map_err(ServeError::Transient)?;
     let sock_path = state.join(SOCKET);
     let listener = bind_service_socket(&sock_path, limits.max_handlers())?;
+    let idle_fd = open_idle_fd();
     let runtime = Runtime::start(
         state,
         state_dev,
@@ -2143,12 +2329,23 @@ fn serve_inner(
         active_runs: AtomicUsize::new(0),
         max_run_handlers: limits.max_run_handlers(),
     });
+    if let Err(error) = verify_ready_fd_headroom(limits, adopted_count) {
+        let _ = stop_service(listener, &sock_path, &service);
+        return Err(error);
+    }
     if term.triggered() {
         return stop_service(listener, &sock_path, &service);
     }
     notify_systemd("READY=1");
     crate::stderr::write_line(format_args!("cede: service ready"));
-    accept_loop(listener, &sock_path, &term, &service, limits.max_handlers())
+    accept_loop(
+        listener,
+        &sock_path,
+        &term,
+        &service,
+        limits.max_handlers(),
+        idle_fd,
+    )
 }
 
 fn accept_loop(
@@ -2157,6 +2354,7 @@ fn accept_loop(
     term: &SigTermGuard,
     service: &Arc<ServiceState>,
     max_handlers: usize,
+    mut idle_fd: Option<OwnedFd>,
 ) -> std::result::Result<u8, ServeError> {
     loop {
         if term.triggered() {
@@ -2193,6 +2391,26 @@ fn accept_loop(
         let connection = match net::accept_with(&listener, SocketFlags::CLOEXEC) {
             Ok(fd) => fd,
             Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => continue,
+            Err(rustix::io::Errno::MFILE) => {
+                // Free the reserved descriptor long enough to reject the queued
+                // peer cleanly instead of spinning in EMFILE while it hangs.
+                if let Some(spare) = idle_fd.take() {
+                    drop(spare);
+                    if let Ok(conn) = net::accept_with(&listener, SocketFlags::CLOEXEC) {
+                        reject(
+                            &conn,
+                            format!("cede: {CANNOT_ACCEPT} Nothing started.").as_bytes(),
+                        );
+                    }
+                    idle_fd = open_idle_fd();
+                } else {
+                    crate::stderr::write_line(format_args!(
+                        "cede: Cannot accept a request: Too many open files"
+                    ));
+                    thread::sleep(Duration::from_secs(1));
+                }
+                continue;
+            }
             Err(error) => {
                 // Admission failures must not take down the exit collector.
                 crate::stderr::write_line(format_args!("cede: Cannot accept a request: {error}"));
@@ -2252,46 +2470,65 @@ mod tests {
 
         // Unlimited or sufficient nofile grants full requested limits without capping.
         assert_eq!(
-            limits_for_nofile(16, None).unwrap(),
+            limits_for_nofile(16, None, 0, 0).unwrap(),
             ServiceLimits::full(16)
         );
         assert_eq!(
-            limits_for_nofile(16, Some(default_needed)).unwrap(),
+            limits_for_nofile(16, Some(default_needed), 0, 0).unwrap(),
             ServiceLimits::full(16)
         );
         assert_eq!(
-            limits_for_nofile(64, Some(max_needed)).unwrap(),
+            limits_for_nofile(64, Some(max_needed), 0, 0).unwrap(),
             ServiceLimits::full(64)
         );
 
         // Impossibly low limits are rejected with the minimum viable descriptor count.
-        let min_err = limits_for_nofile(16, Some(64)).unwrap_err();
-        assert!(limits_for_nofile(16, Some(min_err - 1)).is_err());
-        let at_min = limits_for_nofile(16, Some(min_err)).unwrap();
+        let min_err = limits_for_nofile(16, Some(64), 0, 0).unwrap_err();
+        assert!(limits_for_nofile(16, Some(min_err - 1), 0, 0).is_err());
+        let at_min = limits_for_nofile(16, Some(min_err), 0, 0).unwrap();
         assert_eq!(at_min.max_running, 1);
         assert_eq!(at_min.extra_run_handlers, 1);
         assert!(at_min.capped_by_nofile);
         assert!(at_min.fd_budget() <= min_err);
 
-        // Every capped limit across all valid --max-running values stays within nofile.
+        // Surviving adopted jobs and extra inherited descriptors are budgeted
+        // explicitly: 16 surviving jobs cannot fit in 192 descriptors.
+        let adopt16_err = limits_for_nofile(16, Some(192), 16, 0).unwrap_err();
+        assert_eq!(adopt16_err, min_err + (16 * FDS_PER_ADOPTED_JOB) as u64);
+        assert!(limits_for_nofile(16, Some(adopt16_err - 1), 16, 0).is_err());
+        let at_adopt16 = limits_for_nofile(16, Some(adopt16_err), 16, 0).unwrap();
+        assert_eq!(at_adopt16.max_running, 1);
+        assert!(at_adopt16.capped_by_nofile);
+        assert!(at_adopt16.fd_budget_with(16, 0) <= adopt16_err);
+
+        let inherited_err = limits_for_nofile(16, Some(220), 0, 50).unwrap_err();
+        assert_eq!(inherited_err, min_err + 50);
+        let at_inherited = limits_for_nofile(16, Some(inherited_err), 0, 50).unwrap();
+        assert!(at_inherited.fd_budget_with(0, 50) <= inherited_err);
+
+        // Every capped limit across all valid --max-running values and adoption
+        // counts stays within nofile.
         for requested in [1, 4, 16, 32, 64] {
-            for limit in (min_err..=max_needed).step_by(37) {
-                let eff = limits_for_nofile(requested, Some(limit)).unwrap();
-                assert!(
-                    eff.fd_budget() <= limit,
-                    "requested={requested} limit={limit} budget={}",
-                    eff.fd_budget()
-                );
-                assert!(eff.max_running >= 1 && eff.max_running <= requested);
-                assert!(eff.max_nested_extra <= MAX_NESTED_EXTRA);
-                assert!(eff.max_waiting <= MAX_WAITING);
-                assert!(
-                    eff.extra_run_handlers >= 1 && eff.extra_run_handlers <= EXTRA_RUN_HANDLERS
-                );
-                assert_eq!(
-                    eff.capped_by_nofile,
-                    limit < ServiceLimits::full(requested).fd_budget()
-                );
+            for (adopted, inherited) in [(0, 0), (5, 0), (16, 12)] {
+                let min_here =
+                    limits_for_nofile(requested, Some(0), adopted, inherited).unwrap_err();
+                let full_here = ServiceLimits::full(requested).fd_budget_with(adopted, inherited);
+                for limit in (min_here..=full_here).step_by(53) {
+                    let eff =
+                        limits_for_nofile(requested, Some(limit), adopted, inherited).unwrap();
+                    assert!(
+                        eff.fd_budget_with(adopted, inherited) <= limit,
+                        "requested={requested} adopted={adopted} inherited={inherited} limit={limit} budget={}",
+                        eff.fd_budget_with(adopted, inherited)
+                    );
+                    assert!(eff.max_running >= 1 && eff.max_running <= requested);
+                    assert!(eff.max_nested_extra <= MAX_NESTED_EXTRA);
+                    assert!(eff.max_waiting <= MAX_WAITING);
+                    assert!(
+                        eff.extra_run_handlers >= 1 && eff.extra_run_handlers <= EXTRA_RUN_HANDLERS
+                    );
+                    assert_eq!(eff.capped_by_nofile, limit < full_here);
+                }
             }
         }
     }
@@ -2491,6 +2728,41 @@ mod tests {
             "{dir_err}"
         );
         fs::remove_dir(&dir_entry).unwrap();
+    }
+
+    #[test]
+    fn recovery_sweeps_stale_cancel_markers_for_finalized_receipts() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let cgroup_root = tempfile::tempdir().unwrap();
+        fs::write(cgroup_root.path().join("cgroup.controllers"), "memory\n").unwrap();
+        let slice_dir = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+        let service_cgroup = format!("{slice_dir}/svc.scope");
+
+        let done_id = Uuid::new_v4();
+        let done_scope = format!("{slice_dir}/cede-{done_id}.scope");
+        let done_file =
+            write_uncollected_receipt(state_dir.path(), done_id, "test-host", 1000, &done_scope);
+        let mut done_receipt = read_receipt_file_if_present(&done_file, done_id)
+            .unwrap()
+            .unwrap();
+        done_receipt.outcome = Outcome::Exited { code: 0 };
+        fs::write(&done_file, serde_json::to_vec(&done_receipt).unwrap()).unwrap();
+        super::super::job_exit::write_owner_cancel(state_dir.path(), done_id).unwrap();
+        assert!(super::super::job_exit::has_owner_cancel(
+            state_dir.path(),
+            done_id
+        ));
+
+        let adopted = check_recovery_in_root(
+            state_dir.path(),
+            cgroup_root.path(),
+            "test-host",
+            1000,
+            &service_cgroup,
+        )
+        .unwrap();
+        assert!(adopted.is_empty());
+        assert!(!super::super::job_exit::cancel_path(state_dir.path(), done_id).exists());
     }
 
     #[test]

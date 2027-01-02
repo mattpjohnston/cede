@@ -142,6 +142,18 @@ fn ancestor_oom_hits(ancestors: &[AncestorLimit]) -> Option<Vec<&AncestorLimit>>
     Some(hits)
 }
 
+/// Whether every ancestor's `memory.events.local` is readable and still has
+/// zero lifetime OOM events, proving no shared ancestor limit ever fired.
+fn all_ancestors_zero_oom(ancestors: &[AncestorLimit]) -> bool {
+    ancestors.iter().all(|ancestor| {
+        ancestor.base_local_oom == Some(0)
+            && fs::read_to_string(ancestor.dir.join("memory.events.local"))
+                .ok()
+                .and_then(|text| parse_memory_events(&text))
+                .is_some_and(|counts| counts.oom == 0)
+    })
+}
+
 fn classify_leaf_oom(
     path: &str,
     leaf_max_bytes: Option<u64>,
@@ -178,6 +190,7 @@ fn classify_leaf_oom(
 }
 
 /// Tracks live `memory.events` and `memory.events.local` peak counters.
+#[derive(Clone)]
 pub struct MemoryWatch {
     alive: [bool; 2],
     peak: [MemoryEventCounts; 2],
@@ -265,8 +278,40 @@ impl MemoryWatch {
 }
 
 pub enum ScopeProbe {
-    Populated(JobCgroup),
+    Populated(Box<JobCgroup>),
     EmptyOrGone,
+}
+
+/// Check whether a scope cgroup is currently populated using a single temporary
+/// descriptor so startup recovery can budget descriptors before opening every
+/// surviving job's full cgroup handle set.
+pub fn scope_populated_in_root(cgroup_root: &Path, cgroup_path: &str) -> Result<bool> {
+    ensure!(
+        is_valid_cgroup_path(cgroup_path),
+        "invalid cgroup path {cgroup_path}"
+    );
+    ensure!(
+        cgroup_root.join("cgroup.controllers").try_exists()?,
+        "cgroup v2 not mounted"
+    );
+    let full_path = cgroup_root.join(cgroup_path.trim_start_matches('/'));
+    if matches!(
+        full_path.symlink_metadata(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Ok(false);
+    }
+    let events_path = full_path.join("cgroup.events");
+    match fs::read_to_string(&events_path) {
+        Ok(text) => {
+            let populated = parse_populated(&text)
+                .context("cgroup.events did not contain a valid populated field")?;
+            Ok(populated != 0)
+        }
+        Err(_) if !full_path.try_exists().unwrap_or(true) => Ok(false),
+        Err(error) => Err(error)
+            .with_context(|| format!("Cede could not read cgroup.events for {cgroup_path}.")),
+    }
 }
 
 pub fn probe_scope_in_root(cgroup_root: &Path, cgroup_path: &str) -> Result<ScopeProbe> {
@@ -287,7 +332,7 @@ pub fn probe_scope_in_root(cgroup_root: &Path, cgroup_path: &str) -> Result<Scop
     }
     match JobCgroup::open_in_root(cgroup_root, cgroup_path, true) {
         Ok(cgroup) if cgroup.is_empty()? => Ok(ScopeProbe::EmptyOrGone),
-        Ok(cgroup) => Ok(ScopeProbe::Populated(cgroup)),
+        Ok(cgroup) => Ok(ScopeProbe::Populated(Box::new(cgroup))),
         Err(_) if !full_path.try_exists().unwrap_or(true) => Ok(ScopeProbe::EmptyOrGone),
         Err(error) => Err(error),
     }
@@ -307,6 +352,8 @@ pub struct JobCgroup {
     stat: Option<OwnedFd>,
     swap: Option<OwnedFd>,
     base_events: [MemoryEventCounts; 2],
+    adopted: bool,
+    adopted_leaf_events: [Option<MemoryEventCounts>; 2],
     parent_events: Option<OwnedFd>,
     base_parent_events: MemoryEventCounts,
     base_oomd_kill: u64,
@@ -365,16 +412,23 @@ impl JobCgroup {
         ];
         let stat = open_ctl("memory.stat", OFlags::RDONLY).ok();
         let swap = open_ctl("memory.swap.current", OFlags::RDONLY).ok();
+        // Snapshot ancestors before reading leaf counters so any ancestor OOM
+        // whose victim kill arrives after `adopted_leaf_events` is read as zero
+        // is guaranteed to show a post-adoption ancestor delta.
+        let ancestors = snapshot_ancestors(root, &full);
+        let adopted_leaf_events = memory_events.each_ref().map(|file| {
+            file.as_ref()
+                .and_then(|fd| read_memory_events_fd(fd).ok().flatten())
+        });
         // A transient cede-<id>.scope starts with zero leaf OOM counters when
         // created for this job. When adopting it after a service restart, keep
         // the leaf baseline at zero so an OOM kill that already happened before
-        // adoption is still reported.
+        // adoption is still detected, while `adopted_leaf_events` records what
+        // already existed at adoption so mismatched periods never misattribute.
         let base_events = if adopted {
             [MemoryEventCounts::default(); 2]
         } else {
-            memory_events
-                .each_ref()
-                .map(|file| read_memory_events_opt(file.as_ref()))
+            adopted_leaf_events.map(Option::unwrap_or_default)
         };
         let parent_events = full.parent().and_then(|parent_dir| {
             open(
@@ -392,7 +446,7 @@ impl JobCgroup {
             base_oomd_kill,
             leaf_unlimited: matches!(leaf_max, Ok(None)),
             leaf_max_bytes: leaf_max.ok().flatten(),
-            ancestors: snapshot_ancestors(root, &full),
+            ancestors,
             dir,
             events,
             kill,
@@ -402,6 +456,8 @@ impl JobCgroup {
             stat,
             swap,
             base_events,
+            adopted,
+            adopted_leaf_events,
             parent_events,
             base_parent_events,
         };
@@ -485,12 +541,29 @@ impl JobCgroup {
         ancestor_oom_hits(&self.ancestors)
     }
 
+    /// Whether leaf OOM counters already showed OOM or OOM-kill activity at
+    /// adoption time (or could not be read), meaning the leaf counters cover a
+    /// longer period than the ancestor baselines captured at restart.
+    fn had_pre_adoption_leaf_activity(&self) -> bool {
+        let events_clean =
+            self.adopted_leaf_events[0].is_some_and(|c| c.oom == 0 && c.oom_kill == 0);
+        let local_clean = self.memory_events[1].is_none()
+            || self.adopted_leaf_events[1].is_some_and(|c| c.oom == 0 && c.oom_kill == 0);
+        !(events_clean && local_clean)
+    }
+
     fn refine_vanished_cause(
         &self,
         cause: TerminationCause,
         parent_delta: Option<MemoryEventCounts>,
         shared_hits: Option<&[&AncestorLimit]>,
     ) -> Termination {
+        if self.adopted
+            && self.had_pre_adoption_leaf_activity()
+            && !all_ancestors_zero_oom(&self.ancestors)
+        {
+            return Termination::new(cause);
+        }
         // One kill under the parent, plus this unit's journal entry, proves the kill
         // was here. `oom` can be higher: the kernel may count several for one kill.
         if cause == TerminationCause::Memory
@@ -519,6 +592,22 @@ impl JobCgroup {
         let events_oom_rose = watch.peak[0].oom > self.base_events[0].oom;
         let local_oom_rose = watch.peak[1].oom > self.base_events[1].oom;
         let local_unknown = self.memory_events[1].is_none() || !watch.alive[1];
+        if self.adopted && self.had_pre_adoption_leaf_activity() {
+            // Leaf counters include pre-adoption events while ancestor baselines
+            // start at adoption. Only when every ancestor still has zero lifetime
+            // OOM events can a job limit be proven without ambiguity.
+            if !all_ancestors_zero_oom(&self.ancestors) {
+                return Termination::new(TerminationCause::Memory);
+            }
+            return classify_leaf_oom(
+                &self.path,
+                self.leaf_max_bytes,
+                events_oom_rose,
+                local_oom_rose,
+                local_unknown,
+                Some(&[]),
+            );
+        }
         let shared_hits = self.ancestor_oom_hits();
         classify_leaf_oom(
             &self.path,
@@ -1365,6 +1454,124 @@ mod tests {
         assert_eq!(
             adopted.classify_memory_termination(&mut watch, &sig9),
             Some(want)
+        );
+    }
+
+    fn write_fake_leaf(leaf: &Path, events: &str, local: &str, max_bytes: &str) {
+        fs::create_dir_all(leaf).unwrap();
+        for (name, value) in [
+            ("cgroup.events", "populated 1\n"),
+            ("cgroup.kill", ""),
+            ("cgroup.procs", ""),
+            ("memory.events", events),
+            ("memory.events.local", local),
+            ("memory.max", max_bytes),
+        ] {
+            fs::write(leaf.join(name), value).unwrap();
+        }
+    }
+
+    #[test]
+    fn adopted_scope_reports_ambiguity_for_pre_adoption_shared_and_mixed_counters() {
+        let root = tempfile::tempdir().unwrap();
+        let sig9 = Outcome::Signaled { signal: 9 };
+        let memory = Termination::new(TerminationCause::Memory);
+        let slice = root.path().join("s.slice");
+        fs::create_dir_all(&slice).unwrap();
+        fs::write(slice.join("memory.events.local"), "oom 1\noom_kill 1\n").unwrap();
+        fs::write(slice.join("memory.max"), "67108864\n").unwrap();
+
+        // 1. Pre-adoption shared-limit kill without parent `.exit` evidence -> ambiguous `memory`.
+        let shared_unit = "cede-33333333-3333-4333-8333-333333333333.scope";
+        write_fake_leaf(
+            &slice.join(shared_unit),
+            "oom 0\noom_kill 1\n",
+            "oom 0\noom_kill 1\n",
+            "33554432\n",
+        );
+        let shared_cg =
+            JobCgroup::open_adopted_at(root.path(), &format!("/s.slice/{shared_unit}")).unwrap();
+        assert_eq!(
+            shared_cg.classify_memory_termination(&mut MemoryWatch::new(&shared_cg), &sig9),
+            Some(memory.clone())
+        );
+
+        // 2. Mixed pre-adoption recoverable leaf OOM + pre-adoption shared-limit kill ->
+        // ambiguous `memory`, never an unsupported `job_limit`.
+        let mixed_unit = "cede-44444444-4444-4444-8444-444444444444.scope";
+        write_fake_leaf(
+            &slice.join(mixed_unit),
+            "oom 1\noom_kill 1\n",
+            "oom 1\noom_kill 1\n",
+            "33554432\n",
+        );
+        let mixed_cg =
+            JobCgroup::open_adopted_at(root.path(), &format!("/s.slice/{mixed_unit}")).unwrap();
+        assert_eq!(
+            mixed_cg.classify_memory_termination(&mut MemoryWatch::new(&mixed_cg), &sig9),
+            Some(memory.clone())
+        );
+
+        // 3. Mixed counters spanning adoption: pre-adoption recoverable leaf OOM followed
+        // by post-adoption shared-limit kill -> ambiguous `memory`, never `job_limit`.
+        let span_slice = root.path().join("span.slice");
+        let span_unit = "cede-55555555-5555-4555-8555-555555555555.scope";
+        fs::create_dir_all(&span_slice).unwrap();
+        fs::write(
+            span_slice.join("memory.events.local"),
+            "oom 0\noom_kill 0\n",
+        )
+        .unwrap();
+        fs::write(span_slice.join("memory.max"), "67108864\n").unwrap();
+        let span_leaf = span_slice.join(span_unit);
+        write_fake_leaf(
+            &span_leaf,
+            "oom 1\noom_kill 0\n",
+            "oom 1\noom_kill 0\n",
+            "33554432\n",
+        );
+        let span_cg =
+            JobCgroup::open_adopted_at(root.path(), &format!("/span.slice/{span_unit}")).unwrap();
+        let mut span_watch = MemoryWatch::new(&span_cg);
+        fs::write(
+            span_slice.join("memory.events.local"),
+            "oom 1\noom_kill 1\n",
+        )
+        .unwrap();
+        fs::write(span_leaf.join("memory.events"), "oom 1\noom_kill 1\n").unwrap();
+        fs::write(span_leaf.join("memory.events.local"), "oom 1\noom_kill 1\n").unwrap();
+        assert_eq!(
+            span_cg.classify_memory_termination(&mut span_watch, &sig9),
+            Some(memory)
+        );
+
+        // 4. Clean post-adoption own-limit kill (zero leaf activity at adoption while
+        // ancestor already had unrelated oom=2) still proves `job_limit`.
+        let clean_unit = "cede-66666666-6666-4666-8666-666666666666.scope";
+        let clean_path = format!("/s.slice/{clean_unit}");
+        let clean_leaf = slice.join(clean_unit);
+        fs::write(slice.join("memory.events.local"), "oom 2\noom_kill 2\n").unwrap();
+        write_fake_leaf(
+            &clean_leaf,
+            "oom 0\noom_kill 0\n",
+            "oom 0\noom_kill 0\n",
+            "33554432\n",
+        );
+        let clean_cg = JobCgroup::open_adopted_at(root.path(), &clean_path).unwrap();
+        let mut clean_watch = MemoryWatch::new(&clean_cg);
+        fs::write(clean_leaf.join("memory.events"), "oom 1\noom_kill 1\n").unwrap();
+        fs::write(
+            clean_leaf.join("memory.events.local"),
+            "oom 1\noom_kill 1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            clean_cg.classify_memory_termination(&mut clean_watch, &sig9),
+            Some(Termination::limit(
+                TerminationCause::JobLimit,
+                Some(clean_path),
+                Some(33_554_432),
+            ))
         );
     }
 }

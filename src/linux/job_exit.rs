@@ -10,10 +10,11 @@ use crate::{
     output,
     receipt::{Outcome, Termination},
 };
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use rustix::{
     fs::{Mode, OFlags, open},
-    process::{DumpableBehavior, Pid, Signal, kill_process, set_dumpable_behavior},
+    io::Errno,
+    process::{DumpableBehavior, Pid, Signal, getuid, kill_process, set_dumpable_behavior},
     stdio::{dup2_stderr, dup2_stdin, dup2_stdout},
 };
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,10 @@ use signal_hook::{
 use std::{
     fs::{self, File},
     io::{self, Read},
-    os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
+    os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        process::ExitStatusExt,
+    },
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -49,12 +53,20 @@ pub struct RecordedExit {
     pub termination: Option<Termination>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct ExitPayload {
+#[derive(Serialize)]
+struct ExitPayload<'a> {
     #[serde(flatten)]
-    outcome: Outcome,
+    outcome: &'a Outcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     termination: Option<Termination>,
+}
+
+#[derive(Deserialize)]
+struct RawExitPayload {
+    #[serde(flatten)]
+    outcome: Outcome,
+    #[serde(default)]
+    termination: Option<serde_json::Value>,
 }
 
 pub fn exit_path(state: &Path, id: Uuid) -> PathBuf {
@@ -67,12 +79,54 @@ pub fn cancel_path(state: &Path, id: Uuid) -> PathBuf {
 
 /// Record that the owner accepted `cede cancel` for this job so a restart or
 /// offline reader does not lose that cause before the final receipt is saved.
-pub fn write_owner_cancel(state: &Path, id: Uuid) {
-    let _ = open(
-        cancel_path(state, id),
-        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+/// Uses exclusive non-blocking creation and validates any existing entry as a
+/// regular user-owned file so a FIFO or non-regular path can never block cancel.
+pub fn write_owner_cancel(state: &Path, id: Uuid) -> Result<()> {
+    let path = cancel_path(state, id);
+    match open(
+        &path,
+        OFlags::WRONLY
+            | OFlags::CREATE
+            | OFlags::EXCL
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
-    );
+    ) {
+        Ok(_) => Ok(()),
+        Err(Errno::EXIST) => {
+            let meta = fs::symlink_metadata(&path).with_context(|| {
+                format!("Cannot inspect existing cancel marker {}", path.display())
+            })?;
+            ensure!(
+                meta.is_file() && meta.uid() == getuid().as_raw(),
+                "Cancel marker {} is not a regular file owned by you.",
+                path.display()
+            );
+            Ok(())
+        }
+        Err(error) => Err(io::Error::from(error))
+            .with_context(|| format!("Cannot create cancel marker {}", path.display())),
+    }
+}
+
+/// Remove a `.cancel` marker only when it is a regular file. Never unlinks
+/// symlinks, FIFOs, directories, or other non-regular entries.
+pub fn remove_owner_cancel_if_regular(state: &Path, id: Uuid) -> io::Result<()> {
+    let path = cancel_path(state, id);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Whether the owner accepted `cede cancel` for this job before it settled.
@@ -103,13 +157,16 @@ pub fn read_exit(state: &Path, id: Uuid) -> Option<RecordedExit> {
     let ended_at = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_EXIT_BYTES).read_to_end(&mut bytes).ok()?;
-    let payload: ExitPayload = serde_json::from_slice(&bytes).ok()?;
+    let payload: RawExitPayload = serde_json::from_slice(&bytes).ok()?;
+    let termination = payload
+        .termination
+        .and_then(|value| serde_json::from_value::<Termination>(value).ok());
     match payload.outcome {
         Outcome::Signaled { signal } if !(1..=MAX_SIGNAL).contains(&signal) => None,
         outcome @ (Outcome::Exited { .. } | Outcome::Signaled { .. }) => Some(RecordedExit {
             outcome,
             ended_at_unix_ms: u64::try_from(ended_at.as_millis()).ok()?,
-            termination: payload.termination,
+            termination,
         }),
         _ => None,
     }
@@ -138,7 +195,7 @@ fn write_exit(path: &Path, outcome: &Outcome, termination: Option<Termination>) 
         .mode(0o600)
         .open(path)?;
     let payload = ExitPayload {
-        outcome: outcome.clone(),
+        outcome,
         termination,
     };
     serde_json::to_writer(file, &payload)?;
@@ -253,4 +310,99 @@ fn let_go_of_caller() {
         let _ = dup2_stderr(&null);
     }
     let _ = std::env::set_current_dir("/");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::receipt::TerminationCause;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn write_owner_cancel_rejects_fifo_and_non_regular_entries_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let path = cancel_path(dir.path(), id);
+
+        // Fresh creation writes a 0600 regular file and repeats cleanly.
+        write_owner_cancel(dir.path(), id).unwrap();
+        assert!(has_owner_cancel(dir.path(), id));
+        assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o777, 0o600);
+        write_owner_cancel(dir.path(), id).unwrap();
+        remove_owner_cancel_if_regular(dir.path(), id).unwrap();
+        assert!(!path.exists());
+
+        // An existing FIFO at the marker path must fail promptly without blocking
+        // and must not be deleted by remove_owner_cancel_if_regular.
+        let fifo_id = Uuid::new_v4();
+        let fifo_path = cancel_path(dir.path(), fifo_id);
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo_path,
+            rustix::fs::FileType::Fifo,
+            Mode::RUSR | Mode::WUSR,
+            0,
+        )
+        .unwrap();
+        let started = Instant::now();
+        assert!(write_owner_cancel(dir.path(), fifo_id).is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "FIFO cancel marker blocked write_owner_cancel"
+        );
+        assert!(!has_owner_cancel(dir.path(), fifo_id));
+        remove_owner_cancel_if_regular(dir.path(), fifo_id).unwrap();
+        assert!(fifo_path.symlink_metadata().is_ok());
+
+        // A symlink or directory must also fail validation and never be followed.
+        let link_id = Uuid::new_v4();
+        let target = dir.path().join("target.txt");
+        fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, cancel_path(dir.path(), link_id)).unwrap();
+        assert!(write_owner_cancel(dir.path(), link_id).is_err());
+        assert!(!has_owner_cancel(dir.path(), link_id));
+
+        let dir_id = Uuid::new_v4();
+        fs::create_dir(cancel_path(dir.path(), dir_id)).unwrap();
+        assert!(write_owner_cancel(dir.path(), dir_id).is_err());
+        assert!(!has_owner_cancel(dir.path(), dir_id));
+    }
+
+    #[test]
+    fn read_exit_preserves_valid_outcome_when_termination_is_unrecognized_or_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let id_unknown = Uuid::new_v4();
+        fs::write(
+            exit_path(dir.path(), id_unknown),
+            r#"{"kind":"exited","code":42,"termination":{"cause":"future_reason"}}"#,
+        )
+        .unwrap();
+        let rec = read_exit(dir.path(), id_unknown).expect("valid outcome preserved");
+        assert_eq!(rec.outcome, Outcome::Exited { code: 42 });
+        assert_eq!(rec.termination, None);
+
+        let id_malformed = Uuid::new_v4();
+        fs::write(
+            exit_path(dir.path(), id_malformed),
+            r#"{"kind":"signaled","signal":9,"termination":"not-an-object"}"#,
+        )
+        .unwrap();
+        let rec = read_exit(dir.path(), id_malformed).expect("valid signal preserved");
+        assert_eq!(rec.outcome, Outcome::Signaled { signal: 9 });
+        assert_eq!(rec.termination, None);
+
+        let id_valid = Uuid::new_v4();
+        fs::write(
+            exit_path(dir.path(), id_valid),
+            r#"{"kind":"signaled","signal":9,"termination":{"cause":"memory"}}"#,
+        )
+        .unwrap();
+        let rec = read_exit(dir.path(), id_valid).expect("valid payload parsed");
+        assert_eq!(rec.outcome, Outcome::Signaled { signal: 9 });
+        assert_eq!(
+            rec.termination,
+            Some(Termination::new(TerminationCause::Memory))
+        );
+    }
 }

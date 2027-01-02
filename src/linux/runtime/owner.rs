@@ -2,8 +2,8 @@
 #[cfg(test)]
 use super::cleanup::CleanupTestConfig;
 use super::{
-    ActiveKey, AdoptedJob, CancelIf, ControlAction, DiskTarget, JobCommand, OwnerMessage,
-    RuntimeHealth, SamplerMessage, ScopeTarget, StartupAdoption, boottime_nanos,
+    ActiveKey, AdoptedJob, CancelExitLifecycle, CancelIf, ControlAction, DiskTarget, JobCommand,
+    OwnerMessage, RuntimeHealth, SamplerMessage, ScopeTarget, StartupAdoption, boottime_nanos,
     cleanup::{AdoptedSaver, spawn_detached_cleanup},
     guard::{GuardCommand, GuardHandle},
     present::{
@@ -38,7 +38,6 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -87,7 +86,7 @@ pub(super) struct OwnerJob {
     pub launch_error: Option<String>,
     pub termination: Option<Termination>,
     pub stopped_on_disconnect: bool,
-    pub cancel_requested: Arc<AtomicBool>,
+    pub lifecycle: Arc<CancelExitLifecycle>,
     pub guard_added: bool,
     pub guard_paused_since_ms: Option<u64>,
     pub guard_pause_count: u32,
@@ -276,7 +275,7 @@ impl Owner {
                     launch_error: None,
                     termination: None,
                     stopped_on_disconnect: false,
-                    cancel_requested: Arc::new(AtomicBool::new(false)),
+                    lifecycle: Arc::clone(&saver.lifecycle),
                     guard_added: false,
                     guard_paused_since_ms: None,
                     guard_pause_count: 0,
@@ -509,21 +508,20 @@ impl Owner {
             );
         }
         // Publish owner-cancel state before dispatching SignalScope or TeardownScope
-        // so watch_running_job and AdoptedSaver observe the exact state before exit.
+        // so watch_running_job, Runtime::cancel, and AdoptedSaver serialize cancel
+        // acceptance against exit collection through one shared lifecycle state.
         for (&id, job) in self.state.jobs() {
             if job.cancel_source() == Some(CancelSource::Owner)
                 && matches!(
                     job.phase,
-                    JobPhase::Running { cancel: true, .. }
+                    JobPhase::Starting { cancel: true, .. }
+                        | JobPhase::Running { cancel: true, .. }
                         | JobPhase::AwaitingExit
                         | JobPhase::Adopted { cancel: true, .. }
                 )
                 && let Some(meta) = self.jobs.get(&id)
             {
-                meta.cancel_requested.store(true, Ordering::Release);
-                if let Some(saver) = &meta.adopted_saver {
-                    saver.mark_owner_cancelled();
-                }
+                let _ = meta.lifecycle.claim_owner_cancel();
             }
         }
         let mut pending_sample: Option<u64> = None;
@@ -644,6 +642,7 @@ impl Owner {
                                 live,
                                 cgroup: Arc::clone(cgroup),
                                 pidfd: meta.pidfd.clone(),
+                                lifecycle: Arc::clone(&meta.lifecycle),
                             });
                         } else {
                             no_handle = true;
@@ -721,7 +720,7 @@ impl Owner {
                         Self::wake_job(
                             meta,
                             JobCommand::WatchPidfd {
-                                cancel_requested: Arc::clone(&meta.cancel_requested),
+                                lifecycle: Arc::clone(&meta.lifecycle),
                             },
                         );
                     }
@@ -897,7 +896,7 @@ impl Owner {
                         launch_error: None,
                         termination: None,
                         stopped_on_disconnect: false,
-                        cancel_requested: Arc::new(AtomicBool::new(false)),
+                        lifecycle: Arc::new(CancelExitLifecycle::new()),
                         guard_added: false,
                         guard_paused_since_ms: None,
                         guard_pause_count: 0,

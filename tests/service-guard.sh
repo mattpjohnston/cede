@@ -310,11 +310,11 @@ assert_stopped_progress "$state/guard-fs-new.ticks" "$fs_new_id"
 # Drop PSI to 0% while RAM stays low and swap stays at the floor. The guard
 # must keep the stop timer running and stop the newest job instead of resuming.
 set_guard_host '{"memory_pressure":0,"disk_pressure":0,"guard_stall_pct":0,"guard_mem_low":true,"guard_swap_full":true,"guard_room_bytes":0,"guard_min_stop_bytes":2097152,"state_disk":{"available_bytes":50000000000,"total_bytes":100000000000},"working_dir_disk":{"available_bytes":50000000000,"total_bytes":100000000000}}' "$state/guard-fs-stopped"
+wait_for grep -Fxsq "$fs_new_id" "$state/guard-fs-stopped"
 rc=0
 wait "$r2" || rc=$?
 r2=''
 test "$rc" = 137
-wait_for grep -Fxsq "$fs_new_id" "$state/guard-fs-stopped"
 "$bin" inspect "$fs_new_id" --json | jq -e '.outcome == {kind:"signaled", signal:9} and .termination == null and .guard.stopped == true and .guard.pause_count >= 1' >/dev/null
 
 # The stop marker ends the synthetic shortage; the oldest job resumes and finishes.

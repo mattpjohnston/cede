@@ -1,7 +1,7 @@
 //! Unit tests for the owner-thread runtime, worker death guards, views, and fatal exits.
 use super::{
-    CancelIf, ControlAction, JobCommand, OwnerMessage, PreparedScopePayload, Runtime,
-    RuntimeHealth, SamplerMessage, boottime_nanos,
+    CancelExitLifecycle, CancelIf, ControlAction, JobCommand, OwnerMessage, PreparedScopePayload,
+    Runtime, RuntimeHealth, SamplerMessage, boottime_nanos,
     cleanup::CleanupTestConfig,
     connection::{PreparingScopeGuard, WorkerDropGuard, watch_running_job},
     owner::owner_loop,
@@ -458,7 +458,11 @@ pub(super) fn drive_job_to_running_with_disconnect(
     requested_mib: u64,
     scope_path: &str,
     stop_on_disconnect: bool,
-) -> (mpsc::Receiver<JobCommand>, Arc<OwnedFd>, Arc<AtomicBool>) {
+) -> (
+    mpsc::Receiver<JobCommand>,
+    Arc<OwnedFd>,
+    Arc<CancelExitLifecycle>,
+) {
     let sample_cgroup = "/user.slice/test-slice.slice";
     let (id, job_rx) = submit_job_with_disconnect(
         &mock.runtime.owner_tx,
@@ -529,12 +533,11 @@ pub(super) fn drive_job_to_running_with_disconnect(
         .owner_tx
         .send(OwnerMessage::LaunchStarted(id))
         .expect("launch started");
-    let JobCommand::WatchPidfd { cancel_requested } =
-        job_rx.recv_timeout(TIMEOUT).expect("watch pidfd")
+    let JobCommand::WatchPidfd { lifecycle } = job_rx.recv_timeout(TIMEOUT).expect("watch pidfd")
     else {
         panic!("expected WatchPidfd");
     };
-    (job_rx, stop_fd, cancel_requested)
+    (job_rx, stop_fd, lifecycle)
 }
 
 pub(super) fn drive_job_to_running(
@@ -1144,7 +1147,7 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
 
         let mut pending = VecDeque::new();
         let mut announce = |_: crate::linux::RunNotice<'_>| {};
-        let cancel_requested = AtomicBool::new(false);
+        let lifecycle = CancelExitLifecycle::new();
         let mut disconnect_sent = false;
         let result = watch_running_job(
             Path::new("unused"),
@@ -1158,7 +1161,7 @@ fn watch_running_job_honors_teardown_sigterm_flag() {
             None,
             &mut disconnect_sent,
             None,
-            &cancel_requested,
+            &lifecycle,
             &job_rx,
             &owner_tx,
             None,
@@ -1241,7 +1244,7 @@ struct GuardedTestJob {
     pidfd: Arc<OwnedFd>,
     cgroup: Arc<JobCgroup>,
     stop_fd: Arc<OwnedFd>,
-    cancel_requested: Arc<AtomicBool>,
+    lifecycle: Arc<CancelExitLifecycle>,
     guard_handle: super::guard::GuardHandle,
     sampler_rx: mpsc::Receiver<SamplerMessage>,
     job_rx: mpsc::Receiver<JobCommand>,
@@ -1255,6 +1258,7 @@ struct GuardedOwner {
     owner_tx: mpsc::Sender<OwnerMessage>,
     sampler_rx: mpsc::Receiver<SamplerMessage>,
     guard_handle: super::guard::GuardHandle,
+    health: Arc<RuntimeHealth>,
     owner_thread: thread::JoinHandle<()>,
     owner_done: mpsc::Receiver<()>,
     guard_done: mpsc::Receiver<()>,
@@ -1280,6 +1284,7 @@ fn spawn_guarded_owner(fake_root: &Path, guard_body: &str) -> GuardedOwner {
         ready_tx,
     };
     let owner_self_tx = owner_tx.clone();
+    let owner_health = Arc::clone(&health);
     let owner_thread = thread::spawn(move || {
         owner_loop(
             "test-host".to_owned(),
@@ -1287,7 +1292,7 @@ fn spawn_guarded_owner(fake_root: &Path, guard_body: &str) -> GuardedOwner {
             &owner_rx,
             owner_self_tx,
             sampler_tx,
-            health,
+            owner_health,
             SchedulerConfig::default(),
             Some(startup),
             CleanupTestConfig::default(),
@@ -1300,23 +1305,34 @@ fn spawn_guarded_owner(fake_root: &Path, guard_body: &str) -> GuardedOwner {
         owner_tx,
         sampler_rx,
         guard_handle,
+        health,
         owner_thread,
         owner_done,
         guard_done,
     }
 }
 
-fn start_guarded_test_job(fake_root: &Path, guard_body: &str, child_sh: &str) -> GuardedTestJob {
+fn start_guarded_test_job_in_state(
+    fake_root: &Path,
+    state_dir: Option<&Path>,
+    guard_body: &str,
+    child_sh: &str,
+) -> (
+    GuardedTestJob,
+    Option<crate::receipt::Receipt>,
+    Arc<RuntimeHealth>,
+) {
     let GuardedOwner {
         owner_tx,
         sampler_rx,
         guard_handle,
+        health,
         owner_thread,
         owner_done,
         guard_done,
     } = spawn_guarded_owner(fake_root, guard_body);
     let uuid = Uuid::new_v4();
-    let scope = format!("/fake/cede-{uuid}.scope");
+    let scope = format!("/user.slice/cede-{uuid}.scope");
     let cgroup = make_fake_empty_cgroup(fake_root, &scope);
     let (id, job_rx) = submit_job(&owner_tx, 1, uuid, 16, 0, "/user.slice");
     let sgen = recv_sample_gen(&sampler_rx);
@@ -1351,20 +1367,25 @@ fn start_guarded_test_job(fake_root: &Path, guard_body: &str, child_sh: &str) ->
                     pid,
                     start_ticks: 1,
                 },
-                boundary: Boundary::inherited(scope, true),
+                boundary: Boundary::inherited(scope, false),
                 cgroup: Arc::clone(&cgroup),
                 pidfd: Arc::clone(&pidfd),
                 stop_fd: Some(Arc::clone(&stop_fd)),
             },
         )))
         .unwrap();
-    assert!(matches!(
-        job_rx.recv_timeout(TIMEOUT).unwrap(),
-        JobCommand::SaveReceipt {
-            phase: SavePhase::Uncollected,
-            ..
-        }
-    ));
+    let JobCommand::SaveReceipt {
+        phase: SavePhase::Uncollected,
+        receipt,
+        ..
+    } = job_rx.recv_timeout(TIMEOUT).unwrap()
+    else {
+        panic!("expected uncollected SaveReceipt");
+    };
+    let saved_uncollected = state_dir.map(|dir| {
+        crate::linux::save(dir, &receipt).unwrap();
+        *receipt
+    });
     owner_tx
         .send(OwnerMessage::ReceiptSaved {
             id,
@@ -1381,17 +1402,17 @@ fn start_guarded_test_job(fake_root: &Path, guard_body: &str, child_sh: &str) ->
         JobCommand::ReleaseGo
     ));
     owner_tx.send(OwnerMessage::LaunchStarted(id)).unwrap();
-    let JobCommand::WatchPidfd { cancel_requested } = job_rx.recv_timeout(TIMEOUT).unwrap() else {
+    let JobCommand::WatchPidfd { lifecycle } = job_rx.recv_timeout(TIMEOUT).unwrap() else {
         panic!("expected WatchPidfd");
     };
-    GuardedTestJob {
+    let job = GuardedTestJob {
         id,
         uuid,
         child: Some(child),
         pidfd,
         cgroup,
         stop_fd,
-        cancel_requested,
+        lifecycle,
         guard_handle,
         sampler_rx,
         job_rx,
@@ -1399,7 +1420,12 @@ fn start_guarded_test_job(fake_root: &Path, guard_body: &str, child_sh: &str) ->
         owner_thread,
         owner_done,
         guard_done,
-    }
+    };
+    (job, saved_uncollected, health)
+}
+
+fn start_guarded_test_job(fake_root: &Path, guard_body: &str, child_sh: &str) -> GuardedTestJob {
+    start_guarded_test_job_in_state(fake_root, None, guard_body, child_sh).0
 }
 
 fn watch_and_finish_guarded_job(mut job: GuardedTestJob) -> crate::receipt::Receipt {
@@ -1419,7 +1445,7 @@ fn watch_and_finish_guarded_job(mut job: GuardedTestJob) -> crate::receipt::Rece
             None,
             &mut disconnect_sent,
             Some(&job.guard_handle),
-            &job.cancel_requested,
+            &job.lifecycle,
             &job.job_rx,
             &job.owner_tx,
             None,
@@ -1455,66 +1481,213 @@ fn watch_and_finish_guarded_job(mut job: GuardedTestJob) -> crate::receipt::Rece
     receipt
 }
 
+fn runtime_for_guarded_job(
+    state_dir: &Path,
+    job: &GuardedTestJob,
+    health: Arc<RuntimeHealth>,
+) -> Arc<Runtime> {
+    let (dummy_sampler_tx, _dummy_sampler_rx) = mpsc::channel();
+    Arc::new(Runtime {
+        work_group: None,
+        state_dir: state_dir.to_path_buf(),
+        owner_tx: job.owner_tx.clone(),
+        sampler_tx: dummy_sampler_tx,
+        disk_prober: Arc::new(DiskProber::new(None)),
+        health,
+        vm_cache: Arc::new(Mutex::new(crate::linux::host_memory::VmSizeCache::new())),
+        guard: Some(job.guard_handle.clone()),
+        guard_health: Arc::new(Mutex::new(None)),
+        guard_done: Mutex::new(None),
+        next_connection_id: AtomicU64::new(10),
+        next_reply_id: AtomicU64::new(10),
+        key_lock: Mutex::new(()),
+    })
+}
+
+fn spawn_guarded_watcher_thread(
+    state_dir: &Path,
+    job: &mut GuardedTestJob,
+    job_rx: mpsc::Receiver<JobCommand>,
+) -> thread::JoinHandle<crate::receipt::Receipt> {
+    let (watch_state, watch_id, uuid) = (state_dir.to_path_buf(), job.id, job.uuid);
+    let (watch_owner, watch_guard) = (job.owner_tx.clone(), job.guard_handle.clone());
+    let (watch_cgroup, watch_pidfd, watch_stop, watch_lc) = (
+        Arc::clone(&job.cgroup),
+        Arc::clone(&job.pidfd),
+        Arc::clone(&job.stop_fd),
+        Arc::clone(&job.lifecycle),
+    );
+    let child = job.child.take().unwrap();
+    thread::spawn(move || {
+        let mut pending = VecDeque::new();
+        let mut announce = |_: crate::linux::RunNotice<'_>| {};
+        let mut disconnect_sent = false;
+        assert!(
+            watch_running_job(
+                &watch_state,
+                watch_id,
+                uuid,
+                ConnId(1),
+                child,
+                &watch_pidfd,
+                &watch_cgroup,
+                &watch_stop,
+                None,
+                &mut disconnect_sent,
+                Some(&watch_guard),
+                &watch_lc,
+                &job_rx,
+                &watch_owner,
+                None,
+                &mut pending,
+                &mut announce,
+            )
+            .is_ok()
+        );
+        loop {
+            let cmd = pending
+                .pop_front()
+                .unwrap_or_else(|| job_rx.recv_timeout(TIMEOUT).unwrap());
+            if let JobCommand::SaveReceipt {
+                phase: SavePhase::Final,
+                receipt,
+                ..
+            } = cmd
+            {
+                break *receipt;
+            }
+        }
+    })
+}
+
 #[test]
 fn cancel_during_removed_wait_does_not_mark_exited_job_owner_cancel() {
-    use crate::receipt::{Termination, TerminationCause};
+    use crate::linux::{job_exit, settle_from_recorded_exit};
 
+    // Exercise the real Runtime::cancel path (including ControlAction::SignalScope
+    // and `.cancel` marker persistence) with delayed guard removal and a simulated
+    // service restart before final receipt save.
+    let state_dir = tempfile::tempdir().unwrap();
     let fake_root = tempfile::tempdir().unwrap();
-    let guard_body = "printf 'ready locked=false psi=ok\\n'\n\
-        while IFS= read -r line; do\n\
-          case \"$line\" in\n\
-            remove\\ *) id=${line#remove }; sleep 0.25; printf 'removed %s\\n' \"$id\" ;;\n\
-          esac\n\
-        done";
-    let job = start_guarded_test_job(fake_root.path(), guard_body, "exit 0");
-    let cancel_owner = job.owner_tx.clone();
-    let cancel_id = job.id;
-    let cancel_thread = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(80));
-        let (control_tx, _control_rx) = mpsc::channel();
-        let _ = cancel_owner.send(OwnerMessage::CancelRequested {
-            reply: ReplyId(99),
-            id: cancel_id,
-            when: ANY_JOB,
-            boot_ns: boottime_nanos(),
-            host: "test-host".to_owned(),
-            actor: 1000,
-            now_ms: 5_000,
-            control_tx,
-        });
-    });
-    let receipt = watch_and_finish_guarded_job(job);
-    cancel_thread.join().unwrap();
+    let remove_started = fake_root.path().join("remove-started");
+    let remove_release = fake_root.path().join("remove-release");
+    let guard_body = format!(
+        "printf 'ready locked=false psi=ok\\n'\n\
+         while IFS= read -r line; do\n\
+           case \"$line\" in\n\
+             remove\\ *)\n\
+               id=${{line#remove }}\n\
+               touch '{}'\n\
+               n=0\n\
+               while [ ! -f '{}' ] && [ $n -lt 400 ]; do sleep 0.01; n=$((n+1)); done\n\
+               printf 'removed %s\\n' \"$id\"\n\
+               ;;\n\
+           esac\n\
+         done",
+        remove_started.display(),
+        remove_release.display(),
+    );
+    let (mut job, uncollected, health) = start_guarded_test_job_in_state(
+        fake_root.path(),
+        Some(state_dir.path()),
+        &guard_body,
+        "exit 0",
+    );
+    let uncollected = uncollected.unwrap();
+    let uuid = job.uuid;
+    fs::write(
+        job_exit::exit_path(state_dir.path(), uuid),
+        serde_json::json!({"kind": "exited", "code": 0}).to_string(),
+    )
+    .unwrap();
+    let runtime = runtime_for_guarded_job(state_dir.path(), &job, health);
+    let (dummy_tx, dummy_rx) = mpsc::channel();
+    drop(dummy_tx);
+    let real_job_rx = std::mem::replace(&mut job.job_rx, dummy_rx);
+    let watch_thread = spawn_guarded_watcher_thread(state_dir.path(), &mut job, real_job_rx);
+
+    let deadline = Instant::now() + TIMEOUT;
+    while !remove_started.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(remove_started.exists(), "guard remove did not start");
+
+    let cancel_rt = Arc::clone(&runtime);
+    let cancel_thread =
+        thread::spawn(move || cancel_rt.cancel(uuid, ANY_JOB, "test-host", 1000, 5_000));
+    thread::sleep(Duration::from_millis(120));
+    assert!(!job_exit::has_owner_cancel(state_dir.path(), uuid));
+
+    // Simulate restart before final receipt save: recovery must NOT report owner_cancel.
+    let mut recovered = uncollected;
+    assert!(settle_from_recorded_exit(state_dir.path(), &mut recovered));
+    assert_eq!(recovered.outcome, ReceiptOutcome::Exited { code: 0 });
+    assert_eq!(recovered.termination, None);
+
+    fs::write(&remove_release, "").unwrap();
+    assert!(cancel_thread.join().unwrap().is_ok());
+    let receipt = watch_thread.join().unwrap();
     assert_eq!(receipt.outcome, ReceiptOutcome::Exited { code: 0 });
     assert_eq!(receipt.termination, None);
+    assert!(!job_exit::has_owner_cancel(state_dir.path(), uuid));
 
-    // By contrast, a cancel requested before the child exits still records owner_cancel.
-    let job2 = start_guarded_test_job(
-        fake_root.path(),
-        "printf 'ready locked=false psi=ok\\n'\n\
+    let _ = job.owner_tx.send(OwnerMessage::ReceiptSaved {
+        id: job.id,
+        phase: SavePhase::Final,
+        result: Ok(()),
+    });
+    let _ = job.owner_tx.send(OwnerMessage::ServiceStop);
+    drop(runtime);
+    drop(job.owner_tx);
+    assert_eq!(
+        job.owner_done.recv_timeout(TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    job.owner_thread.join().unwrap();
+    let _ = job.guard_done.recv_timeout(Duration::from_secs(3));
+}
+
+#[test]
+fn cancel_before_exit_persists_owner_cancel_and_marker() {
+    use crate::linux::{job_exit, settle_from_recorded_exit};
+    use crate::receipt::{Termination, TerminationCause};
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let fake_root = tempfile::tempdir().unwrap();
+    let guard_body = "printf 'ready locked=false psi=ok\\n'\n\
          while IFS= read -r line; do\n\
            case \"$line\" in\n\
              remove\\ *) printf 'removed %s\\n' \"${line#remove }\" ;;\n\
            esac\n\
-         done",
+         done";
+    let (job, uncollected, health) = start_guarded_test_job_in_state(
+        fake_root.path(),
+        Some(state_dir.path()),
+        guard_body,
         "sleep 0.25; exit 0",
     );
-    let (control_tx, _control_rx) = mpsc::channel();
-    job2.owner_tx
-        .send(OwnerMessage::CancelRequested {
-            reply: ReplyId(100),
-            id: job2.id,
-            when: ANY_JOB,
-            boot_ns: boottime_nanos(),
-            host: "test-host".to_owned(),
-            actor: 1000,
-            now_ms: 5_000,
-            control_tx,
-        })
-        .unwrap();
-    let receipt2 = watch_and_finish_guarded_job(job2);
+    let uuid = job.uuid;
+    let runtime = runtime_for_guarded_job(state_dir.path(), &job, health);
+    let cancel_rt = Arc::clone(&runtime);
+    let cancel_thread =
+        thread::spawn(move || cancel_rt.cancel(uuid, ANY_JOB, "test-host", 1000, 5_000));
+    let receipt = watch_and_finish_guarded_job(job);
+    assert!(cancel_thread.join().unwrap().is_ok());
+    drop(runtime);
     assert_eq!(
-        receipt2.termination,
+        receipt.termination,
+        Some(Termination::new(TerminationCause::OwnerCancel))
+    );
+    assert!(job_exit::has_owner_cancel(state_dir.path(), uuid));
+    fs::write(
+        job_exit::exit_path(state_dir.path(), uuid),
+        serde_json::json!({"kind": "exited", "code": 0}).to_string(),
+    )
+    .unwrap();
+    let mut recovered = uncollected.unwrap();
+    assert!(settle_from_recorded_exit(state_dir.path(), &mut recovered));
+    assert_eq!(
+        recovered.termination,
         Some(Termination::new(TerminationCause::OwnerCancel))
     );
 }
@@ -1684,6 +1857,7 @@ fn disconnect_on_last_paused_job_releases_guard_hold_once_signaled() {
         owner_tx,
         sampler_rx,
         guard_handle,
+        health: _,
         owner_thread,
         owner_done,
         guard_done,
@@ -1776,7 +1950,7 @@ fn disconnect_on_last_paused_job_releases_guard_hold_once_signaled() {
         JobCommand::ReleaseGo
     ));
     owner_tx.send(OwnerMessage::LaunchStarted(id)).unwrap();
-    let JobCommand::WatchPidfd { cancel_requested } = job_rx.recv_timeout(TIMEOUT).unwrap() else {
+    let JobCommand::WatchPidfd { lifecycle } = job_rx.recv_timeout(TIMEOUT).unwrap() else {
         panic!("expected WatchPidfd");
     };
     let diag = job_rx.recv_timeout(TIMEOUT).unwrap();
@@ -1819,7 +1993,7 @@ fn disconnect_on_last_paused_job_releases_guard_hold_once_signaled() {
             None,
             &mut disconnect_sent,
             Some(&w_guard),
-            &cancel_requested,
+            &lifecycle,
             &job_rx,
             &w_owner,
             None,
@@ -2207,7 +2381,7 @@ fn self_exit_before_disconnect_sigterm_never_marks_stopped_on_disconnect() {
 
     let mut pending = VecDeque::new();
     let mut announce = |_: crate::linux::RunNotice<'_>| {};
-    let cancel_requested = AtomicBool::new(false);
+    let lifecycle = CancelExitLifecycle::new();
     let mut disconnect_sent = false;
     assert!(
         watch_running_job(
@@ -2222,7 +2396,7 @@ fn self_exit_before_disconnect_sigterm_never_marks_stopped_on_disconnect() {
             Some(&server_end),
             &mut disconnect_sent,
             None,
-            &cancel_requested,
+            &lifecycle,
             &job_rx,
             &owner_tx,
             Some((true, true)),
@@ -2315,7 +2489,7 @@ fn disconnect_during_running_sets_stopped_on_disconnect_and_oom_still_wins() {
         let id = JobId(uuid.as_u128());
         let conn = if with_oom { 12 } else { 11 };
         let scope = format!("/user.slice/test-slice.slice/cede-disc-{conn}.scope");
-        let (job_rx, _stop, cancel_requested) = drive_job_to_running_with_disconnect(
+        let (job_rx, _stop, lifecycle) = drive_job_to_running_with_disconnect(
             &mock,
             fake_root.path(),
             conn,
@@ -2336,8 +2510,8 @@ fn disconnect_during_running_sets_stopped_on_disconnect_and_oom_still_wins() {
             }
         ));
         assert!(
-            !cancel_requested.load(std::sync::atomic::Ordering::Acquire),
-            "client disconnect must not set owner cancel_requested"
+            !lifecycle.is_owner_cancelled(),
+            "client disconnect must not claim owner cancellation"
         );
         let mem_term = with_oom
             .then(|| Termination::limit(TerminationCause::JobLimit, Some(scope), Some(16 * MIB)));

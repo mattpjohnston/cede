@@ -34,7 +34,7 @@ use std::{
     os::fd::OwnedFd,
     path::Path,
     process::{Command, Stdio},
-    sync::{Arc, atomic::AtomicBool, mpsc},
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -99,7 +99,7 @@ fn connection_handles_teardown_before_watch_pidfd_without_deadlock() {
         .expect("send teardown");
     job_tx
         .send(JobCommand::WatchPidfd {
-            cancel_requested: Arc::new(AtomicBool::new(false)),
+            lifecycle: Arc::default(),
         })
         .expect("send watch");
 
@@ -685,7 +685,7 @@ fn job_that_started_never_reports_that_nothing_started() {
     let marker = dir.path().join("ran");
     // The watch ends at once, because the fake job has no group to watch.
     let watch = JobCommand::WatchPidfd {
-        cancel_requested: Arc::default(),
+        lifecycle: Arc::default(),
     };
     let prepared = python_scope(GOOD_HELPER, &marker);
     let result = drive_until_scheduler_is_gone(prepared, vec![JobCommand::ReleaseGo, watch], None);

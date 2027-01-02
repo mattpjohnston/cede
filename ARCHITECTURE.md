@@ -808,16 +808,25 @@ thaw write succeeds.
   Virtual machines do not count here. They have their own rule below.
 - Stop: the guard stops a job only while memory is short in this sense. With memory to
   spare, a stall is a reason to pause jobs, but not to lose the work of one. When memory
-  is short and the 1 s stall reading stays at 20% or more for 3 s after every job is
-  paused, the guard picks the newest eligible paused job holding at least 64 MiB. When
-  memory is short and free swap is at or below one fifth of total swap after every job
-  is paused, pausing freed nothing, so the guard keeps that 3 s stop timer running even
-  if the stall reading drops and does not resume paused jobs into the same shortage. Jobs that
-  hold a tenth of the RAM of all such jobs come first, because stopping a job whose memory
-  is in swap frees little. It writes `cgroup.kill` first and sends `stopped <id>`
-  only if that write succeeds, repeating every 3 s while the 1 s reading stays at 20% or
-  more, or while memory stays short with swap at that floor. It never stops a job that was not paused first, never stops a parent job before its
-  tracked children, and never stops an adopted job with unknown parentage. Order of `add` sets age.
+  is short and the 1 s stall reading stays at 20% or more for 3 s after every non-VM job
+  is paused, the guard picks the newest eligible paused job holding at least 64 MiB. When
+  memory is short, swap exists (`SwapTotal > 0`), free swap is at or below one fifth of
+  total swap, every non-VM job is paused, and at least one eligible stop victim remains,
+  pausing freed nothing. In that state, the guard keeps that 3 s stop timer running even
+  if the stall reading drops, and does not resume paused jobs into the same shortage.
+  Swapless hosts (`SwapTotal == 0`), partial pauses where another non-VM job still runs,
+  and states where no eligible stop victim remains do not enter that full-swap stop path
+  and follow the normal calm and middle-pressure recovery rules instead. Because either
+  sustained 20% stalls or the full-swap stop path can trigger a stop, `guard.stopped`
+  records that the guard sent `cgroup.kill` under low memory rather than proving
+  sustained 20% stalls on its own. Jobs that hold a tenth of the RAM of all eligible
+  victims come first, because stopping a job whose memory is in swap frees little. The
+  guard writes `cgroup.kill` first and sends `stopped <id>` only if that write succeeds,
+  repeating every 3 s while the 1 s reading stays at 20% or more, or while the full-swap
+  stop path stays active. It never stops a job that was not paused first, never stops a
+  job under 64 MiB, never stops a parent job before its tracked children, never stops an
+  adopted job with unknown parentage, and never stops a virtual machine. Order of `add`
+  sets age.
 - Virtual machines: a job started with `--vm` has its turn when the stall that pauses
   jobs is still there 3 s after the last other step, and the guard has no other job to
   stop. A step is a pause, a stop, or a paused job that left and gave its memory back. A
@@ -827,34 +836,43 @@ thaw write succeeds.
   while its virtual machine runs. The receipt keeps the mark (`vm`), so it survives a
   restart of the service.
 - Resume: while either the active pause window or the 1 s reading stays at 20%
-  or more, the guard keeps resume timers cleared so a 1 s dip between bursts
-  cannot resume a job paused by the 5 s window early. Once the larger of the
-  1 s reading and the active pause window stays below 5% for 3 s, or the
-  current relapse backoff if longer, the guard thaws the next paused job.
+  or more, or while the full-swap stop path is active, the guard keeps resume
+  timers cleared so a 1 s dip between bursts cannot resume a job paused by the
+  5 s window early and calm stalls cannot interrupt a pending full-swap stop.
+  Once the larger of the 1 s reading and the active pause window stays below 5%
+  for 3 s, or the current relapse backoff if longer, and the full-swap stop path
+  is not active, the guard thaws the next paused job.
   While it stays below 5%, the guard thaws again every 2 s and doubles the
   batch to 2, 4, 8, and so on. With normal 100 ms readings, that resumes 10
   paused jobs in at most 18 s once calm, however many relapses came before,
-  as long as their memory fits.
+  as long as their memory fits available room and the full-swap stop path is
+  not active.
   If that reading stays between 5% and 20% for 6 s, or the current relapse
-  backoff if longer, the guard thaws the next paused job anyway. With normal
-  100 ms readings, after relapses that waits at most 12 s per job, or 120 s in
-  the worst case for 10 jobs, again as long as their memory fits. Late readings
-  can lengthen either recovery bound.
+  backoff if longer, and the full-swap stop path is not active, the guard thaws
+  the next paused job anyway. With normal 100 ms readings, after relapses that
+  waits at most 12 s per job, or 120 s in the worst case for 10 jobs, again as
+  long as their memory fits available room and the full-swap stop path is not
+  active. Late readings, swapped memory that exceeds available room, or an
+  active full-swap stop path can lengthen or replace either recovery bound.
   A calm tick also honors that elapsed below-20% timer so brief blips above 5%
   cannot delay a due thaw.
-- Which job resumes next: the first paused one in line when memory is above the reserve
-  and no other job works. Otherwise it is the first one that fits. Its memory in swap and
-  that of all jobs that work must fit into `MemAvailable` minus half of the reserve,
-  because all of it could come back to RAM. That check applies even when every job is
-  paused while memory is below the reserve, so a large job cannot resume straight back into
-  a memory shortage. What a
-  job has read back does not count, although Linux often keeps a copy of it in swap. If
-  no paused job fits, they wait until a job ends, needs less, or is idle. While memory is
-  below the reserve and free swap is at or below one fifth of total swap with every non-VM
-  job paused, calm stalls do not resume paused jobs; the stop timer runs instead. So that
-  they never wait forever for a long job, one that was paused for 2 minutes moves to the
-  front of the line and resumes even if it does not fit, once swap is above that floor or
-  memory is above the reserve. The next such turn comes 2 minutes later at the earliest.
+- Which job resumes next: virtual machines always resume before non-VM jobs.
+  For non-VM jobs, the guard computes available room as `MemAvailable` minus
+  half of the reserve, minus the swapped memory of any working non-VM jobs.
+  Each paused job's memory in swap must fit into that room, because that
+  swapped memory could return to RAM. What a job has already read back into RAM
+  does not count, although Linux often keeps a copy of it in swap. When another
+  non-VM job works, a paused job that has waited at least 2 minutes moves to
+  the front of the line and resumes first even if it does not fit, at most once
+  every 2 minutes. Otherwise the first paused job in line that fits resumes.
+  When no non-VM job works, the first paused job in line that fits resumes
+  first. If none fits and `MemAvailable` is at or above the 15% reserve, the
+  first paused job in line resumes immediately. If none fits and `MemAvailable`
+  is below the reserve while the full-swap stop path is inactive, for example
+  when swap is above the floor or no eligible stop victim remains, the
+  longest-paused job moves to the front of the line and resumes once it has
+  waited 2 minutes, at most once every 2 minutes, so no job stays frozen
+  indefinitely.
 - Memory of paused jobs: when `MemAvailable` is below the reserve, the service moves the
   memory of paused jobs to swap, the newest job first, until a quarter of RAM is available.
   Otherwise the jobs that run on would have to push that memory out themselves and stall

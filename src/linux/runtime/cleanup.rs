@@ -1,6 +1,6 @@
 //! Cgroup teardown, detached cleanup on worker death, and single-round cancel signaling.
 use super::{
-    AdoptedJob, OwnerMessage, RuntimeHealth,
+    AdoptedJob, CancelExitLifecycle, OwnerMessage, RuntimeHealth,
     guard::{GuardHandle, remove_and_wait_opt},
 };
 use crate::{
@@ -22,11 +22,7 @@ use rustix::{
 use std::{
     os::fd::OwnedFd,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -45,16 +41,12 @@ pub(super) struct AdoptedSaver {
     id: Uuid,
     cgroup: Arc<JobCgroup>,
     watch: Mutex<AdoptedWatchState>,
-    owner_cancelled: AtomicBool,
+    pub(super) lifecycle: Arc<CancelExitLifecycle>,
     health: Arc<RuntimeHealth>,
     done: Mutex<bool>,
 }
 
 impl AdoptedSaver {
-    pub(super) fn mark_owner_cancelled(&self) {
-        self.owner_cancelled.store(true, Ordering::Release);
-    }
-
     pub(super) fn sample_events(&self) {
         let mut watch = self
             .watch
@@ -66,6 +58,7 @@ impl AdoptedSaver {
     /// Capture the final memory events and exact peak immediately after
     /// confirming the scope is empty, before systemd can remove the cgroup.
     pub(super) fn record_empty(&self) {
+        let _ = self.lifecycle.claim_exit_collected();
         let mut watch = self
             .watch
             .lock()
@@ -94,17 +87,23 @@ impl AdoptedSaver {
         if *done {
             return;
         }
-        let mut watch = self
-            .watch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        watch.memory_watch.sample_events(&self.cgroup);
-        let peak = watch.empty_peak.or_else(|| self.cgroup.read_peak());
-        let owner_cancelled = self.owner_cancelled.load(Ordering::Acquire);
+        // Snapshot watch state under the mutex and release it immediately so
+        // classification, journal queries, and receipt I/O never stall the
+        // shared adopted watcher thread for other adopted jobs.
+        let (mut memory_watch, empty_peak) = {
+            let watch = self
+                .watch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (watch.memory_watch.clone(), watch.empty_peak)
+        };
+        memory_watch.sample_events(&self.cgroup);
+        let peak = empty_peak.or_else(|| self.cgroup.read_peak());
+        let owner_cancelled = self.lifecycle.is_owner_cancelled();
         match crate::linux::settle_adopted(
             &self.state_dir,
             self.id,
-            Some((&self.cgroup, &mut watch.memory_watch)),
+            Some((&self.cgroup, &mut memory_watch)),
             peak,
             owner_cancelled,
         ) {
@@ -155,7 +154,7 @@ pub(super) fn prepare_adopted(
                     memory_watch,
                     empty_peak: None,
                 }),
-                owner_cancelled: AtomicBool::new(false),
+                lifecycle: Arc::new(CancelExitLifecycle::new()),
                 health: Arc::clone(health),
                 done: Mutex::new(false),
             });
@@ -637,5 +636,171 @@ mod tests {
         worker.join().unwrap();
         let disc = Err(mpsc::RecvTimeoutError::Disconnected);
         assert_eq!(guard_done.recv_timeout(T), disc);
+    }
+
+    fn make_test_adopted_job(
+        state_dir: &Path,
+        cg_root: &Path,
+        uuid: Uuid,
+    ) -> (AdoptedJob, PathBuf) {
+        use crate::linux::save;
+        use crate::receipt::{Boundary, CURRENT_SCHEMA, GroupLimit, Memory, Outcome, Receipt};
+        use std::num::NonZeroU64;
+
+        let scope = format!("/s.slice/cede-{uuid}.scope");
+        let leaf = cg_root.join("s.slice").join(format!("cede-{uuid}.scope"));
+        fs::create_dir_all(&leaf).unwrap();
+        for (name, value) in [
+            ("cgroup.events", "populated 1\nfrozen 0\n"),
+            ("cgroup.kill", ""),
+            ("cgroup.procs", ""),
+            ("memory.events", "oom 0\noom_kill 0\n"),
+            ("memory.events.local", "oom 0\noom_kill 0\n"),
+            ("memory.max", "33554432\n"),
+            ("memory.peak", "4194304\n"),
+        ] {
+            fs::write(leaf.join(name), value).unwrap();
+        }
+        let receipt = Receipt {
+            schema: CURRENT_SCHEMA,
+            id: uuid,
+            host: "test-host".to_owned(),
+            uid: 1000,
+            sampled_at_unix_ms: 100,
+            recorded_at_unix_ms: 100,
+            requested_bytes: NonZeroU64::new(4 * 1024 * 1024).unwrap(),
+            memory: Memory {
+                total_memory_bytes: Some(1024 * 1024 * 1024),
+                available_bytes: 512 * 1024 * 1024,
+                reserve_bytes: 64 * 1024 * 1024,
+                inherited_limit: 33_554_432,
+                cgroup_free_bytes: 33_554_432,
+                reserved_bytes: 0,
+                reserved_used_bytes: 0,
+                vms: None,
+                headroom_bytes: 33_554_432,
+                binding_limit: None,
+                static_limit: None,
+                limits: vec![GroupLimit {
+                    path: scope.clone(),
+                    max_bytes: Some(33_554_432),
+                    high_bytes: None,
+                    current_bytes: 0,
+                    reclaimable_bytes: None,
+                }],
+            },
+            boundary: Some(Boundary::created_scope(
+                scope.clone(),
+                NonZeroU64::new(33_554_432).unwrap(),
+            )),
+            wait: None,
+            hold: None,
+            recheck_memory: None,
+            outcome: Outcome::Uncollected,
+            process: None,
+            termination: None,
+            stopped_on_disconnect: false,
+            guard: None,
+            peak: None,
+            key: None,
+            label: None,
+            vm: false,
+            service: true,
+        };
+        save(state_dir, &receipt).unwrap();
+        let cgroup = Arc::new(JobCgroup::open_adopted_at(cg_root, &scope).unwrap());
+        (AdoptedJob { receipt, cgroup }, leaf)
+    }
+
+    #[test]
+    fn blocked_adopted_receipt_save_does_not_stall_watcher_for_other_adopted_jobs() {
+        use crate::linux::job_exit;
+        use crate::receipt::{Outcome, Termination, TerminationCause};
+
+        let state_dir = tempfile::tempdir().unwrap();
+        let cg_root = tempfile::tempdir().unwrap();
+        fs::write(cg_root.path().join("cgroup.controllers"), "memory\n").unwrap();
+        let slice_dir = cg_root.path().join("s.slice");
+        fs::create_dir_all(&slice_dir).unwrap();
+        fs::write(slice_dir.join("memory.events.local"), "oom 0\noom_kill 0\n").unwrap();
+
+        let (uuid1, uuid2) = (Uuid::new_v4(), Uuid::new_v4());
+        let (job1, leaf1) = make_test_adopted_job(state_dir.path(), cg_root.path(), uuid1);
+        let (job2, leaf2) = make_test_adopted_job(state_dir.path(), cg_root.path(), uuid2);
+        fs::write(
+            job_exit::exit_path(state_dir.path(), uuid1),
+            serde_json::json!({"kind": "exited", "code": 0}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            job_exit::exit_path(state_dir.path(), uuid2),
+            serde_json::json!({"kind": "signaled", "signal": 9}).to_string(),
+        )
+        .unwrap();
+
+        let health = Arc::new(RuntimeHealth::new().unwrap());
+        let (with_savers, watched) = prepare_adopted(state_dir.path(), &health, vec![job1, job2]);
+        let (saver1, saver2) = (Arc::clone(&with_savers[0].1), Arc::clone(&with_savers[1].1));
+        let (owner_tx, owner_rx) = mpsc::channel();
+        spawn_adopted_watcher(owner_tx, Arc::clone(&health), watched).unwrap();
+
+        // Hold the state directory lock so saver1.save_if_needed() blocks inside
+        // settle_adopted while the shared watcher still holds job1 and job2.
+        let dir_lock = fs::File::open(state_dir.path()).unwrap();
+        dir_lock.lock().unwrap();
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let saver1_bg = Arc::clone(&saver1);
+        let save1_thread = thread::spawn(move || {
+            let _ = entered_tx.send(());
+            saver1_bg.save_if_needed();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let wait_dl = Instant::now() + Duration::from_secs(2);
+        while saver1.done.try_lock().is_ok() {
+            assert!(
+                Instant::now() < wait_dl,
+                "saver1 never entered save_if_needed"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // While saver1 is blocked on disk I/O, job2 hits its own memory limit
+        // and its scope empties. The watcher must still sample job2 and deliver
+        // ScopeTornDown(job2) promptly without blocking on saver1.
+        fs::write(leaf2.join("memory.events"), "oom 1\noom_kill 1\n").unwrap();
+        fs::write(leaf2.join("memory.events.local"), "oom 1\noom_kill 1\n").unwrap();
+        fs::write(leaf2.join("memory.peak"), "33554432\n").unwrap();
+        fs::write(leaf2.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+
+        let msg = owner_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watcher must not stall on job1's blocked save_if_needed");
+        assert!(matches!(msg, OwnerMessage::ScopeTornDown(id) if id == JobId(uuid2.as_u128())));
+
+        drop(dir_lock);
+        save1_thread.join().unwrap();
+        saver2.save_if_needed();
+        saver2.save_if_needed();
+        fs::write(leaf1.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        let msg1 = owner_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(msg1, OwnerMessage::ScopeTornDown(id) if id == JobId(uuid1.as_u128())));
+
+        let r2 = crate::receipt::read_receipt_file_if_present(
+            &crate::receipt::receipt_path(state_dir.path(), uuid2),
+            uuid2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r2.outcome, Outcome::Signaled { signal: 9 });
+        assert_eq!(
+            r2.termination,
+            Some(Termination::limit(
+                TerminationCause::JobLimit,
+                Some(format!("/s.slice/cede-{uuid2}.scope")),
+                Some(33_554_432),
+            ))
+        );
+        assert_eq!(r2.peak.map(|p| p.memory_bytes), Some(33_554_432));
+        health.record_stopped();
     }
 }

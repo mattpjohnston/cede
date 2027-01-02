@@ -70,11 +70,18 @@ impl MemoryLevel {
 /// Fraction of total swap kept free by pausing/parking (one fifth = 20%).
 pub const SWAP_FLOOR_DIVISOR: u64 = 5;
 
-/// Whether free swap is at or below the parking floor, so moving paused jobs
-/// to swap cannot free RAM. Zero total swap also leaves nowhere to park memory.
+/// Whether swap exists and free swap is at or below the one-fifth parking floor,
+/// so moving paused jobs to swap cannot free RAM. Returns false on swapless hosts
+/// (`swap_total_bytes == 0`).
 #[must_use]
 pub const fn swap_at_floor(swap_free_bytes: u64, swap_total_bytes: u64) -> bool {
-    swap_free_bytes <= swap_total_bytes / SWAP_FLOOR_DIVISOR
+    swap_total_bytes > 0 && swap_free_bytes <= swap_total_bytes / SWAP_FLOOR_DIVISOR
+}
+
+/// Whether swap exists and free swap is strictly above the one-fifth parking floor.
+#[must_use]
+pub const fn swap_above_floor(swap_free_bytes: u64, swap_total_bytes: u64) -> bool {
+    swap_total_bytes > 0 && swap_free_bytes > swap_total_bytes / SWAP_FLOOR_DIVISOR
 }
 
 /// Host memory and swap state parsed from `/proc/meminfo` for the guard.
@@ -84,8 +91,9 @@ pub struct Meminfo {
     /// Available RAM beyond half of the host reserve, which paused jobs may
     /// take back from swap.
     pub room_bytes: u64,
-    /// True when `SwapFree` is at or below the parking floor (`SwapTotal / 5`),
-    /// so pausing jobs cannot park their memory into swap.
+    /// True when swap exists (`SwapTotal > 0`) and `SwapFree` is at or below
+    /// the parking floor (`SwapTotal / 5`), so pausing jobs cannot park their
+    /// memory into swap.
     pub swap_at_floor: bool,
 }
 
@@ -565,14 +573,20 @@ impl GuardState {
                     (pause_high && vm_runs).then(|| self.vm_stall_since_ms.unwrap_or(now_ms));
                 let all_others_paused =
                     !self.jobs.iter().any(|j| !j.paused && j.kind != JobKind::Vm);
-                // When host memory is low and swap is at or below the parking floor,
-                // pausing jobs freed no RAM. Calm PSI while jobs are paused is not
+                // When host memory is low, swap exists and is at or below the parking
+                // floor, every non-VM job is paused, and an eligible stop victim remains,
+                // pausing freed no RAM. Calm PSI while those jobs are paused is not
                 // recovered capacity; keep the stop timer running so an eligible build
-                // job is stopped to reclaim RAM instead of oscillating into the shortage.
-                let full_swap_hold =
-                    self.memory == MemoryLevel::Low && ops.swap_at_floor() && self.any_paused();
+                // job is stopped instead of oscillating into the shortage. When another
+                // non-VM job still runs, swap does not exist, or no eligible victim
+                // remains, normal calm and middle-pressure recovery applies.
+                let full_swap_stop = self.memory == MemoryLevel::Low
+                    && ops.swap_at_floor()
+                    && all_others_paused
+                    && self.any_paused()
+                    && self.has_stop_victim_ignoring_thaw_pending(ops);
                 let allow_stop = !late || self.prev_high_late;
-                self.prev_high_late = late && (pause_high || (full_swap_hold && all_others_paused));
+                self.prev_high_late = late && (pause_high || full_swap_stop);
                 let resume_pct = short.max(pause_pct);
                 self.watch_idle(now_ms, resume_pct < RESUME_BELOW_PCT, ops);
                 if pause_high {
@@ -580,7 +594,7 @@ impl GuardState {
                         self.step_stop(now_ms, stop_high, allow_stop, ops, out);
                         self.step_vms(now_ms, stop_high, allow_stop, ops, out);
                     }
-                } else if full_swap_hold {
+                } else if full_swap_stop {
                     self.calm_since_ms = None;
                     self.calm_last_thaw_ms = None;
                     self.calm_batch = 1;
@@ -588,12 +602,7 @@ impl GuardState {
                     for job in self.jobs.iter_mut().filter(|j| j.paused) {
                         job.thaw_pending = false;
                     }
-                    if all_others_paused {
-                        self.step_stop(now_ms, true, allow_stop, ops, out);
-                    } else {
-                        self.high_since_ms = None;
-                        self.stopped_in_high = false;
-                    }
+                    self.step_stop(now_ms, true, allow_stop, ops, out);
                 } else if stalled {
                     self.clear_active_timers();
                 } else if resume_pct < RESUME_BELOW_PCT {
@@ -699,6 +708,15 @@ impl GuardState {
         paused
             .map(|j| (ops.memory_bytes(j.id), j))
             .filter(|(bytes, _)| *bytes >= self.min_stop_bytes)
+    }
+
+    fn has_stop_victim_ignoring_thaw_pending(&self, ops: &mut impl GuardOps) -> bool {
+        self.jobs.iter().any(|j| {
+            j.paused
+                && j.kind == JobKind::Ordinary
+                && !self.has_children(j.id)
+                && ops.memory_bytes(j.id) >= self.min_stop_bytes
+        })
     }
 
     /// The newest job that would free a tenth of what all these jobs hold in RAM, or else the
@@ -867,11 +885,12 @@ impl GuardState {
     }
 
     /// The paused job that resumes next. Virtual machines come first, because they were paused
-    /// last. Otherwise choose the first paused job whose memory in swap fits into available RAM
-    /// alongside any working jobs. When another job works, a job paused for `TURN_MS` gets its
-    /// turn at the front even if it does not fit. When no job works and host memory is above
-    /// the reserve, the first paused job may resume even if it exceeds `room_bytes` so a single
-    /// large job is not stranded on a calm host.
+    /// last. When another job works, a job paused for `TURN_MS` gets its turn at the front even
+    /// if it does not fit; otherwise the first paused job whose swapped memory fits alongside
+    /// working jobs resumes. When no job works, the first paused job that fits resumes first; if
+    /// none fits, the first paused job resumes immediately when host memory is above the reserve,
+    /// or the longest-paused job moves to the front and resumes after `TURN_MS` under low memory
+    /// so a lone stranded job is never frozen indefinitely.
     fn next_to_resume(&mut self, now_ms: u64, ops: &mut impl GuardOps) -> Option<usize> {
         let paused = || (self.jobs.iter().enumerate()).filter(|(_, j)| j.paused && !j.thaw_pending);
         let working = || self.jobs.iter().filter(|j| j.works());
@@ -894,8 +913,16 @@ impl GuardState {
         if let Some((pos, _)) = paused().find(|(_, j)| ops.swapped_bytes(j.id) <= room) {
             return Some(pos);
         }
-        if !any_working && self.memory == MemoryLevel::AboveReserve {
-            return paused().next().map(|(pos, _)| pos);
+        if !any_working {
+            if self.memory == MemoryLevel::AboveReserve {
+                return paused().next().map(|(pos, _)| pos);
+            }
+            let (longest, job) = paused().min_by_key(|(_, j)| j.paused_ms)?;
+            let since = job.paused_ms.max(self.last_turn_ms.unwrap_or(0));
+            if now_ms.saturating_sub(since) >= TURN_MS {
+                self.last_turn_ms = Some(now_ms);
+                return Some(self.move_to_front(longest));
+            }
         }
         None
     }
@@ -1343,12 +1370,14 @@ mod tests {
         // Paused jobs may take back what is available beyond half of the reserve.
         assert_eq!(parse_meminfo(&meminfo(102_400, 7_681)).room_bytes, 1024);
         assert_eq!(parse_meminfo(&meminfo(102_400, 7_000)).room_bytes, 0);
-        // Swap parking floor is 20% (one fifth) of total swap; zero swap also has no room.
-        for (swap_free_kib, swap_total_kib, want_at_floor) in [
-            (21, 100, false),
-            (20, 100, true),
-            (0, 100, true),
-            (0, 0, true),
+        // Swap parking floor is 20% (one fifth) of total swap when swap exists;
+        // a swapless host (SwapTotal == 0) is not full-swap-stuck, while parking
+        // requires free swap strictly above the floor.
+        for (swap_free_kib, swap_total_kib, want_at_floor, want_above_floor) in [
+            (21, 100, false, true),
+            (20, 100, true, false),
+            (0, 100, true, false),
+            (0, 0, false, false),
         ] {
             let text = alloc::format!(
                 "MemTotal: 102400 kB\nMemAvailable: 10000 kB\nSwapTotal: {swap_total_kib} kB\nSwapFree: {swap_free_kib} kB\n"
@@ -1356,6 +1385,11 @@ mod tests {
             assert_eq!(
                 parse_meminfo(&text).swap_at_floor,
                 want_at_floor,
+                "free={swap_free_kib} total={swap_total_kib}"
+            );
+            assert_eq!(
+                swap_above_floor(swap_free_kib * 1024, swap_total_kib * 1024),
+                want_above_floor,
                 "free={swap_free_kib} total={swap_total_kib}"
             );
         }
@@ -1718,8 +1752,9 @@ mod tests {
 
     #[test]
     fn full_swap_and_low_memory_keeps_stop_timer_and_stops_newest_on_calm_psi() {
-        // Reproduces pilot guard-5: pausing all build jobs makes PSI drop to 0%,
-        // while RAM is still low (< 15% reserve) and swap is at/below the 20% parking floor.
+        // Pausing every build job under low RAM and full swap can drop PSI to 0%
+        // while RAM remains below the 15% reserve and swap stays at or below the
+        // one-fifth parking floor.
         let (high, calm, mid) = (
             StallReading::steady(25),
             StallReading::steady(0),
@@ -1728,6 +1763,7 @@ mod tests {
         let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
         ops.swap_full = true;
         ops.room = 0;
+        ops.swapped.insert(J3, 200 << 20);
         g.add_job(J1, None, JobKind::Ordinary, &mut ops);
         g.add_job(J2, None, JobKind::Ordinary, &mut ops);
         g.add_job(J3, None, JobKind::Adopted, &mut ops);
@@ -1744,8 +1780,8 @@ mod tests {
             ]
         );
         // With all non-VM jobs paused, PSI drops to 0% (then 10%). Because RAM is still
-        // low and swap is full, calm PSI must not clear the 3 s stop timer or resume jobs;
-        // J2 (newest eligible build job) stops at 10_000 ms (7_000 + 3_000).
+        // low, swap is full, and eligible stop victims exist, calm PSI must not clear the
+        // 3 s stop timer or resume jobs; J2 (newest eligible build job) stops at 10_000 ms.
         let mut events = run_ticks(&mut g, &mut ops, 7_100, 8_500, calm);
         events.extend(run_ticks(&mut g, &mut ops, 8_600, 10_000, mid));
         assert_eq!(events, vec![(10_000, GuardAction::Stop(J2))]);
@@ -1756,6 +1792,7 @@ mod tests {
             vec![(13_000, GuardAction::Stop(J1))]
         );
         // Neither adopted J3 nor VM is stopped even after 10 more seconds of full swap.
+        // J3 has 200 MiB swapped against 0 room, so it waits rather than resuming right away.
         assert_eq!(run_ticks(&mut g, &mut ops, 13_100, 23_000, calm), vec![]);
         // Once RAM recovers above the reserve, adopted J3 resumes after calm wait.
         assert_eq!(
@@ -1767,8 +1804,207 @@ mod tests {
                 calm,
                 MemoryLevel::AboveReserve
             ),
-            vec![(27_100, GuardAction::Resume(J3))]
+            vec![(24_100, GuardAction::Resume(J3))]
         );
+    }
+
+    #[test]
+    fn partial_paused_with_full_swap_recovers_on_calm_and_middle_pressure() {
+        let (high, calm, mid) = (
+            StallReading::steady(25),
+            StallReading::steady(0),
+            StallReading::steady(10),
+        );
+        for (label, recovery_reading, expected_resume_ms) in
+            [("calm", calm, 4_100u64), ("middle", mid, 7_100u64)]
+        {
+            let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+            ops.swap_full = true;
+            ops.room = 100 << 20;
+            ops.swapped.insert(J2, 50 << 20);
+            g.add_job(J1, None, JobKind::Ordinary, &mut ops);
+            g.add_job(J2, None, JobKind::Ordinary, &mut ops);
+            // Only J2 pauses; J1 keeps running, so full-swap stop must not hold J2 frozen.
+            assert_eq!(
+                tick_low(&mut g, 1_000, high, &mut ops),
+                vec![GuardAction::Pause(J2)],
+                "{label}"
+            );
+            assert_eq!(
+                run_ticks(&mut g, &mut ops, 1_100, 15_000, recovery_reading),
+                vec![(expected_resume_ms, GuardAction::Resume(J2))],
+                "{label}"
+            );
+            assert!(!g.any_paused(), "{label}");
+        }
+    }
+
+    #[test]
+    fn no_eligible_stop_victim_recovers_without_stopping_under_full_swap() {
+        let (high, calm, mid) = (
+            StallReading::steady(25),
+            StallReading::steady(0),
+            StallReading::steady(10),
+        );
+
+        // Lone < 64 MiB build, lone adopted job, and lone VM: all paused under low RAM
+        // and full swap. None is eligible to stop; each recovers under calm and middle PSI.
+        for (name, kind, mem_bytes) in [
+            ("small build", JobKind::Ordinary, SMALL),
+            ("adopted job", JobKind::Adopted, BIG),
+            ("vm", JobKind::Vm, BIG),
+        ] {
+            for (band, reading, expected_wait) in [("calm", calm, 3_000u64), ("mid", mid, 6_000u64)]
+            {
+                let (mut g, mut ops) = (GuardState::default(), FakeOps::default());
+                ops.swap_full = true;
+                ops.room = 0;
+                ops.mem.insert(J1, mem_bytes);
+                g.add_job(J1, None, kind, &mut ops);
+                let paused = run_ticks(&mut g, &mut ops, 1_000, 1_000, high);
+                assert_eq!(
+                    paused,
+                    vec![(1_000, GuardAction::Pause(J1))],
+                    "{name}/{band}"
+                );
+                let resume_at = 1_100 + expected_wait;
+                assert_eq!(
+                    run_ticks(&mut g, &mut ops, 1_100, resume_at + 5_000, reading),
+                    vec![(resume_at, GuardAction::Resume(J1))],
+                    "{name}/{band}"
+                );
+                assert!(ops.kill_calls.is_empty(), "{name}/{band}");
+            }
+        }
+
+        // Protected parent (>= 64 MiB) with a tracked < 64 MiB child: neither is eligible
+        // to stop. Both stay protected and recover under sustained calm and middle PSI.
+        for (band, reading, expected_first, expected_second) in [
+            ("calm", calm, 10_100u64, 12_100u64),
+            ("mid", mid, 13_100u64, 19_100u64),
+        ] {
+            let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+            ops.swap_full = true;
+            ops.room = 0;
+            ops.mem.insert(J2, SMALL);
+            g.add_job(J1, None, JobKind::Ordinary, &mut ops);
+            g.add_job(J2, Some(J1), JobKind::Ordinary, &mut ops);
+            assert_eq!(
+                run_ticks(&mut g, &mut ops, 1_000, 7_000, high),
+                vec![
+                    (1_000, GuardAction::Pause(J2)),
+                    (6_000, GuardAction::Pause(J1)),
+                ],
+                "parent/{band}"
+            );
+            assert_eq!(
+                run_ticks(&mut g, &mut ops, 7_100, 25_000, reading),
+                vec![
+                    (expected_first, GuardAction::Resume(J1)),
+                    (expected_second, GuardAction::Resume(J2)),
+                ],
+                "parent/{band}"
+            );
+            assert!(ops.kill_calls.is_empty(), "parent/{band}");
+        }
+
+        // Lone < 64 MiB job with 200 MiB swapped and 0 room under full swap does not
+        // freeze forever: after TURN_MS of calm or middle pressure it gets a turn.
+        for (band, reading) in [("calm", calm), ("mid", mid)] {
+            let (mut g, mut ops) = (GuardState::default(), FakeOps::default());
+            ops.swap_full = true;
+            ops.room = 0;
+            ops.mem.insert(J1, SMALL);
+            ops.swapped.insert(J1, 200 << 20);
+            g.add_job(J1, None, JobKind::Ordinary, &mut ops);
+            assert_eq!(
+                tick_low(&mut g, 1_000, high, &mut ops),
+                vec![GuardAction::Pause(J1)],
+                "small-swapped/{band}"
+            );
+            assert_eq!(
+                run_ticks(&mut g, &mut ops, 1_100, 1_000 + TURN_MS - 100, reading),
+                vec![],
+                "small-swapped/{band}"
+            );
+            assert_eq!(
+                tick_low(&mut g, 1_000 + TURN_MS, reading, &mut ops),
+                vec![GuardAction::Resume(J1)],
+                "small-swapped/{band}"
+            );
+            assert!(ops.kill_calls.is_empty(), "small-swapped/{band}");
+        }
+    }
+
+    #[test]
+    fn swapless_host_does_not_trigger_full_swap_stop_and_recovers_normally() {
+        let info = parse_meminfo(
+            "MemTotal: 102400 kB\nMemAvailable: 10000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+        );
+        assert_eq!(info.level, MemoryLevel::Low);
+        assert!(!info.swap_at_floor);
+
+        let (high, calm, mid) = (
+            StallReading::steady(25),
+            StallReading::steady(0),
+            StallReading::steady(10),
+        );
+        for (band, reading, resume_ms) in [("calm", calm, 4_100u64), ("mid", mid, 7_100u64)] {
+            let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+            ops.swap_full = info.swap_at_floor;
+            ops.room = info.room_bytes;
+            g.add_job(J1, None, JobKind::Ordinary, &mut ops);
+            assert_eq!(
+                tick_low(&mut g, 1_000, high, &mut ops),
+                vec![GuardAction::Pause(J1)],
+                "{band}"
+            );
+            assert_eq!(
+                run_ticks(&mut g, &mut ops, 1_100, 15_000, reading),
+                vec![(resume_ms, GuardAction::Resume(J1))],
+                "{band}"
+            );
+            assert!(ops.kill_calls.is_empty(), "{band}");
+        }
+    }
+
+    #[test]
+    fn lone_stranded_job_resumes_after_turn_ms_with_unchanged_readings() {
+        let (high, calm, mid) = (
+            StallReading::steady(25),
+            StallReading::steady(0),
+            StallReading::steady(10),
+        );
+        // One paused build with 200 MiB swapped, 100 MiB room, low RAM, and swap above
+        // the parking floor: waits while readings stay unchanged, then gets its turn at
+        // TURN_MS (2 minutes) under both calm and middle pressure.
+        for (band, reading) in [("calm", calm), ("mid", mid)] {
+            let (mut g, mut ops) = (GuardState::default(), FakeOps::all_big());
+            ops.swap_full = false;
+            ops.room = 100 << 20;
+            ops.swapped.insert(J1, 200 << 20);
+            g.add_job(J1, None, JobKind::Ordinary, &mut ops);
+            assert_eq!(
+                tick_low(&mut g, 1_000, high, &mut ops),
+                vec![GuardAction::Pause(J1)],
+                "{band}"
+            );
+            // Immediate fit check holds before TURN_MS.
+            assert_eq!(
+                run_ticks(&mut g, &mut ops, 1_100, 1_000 + TURN_MS - 100, reading),
+                vec![],
+                "{band}"
+            );
+            assert!(g.any_paused(), "{band}");
+            // At TURN_MS, the stranded job resumes even with unchanged readings.
+            assert_eq!(
+                tick_low(&mut g, 1_000 + TURN_MS, reading, &mut ops),
+                vec![GuardAction::Resume(J1)],
+                "{band}"
+            );
+            assert!(!g.any_paused(), "{band}");
+            assert!(ops.kill_calls.is_empty(), "{band}");
+        }
     }
 
     #[test]
@@ -2551,9 +2787,20 @@ mod tests {
                 let fits = |id: &&JobId| ops.swapped[id] <= ops.room;
                 if let Some(first_fit) = waiting.iter().find(fits) {
                     assert_eq!(&id, first_fit);
-                } else {
-                    assert!(!self.short_of_memory);
+                } else if !self.short_of_memory {
                     assert_eq!(id, waiting[0]);
+                } else {
+                    assert!(now_ms - self.last_turn.max(self.waits_from[&longest]) >= TURN_MS);
+                    assert_eq!(id, longest);
+                    self.last_turn = now_ms;
+                    self.turns += 1;
+                    let mut front = vec![id];
+                    while let Some(outer) = self.meta[&front[0]].0.filter(|p| self.line.contains(p))
+                    {
+                        front.insert(0, outer);
+                    }
+                    self.line.retain(|id| !front.contains(id));
+                    self.line.splice(..0, front);
                 }
             } else if now_ms - self.last_turn.max(self.waits_from[&longest]) >= TURN_MS {
                 assert_eq!(id, longest);
@@ -2595,7 +2842,11 @@ mod tests {
             }
             let pause_high = pause_pct >= PAUSE_PCT;
             let stop_high = short >= PAUSE_PCT && self.short_of_memory;
-            let full_swap_hold = self.short_of_memory && ops.swap_full && !self.paused.is_empty();
+            let full_swap_stop = self.short_of_memory
+                && ops.swap_full
+                && self.others_paused()
+                && !self.paused.is_empty()
+                && self.meta.keys().any(|&id| self.can_stop(id, ops));
             if !pause_high {
                 self.vm_stall_since = None;
             } else if (self.meta.keys()).any(|&id| self.is_vm(id) && !self.paused.contains(&id)) {
@@ -2608,13 +2859,9 @@ mod tests {
                 } else {
                     self.high_since = None;
                 }
-            } else if full_swap_hold {
+            } else if full_swap_stop {
                 (self.calm_since, self.calm_last_thaw, self.below_since) = (None, None, None);
-                if self.others_paused() {
-                    self.high_since.get_or_insert(now_ms);
-                } else {
-                    self.high_since = None;
-                }
+                self.high_since.get_or_insert(now_ms);
             } else if short >= PAUSE_PCT || self.paused.is_empty() {
                 self.clear_timers();
             } else {
@@ -2639,7 +2886,11 @@ mod tests {
         ) {
             let pause_high = pause_pct >= PAUSE_PCT;
             let stop_high = short >= PAUSE_PCT && self.short_of_memory;
-            let full_swap_hold = self.short_of_memory && ops.swap_full && !self.paused.is_empty();
+            let full_swap_stop = self.short_of_memory
+                && ops.swap_full
+                && self.others_paused()
+                && !self.paused.is_empty()
+                && self.meta.keys().any(|&id| self.can_stop(id, ops));
             match action {
                 GuardAction::Pause(id) => {
                     assert!(pause_high, "pause_pct={pause_pct} short={short}");
@@ -2665,8 +2916,8 @@ mod tests {
                 }
                 GuardAction::Stop(id) => {
                     assert!(
-                        stop_high || (full_swap_hold && self.others_paused()),
-                        "short={short} pause_pct={pause_pct} full_swap_hold={full_swap_hold}"
+                        stop_high || full_swap_stop,
+                        "short={short} pause_pct={pause_pct} full_swap_stop={full_swap_stop}"
                     );
                     assert!(self.others_paused());
                     assert!(now_ms - self.high_since.unwrap() >= STOP_DELAY_MS);
@@ -2683,7 +2934,7 @@ mod tests {
                     self.last_step = Some(now_ms);
                 }
                 GuardAction::Resume(id) => {
-                    assert!(!pause_high && short < PAUSE_PCT && !full_swap_hold);
+                    assert!(!pause_high && short < PAUSE_PCT && !full_swap_stop);
                     if !self.is_vm(id) {
                         assert!(!self.paused.iter().any(|&p| self.is_vm(p)));
                         self.check_resume(id, now_ms, ops);

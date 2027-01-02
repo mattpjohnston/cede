@@ -47,7 +47,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -123,6 +123,60 @@ pub(super) enum SamplerMessage {
     PanicForTest,
 }
 
+const LIFECYCLE_ACTIVE: u8 = 0;
+const LIFECYCLE_OWNER_CANCELLED: u8 = 1;
+const LIFECYCLE_EXIT_COLLECTED: u8 = 2;
+
+/// Serializes owner cancellation acceptance against command exit collection so
+/// a late cancellation arriving after exit collection cannot claim
+/// `owner_cancel` or persist a `.cancel` marker that recovery would trust.
+pub(super) struct CancelExitLifecycle(AtomicU8);
+
+impl Default for CancelExitLifecycle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelExitLifecycle {
+    pub(super) const fn new() -> Self {
+        Self(AtomicU8::new(LIFECYCLE_ACTIVE))
+    }
+
+    /// Claim owner cancellation before exit collection. Returns `true` if
+    /// owner cancellation owns the lifecycle (newly claimed or already
+    /// owner-cancelled), or `false` if exit collection already won.
+    pub(super) fn claim_owner_cancel(&self) -> bool {
+        match self.0.compare_exchange(
+            LIFECYCLE_ACTIVE,
+            LIFECYCLE_OWNER_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) | Err(LIFECYCLE_OWNER_CANCELLED) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Claim exit collection and return whether owner cancellation had already
+    /// been accepted beforehand.
+    pub(super) fn claim_exit_collected(&self) -> bool {
+        matches!(
+            self.0.compare_exchange(
+                LIFECYCLE_ACTIVE,
+                LIFECYCLE_EXIT_COLLECTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ),
+            Err(LIFECYCLE_OWNER_CANCELLED)
+        )
+    }
+
+    pub(super) fn is_owner_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == LIFECYCLE_OWNER_CANCELLED
+    }
+}
+
 pub(super) enum JobCommand {
     Queued(QueueAnnouncement),
     Diagnostic(String),
@@ -141,7 +195,7 @@ pub(super) enum JobCommand {
     },
     ReleaseGo,
     WatchPidfd {
-        cancel_requested: Arc<AtomicBool>,
+        lifecycle: Arc<CancelExitLifecycle>,
     },
     Teardown {
         sigterm: bool,
@@ -179,6 +233,7 @@ pub(super) enum ControlAction {
         live: Option<ScopeInfo>,
         cgroup: Arc<JobCgroup>,
         pidfd: Option<Arc<OwnedFd>>,
+        lifecycle: Arc<CancelExitLifecycle>,
     },
     CancelDone(Result<Option<(CancelReport, Option<Boundary>)>>),
 }
@@ -726,8 +781,11 @@ impl Runtime {
                     live,
                     cgroup,
                     pidfd,
+                    lifecycle,
                 } => {
-                    crate::linux::record_owner_cancel(&self.state_dir, uuid);
+                    if lifecycle.claim_owner_cancel() {
+                        crate::linux::record_owner_cancel(&self.state_dir, uuid);
+                    }
                     let _ = guard::remove_and_wait_opt(self.guard.as_ref(), job_id, uuid, &cgroup);
                     cleanup::signal_scope_once(live.as_ref(), &cgroup, pidfd.as_deref());
                     self.owner_tx
