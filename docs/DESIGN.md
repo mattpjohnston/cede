@@ -34,14 +34,16 @@ stale readings and distinguish queued work from requests that need a new
 attempt. Keep focus, selection, and keyboard flow steady during updates, and
 respect reduced motion and forced colours.
 
-Use the platform sans font for controls and prose, or Instrument Sans on web
-pages. Bundle and ship self-hosted Paper Mono and any chosen web or app sans
-fonts with their OFL and licence files inside every GUI, desktop app, embedded
-web UI, and website rather than relying on local font installation or external
-CDNs. Set readings in Paper Mono at weight 400 for timestamps and units and
-weight 500 for primary measurements. Right-align numeric columns, reserve width
-for the longest value, keep units attached to their numbers, use unslashed zero
-for measurements, and use slashed zero for mixed identifiers such as UUIDs.
+Respect the user's terminal font and colour scheme in the raw CLI and any
+terminal view. Use Geist Sans for controls, prose, and UI typography in any
+future GUI, desktop app, embedded web UI, or product website. Bundle and ship
+self-hosted Geist Sans and Paper Mono with their OFL licence files inside every
+GUI, desktop app, embedded web UI, and product website rather than relying on
+local font installation or external CDNs. Set readings in Paper Mono at weight
+400 for timestamps and units and weight 500 for primary measurements. Right-align
+numeric columns, reserve width for the longest value, keep units attached to
+their numbers, use unslashed zero for measurements, and use slashed zero for
+mixed identifiers such as UUIDs.
 
 Keep healthy activity neutral and quiet. Reserve amber or coral for exceptions
 such as deferred, stale, unknown, cancel pending, or controller failure, and

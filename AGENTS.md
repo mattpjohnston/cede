@@ -37,9 +37,9 @@ ignored brief.md and progress.md, out of commits.
   receipt schemas clearly without modifying or deleting those files.
 - Respect the user's terminal font and colour scheme in the raw CLI, and never
   rely on colour alone to convey state or permission. For any future GUI, desktop
-  app, embedded web UI, or website, bundle and ship self-hosted Paper Mono and any
-  chosen web or app sans fonts with their licence files rather than relying on
-  local font installation or external CDNs. Never name external visual
-  inspirations in Cede docs or copy.
+  app, embedded web UI, or product website, bundle and ship self-hosted Geist
+  Sans and Paper Mono with their OFL licence files rather than relying on local
+  font installation or external CDNs. Never name external visual inspirations in
+  Cede docs or copy.
 
 Read [docs/PRODUCT.md](docs/PRODUCT.md), [docs/DESIGN.md](docs/DESIGN.md), and [docs/SECURITY.md](docs/SECURITY.md) for scope, terminal and UI rules, and the threat model.
