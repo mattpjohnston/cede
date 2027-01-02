@@ -285,7 +285,7 @@ impl MemoryWatch {
 
 pub enum ScopeProbe {
     Populated(Box<JobCgroup>),
-    EmptyOrGone,
+    Empty(Option<Box<JobCgroup>>),
 }
 
 /// Check whether a scope cgroup is currently populated using a single temporary
@@ -334,12 +334,12 @@ pub fn probe_scope_in_root(cgroup_root: &Path, cgroup_path: &str) -> Result<Scop
         full_path.symlink_metadata(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound
     ) {
-        return Ok(ScopeProbe::EmptyOrGone);
+        return Ok(ScopeProbe::Empty(None));
     }
     match JobCgroup::open_in_root(cgroup_root, cgroup_path, true) {
-        Ok(cgroup) if cgroup.is_empty()? => Ok(ScopeProbe::EmptyOrGone),
+        Ok(cgroup) if cgroup.is_empty()? => Ok(ScopeProbe::Empty(Some(Box::new(cgroup)))),
         Ok(cgroup) => Ok(ScopeProbe::Populated(Box::new(cgroup))),
-        Err(_) if !full_path.try_exists().unwrap_or(true) => Ok(ScopeProbe::EmptyOrGone),
+        Err(_) if !full_path.try_exists().unwrap_or(true) => Ok(ScopeProbe::Empty(None)),
         Err(error) => Err(error),
     }
 }

@@ -1621,11 +1621,15 @@ fn cancel_during_removed_wait_does_not_mark_exited_job_owner_cancel() {
     // (ControlAction::SignalScope) to evaluate claim_owner_cancel() == false.
     assert_eq!(after_claim_rx.recv_timeout(TIMEOUT), Ok(false));
     assert_eq!(after_claim_rx.recv_timeout(TIMEOUT), Ok(false));
-    assert!(!job_exit::has_owner_cancel(state_dir.path(), uuid));
+    assert!(!job_exit::has_owner_cancel(state_dir.path(), uuid).unwrap());
 
     // Simulate restart before final receipt save: recovery must NOT report owner_cancel.
     let mut recovered = uncollected;
-    assert!(settle_from_recorded_exit(state_dir.path(), &mut recovered));
+    assert!(settle_from_recorded_exit(
+        state_dir.path(),
+        &mut recovered,
+        None
+    ));
     assert_eq!(recovered.outcome, ReceiptOutcome::Exited { code: 0 });
     assert_eq!(recovered.termination, None);
 
@@ -1634,7 +1638,7 @@ fn cancel_during_removed_wait_does_not_mark_exited_job_owner_cancel() {
     let receipt = watch_thread.join().unwrap();
     assert_eq!(receipt.outcome, ReceiptOutcome::Exited { code: 0 });
     assert_eq!(receipt.termination, None);
-    assert!(!job_exit::has_owner_cancel(state_dir.path(), uuid));
+    assert!(!job_exit::has_owner_cancel(state_dir.path(), uuid).unwrap());
 
     let _ = job.owner_tx.send(OwnerMessage::ReceiptSaved {
         id: job.id,
@@ -1704,7 +1708,7 @@ fn cancel_at_reap_boundary_does_not_win_after_child_reap() {
     // must stay blocked until the reap transition finishes.
     assert_eq!(before_claim_rx.recv_timeout(TIMEOUT), Ok(()));
     assert_eq!(after_claim_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-    assert!(!job_exit::has_owner_cancel(state_dir.path(), uuid));
+    assert!(!job_exit::has_owner_cancel(state_dir.path(), uuid).unwrap());
 
     release_tx.send(()).unwrap();
     // Both owner dispatch and Runtime::cancel must lose the race.
@@ -1715,10 +1719,14 @@ fn cancel_at_reap_boundary_does_not_win_after_child_reap() {
     let receipt = watch_thread.join().unwrap();
     assert_eq!(receipt.outcome, ReceiptOutcome::Exited { code: 0 });
     assert_eq!(receipt.termination, None);
-    assert!(!job_exit::has_owner_cancel(state_dir.path(), uuid));
+    assert!(!job_exit::has_owner_cancel(state_dir.path(), uuid).unwrap());
 
     let mut recovered = uncollected;
-    assert!(settle_from_recorded_exit(state_dir.path(), &mut recovered));
+    assert!(settle_from_recorded_exit(
+        state_dir.path(),
+        &mut recovered,
+        None
+    ));
     assert_eq!(recovered.outcome, ReceiptOutcome::Exited { code: 0 });
     assert_eq!(recovered.termination, None);
 
@@ -1755,7 +1763,7 @@ fn cancel_before_exit_persists_owner_cancel_and_marker() {
         fake_root.path(),
         Some(state_dir.path()),
         guard_body,
-        "sleep 0.25; exit 0",
+        "trap 'exit 0' TERM; n=0; while [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done",
     );
     let uuid = job.uuid;
     let runtime = runtime_for_guarded_job(state_dir.path(), &job, health);
@@ -1769,14 +1777,18 @@ fn cancel_before_exit_persists_owner_cancel_and_marker() {
         receipt.termination,
         Some(Termination::new(TerminationCause::OwnerCancel))
     );
-    assert!(job_exit::has_owner_cancel(state_dir.path(), uuid));
+    assert!(job_exit::has_owner_cancel(state_dir.path(), uuid).unwrap());
     fs::write(
         job_exit::exit_path(state_dir.path(), uuid),
         serde_json::json!({"kind": "exited", "code": 0}).to_string(),
     )
     .unwrap();
     let mut recovered = uncollected.unwrap();
-    assert!(settle_from_recorded_exit(state_dir.path(), &mut recovered));
+    assert!(settle_from_recorded_exit(
+        state_dir.path(),
+        &mut recovered,
+        None
+    ));
     assert_eq!(
         recovered.termination,
         Some(Termination::new(TerminationCause::OwnerCancel))
@@ -1813,7 +1825,7 @@ fn run_full_stderr_cancel_child(coord: &Path) {
     let ready = fake_root.path().join("child-ready");
     let caught = fake_root.path().join("child-caught");
     let script = format!(
-        "trap 'touch \"{}\"; exit 0' TERM; touch \"{}\"; while :; do sleep 0.05; done",
+        "trap 'touch \"{}\"; exit 0' TERM; touch \"{}\"; n=0; while [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done",
         caught.display(),
         ready.display()
     );

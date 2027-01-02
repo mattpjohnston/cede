@@ -110,8 +110,8 @@ pub fn write_owner_cancel(state: &Path, id: Uuid) -> Result<()> {
     }
 }
 
-/// Remove a `.cancel` marker only when it is a regular file. Never unlinks
-/// symlinks, FIFOs, directories, or other non-regular entries.
+/// Remove a `.cancel` marker only when it is a regular file owned by the
+/// current user. Never unlinks symlinks, FIFOs, directories, or foreign entries.
 pub fn remove_owner_cancel_if_regular(state: &Path, id: Uuid) -> io::Result<()> {
     let path = cancel_path(state, id);
     let meta = match fs::symlink_metadata(&path) {
@@ -119,7 +119,7 @@ pub fn remove_owner_cancel_if_regular(state: &Path, id: Uuid) -> io::Result<()> 
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    if !meta.is_file() {
+    if !meta.is_file() || meta.uid() != getuid().as_raw() {
         return Ok(());
     }
     match fs::remove_file(&path) {
@@ -130,16 +130,25 @@ pub fn remove_owner_cancel_if_regular(state: &Path, id: Uuid) -> io::Result<()> 
 }
 
 /// Whether the owner accepted `cede cancel` for this job before it settled.
-pub fn has_owner_cancel(state: &Path, id: Uuid) -> bool {
-    open(
-        cancel_path(state, id),
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()
-    .map(File::from)
-    .and_then(|file| file.metadata().ok())
-    .is_some_and(|meta| meta.is_file())
+/// Returns `Ok(false)` only when no `.cancel` marker exists. Metadata failures
+/// and non-regular or foreign-owned entries return `Err` so callers do not
+/// confuse an inspection failure with an absent marker.
+pub fn has_owner_cancel(state: &Path, id: Uuid) -> Result<bool> {
+    let path = cancel_path(state, id);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Cannot inspect cancel marker {}", path.display()));
+        }
+    };
+    ensure!(
+        meta.is_file() && meta.uid() == getuid().as_raw(),
+        "Cancel marker {} is not a regular file owned by you.",
+        path.display()
+    );
+    Ok(true)
 }
 
 /// How and when the command ended, as its parent recorded it. Only trust this once
@@ -369,11 +378,12 @@ mod tests {
 
         // Fresh creation writes a 0600 regular file and repeats cleanly.
         write_owner_cancel(dir.path(), id).unwrap();
-        assert!(has_owner_cancel(dir.path(), id));
+        assert!(has_owner_cancel(dir.path(), id).unwrap());
         assert_eq!(fs::symlink_metadata(&path).unwrap().mode() & 0o777, 0o600);
         write_owner_cancel(dir.path(), id).unwrap();
         remove_owner_cancel_if_regular(dir.path(), id).unwrap();
         assert!(!path.exists());
+        assert!(!has_owner_cancel(dir.path(), id).unwrap());
 
         // An existing FIFO at the marker path must fail promptly without blocking
         // and must not be deleted by remove_owner_cancel_if_regular.
@@ -393,7 +403,7 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "FIFO cancel marker blocked write_owner_cancel"
         );
-        assert!(!has_owner_cancel(dir.path(), fifo_id));
+        assert!(has_owner_cancel(dir.path(), fifo_id).is_err());
         remove_owner_cancel_if_regular(dir.path(), fifo_id).unwrap();
         assert!(fifo_path.symlink_metadata().is_ok());
 
@@ -403,12 +413,43 @@ mod tests {
         fs::write(&target, "keep").unwrap();
         std::os::unix::fs::symlink(&target, cancel_path(dir.path(), link_id)).unwrap();
         assert!(write_owner_cancel(dir.path(), link_id).is_err());
-        assert!(!has_owner_cancel(dir.path(), link_id));
+        assert!(has_owner_cancel(dir.path(), link_id).is_err());
 
         let dir_id = Uuid::new_v4();
         fs::create_dir(cancel_path(dir.path(), dir_id)).unwrap();
         assert!(write_owner_cancel(dir.path(), dir_id).is_err());
-        assert!(!has_owner_cancel(dir.path(), dir_id));
+        assert!(has_owner_cancel(dir.path(), dir_id).is_err());
+    }
+
+    #[test]
+    fn has_owner_cancel_distinguishes_absent_from_inspection_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing_id = Uuid::new_v4();
+        assert!(!has_owner_cancel(dir.path(), missing_id).unwrap());
+
+        // A regular user-owned marker remains recognizable via symlink_metadata
+        // even when its read permission bits are cleared.
+        let id = Uuid::new_v4();
+        write_owner_cancel(dir.path(), id).unwrap();
+        let path = cancel_path(dir.path(), id);
+        if getuid().as_raw() != 0 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(has_owner_cancel(dir.path(), id).unwrap());
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            // When the parent directory cannot be searched, symlink_metadata fails
+            // with Err rather than collapsing to Ok(false).
+            let locked = dir.path().join("locked");
+            fs::create_dir(&locked).unwrap();
+            write_owner_cancel(&locked, id).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let err = has_owner_cancel(&locked, id);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(err.is_err());
+            assert!(has_owner_cancel(&locked, id).unwrap());
+        }
     }
 
     #[test]
